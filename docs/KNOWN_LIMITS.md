@@ -16,7 +16,7 @@ These are missing, not failing. [PLAN.md](PLAN.md) has the order.
 - **Offset and shell where curved walls cross and nothing can be taken apart,** such as a round neck between two balls. Crossing around pockets, bosses, holes and slots works, and so does a neck between flat walls, such as a dumbbell's in outline: see [below](#offset-shell-and-draft).
 - **A draft that changes the topology,** other than taking a fillet off and putting it back, and a draft of a face that meets one that isn't drafted smoothly along a curve. Draft on spline, turned and free-form faces is built: see [below](#offset-shell-and-draft).
 - **Most of what could be done between sheets.** Sheets exist and can be made, cut, thickened and sewn: see [below](#sheet-bodies). What's not built is listed there.
-- **More kinds of blend.** No setback corner where a fitted blend passes a vertex at which an edge it doesn't blend is sharp or turns sharp a little way along, as at the start of a loft's rail; fillets don't yet roll over the edge of a face they'd run off; and a varying radius can't run smoothly into edges with another radius: see [below](#fillets-and-chamfers). Corners for fitted blends are built since 2026-11-30: three chains meeting in a ball, two in a mitre, three chamfers at a point, ends that narrow to nothing, and ends at a reflex corner. A radius varying along a chain, open or closed, is built.
+- **More kinds of blend.** No setback corner where a fitted blend passes a vertex at which an edge it doesn't blend is sharp or turns sharp a little way along, as at the start of a loft's rail; and a varying radius can't run smoothly into edges with another radius: see [below](#fillets-and-chamfers). Corners for fitted blends are built since 2026-11-30: three chains meeting in a ball, two in a mitre, three chamfers at a point, ends that narrow to nothing, and ends at a reflex corner. A radius varying along a chain, open or closed, is built.
 - **A free-form face carried on past its edges for a split,** and a Boolean between sheets. Splitting a sheet along another sheet is built: see [Sheet bodies](#sheet-bodies).
 
 ## Fuzz results
@@ -383,30 +383,18 @@ Works, but differs from commercial CAD:
   no vertex blend.
 - **OpenCASCADE's volume of a fitted blend can be wrong.** Its integrator gets B-spline faces with many knots wrong: on a rounded box whose bottom rim is fitted, this kernel's volume matches the formula to 1e-11, OpenCASCADE's reading of the same file comes out 0.26% short, and OpenCASCADE's own fine mesh of that file matches the formula again to 2e-6. So `scripts/check_fillets.sh` also measures its mesh wherever there are B-spline faces, and goes by that where the two disagree.
 - **A web running exactly tangent into a boss.** The fillet where they meet runs off the web near each tangent point, where the plane of the web's side touches the fillet's surface at a single point. It's cut along that side and kept to what's over the web, as where any face runs off, and matches a 1D integral of the ideal fillet kept over the web to 2e-8. That cut used to fail, and the fillet then stopped short with the rest of the edge left sharp, until the Boolean worked out tangencies like this one directly. OpenCASCADE refuses this one. Real kernels can blend it all the way, rolling over the side's edge.
-- **A wall that's too short for only part of the way along** keeps the usual arc, cut off by the wall's far edge or kept to the face, so there's a crease where the two meet. Real kernels can roll along that edge for a smoother result. On a boss 2 mm from a plate's edge with a fillet of 5, this kernel adds 367.1 and OpenCASCADE, which rolls over the plate's edge, 348.1. This one's is checked against a formula for what it does.
-
-**Realistic parts** (`--example fillet_cases`, `scripts/check_fillets.sh`): 63 parts, with one that should be refused. Of the first 51 tried, 13 were refused, and several more came out valid but with a shape OpenCASCADE or a formula disagreed with, in three ways: a step at a reflex corner, a sharp peak in a concave corner, and a fillet ending on a slanted face that stopped short of the far end of its edge, or that next to nothing was left of. All 62 now come out valid and closed, 24 of them match a formula, and all 62 read back in OpenCASCADE valid and with the same volume, rerun after the fillet work was merged with the real parts' Boolean work. Where it does them at all, it agrees to 1e-6 relative on all but the two known differences described here: a rim tighter than the radius, and a fillet running off part of a face.
-
-**Random slider positions on the demos** (200 per model, `--example scan` in `crates/wasm`): no invalid bodies.
-
-| Demo | Refused | Why |
-|---|---|---|
-| Bracket | 15 | The chamfer or fillet runs off its neighbour (8), or a chamfered edge no longer exists at those dimensions (5), and 2 more |
-| Mounting plate | 8 | The holes cross (3), or a fillet meets another tangentially (4), and 1 more |
-| Stress cases | 13 | Always the deliberate known-limit case |
-| Screw | 14 | **Open:** the helix's union fails its own check, "the result does not close: an edge is used by 1 faces", for example at `[9.5, 40, 6, 1]`. Found on 2026-11-22, when a new demo moved the positions the scan draws; the commit before fails there too. Refused, not wrong. Mine to fix if asked |
-| Flange, sheet metal tray, ribbed tray, thin duct, hole plate, name plate, rocket, drafted mould, shelled dumbbell, rounded block, crossed cylinders, sliding pockets, vase, joint, crank, panel, spring, cup, healed, walls, tee, nozzle, cam, knob, ring sector | 0 | |
-
-The positions are drawn in turn from one seeded generator, so adding a demo moves every later demo's positions: crossed cylinders were refused at 7 of 200 before, at exact tangencies, and now aren't, and the screw's refusals only showed up then.
-
-The vase was refused at 13 of 200 until this scan was rerun on 2026-11-08. That was a bug and not a limit: when a point lay exactly where the closest-point search halves
-a span, the search missed it and reported the point as 32 mm from its own curve. The validity check refused every one, so no wrong shape came out. It's fixed, with a test. The fuzz
-hadn't found it because its curves have several spans, while the vase's single span puts the check's sample exactly on the midpoint.
-
-## Offset, shell and draft
-
-These move a body's surfaces, so they are exact.
-
+- **A face that ends part of the way along the edge: the fitted route rolls the blend over its edge, since 2026-11-30; the
+  exact route doesn't yet.** Where the ball would touch past the face, the fitted route has it ride on the face's edge
+  instead, touching the other face and that edge, and the blend's side runs along the edge there, as real kernels do. On a
+  boss 2 mm from a plate's edge with a fillet of 5 that adds 348.374. The part closed by the ball, worked out with none of
+  the kernel by `crates/kernel/examples/cliff_oracle.rs`, comes to 348.003, 348.242 and 348.327 with 10, 20 and 40 columns
+  per unit, heading for about 348.374; with the edge out of reach it gives 374.374, 374.612 and 374.697, heading for the
+  exact torus's 374.744. OpenCASCADE, which also rolls over the edge, adds 348.107 by its integral and its finest mesh
+  alike, so its roll isn't quite the ball's. The exact route, which takes that boss's straight and circular edges, still
+  keeps the usual arc, kept to the face, with a crease where it meets the face's side, adding 367.1: handing such blends
+  to the fitted route made the gusset bracket's rib roll over its sloped edge, and the next fillet, at the rib's root on
+  the upright, then couldn't be fitted against that. Riding where a side's face ends near the chain's own end, over more
+  than one edge, or round where a closed chain's patches join, is refused.
 - **A face that doesn't survive goes, and the change is tried again.** A fillet smaller than the wall of a shell, a chamfer that gets used up, a hole, pocket or slot that closes moving out, and a boss that goes moving in. By then the face is redundant, as its neighbours have moved past it, so this gives the same shape as a part that never had it. It uses [delete face](#delete-face), so what that refuses is refused here too.
 - **Only if it's really redundant.** A face can give way only in part, such as a tapered chamfer whose narrow end is used up while its wide end isn't, and just deleting that would give a plausible, wrong shape. So points across every face that went have to be the full distance from the result, on the right side, or that route is abandoned for the next one. That's sampled at up to 121 points of each face.
 - **Walls that cross are settled by taking the part apart.** Moving in, a part with a pocket is its surroundings moved in, less the pocket moved out, which is an exact identity: a point is that far inside the part if and only if it's that far inside the surroundings and that far from the pocket. Moving out, a part with a boss is the part without it moved out, together with the boss moved out. Neither piece crosses itself, and a Boolean settles what they do to each other, which covers a wall opening through, two pockets joining, a hole breaking out of an edge, two bosses growing together, and a part splitting into separate solids. The faces of the result keep the names they came from.

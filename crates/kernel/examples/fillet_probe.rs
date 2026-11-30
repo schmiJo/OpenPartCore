@@ -50,6 +50,25 @@ fn main() {
         let all: Vec<usize> = (0..b.edges.len()).collect();
         try_case("box: every edge", &b, &all, 3.0);
     }
+    if want("cliff") {
+        // A boss so near the plate's edge that its base fillet would run off the plate: OpenCASCADE rolls over the edge,
+        // adding 348.1 to the part.
+        let plate = box_solid(&Frame { origin: v3(-30.0, -30.0, 0.0), ..Frame::WORLD }, 60.0, 60.0, 10.0, 1).unwrap();
+        let boss = cylinder(&Frame::new(v3(-18.0, 0.0, 10.0), Vec3::Z, Vec3::X), 10.0, 10.0, 2).unwrap();
+        let part = boolean::union(&plate, &boss).unwrap();
+        let base = edges_where(&part, |m| (m.z - 10.0).abs() < 1e-9 && ((m.x + 18.0).hypot(m.y) - 10.0).abs() < 1e-6);
+        let before = mass_properties(&part).volume;
+        println!("== cliff: boss near the edge, base ({} edges), before {before:.4}", base.len());
+        println!("   fillet:        {}", outcome(fillet(&part, &base, 5.0, 9)));
+        println!("   fillet_fitted: {}", outcome(fillet_fitted(&part, &base, 5.0, 9)));
+        // Far from the edge, where the exact route's torus is exact.
+        let plate = box_solid(&Frame { origin: v3(-40.0, -30.0, 0.0), ..Frame::WORLD }, 70.0, 60.0, 10.0, 1).unwrap();
+        let part = boolean::union(&plate, &boss).unwrap();
+        let base = edges_where(&part, |m| (m.z - 10.0).abs() < 1e-9 && ((m.x + 18.0).hypot(m.y) - 10.0).abs() < 1e-6);
+        let before = mass_properties(&part).volume;
+        let after = mass_properties(&fillet(&part, &base, 5.0, 9).unwrap()).volume;
+        println!("== boss far from the edge: the exact route adds {:.6}", after - before);
+    }
     if want("chamfer") {
         let all: Vec<usize> = (0..b.edges.len()).collect();
         let rim = edges_where(&b, |m| (m.z - 20.0).abs() < 1e-9);

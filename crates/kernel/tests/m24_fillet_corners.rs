@@ -329,3 +329,21 @@ fn a_block_with_a_round_notch_rounds_to_its_outline_moved_in() {
     let all: Vec<usize> = (0..notched.edges.len()).collect();
     close(check(&fillet(&notched, &all, r, 3).unwrap()), want, 1e-8, "every edge");
 }
+
+#[test]
+fn a_fitted_fillet_rolls_over_the_edge_of_a_face_it_runs_off() {
+    // A boss 2 from a plate's edge, its base filleted at 5 by the fitted route: where the fillet's foot would leave the
+    // plate, the ball rides on the plate's edge, touching the boss and the edge. What it adds is the part closed by the
+    // ball: `examples/cliff_oracle.rs` works that out with none of the kernel, at 348.003, 348.242 and 348.327 with 10, 20
+    // and 40 columns per unit, heading for about 348.374. OpenCASCADE adds 348.107, by its integral and its finest mesh
+    // alike. The exact route keeps the fillet to the plate, with a crease where it meets the plate's side, adding 367.08.
+    let plate = box_solid(&Frame { origin: v3(-30.0, -30.0, 0.0), ..Frame::WORLD }, 60.0, 60.0, 10.0, 1).unwrap();
+    let boss = cylinder(&Frame::new(v3(-18.0, 0.0, 10.0), Vec3::Z, Vec3::X), 10.0, 10.0, 2).unwrap();
+    let part = boolean::union(&plate, &boss).unwrap();
+    let base = edges_where(&part, |m| (m.z - 10.0).abs() < 1e-9 && ((m.x + 18.0).hypot(m.y) - 10.0).abs() < 1e-6);
+    let rolled = fillet_fitted(&part, &base, 5.0, 3).unwrap();
+    close(check(&rolled) - check(&part), 348.374, 1e-4, "rolled over the plate's edge");
+    // It doesn't reach past the plate's side.
+    let least = rolled.vertices.iter().map(|p| p.x).fold(f64::MAX, f64::min);
+    assert!(least >= -30.0 - 1e-9, "it reaches x = {least}");
+}
