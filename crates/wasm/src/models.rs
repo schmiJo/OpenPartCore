@@ -580,6 +580,25 @@ fn name_plate(doc: &mut Document, variant: usize) {
     }
 }
 
+/// A pad whose two ends are splines, with every edge rounded: where three edges meet, a ball touching all three faces
+/// rounds the corner, and its sphere is the corner's surface, exactly. Along the splines the fillets are fitted.
+fn spline_pad(doc: &mut Document, _: usize) {
+    let s = doc.with(Op::sketch(
+        xy(),
+        vec![Region::new(Shape::Path {
+            start: point(0.0, 0.0),
+            moves: vec![
+                Move::Line { to: point(40.0, 0.0) },
+                Move::Spline { through: vec![point("40 + bulge", "width / 2"), point(40.0, "width")] },
+                Move::Line { to: point(0.0, "width") },
+                Move::Spline { through: vec![point("-bulge", "width / 2"), point(0.0, 0.0)] },
+            ],
+        })],
+    ));
+    doc.with(Op::extrude(s, 0.0, "h", Mode::Add));
+    doc.with(Op::fillet(EdgeSelect::All, "r"));
+}
+
 fn rounded_block(doc: &mut Document, _: usize) {
     let s = doc.with(Op::sketch(xy(), vec![Region::new(Shape::centered("w", "d"))]));
     doc.with(Op::extrude(s, 0.0, "h", Mode::Add));
@@ -1106,9 +1125,10 @@ pub fn catalog() -> &'static [ModelDef] {
         mm("height", "Boss height", 8.0, 24.0, 16.0),
         deg("angle", "Draft angle", 1.0, 8.0, 5.0),
     ];
+    static SPLINE_PAD: [ParamDef; 4] = [mm("bulge", "Bulge", 2.0, 10.0, 6.0), mm("width", "Width", 18.0, 36.0, 25.0), mm("h", "Height", 8.0, 20.0, 12.0), mm("r", "Fillet radius", 0.5, 3.0, 2.0)];
     static DUMBBELL: [ParamDef; 2] = [mm("neck", "Neck width", 4.0, 16.0, 10.0), mm("wall", "Wall", 1.0, 7.0, 3.0)];
     static SLIDER_CRANK: [ParamDef; 3] = [mm("crank", "Crank length", 15.0, 80.0, 30.0), mm("rod", "Rod length", 40.0, 160.0, 100.0), deg("angle", "Crank angle", 0.0, 720.0, 30.0)];
-    static MODELS: [ModelDef; 29] = [
+    static MODELS: [ModelDef; 30] = [
         ModelDef {
             id: "bracket",
             name: "Bracket",
@@ -1155,6 +1175,14 @@ pub fn catalog() -> &'static [ModelDef] {
             blurb: "Every edge filleted. Twelve cylinders, six planes and eight sphere patches that meet exactly.",
             params: &BLOCK,
             build: rounded_block,
+            assembly: None,
+        },
+        ModelDef {
+            id: "pad",
+            name: "Rounded spline pad",
+            blurb: "Every edge of a pad with spline ends rounded. Where three edges meet, the ball that touches all three faces makes the corner, a true sphere; along the splines the fillets are fitted.",
+            params: &SPLINE_PAD,
+            build: spline_pad,
             assembly: None,
         },
         ModelDef {
