@@ -863,7 +863,19 @@ pub fn offset_faces(body: &Body, distances: &[f64]) -> Result<Body> {
     if distances.iter().any(|d| !d.is_finite() || d.abs() > MAX_COORD) {
         return Err(refuse("an offset distance must be a sensible number".to_string()));
     }
-    offset_within(body, distances, 0)
+    // A budget of cuts across necks for this whole offset, however deep it goes, kept apart from any offset this is inside.
+    let before = NECK_CUTS_LEFT.with(|left| left.replace(MOST_NECK_CUTS));
+    let out = offset_within(body, distances, 0);
+    NECK_CUTS_LEFT.with(|left| left.set(before));
+    out
+}
+
+/// How many cuts across a neck one offset may try in all: each moves both sides again, and on a curved part with a
+/// feature, unlimited, they took over ten minutes to be refused, where without them it's refused in twenty seconds.
+const MOST_NECK_CUTS: usize = 4;
+
+thread_local! {
+    static NECK_CUTS_LEFT: std::cell::Cell<usize> = const { std::cell::Cell::new(MOST_NECK_CUTS) };
 }
 
 /// How many times over a part gets taken apart, and how many ways of doing that get tried each time.
@@ -888,9 +900,12 @@ fn offset_within(body: &Body, distances: &[f64], depth: usize) -> Result<Body> {
             if depth >= MOST_DEPTH {
                 return Err(why);
             }
+            // A cut across a neck only helps where walls cross, as at a neck: where the offset fails for another reason,
+            // each side would fail the same way, after all that work.
+            let crossing = why.to_string().contains("walls cross");
             match taken_apart(body, distances, depth) {
                 Ok(done) => Ok(done),
-                Err(_) if depth < MOST_NECK_DEPTH => through_the_neck(body, distances, depth).map_err(|_| why),
+                Err(_) if depth < MOST_NECK_DEPTH && crossing => through_the_neck(body, distances, depth).map_err(|_| why),
                 Err(_) => Err(why),
             }
         }
@@ -992,6 +1007,11 @@ fn through_the_neck(body: &Body, distances: &[f64], depth: usize) -> Result<Body
 /// Cuts a part by the plane through `point` square to `normal`, moves each side's faces as the part's own move, and the
 /// cut's faces in, on its own, and puts them together, if the cut shaped neither.
 fn apart_at(body: &Body, distances: &[f64], depth: usize, point: Vec3, normal: Vec3, size: f64) -> Result<Body> {
+    let left = NECK_CUTS_LEFT.with(|left| left.get());
+    if left == 0 {
+        return Err(refuse("cutting across necks has been tried as many times as it's worth".to_string()));
+    }
+    NECK_CUTS_LEFT.with(|cell| cell.set(left - 1));
     let n = normal.normalized();
     let x = n.any_perpendicular();
     let y = n.cross(x);
@@ -1022,7 +1042,8 @@ fn apart_at(body: &Body, distances: &[f64], depth: usize, point: Vec3, normal: V
     };
     let mut moved = Vec::new();
     for side in [&one, &other] {
-        let m = offset_within(side, &moves_of(side)?, depth + 1)?;
+        // Each side gets one level of taking apart, as for a stub of the neck left on it, and no more.
+        let m = offset_within(side, &moves_of(side)?, (depth + 1).max(MOST_DEPTH - 1))?;
         if m.faces.iter().any(|f| f.tag.feature == NECK_CUT) {
             return Err(refuse("the cut across the neck would shape the result".to_string()));
         }
