@@ -40,7 +40,7 @@
   "p35_heat_sink": {"state": "whole", "volume": 60869.94960113798, "volume_from": "occt", "trouble": []},
   "p36_pin_fin_sink": {"state": "whole", "volume": 16760.506328595457, "volume_from": "occt", "trouble": []},
   "p37_manifold": {"state": "whole", "volume": 173173.9728708548, "volume_from": "occt", "trouble": []},
-  "p38_pipe_tee": {"state": "refused", "volume": 113969.75293833922, "volume_from": "occt", "trouble": ["f9 fillet (Crotch)"]},
+  "p38_pipe_tee": {"state": "whole", "volume": 114303.83003589965, "volume_from": "this kernel, as OpenCASCADE refuses the crotch fillet: the 334.077 it adds is the tee closed by the ball, worked out with none of the kernel by crates/kernel/examples/tee_oracle.rs, to 1e-4", "trouble": []},
   "p39_elbow": {"state": "whole", "volume": 132604.61978543416, "volume_from": "occt", "trouble": []},
   "p40_valve_body": {"state": "whole", "volume": 194396.2943201001, "volume_from": "occt", "trouble": []},
   "p41_spring": {"state": "whole", "volume": 2931.2724884626773, "volume_from": "formula", "trouble": []},

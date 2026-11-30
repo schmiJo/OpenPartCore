@@ -109,9 +109,21 @@ pub fn fillet_with(body: &Body, edges: &[usize], radius: f64, options: BlendOpti
 }
 
 /// An exact surface where there is one. Where there isn't, a fitted one, held to a stated tolerance.
+/// The exact route's Booleans can also fail on a tangency between their tools, which the fitted route never meets, so a
+/// failure like that gets the fitted route's try too, keeping the exact route's reason if that fails as well.
 pub(crate) fn fillet_route(body: &Body, selected: &[usize], asked: &[usize], radius: f64, feature: u32) -> Result<Body> {
-    match blend(body, selected, Kind::Fillet(radius), feature) {
-        Err(Error::Unsupported(_)) => crate::rolling::blend(body, asked, Kind::Fillet(radius), feature),
+    exact_then_fitted(body, selected, asked, Kind::Fillet(radius), feature)
+}
+
+/// The exact route, and the fitted one where that can't. An end on a curved wall goes to the fitted route, which cuts the
+/// blend by the wall; where that can't either, the exact route stops square there, as it always did.
+fn exact_then_fitted(body: &Body, selected: &[usize], asked: &[usize], kind: Kind, feature: u32) -> Result<Body> {
+    match blend(body, selected, kind, feature, false) {
+        Err(Error::Unsupported(_)) => match crate::rolling::blend(body, asked, kind, feature) {
+            Ok(done) => Ok(done),
+            Err(why) => blend(body, selected, kind, feature, true).map_err(|_| why),
+        },
+        Err(why @ (Error::NearDegenerate(_) | Error::Internal(_))) => crate::rolling::blend(body, asked, kind, feature).map_err(|_| why),
         other => other,
     }
 }
@@ -267,10 +279,7 @@ pub fn chamfer_with(body: &Body, edges: &[usize], distance: f64, options: BlendO
         return Err(Error::InvalidInput(format!("chamfer distance {distance} is too small")));
     }
     let selected = if options.propagate { propagate_tangents(body, edges)? } else { edges.to_vec() };
-    match blend(body, &selected, Kind::Chamfer(distance), feature) {
-        Err(Error::Unsupported(_)) => crate::rolling::blend(body, edges, Kind::Chamfer(distance), feature),
-        other => other,
-    }
+    exact_then_fitted(body, &selected, edges, Kind::Chamfer(distance), feature)
 }
 
 fn same_curve(a: &Curve, b: &Curve) -> bool {
@@ -878,6 +887,7 @@ fn end_condition(
     v: usize,
     dir: Vec3,
     station: f64,
+    square_on_curves: bool,
 ) -> Result<End> {
     let reach_section = points.iter().flat_map(|a| points.iter().map(move |b| a.dist(*b))).fold(0.0, f64::max);
     let margin = (reach_section * 0.05).max(1e-3);
@@ -979,6 +989,23 @@ fn end_condition(
                 let reach = other.map_or(reach, |o| reach.min(0.9 * (TAU - o) * radius));
                 return Ok(End::Clip { plane, keep, reach, back });
             }
+        }
+    }
+    // One curved wall across the end: a swept tool can't follow it, and stopping square would leave a step. The fitted route
+    // cuts its blend by the wall itself. Where more than one face is across it, as where a rib's slope comes down to the
+    // plate, stopping square is what's wanted.
+    // Nor where the edge carries on smoothly into one that isn't being blended, as with propagation turned off: stopping
+    // square at the end of the edge is what that asks for.
+    let carries_on = body.edges.iter().enumerate().any(|(g, e)| {
+        if run.members.contains(&g) || (e.v0 != v && e.v1 != v) {
+            return false;
+        }
+        let away = if e.v0 == v { e.curve.derivative(e.t0) } else { -e.curve.derivative(e.t1) };
+        away.normalized().dot(dir) > 1.0 - 1e-6
+    });
+    if let [only] = blockers.as_slice() {
+        if plane_of(*only).is_none() && !carries_on && !square_on_curves {
+            return Err(Error::Unsupported(format!("a blend ending on a {} isn't something a swept tool can follow", body.faces[*only].surface.name())));
         }
     }
     Ok(End::Flush)
@@ -1134,7 +1161,8 @@ fn mark_source(tool: &mut Body, body: &Body, faces: &[usize]) {
     }
 }
 
-fn blend(body: &Body, edges: &[usize], kind: Kind, feature: u32) -> Result<Body> {
+/// `square_on_curves` stops a tool square at an end on a curved wall, where otherwise that's left to the fitted route.
+fn blend(body: &Body, edges: &[usize], kind: Kind, feature: u32, square_on_curves: bool) -> Result<Body> {
     if edges.is_empty() {
         return Ok(body.clone());
     }
@@ -1191,9 +1219,13 @@ fn blend(body: &Body, edges: &[usize], kind: Kind, feature: u32) -> Result<Body>
                 let d = section.frame.z;
                 (-d, d, 0.0, run.t1 - run.t0)
             };
-            end_condition(body, &index, run, &runs, &section, &points, corner.convex, run.v0, d0, s0)
-                .and_then(|e0| Ok([e0, end_condition(body, &index, run, &runs, &section, &points, corner.convex, run.v1, d1, s1)?]))
+            end_condition(body, &index, run, &runs, &section, &points, corner.convex, run.v0, d0, s0, square_on_curves)
+                .and_then(|e0| Ok([e0, end_condition(body, &index, run, &runs, &section, &points, corner.convex, run.v1, d1, s1, square_on_curves)?]))
         };
+        // An end the fitted route has to take, as one on a curved wall: all of this goes there.
+        if let Err(Error::Unsupported(why)) = &ends {
+            return Err(Error::Unsupported(why.clone()));
+        }
         // Where a contact has nothing to land on, part of the way along, it's only wrong if the tool would then do damage:
         // cut into material beyond the wall, or stick out with nothing under it. Otherwise there's a hole there, say, and
         // the Boolean finishes the job.

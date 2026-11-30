@@ -11,12 +11,23 @@
 //! * Those sections go through a cubic in homogeneous form, the same as a loft's, which gives a patch. Between stations
 //!   it's a fit, so stations are doubled until its two long sides are within `FIT` of the faces they lie on, as measured.
 //! * The neighbours are trimmed back to those sides. A seam the sides cross gets shortened. An open end gets cut by the
-//!   third face there.
+//!   third face there, and where a side ends past the edge it should end on, as at a reflex corner, that edge is carried on
+//!   to it and the third face grows to take the end.
+//!
+//! Corners where chains end together are made the way a rolling ball, or the exact route, makes them:
+//!
+//! * Three chains at one vertex, all convex or all concave, meet in the ball that touches all three faces, whose own
+//!   sphere is the corner, exactly. Each chain stops at the section that ball makes on it. Three chamfers meet at the one
+//!   point all three of their surfaces share, each pair cut along a curve to it.
+//! * Two chains meeting with the third edge left sharp cut each other in a mitre: from where their sides on the face they
+//!   share cross, to where their other sides reach the third edge. Where they reach it at different heights, as on a wedge,
+//!   the deeper one's end also cuts across the other's wall.
+//! * A chain whose two faces become tangent at its end, as at the crotch of a tee of equal pipes, narrows to nothing there.
 //!
 //! So unlike nearly everything else in the kernel, the result is a stated approximation and not exact.
 //!
-//! Where this can't work it refuses by name: a vertex that needs a corner blend, or an end that would take reshaping
-//! the neighbouring faces.
+//! Where this can't work it refuses by name: a vertex passed where an edge that isn't blended is sharp, or turns sharp a
+//! little way along, other corners, and ends that would take reshaping the neighbouring faces in ways not listed here.
 
 use crate::blend::Kind;
 use crate::boolean::classify::{BodyLoc, FaceLoc, Index};
@@ -121,6 +132,13 @@ fn is_sharp_at(body: &Body, uses: &[Vec<(usize, usize, usize, bool)>], e: usize,
     out_normal(&body.faces[a.0], p).cross(out_normal(&body.faces[b.0], p)).norm() > 1e-3
 }
 
+/// Whether an element's two faces are tangent at one of its ends, so a blend along it narrows to nothing there.
+fn vanishes_at(body: &Body, e: &Element, v: usize) -> bool {
+    let p = body.vertices[v];
+    let (a, b) = (out_normal(&body.faces[e.left], p), out_normal(&body.faces[e.right], p));
+    a.dot(b) > 0.0 && a.cross(b).norm() < 1e-7
+}
+
 /// Sorts the selected edges into chains, adding what continues them smoothly, so picking part of a rim means the rim.
 fn chains_of(body: &Body, selected: &[usize], uses: &[Vec<(usize, usize, usize, bool)>], at_vertex: &[Vec<usize>]) -> Result<Vec<Chain>> {
     let continuing = |e: usize, v: usize| -> Option<usize> {
@@ -186,16 +204,180 @@ fn chains_of(body: &Body, selected: &[usize], uses: &[Vec<(usize, usize, usize, 
         }
         chains.push(Chain { elements, closed });
     }
-    // Two chains can't meet: that would take a corner blend.
-    for (i, a) in chains.iter().enumerate() {
-        for b in &chains[i + 1..] {
-            let ends = |c: &Chain| -> Vec<usize> { if c.closed { Vec::new() } else { vec![c.elements[0].start, c.elements[c.elements.len() - 1].end] } };
-            if ends(a).iter().any(|v| ends(b).contains(v)) {
-                return Err(Error::Unsupported("two blended edges meeting at an angle need a corner blend, which isn't available on these edges yet".into()));
-            }
+    Ok(chains)
+}
+
+/// Which way a chain's ball sits: -1 inside the body on a convex chain, +1 outside on a concave one. It has to be the same
+/// all the way along.
+fn side_of(body: &Body, chain: &Chain) -> Result<f64> {
+    let mut side = 0.0;
+    for e in &chain.elements {
+        let p = e.point(body, 0.5);
+        let t = e.tangent(body, 0.5);
+        let turn = out_normal(&body.faces[e.left], p).cross(out_normal(&body.faces[e.right], p)).dot(t);
+        let here = if turn > 0.0 { -1.0 } else { 1.0 };
+        if side != 0.0 && here != side {
+            return Err(Error::Unsupported("a chain of edges that goes from convex to concave along its length needs a blend this kernel doesn't have".into()));
+        }
+        side = here;
+    }
+    Ok(side)
+}
+
+/// A corner where three chains end, all convex or all concave, rounded by the ball that touches all three faces there. The
+/// surface of the corner is that ball's own, exactly, and each chain stops at the section the ball makes on it, which is
+/// an arc of the same ball.
+struct Ball {
+    center: Vec3,
+    radius: f64,
+    side: f64,
+    /// The faces around the corner, where the ball touches each, and that point's vertex once it's been made.
+    contacts: Vec<(usize, Vec3, Option<usize>)>,
+    /// The arcs where the chains stop, each the way the ball's face runs along it.
+    arcs: Vec<Coedge>,
+    /// The tags of the faces around it.
+    between: Vec<FaceTag>,
+    copies: Vec<crate::topo::CopyStep>,
+}
+
+/// The center of a ball of radius `r` touching all three faces, on the side `side` says, starting from a vertex where they
+/// meet.
+fn ball_touching(body: &Body, faces: [usize; 3], from: Vec3, r: f64, side: f64) -> Option<Vec3> {
+    let target = side * r;
+    let n = |f: usize, c: Vec3| out_normal(&body.faces[f], c);
+    let mut c = from + solve3(n(faces[0], from), n(faces[1], from), n(faces[2], from), target, target, target)?;
+    for _ in 0..40 {
+        let f: Vec<f64> = faces.iter().map(|&k| out_sdf(&body.faces[k], c) - target).collect();
+        if f.iter().all(|x| x.abs() < 1e-12 * r.max(1.0)) {
+            return Some(c);
+        }
+        c -= solve3(n(faces[0], c), n(faces[1], c), n(faces[2], c), f[0], f[1], f[2])?;
+        if !c.is_finite() || c.dist(from) > 12.0 * r {
+            return None;
         }
     }
-    Ok(chains)
+    None
+}
+
+/// How an open end of a chain finishes.
+enum Finish {
+    /// Cut by the face across its end.
+    Cut(End),
+    /// At a ball corner, by its index.
+    Ball(usize),
+    /// At a vertex where its two faces are tangent, as at the crotch of a tee of equal pipes, so the blend narrows to
+    /// nothing there.
+    Point,
+    /// Where it meets another chain at a corner whose third edge is left sharp, by the mitre's index, with what's across
+    /// the end, which it runs on far enough to get past.
+    Mitre(usize, End),
+    /// At a corner where three chamfers meet, by its index, with what's across the end.
+    Pyramid(usize, End),
+}
+
+/// A chain's fitted surfaces, before they're put into the body.
+struct Fitted {
+    surfaces: Vec<Surface>,
+    params: Vec<f64>,
+    cuts: Vec<(usize, usize)>,
+    joints: Vec<usize>,
+    lead: usize,
+    side: f64,
+    start: Option<Finish>,
+    finish: Option<Finish>,
+}
+
+impl Fitted {
+    fn patch_at(&self, at_finish: bool) -> &Patch {
+        match &self.surfaces[if at_finish { self.surfaces.len() - 1 } else { 0 }] {
+            Surface::Free { patch, .. } => patch,
+            _ => unreachable!(),
+        }
+    }
+
+    /// Its parameter along at the section through the chain's end vertex.
+    fn at_vertex(&self, at_finish: bool) -> f64 {
+        self.params[self.lead + if at_finish { self.joints[self.joints.len() - 1] } else { self.joints[0] }]
+    }
+}
+
+/// Two chains meeting at a corner whose third edge is left sharp. Their surfaces cut each other along a curve from where
+/// their sides on the face they share cross, to where their other sides reach the third edge, which they do at one point
+/// when the corner is regular, as at a box's corner or the top of any upright wall.
+struct Mitre {
+    vertex: usize,
+    /// The face both chains run along, and the sharp edge between their other faces.
+    shared: usize,
+    third_edge: usize,
+    /// The chains, each with whether it's its finish that ends here.
+    chains: [(usize, bool); 2],
+    /// Once both are fitted: the two ends of the curve where they meet, each chain's parameter along at those, the curve,
+    /// and the vertices and edge they become.
+    q: Vec3,
+    m: Vec3,
+    at: [(f64, f64); 2],
+    curve: Option<Curve>,
+    q_vertex: Option<usize>,
+    m_vertex: Option<usize>,
+    edge: Option<usize>,
+    /// Where the corner isn't regular, which of the two reaches further down the third edge. That one's surface then cuts
+    /// across the other's other face as well, from K, where the other's side on that face meets it, to M: `cap`, on
+    /// `cap_face`, and the curve where the two meet runs from Q to K.
+    deeper: Option<usize>,
+    k: Vec3,
+    cap: Option<Curve>,
+    cap_face: usize,
+    k_vertex: Option<usize>,
+    cap_edge: Option<usize>,
+}
+
+/// Three chamfered chains ending at one corner: each pair is cut along a curve from where their sides on the face they share
+/// cross, to the one point where all three surfaces meet, which is how the exact route's chamfers meet too.
+struct Pyramid {
+    vertex: usize,
+    chains: [(usize, bool); 3],
+    pairs: Vec<Pair>,
+    apex: Vec3,
+    apex_vertex: Option<usize>,
+}
+
+/// Two of a pyramid's chains, by their places in its list, and the face they share. Once fitted: where their sides on it
+/// cross, each one's parameter along there, the curve from there to the apex, and what those become in the body.
+struct Pair {
+    a: usize,
+    b: usize,
+    face: usize,
+    q: Vec3,
+    at: (f64, f64),
+    curve: Option<Curve>,
+    q_vertex: Option<usize>,
+    edge: Option<usize>,
+}
+
+/// Where along an element its section's plane passes through a point, looking from one end.
+fn station_through(body: &Body, e: &Element, c: Vec3, from_end: bool) -> Option<f64> {
+    let g = |s: f64| e.tangent(body, s).dot(c - e.point(body, s));
+    const STEPS: usize = 64;
+    let at = |k: usize| if from_end { 1.0 - k as f64 / STEPS as f64 } else { k as f64 / STEPS as f64 };
+    let mut before = g(at(0));
+    for k in 1..=STEPS {
+        let here = g(at(k));
+        if before * here <= 0.0 {
+            let (mut x, mut y) = (at(k - 1), at(k));
+            let gx = g(x);
+            for _ in 0..80 {
+                let m = (x + y) / 2.0;
+                if g(m) * gx > 0.0 {
+                    x = m;
+                } else {
+                    y = m;
+                }
+            }
+            return Some((x + y) / 2.0);
+        }
+        before = here;
+    }
+    None
 }
 
 /// A cross section of the blend at one station.
@@ -508,25 +690,126 @@ fn too_big(kind: Kind) -> String {
 
 /// Moves one end of an edge to a new vertex at the point on it closest to `p`.
 fn trim_edge(body: &mut Body, original: &Body, edge: usize, at: usize, new_vertex: usize, p: Vec3) -> Result<()> {
-    let o = &original.edges[edge];
-    let (t, off) = o.curve.closest(p, o.t0, o.t1);
-    if off > 4e-7 {
-        return Err(Error::InvalidInput(format!("a blend's side ends {off:.1e} past where a neighbouring edge does, which would take reshaping the neighbours")));
-    }
-    let e = &mut body.edges[edge];
-    if o.v0 == at {
-        e.t0 = t;
-        e.v0 = new_vertex;
+    // As the edge is now, which an earlier end may already have moved.
+    let o = body.edges[edge].clone();
+    let at_start = if o.v0 == at {
+        true
     } else if o.v1 == at {
-        e.t1 = t;
-        e.v1 = new_vertex;
+        false
     } else {
         return Err(Error::Internal("trimming an edge at a vertex it doesn't have".into()));
+    };
+    let (mut t, off) = o.curve.closest(p, o.t0, o.t1);
+    if off > 4e-7 {
+        // Past the end: where the curve carries on as itself, as a line, circle or ellipse does, the edge can be made longer
+        // to reach it, as at a reflex corner, where the face across the end grows to take the blend's end.
+        let reach = 4.0 * off + o.curve.eval(o.t0).dist(o.curve.eval(o.t1));
+        let longer = match o.curve {
+            Curve::Line { .. } => Some(if at_start { (o.t0 - reach, o.t0) } else { (o.t1, o.t1 + reach) }),
+            Curve::Circle { radius, .. } => {
+                let room = (TAU - (o.t1 - o.t0)) / 2.0;
+                let more = (reach / radius).min(room);
+                (room > 1e-6).then_some(if at_start { (o.t0 - more, o.t0) } else { (o.t1, o.t1 + more) })
+            }
+            Curve::Ellipse { major, .. } => {
+                let room = (TAU - (o.t1 - o.t0)) / 2.0;
+                let more = (reach / major).min(room);
+                (room > 1e-6).then_some(if at_start { (o.t0 - more, o.t0) } else { (o.t1, o.t1 + more) })
+            }
+            _ => None,
+        };
+        let found = longer.map(|(a, b)| o.curve.closest(p, a, b)).filter(|(_, d)| *d <= 4e-7);
+        match found {
+            Some((x, _)) => t = x,
+            // Any other curve: where its two faces carry on meeting, traced on to the point, the whole edge made one
+            // traced curve.
+            None => {
+                let curve = traced_on(original, edge, &o, at_start, p).ok_or_else(|| {
+                    Error::InvalidInput(format!("a blend's side ends {off:.1e} past where a neighbouring edge does, which would take reshaping the neighbours"))
+                })?;
+                let (t0, t1) = match &curve {
+                    Curve::Sampled(c) => (0.0, (c.points.len() - 1) as f64),
+                    _ => return Err(Error::Internal("a traced edge isn't sampled".into())),
+                };
+                let e = &mut body.edges[edge];
+                e.curve = curve;
+                e.t0 = t0;
+                e.t1 = t1;
+                if at_start {
+                    e.v0 = new_vertex;
+                } else {
+                    e.v1 = new_vertex;
+                }
+                return Ok(());
+            }
+        }
+    }
+    let e = &mut body.edges[edge];
+    if at_start {
+        e.t0 = t;
+        e.v0 = new_vertex;
+    } else {
+        e.t1 = t;
+        e.v1 = new_vertex;
     }
     if !(e.t1 > e.t0) {
         return Err(Error::InvalidInput("a blend of this size uses up the whole of a neighbouring edge".into()));
     }
     Ok(())
+}
+
+/// An edge carried on past one end to `p`, along where its two faces meet: its own points as it is, then points traced on
+/// both surfaces out to `p`, as one traced curve. None if the surfaces don't carry on meeting there, near the straight way
+/// to it.
+fn traced_on(original: &Body, edge: usize, e: &Edge, at_start: bool, p: Vec3) -> Option<Curve> {
+    let faces: Vec<usize> = (0..original.faces.len()).filter(|&f| original.faces[f].loops.iter().flatten().any(|c| c.edge == edge)).collect();
+    let [fa, fb] = faces.as_slice() else { return None };
+    let (sa, sb) = (&original.faces[*fa].surface, &original.faces[*fb].surface);
+    let end = e.curve.eval(if at_start { e.t0 } else { e.t1 });
+    let gap = end.dist(p);
+    // Out from the end, a point at a time in planes across the way, each from the last.
+    const STEPS: usize = 16;
+    let d = (p - end) / gap;
+    let mut out = Vec::with_capacity(STEPS);
+    let mut x = end;
+    for k in 1..STEPS {
+        let g = end + (p - end) * (k as f64 / STEPS as f64);
+        x += (p - end) / STEPS as f64;
+        let mut done = false;
+        for _ in 0..40 {
+            let (fa, fb, fd) = (sa.sdf(x), sb.sdf(x), d.dot(x - g));
+            if fa.abs().max(fb.abs()).max(fd.abs()) < 1e-12 {
+                done = true;
+                break;
+            }
+            x -= solve3(sa.normal(x), sb.normal(x), d, fa, fb, fd)?;
+        }
+        // It mustn't wander off: a curve that bends right round isn't the one meant.
+        if !done || x.dist(g) > gap {
+            return None;
+        }
+        out.push(x);
+    }
+    if !(sa.sdf(p).abs() < 1e-6 && sb.sdf(p).abs() < 1e-6) {
+        return None;
+    }
+    out.push(p);
+    // Its own points, from the far end to this one.
+    let along: Vec<Vec3> = match &e.curve {
+        Curve::Sampled(c) => {
+            let mut list = vec![e.curve.eval(e.t0)];
+            list.extend(c.points.iter().enumerate().filter(|(i, _)| (*i as f64) > e.t0 + 1e-9 && (*i as f64) < e.t1 - 1e-9).map(|(_, q)| *q));
+            list.push(e.curve.eval(e.t1));
+            list
+        }
+        _ => (0..=32).map(|k| e.curve.eval(e.t0 + (e.t1 - e.t0) * k as f64 / 32.0)).collect(),
+    };
+    let points: Vec<Vec3> = if at_start {
+        out.iter().rev().copied().chain(along).collect()
+    } else {
+        along.into_iter().chain(out).collect()
+    };
+    sampled_from_points(points, sa, sb).ok()
 }
 
 /// Puts `pieces` in a face's loop in place of the coedges of `gone`, which have to run consecutively in it.
@@ -794,11 +1077,63 @@ fn blend_with(body: &Body, edges: &[usize], kind: Kind, varying: Option<&Varying
     }
     let chains = chains_of(body, edges, &uses, &at_vertex)?;
     let index = Index::new(body);
+    let (mut balls, mut mitres, mut pyramids) = corners_of(body, &chains, kind, varying, &at_vertex, &uses)?;
+    let fitted: Vec<Fitted> = chains.iter().map(|chain| fit_chain(body, &index, chain, kind, varying, &uses, &at_vertex, &balls, &mitres, &pyramids)).collect::<Result<_>>()?;
+    for m in &mut mitres {
+        meet(body, &chains, &fitted, m, kind)?;
+    }
+    for p in &mut pyramids {
+        meet_three(body, &chains, &fitted, p, kind)?;
+    }
     let mut work = body.clone();
     let mut new_faces: Vec<Face> = Vec::new();
     let mut placed: Vec<Placed> = Vec::new();
-    for chain in &chains {
-        blend_chain(body, &mut work, &index, chain, kind, varying, feature, &uses, &at_vertex, &mut new_faces, &mut placed)?;
+    for (chain_index, (chain, f)) in chains.iter().zip(fitted).enumerate() {
+        let shape = Shape { surfaces: &f.surfaces, params: &f.params, cuts: &f.cuts, joints: &f.joints, lead: f.lead, side: f.side };
+        assemble(body, &mut work, &index, chain, kind, feature, &uses, &at_vertex, &mut new_faces, &mut placed, &shape, f.start, f.finish, &mut balls, &mut mitres, &mut pyramids, chain_index)?;
+    }
+    for m in &mitres {
+        // The sharp edge between the chains' other faces now ends where they reach it.
+        let (Some(id), Some(_)) = (m.m_vertex, m.edge) else {
+            return Err(Error::Internal("a mitre wasn't made".into()));
+        };
+        trim_edge(&mut work, body, m.third_edge, m.vertex, id, m.m)?;
+        // At an irregular one, the deeper chain's cut across the other's face goes into that face, between the other's
+        // side, which ends at K, and the third edge, which ends at M.
+        if let (Some(cap), Some(k)) = (m.cap_edge, m.k_vertex) {
+            let face = &mut work.faces[m.cap_face];
+            let mut placed = false;
+            for lp in &mut face.loops {
+                let n = lp.len();
+                for i in 0..n {
+                    let (a, b) = (lp[i], lp[(i + 1) % n]);
+                    let end_of = |c: Coedge, w: &[Edge]| if c.reversed { w[c.edge].v0 } else { w[c.edge].v1 };
+                    let start_of = |c: Coedge, w: &[Edge]| if c.reversed { w[c.edge].v1 } else { w[c.edge].v0 };
+                    let (ea, sb) = (end_of(a, &work.edges), start_of(b, &work.edges));
+                    let c = if ea == k && sb == id {
+                        Some(Coedge { edge: cap, reversed: false })
+                    } else if ea == id && sb == k {
+                        Some(Coedge { edge: cap, reversed: true })
+                    } else {
+                        None
+                    };
+                    if let Some(c) = c {
+                        lp.insert(i + 1, c);
+                        placed = true;
+                        break;
+                    }
+                }
+                if placed {
+                    break;
+                }
+            }
+            if !placed {
+                return Err(Error::Internal("an irregular mitre's cut across isn't where the face's loop says".into()));
+            }
+        }
+    }
+    for (_, ball) in &balls {
+        new_faces.push(ball_face(&work, ball, feature)?);
     }
     let out = finish(work, new_faces, body, &index, &placed, kind)?;
     // At the middle of each edge, whether it's convex, as the chain says. The edges themselves have been taken out of their
@@ -820,6 +1155,381 @@ fn blend_with(body: &Body, edges: &[usize], kind: Kind, varying: Option<&Varying
     Ok(out)
 }
 
+/// Vertices where chains end together, each made a ball corner, or refused by name. Each comes with its vertex.
+#[allow(clippy::type_complexity)]
+fn corners_of(body: &Body, chains: &[Chain], kind: Kind, varying: Option<&Varying>, at_vertex: &[Vec<usize>], uses: &[Vec<(usize, usize, usize, bool)>]) -> Result<(Vec<(usize, Ball)>, Vec<Mitre>, Vec<Pyramid>)> {
+    // Each chain's open ends, with whether each is its finish. One chain can have both at one vertex.
+    let mut ends: Vec<Vec<(usize, bool)>> = vec![Vec::new(); body.vertices.len()];
+    for (i, c) in chains.iter().enumerate() {
+        if !c.closed {
+            ends[c.elements[0].start].push((i, false));
+            ends[c.elements[c.elements.len() - 1].end].push((i, true));
+        }
+    }
+    let mut balls = Vec::new();
+    let mut mitres = Vec::new();
+    let mut pyramids = Vec::new();
+    for (v, here) in ends.iter().enumerate() {
+        if here.len() < 2 {
+            continue;
+        }
+        let refuse = |why: &str| Err(Error::Unsupported(format!("blended edges meeting at a corner {why}, which needs a corner blend this kernel doesn't have yet")));
+        // The end element of each chain here.
+        let end_of = |&(i, at_finish): &(usize, bool)| -> Element {
+            let els = &chains[i].elements;
+            if at_finish {
+                els[els.len() - 1]
+            } else {
+                els[0]
+            }
+        };
+        // Blends that each narrow to nothing here only touch.
+        if here.iter().all(|x| vanishes_at(body, &end_of(x), v)) {
+            continue;
+        }
+        if let [a, b] = here.as_slice() {
+            if at_vertex[v].len() == 3 {
+                let (ea, eb) = (end_of(a), end_of(b));
+                let third = at_vertex[v].iter().copied().find(|&g| g != ea.edge && g != eb.edge);
+                let shared = [ea.left, ea.right].into_iter().find(|f| *f == eb.left || *f == eb.right);
+                let (Some(third), Some(shared)) = (third, shared) else {
+                    return refuse("in a way this can't follow");
+                };
+                if !is_sharp_at(body, uses, third, v) {
+                    return refuse("where the edge left between them is smooth");
+                }
+                if side_of(body, &chains[a.0])? != side_of(body, &chains[b.0])? {
+                    return refuse("where a convex one meets a concave one");
+                }
+                mitres.push(Mitre {
+                    vertex: v,
+                    shared,
+                    third_edge: third,
+                    chains: [*a, *b],
+                    q: Vec3::ZERO,
+                    m: Vec3::ZERO,
+                    at: [(0.0, 0.0); 2],
+                    curve: None,
+                    q_vertex: None,
+                    m_vertex: None,
+                    edge: None,
+                    deeper: None,
+                    k: Vec3::ZERO,
+                    cap: None,
+                    cap_face: 0,
+                    k_vertex: None,
+                    cap_edge: None,
+                });
+                continue;
+            }
+        }
+        if let (Kind::Chamfer(_), [a, b, c]) = (kind, here.as_slice()) {
+            if at_vertex[v].len() == 3 && here.iter().all(|x| here.iter().filter(|y| y.0 == x.0).count() == 1) {
+                let list = [*a, *b, *c];
+                let sides: Vec<f64> = list.iter().map(|x| side_of(body, &chains[x.0])).collect::<Result<_>>()?;
+                if sides.iter().any(|s| *s != sides[0]) {
+                    return refuse("where convex and concave edges meet");
+                }
+                let mut pairs = Vec::new();
+                for (i, j) in [(0, 1), (1, 2), (2, 0)] {
+                    let (ei, ej) = (end_of(&list[i]), end_of(&list[j]));
+                    let Some(face) = [ei.left, ei.right].into_iter().find(|f| *f == ej.left || *f == ej.right) else {
+                        return refuse("in a way this can't follow");
+                    };
+                    pairs.push(Pair { a: i, b: j, face, q: Vec3::ZERO, at: (0.0, 0.0), curve: None, q_vertex: None, edge: None });
+                }
+                pyramids.push(Pyramid { vertex: v, chains: list, pairs, apex: Vec3::ZERO, apex_vertex: None });
+                continue;
+            }
+        }
+        let Kind::Fillet(r) = kind else {
+            return refuse("as chamfers");
+        };
+        if varying.is_some() {
+            return refuse("with a radius that varies");
+        }
+        if here.len() != 3 || at_vertex[v].len() != 3 || here.iter().any(|x| here.iter().filter(|y| y.0 == x.0).count() > 1) {
+            return refuse(&format!("where {} of its {} edges are blended", here.len(), at_vertex[v].len()));
+        }
+        let sides: Vec<f64> = here.iter().map(|x| side_of(body, &chains[x.0])).collect::<Result<_>>()?;
+        if sides.iter().any(|s| *s != sides[0]) {
+            return refuse("where convex and concave edges meet");
+        }
+        let side = sides[0];
+        // The three faces around it.
+        let mut faces: Vec<usize> = Vec::new();
+        for &(i, _) in here {
+            for e in &chains[i].elements {
+                if e.start == v || e.end == v {
+                    for f in [e.left, e.right] {
+                        if !faces.contains(&f) {
+                            faces.push(f);
+                        }
+                    }
+                }
+            }
+        }
+        let [a, b, c] = faces.as_slice() else {
+            return refuse(&format!("among {} faces", faces.len()));
+        };
+        let center = ball_touching(body, [*a, *b, *c], body.vertices[v], r, side)
+            .ok_or_else(|| Error::InvalidInput(format!("a fillet of radius {r} has no ball that fits the corner at ({:.4}, {:.4}, {:.4})", body.vertices[v].x, body.vertices[v].y, body.vertices[v].z)))?;
+        let mut between: Vec<FaceTag> = faces.iter().map(|f| body.faces[*f].tag).collect();
+        between.sort_unstable();
+        between.dedup();
+        let copies = faces.iter().map(|&f| &body.faces[f].origin.copies).max().cloned().unwrap_or_default();
+        let contacts = faces.iter().map(|&f| (f, center - out_normal(&body.faces[f], center) * (side * r), None)).collect();
+        balls.push((v, Ball { center, radius: r, side, contacts, arcs: Vec::new(), between, copies }));
+    }
+    Ok((balls, mitres, pyramids))
+}
+
+/// Where two curves cross, as parameters along each and the point, by Gauss-Newton from a start on each. Each gives its
+/// point and derivative. None if they don't come within `gap` of each other there.
+fn cross_curves(f: &dyn Fn(f64) -> (Vec3, Vec3), g: &dyn Fn(f64) -> (Vec3, Vec3), s0: f64, t0: f64, gap: f64) -> Option<(f64, f64, Vec3)> {
+    let (mut s, mut t) = (s0, t0);
+    for _ in 0..60 {
+        let ((p, dp), (q, dq)) = (f(s), g(t));
+        let r = p - q;
+        // Normal equations for [dp, -dq] (ds, dt) = -r.
+        let (a, b, c) = (dp.dot(dp), -dp.dot(dq), dq.dot(dq));
+        let (x, y) = (-dp.dot(r), dq.dot(r));
+        let det = a * c - b * b;
+        if det.abs() < 1e-14 * (a * c).max(1e-300) {
+            return None;
+        }
+        let (ds, dt) = ((x * c - b * y) / det, (a * y - b * x) / det);
+        s += ds;
+        t += dt;
+        if !(s.is_finite() && t.is_finite()) {
+            return None;
+        }
+        if ds.abs() * dp.norm() + dt.abs() * dq.norm() < 1e-13 {
+            break;
+        }
+    }
+    let ((p, _), (q, _)) = (f(s), g(t));
+    (p.dist(q) <= gap).then_some((s, t, (p + q) * 0.5))
+}
+
+/// One side of a patch, `u` fixed, as a point and its derivative along `v`, kept to its range.
+fn along(p: &Patch, u: f64, range: (f64, f64)) -> impl Fn(f64) -> (Vec3, Vec3) + '_ {
+    move |v: f64| {
+        let (q, _, dv) = p.derivs(u, v.clamp(range.0, range.1));
+        (q, dv)
+    }
+}
+
+/// Where three chamfered chains meet at a corner: the apex, on all three of their surfaces, and for each pair, where their
+/// sides on the face they share cross, and the curve from there to the apex.
+fn meet_three(body: &Body, chains: &[Chain], fitted: &[Fitted], p: &mut Pyramid, kind: Kind) -> Result<()> {
+    let corner = body.vertices[p.vertex];
+    let refuse = |why: &str| Error::Unsupported(format!("three chamfers meeting at the corner at ({:.4}, {:.4}, {:.4}) {why}", corner.x, corner.y, corner.z));
+    let surface = |k: usize| -> &Surface {
+        let (i, at_finish) = p.chains[k];
+        let s = &fitted[i].surfaces;
+        &s[if at_finish { s.len() - 1 } else { 0 }]
+    };
+    // The apex, from the corner.
+    let mut x = corner;
+    let mut found = false;
+    for _ in 0..60 {
+        let f: Vec<f64> = (0..3).map(|k| surface(k).sdf(x)).collect();
+        if f.iter().all(|v| v.abs() < 1e-12) {
+            found = true;
+            break;
+        }
+        let Some(step) = solve3(surface(0).normal(x), surface(1).normal(x), surface(2).normal(x), f[0], f[1], f[2]) else { break };
+        x -= step;
+    }
+    if !found || x.dist(corner) > 16.0 * match kind {
+        Kind::Fillet(r) | Kind::Chamfer(r) => r,
+    } {
+        return Err(refuse("don't meet at one point near it"));
+    }
+    p.apex = x;
+    for k in 0..p.pairs.len() {
+        let (a, b, face) = (p.pairs[k].a, p.pairs[k].b, p.pairs[k].face);
+        // Each one's side on the shared face, and where along it the corner is.
+        let side = |which: usize| -> (&Patch, f64, f64, (f64, f64)) {
+            let (i, at_finish) = p.chains[which];
+            let els = &chains[i].elements;
+            let e = if at_finish { &els[els.len() - 1] } else { &els[0] };
+            let patch = fitted[i].patch_at(at_finish);
+            (patch, if e.left == face { 0.0 } else { 1.0 }, fitted[i].at_vertex(at_finish), patch.domain().1)
+        };
+        let (pa, ua, va0, da) = side(a);
+        let (pb, ub, vb0, db) = side(b);
+        let (va, vb, q) = cross_curves(&along(pa, ua, da), &along(pb, ub, db), va0, vb0, 4.0 * FIT).ok_or_else(|| refuse("have sides that don't cross"))?;
+        if !(va > da.0 && va < da.1 && vb > db.0 && vb < db.1) {
+            return Err(Error::InvalidInput(format!("{}: there isn't room for the corner", too_big(kind))));
+        }
+        let points = trace_between(surface(a), surface(b), q, p.apex).ok_or_else(|| Error::NearDegenerate(format!("{}: where it meets the others at a corner couldn't be traced", too_big(kind))))?;
+        let pair = &mut p.pairs[k];
+        pair.q = q;
+        pair.at = (va, vb);
+        pair.curve = Some(sampled_from_points(points, surface(a), surface(b))?);
+    }
+    Ok(())
+}
+
+/// Points where two surfaces meet, from one point on both to another, in planes across the way between, each found from
+/// the last. None where it can't be followed.
+fn trace_between(a: &Surface, b: &Surface, from: Vec3, to: Vec3) -> Option<Vec<Vec3>> {
+    const ACROSS: usize = 16;
+    let chord = to - from;
+    let d = chord.normalized();
+    let mut points = vec![from];
+    let mut x = from;
+    for k in 1..ACROSS {
+        let g = from + chord * (k as f64 / ACROSS as f64);
+        x += chord / ACROSS as f64;
+        let mut done = false;
+        for _ in 0..40 {
+            let (fa, fb, fd) = (a.sdf(x), b.sdf(x), d.dot(x - g));
+            if fa.abs().max(fb.abs()).max(fd.abs()) < 1e-12 {
+                done = true;
+                break;
+            }
+            x -= solve3(a.normal(x), b.normal(x), d, fa, fb, fd)?;
+        }
+        if !done || x.dist(g) > chord.norm() {
+            return None;
+        }
+        points.push(x);
+    }
+    points.push(to);
+    Some(points)
+}
+
+/// Where two chains meeting at a mitre cut each other: from where their sides on the face they share cross, to where their
+/// other sides reach the third edge, which at a regular corner they do at one point.
+fn meet(body: &Body, chains: &[Chain], fitted: &[Fitted], m: &mut Mitre, kind: Kind) -> Result<()> {
+    let corner = body.vertices[m.vertex];
+    let refuse = |why: &str| Error::Unsupported(format!("two blends meeting at the corner at ({:.4}, {:.4}, {:.4}) {why}", corner.x, corner.y, corner.z));
+    // Each chain's patch at this end, which side of it is on the shared face, and where along it the corner is.
+    let info = |k: usize| -> (&Patch, f64, f64, (f64, f64)) {
+        let (i, at_finish) = m.chains[k];
+        let els = &chains[i].elements;
+        let e = if at_finish { &els[els.len() - 1] } else { &els[0] };
+        let patch = fitted[i].patch_at(at_finish);
+        (patch, if e.left == m.shared { 0.0 } else { 1.0 }, fitted[i].at_vertex(at_finish), patch.domain().1)
+    };
+    let (pa, ua, va0, da) = info(0);
+    let (pb, ub, vb0, db) = info(1);
+    let gap = 4.0 * FIT;
+    let (va_q, vb_q, q) = cross_curves(&along(pa, ua, da), &along(pb, ub, db), va0, vb0, gap).ok_or_else(|| refuse("have sides on the face they share that don't cross"))?;
+    let c = &body.edges[m.third_edge];
+    let tc = if c.v0 == m.vertex { c.t0 } else { c.t1 };
+    let on_c = |t: f64| -> (Vec3, Vec3) { (c.curve.eval(t), c.curve.derivative(t)) };
+    let (va_m, ta, ma) = cross_curves(&along(pa, 1.0 - ua, da), &on_c, va0, tc, gap).ok_or_else(|| refuse("has a side that doesn't reach the edge left sharp"))?;
+    let (vb_m, tb, mb) = cross_curves(&along(pb, 1.0 - ub, db), &on_c, vb0, tc, gap).ok_or_else(|| refuse("has a side that doesn't reach the edge left sharp"))?;
+    let inside = |x: f64, r: (f64, f64)| x > r.0 + 1e-9 && x < r.1 - 1e-9;
+    if !(inside(va_q, da) && inside(vb_q, db) && inside(va_m, da) && inside(vb_m, db)) {
+        return Err(Error::InvalidInput(format!("{}: there isn't room for the corner where it meets the other", too_big(kind))));
+    }
+    if !(ta.min(tb) > c.t0 && ta.max(tb) < c.t1) {
+        return Err(Error::InvalidInput(format!("{}: it uses up the whole of the edge left sharp at its corner", too_big(kind))));
+    }
+    let (sa, sb) = (&fitted[m.chains[0].0].surfaces, &fitted[m.chains[1].0].surfaces);
+    let (sa, sb) = (&sa[if m.chains[0].1 { sa.len() - 1 } else { 0 }], &sb[if m.chains[1].1 { sb.len() - 1 } else { 0 }]);
+    let traced = |x: &Surface, y: &Surface, from: Vec3, to: Vec3| -> Result<Curve> {
+        let points = trace_between(x, y, from, to).ok_or_else(|| Error::NearDegenerate(format!("{}: where it meets the other at a corner couldn't be traced", too_big(kind))))?;
+        sampled_from_points(points, x, y)
+    };
+    m.q = q;
+    if ma.dist(mb) <= 2.0 * gap {
+        // Regular: both reach the third edge at one point, M, and the curve where they meet runs from Q to it.
+        let mm = (ma + mb) * 0.5;
+        m.curve = Some(traced(sa, sb, q, mm)?);
+        m.m = mm;
+        m.k = mm;
+        m.at = [(va_q, va_m), (vb_q, vb_m)];
+        return Ok(());
+    }
+    // Not regular: the one that reaches further down the third edge has its end cut across the other's other face too.
+    let deeper = if mb.dist(corner) > ma.dist(corner) { 1 } else { 0 };
+    let shallow = 1 - deeper;
+    let (ps, us, vs_m, ds) = if shallow == 0 { (pa, 1.0 - ua, va_m, da) } else { (pb, 1.0 - ub, vb_m, db) };
+    let (pd, dd) = if deeper == 0 { (pa, da) } else { (pb, db) };
+    // K: where the shallower one's side on its other face meets the deeper one's surface.
+    let start = ps.eval(us, vs_m);
+    let foot = pd.foot(start);
+    let (mut v, mut u, mut w) = (vs_m, foot.u, foot.v);
+    let mut met = false;
+    for _ in 0..60 {
+        let (p, _, dv) = ps.derivs(us, v.clamp(ds.0, ds.1));
+        let (q2, du2, dw2) = pd.derivs(u.clamp(0.0, 1.0), w.clamp(dd.0, dd.1));
+        let f = p - q2;
+        if f.norm() < 1e-12 {
+            met = true;
+            break;
+        }
+        // Columns dv, -du2, -dw2 times the step make -f.
+        let (c1, c2, c3) = (dv, -du2, -dw2);
+        let det = c1.dot(c2.cross(c3));
+        if det.abs() < 1e-14 {
+            break;
+        }
+        v += (-f).dot(c2.cross(c3)) / det;
+        u += c1.dot((-f).cross(c3)) / det;
+        w += c1.dot(c2.cross(-f)) / det;
+    }
+    if !(met && u > 1e-6 && u < 1.0 - 1e-6 && v > ds.0 && v < ds.1 && w > dd.0 && w < dd.1) {
+        return Err(refuse("have sides that don't cut each other where they should"));
+    }
+    let k = ps.eval(us, v);
+    let (i, at_finish) = m.chains[shallow];
+    let els = &chains[i].elements;
+    let e = if at_finish { &els[els.len() - 1] } else { &els[0] };
+    m.cap_face = if e.left == m.shared { e.right } else { e.left };
+    let (s_shallow, s_deeper) = if shallow == 0 { (sa, sb) } else { (sb, sa) };
+    let mm = if deeper == 0 { ma } else { mb };
+    m.curve = Some(traced(s_shallow, s_deeper, q, k)?);
+    m.cap = Some(traced(s_deeper, &body.faces[m.cap_face].surface, k, mm)?);
+    m.m = mm;
+    m.k = k;
+    m.deeper = Some(deeper);
+    let at = [(va_q, va_m), (vb_q, vb_m)];
+    m.at[deeper] = at[deeper];
+    m.at[shallow] = (at[shallow].0, v);
+    let _ = (ta, tb);
+    Ok(())
+}
+
+/// The face of a ball corner, from the arcs the chains stopped at, each run the other way from how its chain's face runs it.
+fn ball_face(work: &Body, ball: &Ball, feature: u32) -> Result<Face> {
+    let ends = |c: &Coedge| -> (usize, usize) {
+        let e = &work.edges[c.edge];
+        if c.reversed {
+            (e.v1, e.v0)
+        } else {
+            (e.v0, e.v1)
+        }
+    };
+    let mut left: Vec<Coedge> = ball.arcs.clone();
+    if left.len() != 3 {
+        return Err(Error::Internal(format!("a ball corner has {} of its 3 arcs", left.len())));
+    }
+    let mut lp = vec![left.remove(0)];
+    while !left.is_empty() {
+        let (_, to) = ends(&lp[lp.len() - 1]);
+        let k = left.iter().position(|c| ends(c).0 == to).ok_or_else(|| Error::Internal("a ball corner's arcs don't join up".into()))?;
+        lp.push(left.remove(k));
+    }
+    if ends(&lp[lp.len() - 1]).1 != ends(&lp[0]).0 {
+        return Err(Error::Internal("a ball corner's arcs don't close".into()));
+    }
+    // With its poles and seam away from the corner: the middle of the three contacts is on its equator.
+    let middle = ball.contacts.iter().fold(Vec3::ZERO, |s, c| s + (c.1 - ball.center).normalized()).normalized();
+    let frame = Frame::new(ball.center, middle.any_perpendicular(), middle);
+    let surface = Surface::Sphere { frame, radius: ball.radius };
+    let flipped = ball.side > 0.0;
+    let chart = work.fit_face_chart(&surface, flipped, std::slice::from_ref(&lp));
+    let origin = FaceOrigin { copies: ball.copies.clone(), between: ball.between.clone() };
+    Ok(Face { surface, flipped, chart, loops: vec![lp], tag: FaceTag { feature, slot: SLOT_SEG_BASE + 1 }, origin })
+}
+
 /// A stretch of a new face, to check that it's where a blend belongs.
 struct Placed {
     patch: Arc<Patch>,
@@ -839,42 +1549,64 @@ pub fn chamfer_fitted(body: &Body, edges: &[usize], distance: f64, feature: u32)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn blend_chain(
+fn fit_chain(
     body: &Body,
-    work: &mut Body,
     index: &Index,
     chain: &Chain,
     kind: Kind,
     varying: Option<&Varying>,
-    feature: u32,
     uses: &[Vec<(usize, usize, usize, bool)>],
     at_vertex: &[Vec<usize>],
-    new_faces: &mut Vec<Face>,
-    placed: &mut Vec<Placed>,
-) -> Result<()> {
+    balls: &[(usize, Ball)],
+    mitres: &[Mitre],
+    pyramids: &[Pyramid],
+) -> Result<Fitted> {
     let els = &chain.elements;
     let size = match kind {
         Kind::Fillet(r) | Kind::Chamfer(r) => r,
     };
     // Convex or concave, the same all the way along.
-    let mut side = 0.0;
-    for e in els {
-        let p = e.point(body, 0.5);
-        let t = e.tangent(body, 0.5);
-        let turn = out_normal(&body.faces[e.left], p).cross(out_normal(&body.faces[e.right], p)).dot(t);
-        let here = if turn > 0.0 { -1.0 } else { 1.0 };
-        if side != 0.0 && here != side {
-            return Err(Error::Unsupported("a chain of edges that goes from convex to concave along its length needs a blend this kernel doesn't have".into()));
-        }
-        side = here;
-    }
+    let side = side_of(body, chain)?;
 
+    let finish_at = |vertex: usize, e: &Element| -> Result<Finish> {
+        if vanishes_at(body, e, vertex) {
+            return Ok(Finish::Point);
+        }
+        if let Some(k) = balls.iter().position(|(v, _)| *v == vertex) {
+            return Ok(Finish::Ball(k));
+        }
+        let end = end_at(at_vertex, uses, vertex, e)?;
+        if let Some(k) = pyramids.iter().position(|p| p.vertex == vertex) {
+            return Ok(Finish::Pyramid(k, end));
+        }
+        match mitres.iter().position(|m| m.vertex == vertex) {
+            Some(k) => Ok(Finish::Mitre(k, end)),
+            None => Ok(Finish::Cut(end)),
+        }
+    };
     let (start_end, finish_end) = if chain.closed {
         (None, None)
     } else {
         let (a, z) = (&els[0], &els[els.len() - 1]);
-        (Some(end_at(at_vertex, uses, a.start, a)?), Some(end_at(at_vertex, uses, z.end, z)?))
+        (Some(finish_at(a.start, a)?), Some(finish_at(z.end, z)?))
     };
+    // How much of each element it runs along: all of it, except where it stops short of a ball corner.
+    let mut bounds: Vec<(f64, f64)> = vec![(0.0, 1.0); els.len()];
+    let stop_at_ball = |k: usize, e: &Element, from_end: bool| -> Result<f64> {
+        station_through(body, e, balls[k].1.center, from_end).filter(|s| *s > 1e-6 && *s < 1.0 - 1e-6).ok_or_else(|| {
+            Error::InvalidInput(format!("{}: there's no room for its corner", too_big(kind)))
+        })
+    };
+    if let Some(Finish::Ball(k)) = &start_end {
+        bounds[0].0 = stop_at_ball(*k, &els[0], false)?;
+    }
+    if let Some(Finish::Ball(k)) = &finish_end {
+        let l = els.len() - 1;
+        bounds[l].1 = stop_at_ball(*k, &els[l], true)?;
+    }
+    if bounds.iter().any(|(lo, hi)| !(hi - lo > 1e-6)) {
+        return Err(Error::InvalidInput(format!("{}: its corners leave no room for it", too_big(kind))));
+    }
     // Vertices along the way may only have seams besides the chain's own edges.
     let in_chain = |g: usize| els.iter().any(|e| e.edge == g);
     let joints: Vec<usize> = if chain.closed { (0..els.len()).collect() } else { (1..els.len()).collect() };
@@ -962,9 +1694,10 @@ fn blend_chain(
             let solver = solver_at(e);
             joints.push(stations.len() - usize::from(i > 0));
             // Evenly spaced between the crossings, with enough in each stretch for a cubic.
-            let mut fractions = vec![0.0];
-            let edges: Vec<f64> = crossings[i].iter().copied().chain([1.0]).collect();
-            let mut from = 0.0f64;
+            let (lo, hi) = bounds[i];
+            let mut fractions = vec![lo];
+            let edges: Vec<f64> = crossings[i].iter().copied().filter(|x| *x > lo + 1e-6 && *x < hi - 1e-6).chain([hi]).collect();
+            let mut from = lo;
             for (k, &to) in edges.iter().enumerate() {
                 let count = ((per_element[i] as f64 * (to - from)).ceil() as usize).max(3);
                 for j in 1..=count {
@@ -976,6 +1709,23 @@ fn blend_chain(
                 from = to;
             }
             for &s in &fractions[usize::from(i > 0)..] {
+                let point_end = (i == 0 && s == 0.0 && matches!(start_end, Some(Finish::Point))) || (i + 1 == els.len() && s == 1.0 && matches!(finish_end, Some(Finish::Point)));
+                if point_end {
+                    // Where the faces are tangent, the section is the vertex itself.
+                    let v = if s == 0.0 { e.start } else { e.end };
+                    let p = body.vertices[v];
+                    let section = match kind_at(i, s) {
+                        Kind::Fillet(_) => vec![Hom::of(p, 1.0); 3],
+                        Kind::Chamfer(_) => vec![Hom::of(p, 1.0); 2],
+                    };
+                    let reach = match kind_at(i, s) {
+                        Kind::Fillet(r) | Kind::Chamfer(r) => r,
+                    };
+                    let center = p - out_normal(&body.faces[e.left], p) * (side * reach);
+                    stations.push(Station { section, mid: p, center });
+                    near = Some(center);
+                    continue;
+                }
                 let st = solver.station_as(kind_at(i, s), e.point(body, s), e.tangent(body, s), near).ok_or_else(|| Error::InvalidInput(too_big(kind_at(i, s))))?;
                 near = Some(st.center);
                 stations.push(st);
@@ -997,14 +1747,20 @@ fn blend_chain(
         // Past open ends, far enough that the end's third face cuts the whole section.
         let mut before: Vec<Station> = Vec::new();
         let mut after: Vec<Station> = Vec::new();
-        if let (Some(a), Some(z)) = (&start_end, &finish_end) {
+        if let Some(Finish::Cut(a) | Finish::Mitre(_, a) | Finish::Pyramid(_, a)) = &start_end {
             let step = lengths[0] / per_element[0] as f64;
             let solver = Solver { kind: kind_at(0, 0.0), ..solver_at(&els[0]) };
-            before = extend(body, &solver, els[0].point(body, 0.0), els[0].tangent(body, 0.0), -step.min(size * 0.5).max(size * 0.05), a.third, stations[0].clone(), els[0].point(body, 0.5), kind)?;
+            // Into a mitre, as far as it might take to reach where the other chain's side crosses this one's, which at a
+            // reflex corner is past the corner.
+            let at_least = if matches!(start_end, Some(Finish::Mitre(..) | Finish::Pyramid(..))) { 4.0 * size } else { 0.0 };
+            before = extend(body, &solver, els[0].point(body, 0.0), els[0].tangent(body, 0.0), -step.min(size * 0.5).max(size * 0.05), a.third, stations[0].clone(), els[0].point(body, 0.5), kind, at_least)?;
+        }
+        if let Some(Finish::Cut(z) | Finish::Mitre(_, z) | Finish::Pyramid(_, z)) = &finish_end {
             let l = els.len() - 1;
             let step = lengths[l] / per_element[l] as f64;
             let solver = Solver { kind: kind_at(l, 1.0), ..solver_at(&els[l]) };
-            after = extend(body, &solver, els[l].point(body, 1.0), els[l].tangent(body, 1.0), step.min(size * 0.5).max(size * 0.05), z.third, stations[stations.len() - 1].clone(), els[l].point(body, 0.5), kind)?;
+            let at_least = if matches!(finish_end, Some(Finish::Mitre(..) | Finish::Pyramid(..))) { 4.0 * size } else { 0.0 };
+            after = extend(body, &solver, els[l].point(body, 1.0), els[l].tangent(body, 1.0), step.min(size * 0.5).max(size * 0.05), z.third, stations[stations.len() - 1].clone(), els[l].point(body, 0.5), kind, at_least)?;
         }
         let lead = before.len();
         let mut all: Vec<Station> = before.into_iter().rev().collect();
@@ -1060,8 +1816,7 @@ fn blend_chain(
         }
         let frame = Frame::WORLD;
         let surfaces: Vec<Surface> = patches.into_iter().map(|p| Surface::Free { frame, patch: Arc::new(p) }).collect();
-        let shape = Shape { surfaces: &surfaces, params: &params, cuts: &cuts, joints: &joints, lead, side };
-        return assemble(body, work, index, chain, kind, feature, uses, at_vertex, new_faces, placed, &shape, start_end, finish_end);
+        return Ok(Fitted { surfaces, params, cuts, joints, lead, side, start: start_end, finish: finish_end });
     }
 }
 
@@ -1080,23 +1835,31 @@ struct Shape<'a> {
 /// the direction of travel, which says which face is on which side, also going backward from a chain's start, where
 /// the step is negative.
 #[allow(clippy::too_many_arguments)]
-fn extend(body: &Body, solver: &Solver, from: Vec3, travel: Vec3, step: f64, third: usize, first: Station, inside: Vec3, kind: Kind) -> Result<Vec<Station>> {
+fn extend(body: &Body, solver: &Solver, from: Vec3, travel: Vec3, step: f64, third: usize, first: Station, inside: Vec3, kind: Kind, at_least: f64) -> Result<Vec<Station>> {
     let c = &body.faces[third];
     let near_side = c.surface.sdf(inside);
     let points = |s: &Station| -> Vec<Vec3> { s.section.iter().map(|q| q.point()).chain([s.mid]).collect() };
     let mut out = Vec::new();
     let mut near = Some(first.center);
     let mut passed = 0;
-    for k in 1..=200 {
-        let st = solver.station(from + travel * (step * k as f64), travel, near).ok_or_else(|| Error::InvalidInput(too_big(kind)))?;
+    let enough = |passed: usize, count: usize| passed >= 2 && count >= 3;
+    let steps = ((at_least / step.abs()).ceil() as usize).max(200);
+    for k in 1..=steps {
+        // Further than it has to go, it stops where the faces stop giving a ball.
+        let Some(st) = solver.station(from + travel * (step * k as f64), travel, near) else {
+            if enough(passed, out.len()) {
+                return Ok(out);
+            }
+            return Err(Error::InvalidInput(too_big(kind)));
+        };
         near = Some(st.center);
         let beyond = points(&st).iter().all(|p| c.surface.sdf(*p) * near_side < 0.0);
         out.push(st);
         if beyond {
             passed += 1;
-            if passed >= 2 && out.len() >= 3 {
-                return Ok(out);
-            }
+        }
+        if enough(passed, out.len()) && (step * k as f64).abs() >= at_least {
+            return Ok(out);
         }
     }
     Err(Error::NearDegenerate("a blend's end never gets past the face that should cut it".into()))
@@ -1162,11 +1925,62 @@ fn assemble(
     new_faces: &mut Vec<Face>,
     placed: &mut Vec<Placed>,
     shape: &Shape,
-    start_end: Option<End>,
-    finish_end: Option<End>,
+    start_finish: Option<Finish>,
+    finish_finish: Option<Finish>,
+    balls: &mut [(usize, Ball)],
+    mitres: &mut [Mitre],
+    pyramids: &mut [Pyramid],
+    chain_index: usize,
 ) -> Result<()> {
     let els = &chain.elements;
     let Shape { surfaces, params, cuts, joints, lead, side } = *shape;
+    // At a mitre, which of its two chains this is.
+    let mitre_of = |f: &Option<Finish>, at_finish: bool| -> Option<(usize, usize)> {
+        match f {
+            Some(Finish::Mitre(k, _)) => Some((*k, mitres[*k].chains.iter().position(|c| *c == (chain_index, at_finish))?)),
+            _ => None,
+        }
+    };
+    let (start_mitre, finish_mitre) = (mitre_of(&start_finish, false), mitre_of(&finish_finish, true));
+    // At a pyramid, which of its three chains this is.
+    let pyramid_of = |f: &Option<Finish>, at_finish: bool| -> Option<(usize, usize)> {
+        match f {
+            Some(Finish::Pyramid(k, _)) => Some((*k, pyramids[*k].chains.iter().position(|c| *c == (chain_index, at_finish))?)),
+            _ => None,
+        }
+    };
+    let (start_pyramid, finish_pyramid) = (pyramid_of(&start_finish, false), pyramid_of(&finish_finish, true));
+    if start_pyramid.is_none() == matches!(start_finish, Some(Finish::Pyramid(..))) || finish_pyramid.is_none() == matches!(finish_finish, Some(Finish::Pyramid(..))) {
+        return Err(Error::Internal("a chain's end at a pyramid isn't one of the pyramid's".into()));
+    }
+    // The pair of a pyramid with this chain in it that shares this face.
+    let pair_on = |pyramids: &[Pyramid], k: usize, which: usize, face: usize| -> Option<usize> {
+        pyramids[k].pairs.iter().position(|p| (p.a == which || p.b == which) && p.face == face)
+    };
+    if start_mitre.is_none() != !matches!(start_finish, Some(Finish::Mitre(..))) || finish_mitre.is_none() != !matches!(finish_finish, Some(Finish::Mitre(..))) {
+        return Err(Error::Internal("a chain's end at a mitre isn't one of the mitre's".into()));
+    }
+    let (start_point, finish_point) = (matches!(start_finish, Some(Finish::Point)), matches!(finish_finish, Some(Finish::Point)));
+    let (start_ball, finish_ball) = (
+        match &start_finish {
+            Some(Finish::Ball(k)) => Some(*k),
+            _ => None,
+        },
+        match &finish_finish {
+            Some(Finish::Ball(k)) => Some(*k),
+            _ => None,
+        },
+    );
+    let (start_end, finish_end) = (
+        match start_finish {
+            Some(Finish::Cut(e)) => Some(e),
+            _ => None,
+        },
+        match finish_finish {
+            Some(Finish::Cut(e)) => Some(e),
+            _ => None,
+        },
+    );
     let patch_of = |s: &Surface| -> Arc<Patch> {
         match s {
             Surface::Free { patch, .. } => patch.clone(),
@@ -1204,6 +2018,28 @@ fn assemble(
         range_start = va.max(vb);
         start_trace = Some((curve, t0, t1, a, b, va, vb));
     }
+    // Where each side ends at a mitre: at Q on the face the two chains share, and at M on the third edge.
+    let mitre_sides = |at: Option<(usize, usize)>, e: &Element| -> Option<(f64, f64)> {
+        let (k, which) = at?;
+        let (vq, vm) = mitres[k].at[which];
+        Some(if e.left == mitres[k].shared { (vq, vm) } else { (vm, vq) })
+    };
+    // And at a pyramid, where each side crosses the side of the chain that shares its face.
+    let pyramid_sides = |at: Option<(usize, usize)>, e: &Element| -> Option<(f64, f64)> {
+        let (k, which) = at?;
+        let v_on = |face: usize| -> Option<f64> {
+            let pair = &pyramids[k].pairs[pair_on(pyramids, k, which, face)?];
+            Some(if pair.a == which { pair.at.0 } else { pair.at.1 })
+        };
+        Some((v_on(e.left)?, v_on(e.right)?))
+    };
+    let start_sides = start_trace.as_ref().map(|t| (t.5, t.6)).or(mitre_sides(start_mitre, &els[0])).or(pyramid_sides(start_pyramid, &els[0]));
+    if let Some((va, vb)) = pyramid_sides(start_pyramid, &els[0]) {
+        range_start = va.max(vb);
+    }
+    if let Some((va, vb)) = mitre_sides(start_mitre, &els[0]) {
+        range_start = va.max(vb);
+    }
     if let Some(end) = &finish_end {
         let last = surfaces.len() - 1;
         let p = patch_of(&surfaces[last]);
@@ -1213,6 +2049,16 @@ fn assemble(
         let (curve, t0, t1, b, a, vb, va) = cut_across(&surfaces[last], &p, third, params[inside], params[params.len() - 1], false, kind)?;
         range_end = va.min(vb);
         finish_trace = Some((curve, t0, t1, a, b, va, vb));
+    }
+    let finish_sides = finish_trace.as_ref().map(|t| (t.5, t.6)).or(mitre_sides(finish_mitre, &els[els.len() - 1])).or(pyramid_sides(finish_pyramid, &els[els.len() - 1]));
+    if let Some((va, vb)) = pyramid_sides(finish_pyramid, &els[els.len() - 1]) {
+        range_end = va.min(vb);
+    }
+    if start_pyramid.is_some() && start_sides.is_none() || finish_pyramid.is_some() && finish_sides.is_none() {
+        return Err(Error::Internal("a chain's end at a pyramid has a side on no pair's face".into()));
+    }
+    if let Some((va, vb)) = mitre_sides(finish_mitre, &els[els.len() - 1]) {
+        range_end = va.min(vb);
     }
 
     // One side at a time: where it crosses seams, and which face each stretch is on.
@@ -1297,12 +2143,51 @@ fn assemble(
                 stops.push((params[a], vertex_at_cuts[k][which]));
             }
         } else {
-            let (first_v, last_v) = (
-                if which == 0 { start_trace.as_ref().map(|t| t.5) } else { start_trace.as_ref().map(|t| t.6) },
-                if which == 0 { finish_trace.as_ref().map(|t| t.5) } else { finish_trace.as_ref().map(|t| t.6) },
-            );
+            let (first_v, last_v) = (start_sides.map(|t| if which == 0 { t.0 } else { t.1 }), finish_sides.map(|t| if which == 0 { t.0 } else { t.1 }));
             let (first_v, last_v) = (first_v.unwrap_or(range_start), last_v.unwrap_or(range_end));
-            let (a, z) = (work.add_vertex(point_at(side_u, first_v)), work.add_vertex(point_at(side_u, last_v)));
+            // At a ball corner, where the ball touches the face, which the chain beside it on that face shares.
+            let mut at_ball = |k: Option<usize>, mitre: Option<(usize, usize)>, pyramid: Option<(usize, usize)>, e: &Element, v: f64| -> usize {
+                if let Some((k, which)) = pyramid {
+                    if let Some(i) = pair_on(pyramids, k, which, face_of(e)) {
+                        let pair = &mut pyramids[k].pairs[i];
+                        let at = pair.q;
+                        return *pair.q_vertex.get_or_insert_with(|| work.add_vertex(at));
+                    }
+                }
+                if let Some((k, which)) = mitre {
+                    let m = &mut mitres[k];
+                    let on_shared = face_of(e) == m.shared;
+                    // The shallower one of an irregular mitre ends its other side at K, not at the third edge.
+                    let short = m.deeper.is_some_and(|d| d != which);
+                    let (slot, at) = if on_shared {
+                        (&mut m.q_vertex, m.q)
+                    } else if short {
+                        (&mut m.k_vertex, m.k)
+                    } else {
+                        (&mut m.m_vertex, m.m)
+                    };
+                    return *slot.get_or_insert_with(|| work.add_vertex(at));
+                }
+                let Some(k) = k else {
+                    return work.add_vertex(point_at(side_u, v));
+                };
+                let f = face_of(e);
+                let ball = &mut balls[k].1;
+                match ball.contacts.iter().position(|c| c.0 == f) {
+                    Some(i) => match ball.contacts[i].2 {
+                        Some(id) => id,
+                        None => {
+                            let id = work.add_vertex(ball.contacts[i].1);
+                            ball.contacts[i].2 = Some(id);
+                            id
+                        }
+                    },
+                    None => work.add_vertex(point_at(side_u, v)),
+                }
+            };
+            // Where it narrows to nothing, both sides end at the vertex that's already there.
+            let a = if start_point { els[0].start } else { at_ball(start_ball, start_mitre, start_pyramid, &els[0], first_v) };
+            let z = if finish_point { els[els.len() - 1].end } else { at_ball(finish_ball, finish_mitre, finish_pyramid, &els[els.len() - 1], last_v) };
             stops.push((first_v, a));
             stops.push((last_v, z));
         }
@@ -1422,12 +2307,144 @@ fn assemble(
         }
         Ok(c)
     };
-    let start_coedge = match (&start_end, &start_trace) {
-        (Some(end), Some(trace)) => Some(add_end(work, end, trace, true, &piece_edges)?),
+    // At a ball corner: the section there, which is an arc of the ball, from the left side to the right.
+    let ball_arc = |work: &mut Body, balls: &mut [(usize, Ball)], k: usize, at_start: bool| -> Result<Coedge> {
+        let (seg, v) = if at_start { (0, params[0]) } else { (surfaces.len() - 1, params[params.len() - 1]) };
+        let side_vertex = |which: usize| -> usize {
+            let (_, _, c) = if at_start { piece_edges[which][0] } else { piece_edges[which][piece_edges[which].len() - 1] };
+            let e = &work.edges[c.edge];
+            if at_start {
+                e.v0
+            } else {
+                e.v1
+            }
+        };
+        let (left, right) = (side_vertex(0), side_vertex(1));
+        let curve = patch_of(&surfaces[seg]).iso_curve(v, false)?;
+        let (t0, t1) = curve.domain();
+        let c = work.add_edge(Curve::Spline(Arc::new(curve)), t0, t1, left, right);
+        // The chain's face runs across its start left to right and across its end the other way, and the ball's face
+        // runs each the other way from that.
+        let used = if at_start { c } else { c.flipped() };
+        balls[k].1.arcs.push(used.flipped());
+        Ok(used)
+    };
+    // At a mitre: the curve where the two chains meet, from Q to M, made once and run whichever way this loop goes. At an
+    // irregular one it runs from Q to K, and the deeper chain's end goes on across the other's face from K to M.
+    let mitre_path = |work: &mut Body, mitres: &mut [Mitre], k: usize, which: usize, at_start: bool| -> Result<Vec<Coedge>> {
+        let side_vertex = |which: usize| -> usize {
+            let (_, _, c) = if at_start { piece_edges[which][0] } else { piece_edges[which][piece_edges[which].len() - 1] };
+            let e = &work.edges[c.edge];
+            if at_start {
+                e.v0
+            } else {
+                e.v1
+            }
+        };
+        // Across the start left to right, across the end right to left.
+        let from = if at_start { side_vertex(0) } else { side_vertex(1) };
+        let m = &mut mitres[k];
+        let sampled = |c: &Curve| -> Result<(f64, f64)> {
+            match c {
+                Curve::Sampled(s) => Ok((0.0, (s.points.len() - 1) as f64)),
+                _ => Err(Error::Internal("a mitre's curve isn't sampled".into())),
+            }
+        };
+        let Some(q) = m.q_vertex else {
+            return Err(Error::Internal("a mitre's ends weren't made".into()));
+        };
+        let mv = *m.m_vertex.get_or_insert_with(|| work.add_vertex(m.m));
+        let kv = if m.deeper.is_some() { *m.k_vertex.get_or_insert_with(|| work.add_vertex(m.k)) } else { mv };
+        let mitre_id = match m.edge {
+            Some(id) => id,
+            None => {
+                let curve = m.curve.clone().ok_or_else(|| Error::Internal("a mitre has no curve".into()))?;
+                let (t0, t1) = sampled(&curve)?;
+                let id = work.add_edge(curve, t0, t1, q, kv).edge;
+                m.edge = Some(id);
+                id
+            }
+        };
+        let mitre = |forward: bool| Coedge { edge: mitre_id, reversed: !forward };
+        if m.deeper == Some(which) {
+            let cap_id = match m.cap_edge {
+                Some(id) => id,
+                None => {
+                    let curve = m.cap.clone().ok_or_else(|| Error::Internal("an irregular mitre has no cut across".into()))?;
+                    let (t0, t1) = sampled(&curve)?;
+                    let id = work.add_edge(curve, t0, t1, kv, mv).edge;
+                    m.cap_edge = Some(id);
+                    id
+                }
+            };
+            let cap = |forward: bool| Coedge { edge: cap_id, reversed: !forward };
+            if from == q {
+                Ok(vec![mitre(true), cap(true)])
+            } else if from == mv {
+                Ok(vec![cap(false), mitre(false)])
+            } else {
+                Err(Error::Internal("a mitre's curve doesn't start where the chain's side ends".into()))
+            }
+        } else if from == q {
+            Ok(vec![mitre(true)])
+        } else if from == kv {
+            Ok(vec![mitre(false)])
+        } else {
+            Err(Error::Internal("a mitre's curve doesn't start where the chain's side ends".into()))
+        }
+    };
+    // At a pyramid: from this side's crossing to the apex along the curve shared with that side's neighbour, then on to the
+    // other side's crossing along the one shared with the other.
+    let pyramid_path = |work: &mut Body, pyramids: &mut [Pyramid], k: usize, which: usize, at_start: bool| -> Result<Vec<Coedge>> {
+        let side_vertex = |which: usize| -> usize {
+            let (_, _, c) = if at_start { piece_edges[which][0] } else { piece_edges[which][piece_edges[which].len() - 1] };
+            let e = &work.edges[c.edge];
+            if at_start {
+                e.v0
+            } else {
+                e.v1
+            }
+        };
+        let from = if at_start { side_vertex(0) } else { side_vertex(1) };
+        let py = &mut pyramids[k];
+        let apex = *py.apex_vertex.get_or_insert_with(|| work.add_vertex(py.apex));
+        let mine: Vec<usize> = (0..py.pairs.len()).filter(|&i| py.pairs[i].a == which || py.pairs[i].b == which).collect();
+        let [x, y] = mine.as_slice() else {
+            return Err(Error::Internal("a pyramid's chain isn't in two of its pairs".into()));
+        };
+        let (first, second) = if py.pairs[*x].q_vertex == Some(from) { (*x, *y) } else if py.pairs[*y].q_vertex == Some(from) { (*y, *x) } else {
+            return Err(Error::Internal("a pyramid's curves don't start where the chain's side ends".into()));
+        };
+        let mut edge_of = |i: usize| -> Result<usize> {
+            let pair = &mut py.pairs[i];
+            if let Some(id) = pair.edge {
+                return Ok(id);
+            }
+            let q = pair.q_vertex.ok_or_else(|| Error::Internal("a pyramid's crossing wasn't made".into()))?;
+            let curve = pair.curve.clone().ok_or_else(|| Error::Internal("a pyramid's pair has no curve".into()))?;
+            let (t0, t1) = match &curve {
+                Curve::Sampled(c) => (0.0, (c.points.len() - 1) as f64),
+                _ => return Err(Error::Internal("a pyramid's curve isn't sampled".into())),
+            };
+            let id = work.add_edge(curve, t0, t1, q, apex).edge;
+            pair.edge = Some(id);
+            Ok(id)
+        };
+        let (a, b) = (edge_of(first)?, edge_of(second)?);
+        Ok(vec![Coedge { edge: a, reversed: false }, Coedge { edge: b, reversed: true }])
+    };
+    let start_coedge: Option<Vec<Coedge>> = match (&start_end, &start_trace, start_ball, start_mitre, start_pyramid) {
+        (Some(end), Some(trace), _, _, _) => Some(vec![add_end(work, end, trace, true, &piece_edges)?]),
+        (_, _, Some(k), _, _) => Some(vec![ball_arc(work, balls, k, true)?]),
+        (_, _, _, Some((k, which)), _) => Some(mitre_path(work, mitres, k, which, true)?),
+        (_, _, _, _, Some((k, which))) => Some(pyramid_path(work, pyramids, k, which, true)?),
         _ => None,
     };
-    let finish_coedge = match (&finish_end, &finish_trace) {
-        (Some(end), Some(trace)) => Some(add_end(work, end, trace, false, &piece_edges)?),
+    let finish_coedge: Option<Vec<Coedge>> = match (&finish_end, &finish_trace, finish_ball, finish_mitre, finish_pyramid) {
+        (Some(end), Some(trace), _, _, _) => Some(vec![add_end(work, end, trace, false, &piece_edges)?]),
+        (_, _, Some(k), _, _) => Some(vec![ball_arc(work, balls, k, false)?]),
+        (_, _, _, Some((k, which)), _) => Some(mitre_path(work, mitres, k, which, false)?),
+        (_, _, _, _, Some((k, which))) => Some(pyramid_path(work, pyramids, k, which, false)?),
         _ => None,
     };
 
@@ -1453,9 +2470,17 @@ fn assemble(
         let inside = |p: &(f64, f64, Coedge)| p.0 >= lo - 1e-12 && p.1 <= hi + 1e-12;
         // Across the start, left to right. Then up the right side, across the end, and back down the left.
         let mut lp = Vec::new();
-        lp.push(if chain.closed { arcs[k] } else { start_coedge.ok_or_else(|| Error::Internal("an open chain with no start".into()))? });
+        if chain.closed {
+            lp.push(arcs[k]);
+        } else if !start_point {
+            lp.extend(start_coedge.clone().ok_or_else(|| Error::Internal("an open chain with no start".into()))?);
+        }
         lp.extend(piece_edges[1].iter().filter(|p| inside(p)).map(|p| p.2));
-        lp.push(if chain.closed { arcs[(k + 1) % cuts.len()].flipped() } else { finish_coedge.ok_or_else(|| Error::Internal("an open chain with no end".into()))? });
+        if chain.closed {
+            lp.push(arcs[(k + 1) % cuts.len()].flipped());
+        } else if !finish_point {
+            lp.extend(finish_coedge.clone().ok_or_else(|| Error::Internal("an open chain with no end".into()))?);
+        }
         let mut back: Vec<Coedge> = piece_edges[0].iter().filter(|p| inside(p)).map(|p| p.2.flipped()).collect();
         back.reverse();
         lp.extend(back);

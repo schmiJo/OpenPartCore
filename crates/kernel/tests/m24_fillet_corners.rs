@@ -1,0 +1,331 @@
+//! Fitted fillets at corners: three chains ending in a ball, two meeting in a mitre with the third edge left sharp, a
+//! blend that narrows to nothing where its faces become tangent, and ends where the face across grows to take the blend,
+//! at a reflex corner. Where the exact route has an answer, the fitted one has to agree with it, and a pad with upright
+//! walls is held to a closed form worked out with none of the kernel.
+
+use coreshape::profile::{PathBuilder, Profile, Wire};
+use coreshape::rolling::fillet_fitted;
+use coreshape::spline::Spline;
+use coreshape::surface::Surface;
+use coreshape::*;
+use std::f64::consts::PI;
+
+fn check(b: &Body) -> f64 {
+    validate(b).unwrap();
+    let mesh = tessellate(b, &TessParams::for_size(b.aabb().diagonal())).unwrap();
+    assert_eq!(mesh.open_edge_count(), 0);
+    let v = mass_properties(b).volume;
+    assert!((mesh.volume() - v).abs() < 0.01 * v.abs(), "mesh {} against {v}", mesh.volume());
+    v
+}
+
+fn close(a: f64, b: f64, rel: f64, what: &str) {
+    assert!((a - b).abs() <= rel * b.abs(), "{what}: {a} against {b}, off by {:e}", ((a - b) / b).abs());
+}
+
+fn edges_where(b: &Body, f: impl Fn(Vec3) -> bool) -> Vec<usize> {
+    (0..b.edges.len()).filter(|&e| f(b.edge_midpoint(e))).collect()
+}
+
+fn near(p: Vec3, q: Vec3) -> bool {
+    p.dist(q) < 1e-6
+}
+
+fn block() -> Body {
+    box_solid(&Frame::WORLD, 40.0, 30.0, 20.0, 1).unwrap()
+}
+
+/// Both routes, which have to agree.
+fn both(b: &Body, edges: &[usize], r: f64, what: &str) -> Body {
+    let exact = fillet(b, edges, r, 2).unwrap();
+    let fitted = fillet_fitted(b, edges, r, 2).unwrap();
+    close(check(&fitted), check(&exact), 1e-9, what);
+    assert_eq!(fitted.faces.len(), exact.faces.len(), "{what}: faces");
+    fitted
+}
+
+#[test]
+fn three_chains_ending_at_a_corner_meet_in_the_ball_that_touches_all_three_faces() {
+    let b = block();
+    let three = edges_where(&b, |m| near(m, v3(20.0, 30.0, 20.0)) || near(m, v3(40.0, 15.0, 20.0)) || near(m, v3(40.0, 30.0, 10.0)));
+    let out = both(&b, &three, 3.0, "a corner");
+    // The corner is that ball's own surface: a sphere of the radius, centered the radius in from each face.
+    let balls: Vec<_> = out.faces.iter().filter_map(|f| match f.surface {
+        Surface::Sphere { frame, radius } => Some((frame.origin, radius)),
+        _ => None,
+    }).collect();
+    assert_eq!(balls.len(), 1);
+    assert!(balls[0].0.dist(v3(37.0, 27.0, 17.0)) < 1e-9 && (balls[0].1 - 3.0).abs() < 1e-12, "{balls:?}");
+    // Every edge of the block, so all eight corners at once, and a concave corner too.
+    let all: Vec<usize> = (0..b.edges.len()).collect();
+    both(&b, &all, 3.0, "every edge");
+    let wire = Wire::polygon(&[v2(0.0, 0.0), v2(30.0, 0.0), v2(30.0, 20.0), v2(0.0, 20.0)]);
+    let tray = boolean::subtract(&b, &extrude(&Profile::new(wire), &Frame { origin: v3(5.0, 5.0, 8.0), ..Frame::WORLD }, 20.0, 2).unwrap()).unwrap();
+    let pocket_corner = edges_where(&tray, |m| near(m, v3(35.0, 25.0, 14.0)) || near(m, v3(35.0, 15.0, 8.0)) || near(m, v3(20.0, 25.0, 8.0)));
+    assert_eq!(pocket_corner.len(), 3);
+    both(&tray, &pocket_corner, 2.0, "a pocket's corner");
+}
+
+#[test]
+fn two_chains_meeting_with_the_third_edge_left_sharp_meet_in_a_mitre() {
+    let b = block();
+    let two = edges_where(&b, |m| near(m, v3(20.0, 30.0, 20.0)) || near(m, v3(40.0, 15.0, 20.0)));
+    both(&b, &two, 3.0, "two edges at a corner");
+    let rim = edges_where(&b, |m| (m.z - 20.0).abs() < 1e-9);
+    both(&b, &rim, 3.0, "the top rim");
+    // At a reflex corner too, where the two meet past the corner. OpenCASCADE's fillet of the same rim comes to
+    // 19365.722675188.
+    let wire = Wire::polygon(&[v2(0.0, 0.0), v2(40.0, 0.0), v2(40.0, 15.0), v2(15.0, 15.0), v2(15.0, 40.0), v2(0.0, 40.0)]);
+    let ell = extrude(&Profile::new(wire), &Frame::WORLD, 20.0, 1).unwrap();
+    let rim = edges_where(&ell, |m| (m.z - 20.0).abs() < 1e-9);
+    let out = both(&ell, &rim, 2.0, "an L's rim");
+    close(check(&out), 19365.722675188, 1e-10, "an L's rim against OpenCASCADE");
+    let two = edges_where(&ell, |m| near(m, v3(27.5, 15.0, 20.0)) || near(m, v3(15.0, 27.5, 20.0)));
+    both(&ell, &two, 2.0, "the two edges at an L's reflex corner");
+    // Where the two walls meet the shared face at different angles, as on a wedge, the deeper blend also cuts across the
+    // other's wall.
+    let wire = Wire::polygon(&[v2(0.0, 0.0), v2(40.0, 0.0), v2(30.0, 20.0), v2(0.0, 20.0)]);
+    let wedge = extrude(&Profile::new(wire), &Frame::new(Vec3::ZERO, -Vec3::Y, Vec3::X), 30.0, 1).unwrap();
+    let rim = edges_where(&wedge, |m| (m.z - 20.0).abs() < 1e-9);
+    both(&wedge, &rim, 3.0, "a wedge's rim");
+    let all: Vec<usize> = (0..wedge.edges.len()).collect();
+    both(&wedge, &all, 2.0, "a wedge's every edge");
+    // Inside a pocket, the walls' upright edges left sharp.
+    let wire = Wire::polygon(&[v2(0.0, 0.0), v2(30.0, 0.0), v2(30.0, 20.0), v2(0.0, 20.0)]);
+    let tray = boolean::subtract(&b, &extrude(&Profile::new(wire), &Frame { origin: v3(5.0, 5.0, 8.0), ..Frame::WORLD }, 20.0, 2).unwrap()).unwrap();
+    let floor = edges_where(&tray, |m| (m.z - 8.0).abs() < 1e-9);
+    assert_eq!(floor.len(), 4);
+    both(&tray, &floor, 2.0, "a pocket's floor");
+}
+
+/// One side of an outline, by a parameter from 0 to 1: its point and its derivative.
+type Side = Box<dyn Fn(f64) -> (Vec2, Vec2)>;
+
+/// A convex outline of two lines and two splines, as a profile and as its four sides.
+fn pad() -> (Profile, Vec<Side>) {
+    let s1 = Spline::through(&[v3(40.0, 0.0, 0.0), v3(46.0, 12.0, 0.0), v3(40.0, 25.0, 0.0)]).unwrap();
+    let s2 = Spline::through(&[v3(0.0, 25.0, 0.0), v3(-5.0, 12.0, 0.0), v3(0.0, 0.0, 0.0)]).unwrap();
+    let line = |a: Vec2, b: Vec2| -> Side { Box::new(move |t: f64| (a + (b - a) * t, b - a)) };
+    let spline = |s: Spline| -> Side {
+        Box::new(move |t: f64| {
+            let (t0, t1) = s.domain();
+            let (p, d) = (s.eval(t0 + (t1 - t0) * t), s.derivative(t0 + (t1 - t0) * t) * (t1 - t0));
+            (v2(p.x, p.y), v2(d.x, d.y))
+        })
+    };
+    let path = PathBuilder::new(v2(0.0, 0.0)).line_to(v2(40.0, 0.0)).spline_to(s1.clone()).line_to(v2(0.0, 25.0)).spline_to(s2.clone()).close();
+    (Profile::new(path), vec![line(v2(0.0, 0.0), v2(40.0, 0.0)), spline(s1), line(v2(40.0, 25.0), v2(0.0, 25.0)), spline(s2)])
+}
+
+/// The area and perimeter of a convex outline moved in by `d`, worked out from its sides with none of the kernel: each
+/// side's offset curve, cut where it meets the next one's, and Green's theorem and arc length along them by Gauss-Legendre.
+fn moved_in(sides: &[Side], d: f64) -> (f64, f64) {
+    let perp = |v: Vec2| v2(-v.y, v.x);
+    // The offset point and its derivative, the side's second derivative by a difference of its exact first.
+    let offset = |s: &Side, t: f64| -> (Vec2, Vec2) {
+        let (p, dp) = s(t);
+        let h = 1e-5;
+        let ddp = (s((t + h).min(1.0)).1 - s((t - h).max(0.0)).1) / ((t + h).min(1.0) - (t - h).max(0.0));
+        let l = dp.norm();
+        let n = perp(dp) / l;
+        let dn = perp(ddp) / l - perp(dp) * (dp.dot(ddp) / (l * l * l));
+        (p + n * d, dp + dn * d)
+    };
+    // Where each side's offset meets the next one's: (where it stops on this side, where it starts on the next).
+    let n = sides.len();
+    let mut cut = vec![(0.0, 1.0); n];
+    for i in 0..n {
+        let j = (i + 1) % n;
+        let (mut a, mut b) = (1.0 - 1e-3, 1e-3);
+        for _ in 0..50 {
+            let ((qa, da), (qb, db)) = (offset(&sides[i], a), offset(&sides[j], b));
+            let r = qa - qb;
+            // [da, -db] (ea, eb) = -r
+            let det = da.x * (-db.y) - (-db.x) * da.y;
+            let (ea, eb) = ((-r.x * (-db.y) + db.x * -r.y) / det, (da.x * -r.y - da.y * -r.x) / det);
+            a += ea;
+            b += eb;
+            if ea.abs() + eb.abs() < 1e-15 {
+                break;
+            }
+        }
+        cut[i].1 = a;
+        cut[j].0 = b;
+    }
+    const X: [f64; 8] = [-0.9602898564975363, -0.7966664774136267, -0.5255324099163290, -0.1834346424956498, 0.1834346424956498, 0.5255324099163290, 0.7966664774136267, 0.9602898564975363];
+    const W: [f64; 8] = [0.1012285362903763, 0.2223810344533745, 0.3137066458778873, 0.3626837833783620, 0.3626837833783620, 0.3137066458778873, 0.2223810344533745, 0.1012285362903763];
+    let (mut area, mut perimeter) = (0.0, 0.0);
+    for (i, s) in sides.iter().enumerate() {
+        let (lo, hi) = cut[i];
+        let pieces = 256;
+        for k in 0..pieces {
+            let (a, b) = (lo + (hi - lo) * k as f64 / pieces as f64, lo + (hi - lo) * (k + 1) as f64 / pieces as f64);
+            for (x, w) in X.iter().zip(W) {
+                let t = (a + b) / 2.0 + (b - a) / 2.0 * x;
+                let (q, dq) = offset(s, t);
+                area += w * (b - a) / 2.0 * (q.x * dq.y - q.y * dq.x) / 2.0;
+                perimeter += w * (b - a) / 2.0 * dq.norm();
+            }
+        }
+    }
+    (area, perimeter)
+}
+
+#[test]
+fn a_spline_pads_rounded_rim_is_its_outline_moved_in_at_each_level() {
+    // With upright walls, each level through a rim rounded at r, mitred at the outline's corners, is the outline moved in
+    // by d = r - sqrt(r^2 - y^2), y up from where the rounding starts. With y = r sin(t), what's taken off is the integral
+    // over t of (A - A(d)) r cos(t), which is smooth, by Gauss-Legendre.
+    let (profile, sides) = pad();
+    let (h, r) = (12.0, 2.0);
+    let pad = extrude(&profile, &Frame::WORLD, h, 1).unwrap();
+    let (area, _) = moved_in(&sides, 0.0);
+    close(area * h, check(&pad), 1e-12, "the pad itself");
+    const X: [f64; 8] = [-0.9602898564975363, -0.7966664774136267, -0.5255324099163290, -0.1834346424956498, 0.1834346424956498, 0.5255324099163290, 0.7966664774136267, 0.9602898564975363];
+    const W: [f64; 8] = [0.1012285362903763, 0.2223810344533745, 0.3137066458778873, 0.3626837833783620, 0.3626837833783620, 0.3137066458778873, 0.2223810344533745, 0.1012285362903763];
+    let mut removed = 0.0;
+    for k in 0..4 {
+        let (a, b) = (PI / 2.0 * k as f64 / 4.0, PI / 2.0 * (k + 1) as f64 / 4.0);
+        for (x, w) in X.iter().zip(W) {
+            let t = (a + b) / 2.0 + (b - a) / 2.0 * x;
+            removed += w * (b - a) / 2.0 * (area - moved_in(&sides, r * (1.0 - t.cos())).0) * r * t.cos();
+        }
+    }
+    let rim = edges_where(&pad, |m| (m.z - h).abs() < 1e-9);
+    assert_eq!(rim.len(), 4);
+    let out = fillet_fitted(&pad, &rim, r, 2).unwrap();
+    close(check(&out), area * h - removed, 1e-8, "the rim");
+}
+
+#[test]
+fn a_spline_pad_with_every_edge_rounded_is_its_inner_body_grown_by_the_ball() {
+    // A convex body with every edge rounded at r, corners and all, is the body moved in by r and then grown by a ball of
+    // r. For a prism of height h, the body moved in is a prism of height h - 2 r over the outline moved in, of area A' and
+    // perimeter P', and by Steiner, grown by the ball it's (A' + P' r + pi r^2)(h - 2 r) + 2 A' r + pi P' r^2 / 2 +
+    // 4 pi r^3 / 3. The same holds level by level for the uprights alone: h (A' + P' r + pi r^2).
+    let (profile, sides) = pad();
+    let (h, r) = (12.0, 2.0);
+    let pad = extrude(&profile, &Frame::WORLD, h, 1).unwrap();
+    let (a1, p1) = moved_in(&sides, r);
+    let up = edges_where(&pad, |m| (m.z - h / 2.0).abs() < 1e-9);
+    close(check(&fillet_fitted(&pad, &up, r, 2).unwrap()), h * (a1 + p1 * r + PI * r * r), 1e-8, "the uprights");
+    let all: Vec<usize> = (0..pad.edges.len()).collect();
+    let out = fillet_fitted(&pad, &all, r, 2).unwrap();
+    let want = (a1 + p1 * r + PI * r * r) * (h - 2.0 * r) + 2.0 * a1 * r + PI * p1 * r * r / 2.0 + 4.0 * PI * r.powi(3) / 3.0;
+    close(check(&out), want, 1e-8, "every edge");
+    // Eight ball corners, each a sphere of the radius.
+    let balls = out.faces.iter().filter(|f| matches!(f.surface, Surface::Sphere { radius, .. } if (radius - r).abs() < 1e-12)).count();
+    assert_eq!(balls, 8);
+    // The same for the box, which the exact route makes on its own.
+    let b = block();
+    let all: Vec<usize> = (0..b.edges.len()).collect();
+    let (a1, p1) = (34.0 * 24.0, 2.0 * (34.0 + 24.0));
+    let want = (a1 + p1 * 3.0 + PI * 9.0) * 14.0 + 6.0 * a1 + PI * p1 * 9.0 / 2.0 + 36.0 * PI;
+    close(check(&fillet(&b, &all, 3.0, 2).unwrap()), want, 1e-12, "the box by the exact route");
+}
+
+#[test]
+fn an_equal_tees_crotch_narrows_to_nothing_where_the_pipes_are_tangent() {
+    let main = cylinder(&Frame::new(v3(-60.0, 0.0, 0.0), Vec3::X, Vec3::Y), 25.0, 120.0, 1).unwrap();
+    let up = cylinder(&Frame::WORLD, 25.0, 70.0, 2).unwrap();
+    let tee = boolean::union(&main, &up).unwrap();
+    let crotch = edges_where(&tee, |m| ((m.y * m.y + m.z * m.z).sqrt() - 25.0).abs() < 1e-6 && ((m.x * m.x + m.y * m.y).sqrt() - 25.0).abs() < 1e-6);
+    assert_eq!(crotch.len(), 4);
+    let out = fillet(&tee, &crotch, 5.0, 3).unwrap();
+    let v = check(&out);
+    // What it adds is the tee closed by the ball: every point outside it that no ball of the radius reaches without
+    // touching it. `examples/tee_oracle.rs` works that out with none of the kernel, at 333.050, 333.700 and 333.940 with
+    // 10, 20 and 40 columns per unit, heading for about 334.08. OpenCASCADE refuses this fillet.
+    let added = v - check(&tee);
+    close(added, 334.08, 1e-4, "the crotch, against the ball's closing");
+    // The crotch points stay as they were: both blends narrow to them.
+    for p in [v3(0.0, 25.0, 0.0), v3(0.0, -25.0, 0.0)] {
+        assert!(out.vertices.iter().any(|q| q.dist(p) < 1e-9));
+    }
+}
+
+#[test]
+fn a_blend_ending_at_a_reflex_corner_grows_the_face_across() {
+    let wire = Wire::polygon(&[v2(0.0, 0.0), v2(40.0, 0.0), v2(40.0, 15.0), v2(15.0, 15.0), v2(15.0, 40.0), v2(0.0, 40.0)]);
+    let l = extrude(&Profile::new(wire), &Frame::WORLD, 10.0, 1).unwrap();
+    let e = edges_where(&l, |m| near(m, v3(27.5, 15.0, 10.0)));
+    both(&l, &e, 3.0, "an L's top edge into its reflex corner");
+    // A boss standing over the block's edge: its base fillet is cut by the block's side, which grows to take it.
+    let b = block();
+    let boss = cylinder(&Frame::new(v3(38.0, 15.0, 0.0), Vec3::Z, Vec3::X), 6.0, 28.0, 2).unwrap();
+    let part = boolean::union(&b, &boss).unwrap();
+    let base = edges_where(&part, |m| (m.z - 20.0).abs() < 1e-9 && ((m.x - 38.0).hypot(m.y - 15.0) - 6.0).abs() < 1e-6);
+    let exact = fillet(&part, &base, 1.5, 3).unwrap();
+    let fitted = fillet_fitted(&part, &base, 1.5, 3).unwrap();
+    close(check(&fitted), check(&exact), 1e-9, "a boss over an edge");
+}
+
+#[test]
+fn three_chamfers_at_a_corner_meet_at_a_point() {
+    use coreshape::rolling::chamfer_fitted;
+    // Each pair is cut along the line from where their sides on their shared face cross, to the one point where all three
+    // meet, as the exact route's chamfers meet.
+    let b = block();
+    let all: Vec<usize> = (0..b.edges.len()).collect();
+    let (exact, fitted) = (chamfer(&b, &all, 2.0, 2).unwrap(), chamfer_fitted(&b, &all, 2.0, 2).unwrap());
+    // Each edge takes off d^2 / 2 along its length. At each corner the three overlap: two at a time by d^3 / 3, all three
+    // by d^3 / 4, so each corner gives back 3 d^3 / 3 - d^3 / 4 = 3 d^3 / 4.
+    let d: f64 = 2.0;
+    close(check(&fitted), 24000.0 - d * d / 2.0 * 360.0 + 8.0 * 0.75 * d.powi(3), 1e-12, "a block's every edge");
+    close(check(&exact), check(&fitted), 1e-12, "the same by the exact route");
+    assert_eq!(fitted.faces.len(), 18);
+    let wire = Wire::polygon(&[v2(0.0, 0.0), v2(40.0, 0.0), v2(30.0, 20.0), v2(0.0, 20.0)]);
+    let wedge = extrude(&Profile::new(wire), &Frame::new(Vec3::ZERO, -Vec3::Y, Vec3::X), 30.0, 1).unwrap();
+    let all: Vec<usize> = (0..wedge.edges.len()).collect();
+    close(check(&chamfer_fitted(&wedge, &all, 2.0, 2).unwrap()), check(&chamfer(&wedge, &all, 2.0, 2).unwrap()), 1e-9, "a wedge's every edge");
+    // A spline pad's every edge, which only the fitted route can do.
+    let (profile, _) = pad();
+    let pad = extrude(&profile, &Frame::WORLD, 12.0, 1).unwrap();
+    let all: Vec<usize> = (0..pad.edges.len()).collect();
+    let v = check(&chamfer_fitted(&pad, &all, 1.5, 2).unwrap());
+    assert!(v < check(&pad));
+}
+
+#[test]
+fn a_block_with_a_round_notch_rounds_to_its_outline_moved_in() {
+    // A quarter of a rod of radius 8 out of the block's upright corner. Its outline moved in by d is the rectangle moved
+    // in, less the rod's circle grown to 8 + d where it's left in that rectangle: with u and v measured in from the corner,
+    // what's taken off is the integral from d to sqrt(R^2 - d^2) of sqrt(R^2 - u^2) - d. The exact route's Booleans refuse
+    // this, as its tools meet tangentially where the arc meets the sides, and the fitted route does it.
+    let b = block();
+    let rod = cylinder(&Frame::new(v3(40.0, 30.0, -1.0), Vec3::Z, Vec3::X), 8.0, 22.0, 2).unwrap();
+    let notched = boolean::subtract(&b, &rod).unwrap();
+    let (h, r) = (20.0, 2.0);
+    // Area and perimeter of the outline moved in by d, in closed form.
+    let moved = |d: f64| -> (f64, f64) {
+        let big = 8.0 + d;
+        let reach = (big * big - d * d).sqrt();
+        // The integral of sqrt(R^2 - u^2) is (u sqrt(R^2 - u^2) + R^2 asin(u / R)) / 2.
+        let f = |u: f64| (u * (big * big - u * u).max(0.0).sqrt() + big * big * (u / big).asin()) / 2.0;
+        let cut = f(reach) - f(d) - d * (reach - d);
+        let area = (40.0 - 2.0 * d) * (30.0 - 2.0 * d) - cut;
+        let perimeter = 2.0 * (40.0 - 2.0 * d) + 2.0 * (30.0 - 2.0 * d) - 2.0 * (reach - d) + big * (PI / 2.0 - 2.0 * (d / big).asin());
+        (area, perimeter)
+    };
+    let (area, _) = moved(0.0);
+    close(check(&notched), area * h, 1e-12, "the notched block");
+    // Its rim, level by level, as for the pad.
+    const X: [f64; 8] = [-0.9602898564975363, -0.7966664774136267, -0.5255324099163290, -0.1834346424956498, 0.1834346424956498, 0.5255324099163290, 0.7966664774136267, 0.9602898564975363];
+    const W: [f64; 8] = [0.1012285362903763, 0.2223810344533745, 0.3137066458778873, 0.3626837833783620, 0.3626837833783620, 0.3137066458778873, 0.2223810344533745, 0.1012285362903763];
+    let mut removed = 0.0;
+    for k in 0..8 {
+        let (a, b) = (PI / 2.0 * k as f64 / 8.0, PI / 2.0 * (k + 1) as f64 / 8.0);
+        for (x, w) in X.iter().zip(W) {
+            let t = (a + b) / 2.0 + (b - a) / 2.0 * x;
+            removed += w * (b - a) / 2.0 * (area - moved(r * (1.0 - t.cos())).0) * r * t.cos();
+        }
+    }
+    let rim = edges_where(&notched, |m| (m.z - h).abs() < 1e-9);
+    assert_eq!(rim.len(), 5);
+    close(check(&fillet(&notched, &rim, r, 3).unwrap()), area * h - removed, 1e-8, "its rim");
+    // Every edge, all of them convex: the block moved in by r and grown by the ball, by Steiner.
+    let (a1, p1) = moved(r);
+    let want = (a1 + p1 * r + PI * r * r) * (h - 2.0 * r) + 2.0 * a1 * r + PI * p1 * r * r / 2.0 + 4.0 * PI * r.powi(3) / 3.0;
+    let all: Vec<usize> = (0..notched.edges.len()).collect();
+    close(check(&fillet(&notched, &all, r, 3).unwrap()), want, 1e-8, "every edge");
+}
