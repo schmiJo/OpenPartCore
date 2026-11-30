@@ -499,6 +499,36 @@ pub extern "C" fn cs_export_document() -> *const u8 {
     })
 }
 
+/// Draws the current model as an engineering drawing: its front, top and right views and an iso one, on an A3 sheet at
+/// the largest standard scale that fits, with its overall sizes and holes dimensioned. As SVG for 0, PDF for 1 and DXF
+/// for 2. Same conventions as `cs_export_stl`.
+#[no_mangle]
+pub extern "C" fn cs_export_drawing(kind: u32) -> *const u8 {
+    STATE.with(|s| {
+        let mut out = s.borrow_mut();
+        let out = &mut *out;
+        if out.bodies.is_empty() {
+            return std::ptr::null();
+        }
+        let list: Vec<&Body> = out.bodies.iter().map(Arc::as_ref).collect();
+        let body = Body::side_by_side(&list);
+        let mut drawing = coreshape_drawing::Drawing::standard();
+        let name = models::catalog().get(out.current.map_or(0, |k| k.0)).map_or("Model", |d| d.name);
+        drawing.title.title = name.to_string();
+        drawing.title.part = name.to_string();
+        drawing.title.author = "CoreShape".to_string();
+        let Ok(page) = coreshape_drawing::page(&drawing, &body, &|_| Err(coreshape::Error::InvalidInput("no references here".into()))) else {
+            return std::ptr::null();
+        };
+        out.export = match kind {
+            0 => coreshape_drawing::out::svg(&page).into_bytes(),
+            1 => coreshape_drawing::out::pdf(&page),
+            _ => coreshape_drawing::out::dxf(&page).into_bytes(),
+        };
+        out.export.as_ptr()
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn cs_export_len() -> usize {
     STATE.with(|s| s.borrow().export.len())

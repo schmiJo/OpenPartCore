@@ -11,5 +11,6 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 coreshape = { path = "../kernel" }
 coreshape-document = { path = "../document" }
+coreshape-drawing = { path = "../drawing" }
 coreshape-assembly = { path = "../assembly" }
 coreshape-sketch = { path = "../sketch" }

@@ -263,3 +263,24 @@ fn a_draft_takes_the_fillet_off_and_puts_it_back() {
     close(volume(&done), volume(&by_hand), "draft past a fillet");
     assert!(done.faces.iter().any(|f| f.tag.feature == TOOL && !f.origin.between.is_empty()));
 }
+
+#[test]
+fn walls_that_meet_exactly_are_a_neck_too() {
+    // The dumbbell moved in exactly half its neck's width: the neck's walls meet, and moving them straight there would
+    // leave the two lobes touching along a face. Cut across the neck, it's the two lobes, 16 by 16 by 26.
+    let outline = profile::Wire::polygon(&[v2(0.0, 0.0), v2(20.0, 0.0), v2(20.0, 8.0), v2(40.0, 8.0), v2(40.0, 0.0), v2(60.0, 0.0), v2(60.0, 20.0), v2(40.0, 20.0), v2(40.0, 12.0), v2(20.0, 12.0), v2(20.0, 20.0), v2(0.0, 20.0)]);
+    let bell = extrude(&profile::Profile::new(outline), &Frame::WORLD, 30.0, BASE).unwrap();
+    let moved = offset(&bell, -2.0).unwrap();
+    validate(&moved).unwrap();
+    assert_eq!(moved.solid_count(), 2);
+    close(volume(&moved), 2.0 * 16.0 * 16.0 * 26.0, "touching lobes apart");
+    let hollow = shell(&bell, &[], 2.0, 5).unwrap();
+    close(volume(&hollow), volume(&bell) - 2.0 * 16.0 * 16.0 * 26.0, "shelled at exactly half");
+    // Open at the top, as a tray: each lobe's cavity 16 by 16 and 28 deep.
+    let top = (0..bell.faces.len()).find(|&f| bell.faces[f].outward_normal(v3(10.0, 10.0, 30.0)).z > 0.5 && bell.faces[f].surface.sdf(v3(10.0, 10.0, 30.0)).abs() < 1e-9).unwrap();
+    let tray = shell(&bell, &[top], 2.0, 5).unwrap();
+    validate(&tray).unwrap();
+    close(volume(&tray), volume(&bell) - 2.0 * 16.0 * 16.0 * 28.0, "open shell at exactly half");
+    let tray = shell(&bell, &[top], 3.0, 5).unwrap();
+    close(volume(&tray), volume(&bell) - 2.0 * 14.0 * 14.0 * 27.0, "open shell past half");
+}

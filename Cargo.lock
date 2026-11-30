@@ -63,5 +63,6 @@ dependencies = [
  "coreshape",
  "coreshape-assembly",
  "coreshape-document",
+ "coreshape-drawing",
  "coreshape-sketch",
 ]

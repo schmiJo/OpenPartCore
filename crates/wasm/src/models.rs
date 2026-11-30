@@ -197,6 +197,64 @@ fn nozzle(doc: &mut Document, _: usize) {
     doc.with(Op::extrude(across, 0.0, "2 * width", Mode::Remove));
 }
 
+/// A rocket: a round body, and a nose lofted from its top to a point, leaving the body square and rounded over the tip,
+/// with fins patterned round it.
+fn rocket(doc: &mut Document, _: usize) {
+    doc.with(Op::solid(Primitive::Cylinder { radius: "radius".into(), height: "body".into() }, xy(), Mode::Add));
+    let shoulder = doc.with(Op::sketch(Placement::xy("body"), vec![Region::new(Shape::circle(0.0, 0.0, "radius"))]));
+    let shape = LoftShape {
+        to: Some(PointRef::At(point3(0.0, 0.0, "body + nose"))),
+        start: LoftEndSpec::Normal("1".into()),
+        end: LoftEndSpec::Round("round".into()),
+        ..Default::default()
+    };
+    doc.with(Op::Loft { sections: vec![shoulder.into()], mode: Mode::Add, thin: None, shape });
+    let fin = doc.with(Op::sketch(
+        upright(),
+        vec![Region::new(Shape::Polygon {
+            points: vec![point("radius - 1", 0.0), point("radius + fin", 0.0), point("radius + fin", "fin * 0.6"), point("radius - 1", "fin * 1.6")],
+        })],
+    ));
+    let one = doc.with(Op::extrude(fin, "-1.5", 3.0, Mode::Add));
+    doc.with(Op::Pattern { of: vec![one], along: PatternPath::Circular { axis: LineRef::along(point3(0.0, 0.0, 1.0)), count: "fins".into(), degrees: 360.0.into() } });
+}
+
+/// A boss on a plate, its outline an ellipse, drafted: its wall becomes the ruled surface through the ellipse at the plate,
+/// leaning in by the angle.
+fn mould(doc: &mut Document, _: usize) {
+    doc.with(Op::solid(Primitive::Box { dx: "a * 2 + 30".into(), dy: "b * 2 + 30".into(), dz: 6.0.into() }, Placement::at(point3("-a - 15", "-b - 15", 0.0)), Mode::Add));
+    let outline = doc.with(Op::sketch(Placement::xy(6.0), vec![Region::new(Shape::Ellipse { cx: 0.0.into(), cy: 0.0.into(), rx: "a".into(), ry: "b".into(), degrees: 0.0.into() })]));
+    let boss = doc.with(Op::extrude(outline, 0.0, "height", Mode::Add));
+    doc.with(Op::Draft {
+        faces: vec![boss.side(0)],
+        neutral: PlaneRef::Given { point: point3(0.0, 0.0, 6.0), normal: point3(0.0, 0.0, 1.0) },
+        degrees: "angle".into(),
+    });
+}
+
+/// A dumbbell in outline, shelled: past half the neck's width, the cavity comes apart in two.
+fn dumbbell(doc: &mut Document, _: usize) {
+    let outline = Shape::Polygon {
+        points: vec![
+            point(0.0, 0.0),
+            point(30.0, 0.0),
+            point(30.0, "15 - neck / 2"),
+            point(60.0, "15 - neck / 2"),
+            point(60.0, 0.0),
+            point(90.0, 0.0),
+            point(90.0, 30.0),
+            point(60.0, 30.0),
+            point(60.0, "15 + neck / 2"),
+            point(30.0, "15 + neck / 2"),
+            point(30.0, 30.0),
+            point(0.0, 30.0),
+        ],
+    };
+    let s = doc.with(Op::sketch(xy(), vec![Region::new(outline)]));
+    let block = doc.with(Op::extrude(s, 0.0, 30.0, Mode::Add));
+    doc.with(Op::Shell { open: vec![block.end_cap()], thickness: "wall".into() });
+}
+
 /// The upright plane through the Z axis, whose sketch x is the distance from the axis and whose y is the height.
 fn upright() -> Placement {
     Placement::new(point3(0.0, 0.0, 0.0), point3(0.0, -1.0, 0.0), point3(1.0, 0.0, 0.0))
@@ -1034,8 +1092,23 @@ pub fn catalog() -> &'static [ModelDef] {
         mm("thick", "Plate thickness", 3.0, 8.0, 4.0),
         mm("margin", "Margin", 4.0, 12.0, 6.0),
     ];
+    static ROCKET: [ParamDef; 6] = [
+        mm("radius", "Body radius", 8.0, 20.0, 12.0),
+        mm("body", "Body length", 40.0, 120.0, 80.0),
+        mm("nose", "Nose length", 15.0, 60.0, 35.0),
+        ParamDef { key: "round", label: "Tip roundness", unit: "", min: 0.2, max: 2.0, step: 0.05, default: 0.8, choices: &[] },
+        mm("fin", "Fin size", 8.0, 25.0, 15.0),
+        ParamDef { key: "fins", label: "Fins", unit: "", min: 3.0, max: 6.0, step: 1.0, default: 4.0, choices: &[] },
+    ];
+    static MOULD: [ParamDef; 4] = [
+        mm("a", "Long radius", 15.0, 28.0, 24.0),
+        mm("b", "Short radius", 10.0, 20.0, 14.0),
+        mm("height", "Boss height", 8.0, 24.0, 16.0),
+        deg("angle", "Draft angle", 1.0, 8.0, 5.0),
+    ];
+    static DUMBBELL: [ParamDef; 2] = [mm("neck", "Neck width", 4.0, 16.0, 10.0), mm("wall", "Wall", 1.0, 7.0, 3.0)];
     static SLIDER_CRANK: [ParamDef; 3] = [mm("crank", "Crank length", 15.0, 80.0, 30.0), mm("rod", "Rod length", 40.0, 160.0, 100.0), deg("angle", "Crank angle", 0.0, 720.0, 30.0)];
-    static MODELS: [ModelDef; 26] = [
+    static MODELS: [ModelDef; 29] = [
         ModelDef {
             id: "bracket",
             name: "Bracket",
@@ -1226,6 +1299,30 @@ pub fn catalog() -> &'static [ModelDef] {
             blurb: "Text in a sketch, in the built-in font, a part of Noto Sans: cut in or raised, centred and sized by constraints on the two points that place it.",
             params: &TEXT,
             build: name_plate,
+            assembly: None,
+        },
+        ModelDef {
+            id: "rocket",
+            name: "Rocket",
+            blurb: "A nose lofted from the body's top to a point: square to the body where it leaves it, and rounded over the tip, as much as the slider says. Fins patterned round it.",
+            params: &ROCKET,
+            build: rocket,
+            assembly: None,
+        },
+        ModelDef {
+            id: "mould",
+            name: "Drafted mould",
+            blurb: "An elliptical boss drafted about the plate: its wall becomes the ruled surface through the ellipse, leaning in by the angle, fitted to 1.5e-7 mm.",
+            params: &MOULD,
+            build: mould,
+            assembly: None,
+        },
+        ModelDef {
+            id: "dumbbell",
+            name: "Shelled dumbbell",
+            blurb: "A dumbbell shelled from its top. Make the wall thicker than half the neck and the cavity comes apart in two: the shell is cut across the neck and each side moves in on its own.",
+            params: &DUMBBELL,
+            build: dumbbell,
             assembly: None,
         },
         ModelDef {

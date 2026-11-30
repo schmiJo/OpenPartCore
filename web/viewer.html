@@ -170,6 +170,10 @@ dd { margin: 0; text-align: right; font: 400 13.5px/1.6 var(--num); font-variant
   #panel { order: -1; border-top: 0; border-right: 1px solid var(--rule); }
 }
 .stale { opacity: 0.45; }
+#drawingSheet { position: fixed; inset: 0; z-index: 50; background: rgba(0, 0, 0, 0.55); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; padding: 16px; box-sizing: border-box; }
+#drawingSheet img { max-width: 100%; max-height: calc(100% - 48px); background: #fff; border-radius: 4px; box-shadow: 0 4px 24px rgba(0, 0, 0, 0.4); }
+#drawingSheet button { align-self: flex-end; }
+#showDrawing { margin-bottom: 8px; }
 </style>
 
 <div id="app">
@@ -226,6 +230,7 @@ dd { margin: 0; text-align: right; font: 400 13.5px/1.6 var(--num); font-variant
           <div id="legend"></div>
         </section>
         <section>
+          <button type="button" id="showDrawing">Show drawing</button>
           <div id="actions"></div>
           <p id="exportNote" hidden></p>
         </section>
@@ -557,7 +562,15 @@ function kernelClass() {
       };
     }
     exportFile(kind) {
-      const p = { step: this.x.cs_export_step, stl: this.x.cs_export_stl, coreshape: this.x.cs_export_document }[kind]();
+      const x = this.x;
+      const p = {
+        step: x.cs_export_step,
+        stl: x.cs_export_stl,
+        coreshape: x.cs_export_document,
+        svg: () => x.cs_export_drawing(0),
+        pdf: () => x.cs_export_drawing(1),
+        dxf: () => x.cs_export_drawing(2),
+      }[kind]();
       return p ? new Uint8Array(this.x.memory.buffer, p, this.x.cs_export_len()).slice() : null;
     }
   };
@@ -698,7 +711,7 @@ async function start() {
   const view = new Viewer($("view"));
   let current = 0, lastBounds = null, rollback = -1, lastInfo = null;
 
-  const GLYPHS = { sketch: "S", extrude: "E", revolve: "R", fillet: "F", chamfer: "C", solid: "B" };
+  const GLYPHS = { sketch: "S", extrude: "E", revolve: "R", fillet: "F", chamfer: "C", solid: "B", loft: "L", sweep: "W", pattern: "P", mirror: "M", shell: "H", draft: "D", offset: "O", hole: "O", helix: "X" };
   const STATE_TEXT = { rebuilt: "rebuilt", reused: "reused", rolledback: "", blocked: "blocked", failed: "failed" };
 
   let rowsKey = "", barKey = "";
@@ -986,6 +999,26 @@ async function start() {
   };
   const note = (text) => { $("exportNote").hidden = !text; $("exportNote").textContent = text || ""; };
   let saveFile = null;
+  // The model as an engineering drawing, drawn by the kernel as SVG, shown over the page.
+  $("showDrawing").addEventListener("click", async () => {
+    await settled();
+    const data = await kernel.exportFile("svg");
+    if (!data) return;
+    const sheet = document.createElement("div");
+    sheet.id = "drawingSheet";
+    const close = document.createElement("button");
+    close.type = "button";
+    close.textContent = "Close";
+    const img = document.createElement("img");
+    img.alt = `Engineering drawing of ${catalog[current].name}`;
+    const url = URL.createObjectURL(new Blob([data], { type: "image/svg+xml" }));
+    img.src = url;
+    const done = () => { sheet.remove(); URL.revokeObjectURL(url); };
+    close.addEventListener("click", done);
+    sheet.addEventListener("click", (e) => { if (e.target === sheet) done(); });
+    sheet.append(close, img);
+    document.body.append(sheet);
+  });
   // <standalone>
   if (HOST === "standalone") {
     saveFile = async (kind, mime) => {
@@ -999,6 +1032,8 @@ async function start() {
       setTimeout(() => URL.revokeObjectURL(a.href), 5000);
     };
     offer("step", "Download STEP", "model/step");
+    offer("pdf", "Download drawing PDF", "application/pdf");
+    offer("dxf", "Download drawing DXF", "application/dxf");
     offer("stl", "Download STL", "model/stl");
     offer("coreshape", "Download model file", "application/json");
   }
@@ -1020,6 +1055,8 @@ async function start() {
         }
       };
       offer("step", "Save STEP (zip)");
+      offer("pdf", "Save drawing PDF (zip)");
+      offer("dxf", "Save drawing DXF (zip)");
       offer("stl", "Save STL (zip)");
       offer("coreshape", "Save model file (zip)");
     });

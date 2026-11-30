@@ -869,8 +869,19 @@ pub fn offset_faces(body: &Body, distances: &[f64]) -> Result<Body> {
 /// How many times over a part gets taken apart, and how many ways of doing that get tried each time.
 const MOST_DEPTH: usize = 6;
 const MOST_FEATURES: usize = 6;
+/// Cuts across a neck are only tried this near the top, and only at the closest few, as each one moves both sides again
+/// and the tries multiply: on a block with many pockets, trying them all the way down never finished.
+const MOST_NECK_DEPTH: usize = 2;
+const MOST_NECKS: usize = 2;
 
 fn offset_within(body: &Body, distances: &[f64], depth: usize) -> Result<Body> {
+    // Walls exactly as far apart as they move in would meet, and moving them straight there leaves the two sides touching
+    // along a face. Cut across them first, if they're a neck.
+    if depth < MOST_NECK_DEPTH && touching_walls(body, distances) {
+        if let Ok(done) = through_the_neck(body, distances, depth) {
+            return Ok(done);
+        }
+    }
     match offset_directly(body, distances) {
         Ok(done) => Ok(done),
         Err(why) => {
@@ -879,17 +890,29 @@ fn offset_within(body: &Body, distances: &[f64], depth: usize) -> Result<Body> {
             }
             match taken_apart(body, distances, depth) {
                 Ok(done) => Ok(done),
-                Err(_) => {
-                    let d = distances.first().copied().unwrap_or(0.0);
-                    if d < 0.0 && distances.iter().all(|x| *x == d) {
-                        through_the_neck(body, d, depth).map_err(|_| why)
-                    } else {
-                        Err(why)
-                    }
-                }
+                Err(_) if depth < MOST_NECK_DEPTH => through_the_neck(body, distances, depth).map_err(|_| why),
+                Err(_) => Err(why),
             }
         }
     }
+}
+
+/// Whether two flat walls of a part, both moving in, face each other exactly as far apart as they move together, where
+/// they'd meet.
+fn touching_walls(body: &Body, distances: &[f64]) -> bool {
+    let planes: Vec<(usize, Frame)> = (0..body.faces.len())
+        .filter(|&f| distances[f] < 0.0)
+        .filter_map(|f| match body.faces[f].surface {
+            Surface::Plane(frame) => Some((f, if body.faces[f].flipped { Frame { origin: frame.origin, x: frame.x, y: -frame.y, z: -frame.z } } else { frame })),
+            _ => None,
+        })
+        .collect();
+    planes.iter().enumerate().any(|(i, (a, fa))| {
+        planes[i + 1..].iter().any(|(b, fb)| {
+            let reach = -(distances[*a] + distances[*b]);
+            fa.z.dot(fb.z) < -1.0 + 1e-9 && ((fb.origin - fa.origin).dot(fb.z) - reach).abs() <= 1e-9 * (1.0 + reach)
+        })
+    })
 }
 
 /// What a cut across a neck tags its faces with, so that a result they'd shaped can be told.
@@ -901,8 +924,7 @@ const NECK_CUT: u32 = u32::MAX - 41;
 /// them; and every point of the result has to be the distance clear of the part. A neck is two flat walls facing each
 /// other closer than twice the distance, and the cut goes across the middle of where they face each other, one way across
 /// them or the other.
-fn through_the_neck(body: &Body, d: f64, depth: usize) -> Result<Body> {
-    let reach = -d;
+fn through_the_neck(body: &Body, distances: &[f64], depth: usize) -> Result<Body> {
     let outward = |f: usize| -> Option<Frame> {
         match body.faces[f].surface {
             Surface::Plane(frame) => Some(if body.faces[f].flipped { Frame { origin: frame.origin, x: frame.x, y: -frame.y, z: -frame.z } } else { frame }),
@@ -912,14 +934,24 @@ fn through_the_neck(body: &Body, d: f64, depth: usize) -> Result<Body> {
     let mut necks: Vec<(f64, Vec3, Vec3, Vec3)> = Vec::new();
     for a in 0..body.faces.len() {
         let Some(fa) = outward(a) else { continue };
+        if distances[a] >= 0.0 {
+            continue;
+        }
         for b in a + 1..body.faces.len() {
             let Some(fb) = outward(b) else { continue };
+            if distances[b] >= 0.0 {
+                continue;
+            }
+            // Between them, how far they move together.
+            let reach = -(distances[a] + distances[b]) / 2.0;
             if fa.z.dot(fb.z) > -1.0 + 1e-9 {
                 continue;
             }
             // The material between them: b beyond a against a's normal.
             let gap = (fb.origin - fa.origin).dot(fb.z);
-            if !(gap > MIN_FEATURE && gap < 2.0 * reach) {
+            // Closer than twice the distance, or exactly that, where moving in would leave the two sides touching along a
+            // face, which is no solid.
+            if !(gap > MIN_FEATURE && gap < 2.0 * reach + 1e-9 * (1.0 + reach)) {
                 continue;
             }
             // Where they face each other: their boxes, flattened onto a's plane, overlapping.
@@ -946,9 +978,9 @@ fn through_the_neck(body: &Body, d: f64, depth: usize) -> Result<Body> {
     necks.sort_by(|p, q| p.0.total_cmp(&q.0));
     let size = body.rough_size().max(1.0);
     let mut last = refuse("there's no neck here to cut across".to_string());
-    for (_, middle, x, y) in necks.into_iter().take(4) {
+    for (_, middle, x, y) in necks.into_iter().take(MOST_NECKS) {
         for across in [x, y] {
-            match apart_at(body, d, depth, middle, across, size) {
+            match apart_at(body, distances, depth, middle, across, size) {
                 Ok(done) => return Ok(done),
                 Err(why) => last = why,
             }
@@ -957,9 +989,9 @@ fn through_the_neck(body: &Body, d: f64, depth: usize) -> Result<Body> {
     Err(last)
 }
 
-/// Cuts a part by the plane through `point` square to `normal`, moves each side in by `-d` on its own, and puts them
-/// together, if the cut shaped neither.
-fn apart_at(body: &Body, d: f64, depth: usize, point: Vec3, normal: Vec3, size: f64) -> Result<Body> {
+/// Cuts a part by the plane through `point` square to `normal`, moves each side's faces as the part's own move, and the
+/// cut's faces in, on its own, and puts them together, if the cut shaped neither.
+fn apart_at(body: &Body, distances: &[f64], depth: usize, point: Vec3, normal: Vec3, size: f64) -> Result<Body> {
     let n = normal.normalized();
     let x = n.any_perpendicular();
     let y = n.cross(x);
@@ -970,9 +1002,27 @@ fn apart_at(body: &Body, d: f64, depth: usize, point: Vec3, normal: Vec3, size: 
     if one.faces.is_empty() || other.faces.is_empty() {
         return Err(refuse("the cut across the neck misses the part".to_string()));
     }
+    // A side's faces move as the part's they're on, found by name and surface; the cut's faces move in as far as the part's
+    // inmost face does, which they never reach in the end if the cut is to be fair.
+    let inmost = distances.iter().copied().fold(0.0f64, f64::min);
+    let size_tol = body.rough_size().max(1.0);
+    let moves_of = |side: &Body| -> Result<Vec<f64>> {
+        side.faces
+            .iter()
+            .map(|f| {
+                if f.tag.feature == NECK_CUT {
+                    return Ok(inmost);
+                }
+                (0..body.faces.len())
+                    .find(|&g| body.faces[g].tag == f.tag && ssi::coincident(&body.faces[g].surface, &f.surface, size_tol).is_some())
+                    .map(|g| distances[g])
+                    .ok_or_else(|| refuse("a side's face couldn't be told from the part's".to_string()))
+            })
+            .collect()
+    };
     let mut moved = Vec::new();
     for side in [&one, &other] {
-        let m = offset_within(side, &vec![d; side.faces.len()], depth + 1)?;
+        let m = offset_within(side, &moves_of(side)?, depth + 1)?;
         if m.faces.iter().any(|f| f.tag.feature == NECK_CUT) {
             return Err(refuse("the cut across the neck would shape the result".to_string()));
         }
@@ -988,7 +1038,10 @@ fn apart_at(body: &Body, d: f64, depth: usize, point: Vec3, normal: Vec3, size: 
     };
     validate(&result).map_err(|defects| refuse(format!("the result isn't a valid solid: {}", defects.join("; "))))?;
     meshes_closed(&result)?;
-    stays_clear(body, &result, -d)?;
+    let d = distances[0];
+    if distances.iter().all(|x| *x == d) {
+        stays_clear(body, &result, -d)?;
+    }
     Ok(result)
 }
 
@@ -1479,7 +1532,9 @@ fn ruled_draft(old: &Surface, on: &dyn Fn(f64) -> Option<(Vec3, Vec3)>, pull: Ve
         lo = lo.min(h);
         hi = hi.max(h);
     }
-    let room = (hi - lo).max(1.0);
+    // Past the face, only far enough for its edges to be found on: leaning in all the way, a long reach could fold
+    // where the face itself doesn't.
+    let room = 0.25 * (hi - lo) + 1e-3 * (hi - lo).max(1.0);
     let (z0, z1) = (lo - room, hi + room);
     let tan = angle.tan();
     // The ruling's direction at a point of the curve, square to the pull.
