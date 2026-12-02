@@ -312,6 +312,10 @@ struct Ball {
     /// The tags of the faces around it.
     between: Vec<FaceTag>,
     copies: Vec<crate::topo::CopyStep>,
+    /// Where it rests in the groove of a blend of its own radius: the edges along which it doesn't roll, which it covers,
+    /// and the other vertex chains end at it by, besides the one it's listed with.
+    grooves: Vec<usize>,
+    also: Vec<usize>,
 }
 
 /// The center of a ball of radius `r` touching all three faces, on the side `side` says, starting from a vertex where they
@@ -1310,7 +1314,12 @@ fn blend_with(body: &Body, edges: &[usize], kind: Kind, varying: Option<&Varying
         chains = split_at_creases(body, chains, &uses, &at_vertex, kind.size());
     }
     let index = Index::new(body);
+    let mut resting = Vec::new();
+    if let (Kind::Fillet(r), None) = (kind, varying) {
+        (chains, resting) = grooves_of(body, &index, chains, r)?;
+    }
     let (mut balls, mut mitres, mut pyramids) = corners_of(body, &chains, kind, varying, &at_vertex, &uses)?;
+    balls.extend(resting);
     let fitted: Vec<Fitted> = chains.iter().map(|chain| fit_chain(body, &index, chain, kind, varying, &uses, &at_vertex, &balls, &mitres, &pyramids)).collect::<Result<_>>()?;
     for m in &mut mitres {
         meet(body, &chains, &fitted, m, kind)?;
@@ -1376,6 +1385,11 @@ fn blend_with(body: &Body, edges: &[usize], kind: Kind, varying: Option<&Varying
             }
         }
     }
+    for (_, ball) in &mut balls {
+        if !ball.grooves.is_empty() {
+            into_grooves(&mut work, body, &uses, ball)?;
+        }
+    }
     for (_, ball) in &balls {
         new_faces.push(ball_face(&work, ball, feature)?);
     }
@@ -1397,6 +1411,181 @@ fn blend_with(body: &Body, edges: &[usize], kind: Kind, varying: Option<&Varying
     };
     crate::blend::check_blend(body, &out, &along, name)?;
     Ok(out)
+}
+
+/// Where a chain runs along a blend of its own radius, as a rim does round the end of an upright's fillet, or an upright
+/// up into where two of the rim's fillets meet, the ball rests in that blend's groove and doesn't move: its centre is on
+/// the other blend's spine. Those elements are taken out of the chain, whose parts end there at a ball corner, the sphere
+/// bounded by their end arcs and by circles on the grooves, as if the edges had all been rounded at once. An element is
+/// one of those where the balls at its two ends, from the elements either side, are one ball, or, at the chain's end,
+/// where its far end lies on the ball from the element before it.
+fn grooves_of(body: &Body, index: &Index, chains: Vec<Chain>, r: f64) -> Result<(Vec<Chain>, Vec<(usize, Ball)>)> {
+    let tol = 1e-6 * (1.0 + r);
+    let mut out = Vec::new();
+    let mut balls = Vec::new();
+    for chain in chains {
+        let els = &chain.elements;
+        let n = els.len();
+        if n < 2 {
+            out.push(chain);
+            continue;
+        }
+        let side = side_of(body, &chain)?;
+        let ball_at = |i: usize, s: f64| -> Option<Vec3> {
+            let e = &els[i];
+            let solver = Solver { lefts: vec![e.left], rights: vec![e.right], kind: Kind::Fillet(r), side, body, index };
+            solver.station(e.point(body, s), e.tangent(body, s), None).map(|st| st.center)
+        };
+        // The ball has to touch the faces the chain runs on either side. A groove can't be measured that way: from its spine
+        // every point round it is as near, and a fitted blend's surface carries on past its face. The circle it's cut back
+        // to is checked to lie on it instead, in `into_grooves`.
+        let runs_on = |i: usize| -> Vec<usize> {
+            let mut list = Vec::new();
+            for (k, near) in [((i + n - 1) % n, i > 0 || chain.closed), ((i + 1) % n, i + 1 < n || chain.closed)] {
+                if near {
+                    list.extend([els[k].left, els[k].right]);
+                }
+            }
+            list
+        };
+        let touches = |c: Vec3, f: usize, i: usize| !runs_on(i).contains(&f) || (out_sdf(&body.faces[f], c) - side * r).abs() < tol;
+        let mut still: Vec<Option<Vec3>> = vec![None; n];
+        for i in 0..n {
+            let prev = (i > 0 || chain.closed).then(|| (i + n - 1) % n);
+            let next = (i + 1 < n || chain.closed).then(|| (i + 1) % n);
+            let before = prev.and_then(|k| ball_at(k, 1.0));
+            let after = next.and_then(|k| ball_at(k, 0.0));
+            let on_ball = |c: Vec3, v: usize| (body.vertices[v].dist(c) - r).abs() < tol;
+            let c = match (before, after) {
+                (Some(a), Some(b)) if a.dist(b) < tol => Some((a + b) * 0.5),
+                (Some(a), None) if next.is_none() && on_ball(a, els[i].end) => Some(a),
+                (None, Some(b)) if prev.is_none() && on_ball(b, els[i].start) => Some(b),
+                _ => None,
+            };
+            still[i] = c.filter(|c| touches(*c, els[i].left, i) && touches(*c, els[i].right, i));
+        }
+        // Two in a row would leave nothing to say where the ball is between them.
+        let flagged: Vec<bool> = (0..n).map(|i| still[i].is_some()).collect();
+        for i in 0..n {
+            let (prev, next) = ((i + n - 1) % n, (i + 1) % n);
+            let near = (i > 0 || chain.closed) && flagged[prev] || (i + 1 < n || chain.closed) && flagged[next];
+            if flagged[i] && near {
+                still[i] = None;
+            }
+        }
+        if still.iter().all(Option::is_none) {
+            out.push(chain);
+            continue;
+        }
+        let mut order: Vec<usize> = (0..n).collect();
+        if chain.closed {
+            let first = still.iter().position(Option::is_some).unwrap_or(0);
+            order.rotate_left(first);
+        }
+        let mut piece: Vec<Element> = Vec::new();
+        for &i in &order {
+            let Some(c) = still[i] else {
+                piece.push(els[i]);
+                continue;
+            };
+            if !piece.is_empty() {
+                out.push(Chain { elements: std::mem::take(&mut piece), closed: false });
+            }
+            let e = &els[i];
+            // It touches the faces of the elements either side, where their sections end.
+            let mut faces: Vec<usize> = Vec::new();
+            for k in [(i + n - 1) % n, (i + 1) % n] {
+                let near = (k == (i + n - 1) % n && (i > 0 || chain.closed)) || (k == (i + 1) % n && (i + 1 < n || chain.closed));
+                if near {
+                    for f in [els[k].left, els[k].right] {
+                        if !faces.contains(&f) {
+                            faces.push(f);
+                        }
+                    }
+                }
+            }
+            let contacts = faces.iter().map(|&f| (f, c - out_normal(&body.faces[f], c) * (side * r), None)).collect();
+            let mut between: Vec<FaceTag> = faces.iter().chain([e.left, e.right].iter()).map(|f| body.faces[*f].tag).collect();
+            between.sort_unstable();
+            between.dedup();
+            let copies = faces.iter().map(|&f| &body.faces[f].origin.copies).max().cloned().unwrap_or_default();
+            balls.push((e.start, Ball { center: c, radius: r, side, contacts, arcs: Vec::new(), between, copies, grooves: vec![e.edge], also: vec![e.end] }));
+        }
+        if !piece.is_empty() {
+            out.push(Chain { elements: piece, closed: false });
+        }
+    }
+    Ok((out, balls))
+}
+
+/// Where a ball rests in a groove: the edges it doesn't roll along come out of the faces they bounded. A face the chains
+/// run on beside it loses the edge, as their sides meet at the ball there. A groove is cut back to the circle the ball
+/// touches it along, its neighbouring edges trimmed to that circle's ends, and the circle becomes one of the ball face's
+/// arcs.
+fn into_grooves(work: &mut Body, original: &Body, uses: &[Vec<(usize, usize, usize, bool)>], ball: &mut Ball) -> Result<()> {
+    let (c, r) = (ball.center, ball.radius);
+    let tol = 1e-6 * (1.0 + r);
+    let lost = || Error::Internal("a ball resting in a groove doesn't fit the faces round it".into());
+    let start_of = |w: &Body, x: Coedge| if x.reversed { w.edges[x.edge].v1 } else { w.edges[x.edge].v0 };
+    let end_of = |w: &Body, x: Coedge| if x.reversed { w.edges[x.edge].v0 } else { w.edges[x.edge].v1 };
+    let ran_on: Vec<usize> = ball.contacts.iter().map(|x| x.0).collect();
+    for g in ball.grooves.clone() {
+        for u in &uses[g] {
+            let f = u.0;
+            let (li, ci) = work.faces[f]
+                .loops
+                .iter()
+                .enumerate()
+                .find_map(|(li, lp)| lp.iter().position(|x| x.edge == g).map(|ci| (li, ci)))
+                .ok_or_else(lost)?;
+            let n = work.faces[f].loops[li].len();
+            let (prev, next) = (work.faces[f].loops[li][(ci + n - 1) % n], work.faces[f].loops[li][(ci + 1) % n]);
+            if ran_on.contains(&f) {
+                if end_of(work, prev) != start_of(work, next) {
+                    return Err(lost());
+                }
+                work.faces[f].loops[li].remove(ci);
+                continue;
+            }
+            // Each neighbour, cut back to where the ball touches it: a vertex that's already there, if one is.
+            let cut_to = |work: &mut Body, x: Coedge, at_end: bool| -> Result<usize> {
+                let e = work.edges[x.edge].clone();
+                let (t, d) = e.curve.closest(c, e.t0, e.t1);
+                if (d - r).abs() > tol {
+                    return Err(lost());
+                }
+                let p = e.curve.eval(t);
+                let at = if at_end { end_of(work, x) } else { start_of(work, x) };
+                if work.vertices[at].dist(p) < tol {
+                    return Ok(at);
+                }
+                let id = match ball.contacts.iter().find(|k| k.1.dist(p) < tol).and_then(|k| k.2) {
+                    Some(id) => id,
+                    None => work.add_vertex(p),
+                };
+                trim_edge(work, original, x.edge, at, id, p)?;
+                Ok(id)
+            };
+            let a = cut_to(work, prev, true)?;
+            let b = cut_to(work, next, false)?;
+            let (pa, pb) = (work.vertices[a] - c, work.vertices[b] - c);
+            let normal = pa.cross(pb);
+            if normal.norm() < 1e-9 * r * r {
+                return Err(lost());
+            }
+            let frame = Frame::new(c, normal, pa);
+            let angle = pb.dot(frame.y).atan2(pb.dot(frame.x));
+            let arc = Curve::Circle { frame, radius: r };
+            // It has to lie on the groove.
+            if (0..=4).any(|k| work.faces[f].surface.sdf(arc.eval(angle * k as f64 / 4.0)).abs() > tol) {
+                return Err(lost());
+            }
+            let coedge = work.add_edge(arc, 0.0, angle, a, b);
+            work.faces[f].loops[li][ci] = coedge;
+            ball.arcs.push(coedge.flipped());
+        }
+    }
+    Ok(())
 }
 
 /// Vertices where chains end together, each made a ball corner, or refused by name. Each comes with its vertex.
@@ -1523,7 +1712,7 @@ fn corners_of(body: &Body, chains: &[Chain], kind: Kind, varying: Option<&Varyin
         between.dedup();
         let copies = faces.iter().map(|&f| &body.faces[f].origin.copies).max().cloned().unwrap_or_default();
         let contacts = faces.iter().map(|&f| (f, center - out_normal(&body.faces[f], center) * (side * r), None)).collect();
-        balls.push((v, Ball { center, radius: r, side, contacts, arcs: Vec::new(), between, copies }));
+        balls.push((v, Ball { center, radius: r, side, contacts, arcs: Vec::new(), between, copies, grooves: Vec::new(), also: Vec::new() }));
     }
     Ok((balls, mitres, pyramids))
 }
@@ -1814,8 +2003,8 @@ fn ball_face(work: &Body, ball: &Ball, feature: u32) -> Result<Face> {
         }
     };
     let mut left: Vec<Coedge> = ball.arcs.clone();
-    if left.len() != 3 {
-        return Err(Error::Internal(format!("a ball corner has {} of its 3 arcs", left.len())));
+    if left.len() < 2 || (ball.grooves.is_empty() && left.len() != 3) {
+        return Err(Error::Internal(format!("a ball corner has {} arcs", left.len())));
     }
     let mut lp = vec![left.remove(0)];
     while !left.is_empty() {
@@ -1968,7 +2157,7 @@ fn fit_chain(
         if vanishes_at(body, e, vertex) {
             return Ok(Finish::Point);
         }
-        if let Some(k) = balls.iter().position(|(v, _)| *v == vertex) {
+        if let Some(k) = balls.iter().position(|(v, b)| *v == vertex || b.also.contains(&vertex)) {
             return Ok(Finish::Ball(k));
         }
         let end = end_at(at_vertex, uses, vertex, e)?;
@@ -1993,12 +2182,17 @@ fn fit_chain(
             Error::InvalidInput(format!("{}: there's no room for its corner", too_big(kind)))
         })
     };
+    // A ball resting in a groove is where the chain's own end is.
     if let Some(Finish::Ball(k)) = &start_end {
-        bounds[0].0 = stop_at_ball(*k, &els[0], false)?;
+        if balls[*k].1.grooves.is_empty() {
+            bounds[0].0 = stop_at_ball(*k, &els[0], false)?;
+        }
     }
     if let Some(Finish::Ball(k)) = &finish_end {
         let l = els.len() - 1;
-        bounds[l].1 = stop_at_ball(*k, &els[l], true)?;
+        if balls[*k].1.grooves.is_empty() {
+            bounds[l].1 = stop_at_ball(*k, &els[l], true)?;
+        }
     }
     if bounds.iter().any(|(lo, hi)| !(hi - lo > 1e-6)) {
         return Err(Error::InvalidInput(format!("{}: its corners leave no room for it", too_big(kind))));

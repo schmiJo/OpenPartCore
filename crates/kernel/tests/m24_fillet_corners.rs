@@ -225,6 +225,46 @@ fn a_spline_pad_with_every_edge_rounded_is_its_inner_body_grown_by_the_ball() {
 }
 
 #[test]
+fn fillets_one_feature_after_another_come_out_as_if_done_at_once() {
+    // How people work: the uprights first, then the top rim, then the bottom, or the top rim first. With one radius, the
+    // second fillet's ball rests in the first one's groove where it runs round its end, or up into where two of the
+    // rim's fillets meet, its centre on that fillet's spine. It mustn't roll there: the chain stops, and a ball corner
+    // takes the corner, its sphere cut back to where it touches the groove, so the result is every edge rounded at once,
+    // held to Steiner's formula for the body moved in and grown by the ball.
+    let (profile, sides) = pad();
+    let (h, r) = (12.0, 2.0);
+    let pad = extrude(&profile, &Frame::WORLD, h, 1).unwrap();
+    let (a1, p1) = moved_in(&sides, r);
+    let want = (a1 + p1 * r + PI * r * r) * (h - 2.0 * r) + 2.0 * a1 * r + PI * p1 * r * r / 2.0 + 4.0 * PI * r.powi(3) / 3.0;
+    // Straight up, wherever they now end.
+    let upright = |b: &Body| -> Vec<usize> {
+        (0..b.edges.len())
+            .filter(|&i| {
+                let e = &b.edges[i];
+                let (p, q) = (e.curve.eval(e.t0), e.curve.eval(e.t1));
+                (p.x - q.x).abs() < 1e-9 && (p.y - q.y).abs() < 1e-9 && (p.z - q.z).abs() > 1e-6
+            })
+            .collect()
+    };
+    let at = |z: f64| move |b: &Body| edges_where(b, |m| (m.z - z).abs() < 1e-9);
+    let ups = fillet(&pad, &upright(&pad), r, 2).unwrap();
+    let top = fillet(&ups, &at(h)(&ups), r, 3).unwrap();
+    close(check(&fillet(&top, &at(0.0)(&top), r, 4).unwrap()), want, 1e-8, "uprights, then the top, then the bottom");
+    let top = fillet(&pad, &at(h)(&pad), r, 2).unwrap();
+    let ups = fillet(&top, &upright(&top), r, 3).unwrap();
+    close(check(&fillet(&ups, &at(0.0)(&ups), r, 4).unwrap()), want, 1e-8, "the top, then the uprights, then the bottom");
+    // A block, where the exact route takes all but the uprights after the top: its fillets meet in mitres, and the ball
+    // rests where the two rim fillets' spines cross.
+    let (a, b, c, r) = (40.0, 30.0, 20.0, 3.0);
+    let block = box_solid(&Frame::WORLD, a, b, c, 1).unwrap();
+    let inner = |x: f64| x - 2.0 * r;
+    let want = inner(a) * inner(b) * inner(c) + 2.0 * r * (inner(a) * inner(b) + inner(b) * inner(c) + inner(a) * inner(c)) + PI * r * r * (inner(a) + inner(b) + inner(c)) + 4.0 * PI * r.powi(3) / 3.0;
+    let top = fillet(&block, &at(c)(&block), r, 2).unwrap();
+    let ups = fillet(&top, &upright(&top), r, 3).unwrap();
+    close(check(&fillet(&ups, &at(0.0)(&ups), r, 4).unwrap()), want, 1e-9, "a block's top, then its uprights, then its bottom");
+}
+
+#[test]
 fn an_equal_tees_crotch_narrows_to_nothing_where_the_pipes_are_tangent() {
     let main = cylinder(&Frame::new(v3(-60.0, 0.0, 0.0), Vec3::X, Vec3::Y), 25.0, 120.0, 1).unwrap();
     let up = cylinder(&Frame::WORLD, 25.0, 70.0, 2).unwrap();
