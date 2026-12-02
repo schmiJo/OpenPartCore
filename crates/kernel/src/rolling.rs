@@ -540,7 +540,11 @@ impl<'a> Solver<'a> {
             return *only;
         }
         let faces = &self.body.faces;
-        let within: Vec<usize> = list.iter().copied().filter(|f| faces[*f].surface.foot_within(p)).collect();
+        // A face further off than a few times the ball's size isn't one it can be touching, wherever the foot lands: a
+        // chain carried on round a corner brings faces from far along it, and past where its own face ends near an end,
+        // the ball goes on with that face's surface.
+        let reach = 4.0 * self.kind.size();
+        let within: Vec<usize> = list.iter().copied().filter(|f| faces[*f].surface.foot_within(p) && faces[*f].surface.sdf(p).abs() <= reach).collect();
         match within.as_slice() {
             [] => list[0],
             [only] => *only,

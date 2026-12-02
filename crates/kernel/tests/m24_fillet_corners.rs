@@ -336,7 +336,8 @@ fn a_fitted_fillet_rolls_over_the_edge_of_a_face_it_runs_off() {
     // plate, the ball rides on the plate's edge, touching the boss and the edge. What it adds is the part closed by the
     // ball: `examples/cliff_oracle.rs` works that out with none of the kernel, at 348.003, 348.242 and 348.327 with 10, 20
     // and 40 columns per unit, heading for about 348.374. OpenCASCADE adds 348.107, by its integral and its finest mesh
-    // alike. The exact route keeps the fillet to the plate, with a crease where it meets the plate's side, adding 367.08.
+    // alike. The exact route kept the fillet to the plate, with a crease where it meets the plate's side, adding 367.08;
+    // since 2026-12-02 it hands a run-off away from its ends to the fitted route, so a plain fillet rolls too.
     let plate = box_solid(&Frame { origin: v3(-30.0, -30.0, 0.0), ..Frame::WORLD }, 60.0, 60.0, 10.0, 1).unwrap();
     let boss = cylinder(&Frame::new(v3(-18.0, 0.0, 10.0), Vec3::Z, Vec3::X), 10.0, 10.0, 2).unwrap();
     let part = boolean::union(&plate, &boss).unwrap();
@@ -346,4 +347,5 @@ fn a_fitted_fillet_rolls_over_the_edge_of_a_face_it_runs_off() {
     // It doesn't reach past the plate's side.
     let least = rolled.vertices.iter().map(|p| p.x).fold(f64::MAX, f64::min);
     assert!(least >= -30.0 - 1e-9, "it reaches x = {least}");
+    close(check(&fillet(&part, &base, 5.0, 3).unwrap()) - check(&part), 348.374, 1e-4, "a plain fillet rolls too");
 }

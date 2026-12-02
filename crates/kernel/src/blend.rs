@@ -1239,6 +1239,10 @@ fn blend(body: &Body, edges: &[usize], kind: Kind, feature: u32, square_on_curve
         // cut into material beyond the wall, or stick out with nothing under it. Otherwise there's a hole there, say, and
         // the Boolean finishes the job.
         let mut hold_to: Vec<usize> = Vec::new();
+        // Whether that's further from the run's ends than the ball reaches: nearer, the fitted route leaves it to the end's
+        // cut too, which comes to the same as keeping it to the face.
+        let mut rolls = false;
+        let away = |st: f64| run.closed || { let p = section.lift(corner.p, st); p.dist(body.vertices[run.v0]) > 2.0 * size && p.dist(body.vertices[run.v1]) > 2.0 * size };
         for s in 0..2 {
             if far[s].is_some() {
                 continue;
@@ -1252,10 +1256,20 @@ fn blend(body: &Body, edges: &[usize], kind: Kind, feature: u32, square_on_curve
                 let n = body.faces[corner.sides[s].face].outward_normal(at);
                 let damage = if corner.convex { index.locate_in_body(at) == BodyLoc::Inside } else { index.locate_in_body(at - n * (1e-3 * size.min(1.0))) == BodyLoc::Outside };
                 if damage {
-                    hold_to.push(s);
-                    break;
+                    if !hold_to.contains(&s) {
+                        hold_to.push(s);
+                    }
+                    if away(*st) {
+                        rolls = true;
+                        break;
+                    }
                 }
             }
+        }
+        // A ball running off a face part of the way along rolls over its edge, which the fitted route does; kept to the
+        // face, as below, leaves a crease where the blend meets the face's side. That's only the last resort.
+        if rolls && !square_on_curves {
+            return Err(Error::Unsupported(format!("a {name} that runs off a neighbouring face part of the way along rolls over its edge")));
         }
         // What it does past the end of a face is kept to what's over or under that face.
         let reach_section = points.iter().flat_map(|a| points.iter().map(move |b| a.dist(*b))).fold(0.0, f64::max);

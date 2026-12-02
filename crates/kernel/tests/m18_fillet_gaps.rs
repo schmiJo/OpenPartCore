@@ -370,18 +370,23 @@ fn simpson_coarse(a: f64, b: f64, f: impl Fn(f64) -> f64) -> f64 {
 }
 
 #[test]
-fn a_boss_near_the_plates_edge_keeps_its_fillet_over_the_plate() {
+fn a_boss_near_the_plates_edge_rolls_its_fillet_over_the_plates_edge() {
     let (r, big, center, plate_edge) = (5.0, 10.0, -18.0, -30.0);
     let b = union(&bx(-30.0, -30.0, 0.0, 60.0, 60.0, 10.0, 1), &cyl(center, 0.0, 10.0, big, 10.0, 2)).unwrap();
     let f = fillet(&b, &[edge_at(&b, v3(center + big, 0.0, 10.0))], r, 3).unwrap();
-    // Each ring of the fillet, around the boss, stops where it would leave the plate.
-    let added = simpson(big, big + r, |rho| {
+    // Each ring of the fillet, around the boss, stopped where it would leave the plate, until 2026-12-02: kept to the
+    // plate, with a crease where the fillet meets the plate's side, it added this much.
+    let kept = simpson(big, big + r, |rho| {
         let height = r - (r * r - (rho - big - r) * (rho - big - r)).max(0.0).sqrt();
         let room = center - plate_edge;
         let turn = if rho <= room { TAU } else { TAU - 2.0 * (room / rho).acos() };
         height * rho * turn
     });
-    close(sound(&f, "boss near edge"), vol(&b) + added, 1e-8, "boss near edge");
+    assert!((kept - 367.08).abs() < 0.01, "{kept}");
+    // Now the ball rides on the plate's edge there, as in m24's test of the fitted route, and adds what the part closed
+    // by the ball has, which `examples/cliff_oracle.rs` heads for at about 348.374.
+    let added = sound(&f, "boss near edge") - vol(&b);
+    assert!((added - 348.374).abs() < 1e-4 * 348.374, "added {added}");
     let bounds_x = f.vertices.iter().map(|p| p.x).fold(f64::MAX, f64::min);
     assert!(bounds_x >= plate_edge - 1e-9, "it sticks out to {bounds_x}");
 }

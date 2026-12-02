@@ -16,7 +16,7 @@ These are missing, not failing. [PLAN.md](PLAN.md) has the order.
 - **Offset and shell where curved walls cross and nothing can be taken apart,** such as a round neck between two balls. Crossing around pockets, bosses, holes and slots works, and so does a neck between flat walls, such as a dumbbell's in outline: see [below](#offset-shell-and-draft).
 - **A draft that changes the topology,** other than taking a fillet off and putting it back, and a draft of a face that meets one that isn't drafted smoothly along a curve. Draft on spline, turned and free-form faces is built: see [below](#offset-shell-and-draft).
 - **Most of what could be done between sheets.** Sheets exist and can be made, cut, thickened and sewn: see [below](#sheet-bodies). What's not built is listed there.
-- **More kinds of blend.** The exact route doesn't yet roll over the edge of a face its blend runs off, which the fitted route does; a varying radius can't run smoothly into edges with another radius, or pass a vertex where an edge it doesn't blend turns sharp; and there's no vertex blend, only mitres, where a blend passes such a vertex: see [below](#fillets-and-chamfers). Corners for fitted blends are built since 2026-11-30: three chains meeting in a ball, two in a mitre, three chamfers at a point, ends that narrow to nothing, and ends at a reflex corner. Since 2026-12-02 a chain passing a vertex where an edge it doesn't blend is sharp, or turns sharp a little way along, as at the start of a loft's rail, is split there and its halves meet in a mitre. A radius varying along a chain, open or closed, is built.
+- **More kinds of blend.** A varying radius can't run smoothly into edges with another radius, or pass a vertex where an edge it doesn't blend turns sharp; and there's no vertex blend, only mitres, where a blend passes such a vertex: see [below](#fillets-and-chamfers). Corners for fitted blends are built since 2026-11-30: three chains meeting in a ball, two in a mitre, three chamfers at a point, ends that narrow to nothing, and ends at a reflex corner. Since 2026-12-02 a chain passing a vertex where an edge it doesn't blend is sharp, or turns sharp a little way along, as at the start of a loft's rail, is split there and its halves meet in a mitre. A radius varying along a chain, open or closed, is built.
 - **A free-form face carried on past its edges for a split,** and a Boolean between sheets. Splitting a sheet along another sheet is built: see [Sheet bodies](#sheet-bodies).
 
 ## Fuzz results
@@ -385,18 +385,23 @@ Works, but differs from commercial CAD:
   no vertex blend.
 - **OpenCASCADE's volume of a fitted blend can be wrong.** Its integrator gets B-spline faces with many knots wrong: on a rounded box whose bottom rim is fitted, this kernel's volume matches the formula to 1e-11, OpenCASCADE's reading of the same file comes out 0.26% short, and OpenCASCADE's own fine mesh of that file matches the formula again to 2e-6. So `scripts/check_fillets.sh` also measures its mesh wherever there are B-spline faces, and goes by that where the two disagree.
 - **A web running exactly tangent into a boss.** The fillet where they meet runs off the web near each tangent point, where the plane of the web's side touches the fillet's surface at a single point. It's cut along that side and kept to what's over the web, as where any face runs off, and matches a 1D integral of the ideal fillet kept over the web to 2e-8. That cut used to fail, and the fillet then stopped short with the rest of the edge left sharp, until the Boolean worked out tangencies like this one directly. OpenCASCADE refuses this one. Real kernels can blend it all the way, rolling over the side's edge.
-- **A face that ends part of the way along the edge: the fitted route rolls the blend over its edge, since 2026-11-30; the
-  exact route doesn't yet.** Where the ball would touch past the face, the fitted route has it ride on the face's edge
+- **A face that ends part of the way along the edge: the blend rolls over its edge, by the fitted route since 2026-11-30,
+  and by the exact route's handing it over since 2026-12-02.** Where the ball would touch past the face, the fitted route has it ride on the face's edge
   instead, touching the other face and that edge, and the blend's side runs along the edge there, as real kernels do. On a
   boss 2 mm from a plate's edge with a fillet of 5 that adds 348.374. The part closed by the ball, worked out with none of
   the kernel by `crates/kernel/examples/cliff_oracle.rs`, comes to 348.003, 348.242 and 348.327 with 10, 20 and 40 columns
   per unit, heading for about 348.374; with the edge out of reach it gives 374.374, 374.612 and 374.697, heading for the
   exact torus's 374.744. OpenCASCADE, which also rolls over the edge, adds 348.107 by its integral and its finest mesh
-  alike, so its roll isn't quite the ball's. The exact route, which takes that boss's straight and circular edges, still
-  keeps the usual arc, kept to the face, with a crease where it meets the face's side, adding 367.1: handing such blends
-  to the fitted route made the gusset bracket's rib roll over its sloped edge, and the next fillet, at the rib's root on
-  the upright, then couldn't be fitted against that. Riding where a side's face ends near the chain's own end, over more
-  than one edge, or round where a closed chain's patches join, is refused.
+  alike, so its roll isn't quite the ball's. The exact route, which takes that boss's straight and circular edges, kept
+  the usual arc, kept to the face, with a crease where it meets the face's side, adding 367.1. Now, where the ball runs
+  off a face further than its radius twice over from both ends of the run, it hands the blend to the fitted route, so a
+  plain fillet adds 348.374 too; it keeps to the face only if the fitted route can't. Nearer an end, the fitted route
+  leaves a face that runs off to the end's cut, which comes to the same volume as keeping it to the face, so the exact
+  route keeps those, with its exact surfaces: the first attempt handed those over too, and the gusset bracket's rib, its
+  root filleted that way, came out with fitted surfaces that the next fillet, of the same radius, couldn't run along.
+  That next fillet runs on round the first one's end, sitting in its groove, and a fitted blend can't yet follow a ball
+  whose centre stays put. Riding where a side's face ends near the chain's own end, over more than one edge, or round
+  where a closed chain's patches join, is refused.
 
 **Realistic parts** (`--example fillet_cases`, `scripts/check_fillets.sh`): 63 parts, with one that should be refused. Of the first 51 tried, 13 were refused, and several more came out valid but with a shape OpenCASCADE or a formula disagreed with, in three ways: a step at a reflex corner, a sharp peak in a concave corner, and a fillet ending on a slanted face that stopped short of the far end of its edge, or that next to nothing was left of. All 62 now come out valid and closed, 24 of them match a formula, and all 62 read back in OpenCASCADE valid and with the same volume, rerun after the fillet work was merged with the real parts' Boolean work. Where it does them at all, it agrees to 1e-6 relative on all but the two known differences described here: a rim tighter than the radius, and a fillet running off part of a face.
 
