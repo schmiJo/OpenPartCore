@@ -117,21 +117,36 @@ fn pad() -> (Profile, Vec<Side>) {
     (Profile::new(path), vec![line(v2(0.0, 0.0), v2(40.0, 0.0)), spline(s1), line(v2(40.0, 25.0), v2(0.0, 25.0)), spline(s2)])
 }
 
-/// The area and perimeter of a convex outline moved in by `d`, worked out from its sides with none of the kernel: each
-/// side's offset curve, cut where it meets the next one's, and Green's theorem and arc length along them by Gauss-Legendre.
-fn moved_in(sides: &[Side], d: f64) -> (f64, f64) {
+/// A side's offset by `d` to its left, at `t`: the point and its derivative, the side's second derivative by a difference
+/// of its exact first.
+fn offset(s: &Side, d: f64, t: f64) -> (Vec2, Vec2) {
     let perp = |v: Vec2| v2(-v.y, v.x);
-    // The offset point and its derivative, the side's second derivative by a difference of its exact first.
-    let offset = |s: &Side, t: f64| -> (Vec2, Vec2) {
-        let (p, dp) = s(t);
-        let h = 1e-5;
-        let ddp = (s((t + h).min(1.0)).1 - s((t - h).max(0.0)).1) / ((t + h).min(1.0) - (t - h).max(0.0));
-        let l = dp.norm();
-        let n = perp(dp) / l;
-        let dn = perp(ddp) / l - perp(dp) * (dp.dot(ddp) / (l * l * l));
-        (p + n * d, dp + dn * d)
-    };
-    // Where each side's offset meets the next one's: (where it stops on this side, where it starts on the next).
+    let (p, dp) = s(t);
+    let h = 1e-5;
+    let ddp = (s((t + h).min(1.0)).1 - s((t - h).max(0.0)).1) / ((t + h).min(1.0) - (t - h).max(0.0));
+    let l = dp.norm();
+    let n = perp(dp) / l;
+    let dn = perp(ddp) / l - perp(dp) * (dp.dot(ddp) / (l * l * l));
+    (p + n * d, dp + dn * d)
+}
+
+/// The corners of a convex outline moved in by `d`, each where one side's offset meets the next one's, with how far the
+/// outline turns there.
+fn corners_moved_in(sides: &[Side], d: f64) -> Vec<(Vec2, f64)> {
+    let cut = cuts(sides, d);
+    (0..sides.len())
+        .map(|i| {
+            let j = (i + 1) % sides.len();
+            let (q, a) = offset(&sides[i], d, cut[i].1);
+            let b = offset(&sides[j], d, cut[j].0).1;
+            (q, (a.dot(b) / (a.norm() * b.norm())).clamp(-1.0, 1.0).acos())
+        })
+        .collect()
+}
+
+/// Where each side's offset by `d` meets its neighbours': (where it starts, where it stops).
+fn cuts(sides: &[Side], d: f64) -> Vec<(f64, f64)> {
+    let offset = |s: &Side, t: f64| offset(s, d, t);
     let n = sides.len();
     let mut cut = vec![(0.0, 1.0); n];
     for i in 0..n {
@@ -152,6 +167,14 @@ fn moved_in(sides: &[Side], d: f64) -> (f64, f64) {
         cut[i].1 = a;
         cut[j].0 = b;
     }
+    cut
+}
+
+/// The area and perimeter of a convex outline moved in by `d`, worked out from its sides with none of the kernel: each
+/// side's offset curve, cut where it meets the next one's, and Green's theorem and arc length along them by Gauss-Legendre.
+fn moved_in(sides: &[Side], d: f64) -> (f64, f64) {
+    let cut = cuts(sides, d);
+    let offset = |s: &Side, t: f64| offset(s, d, t);
     const X: [f64; 8] = [-0.9602898564975363, -0.7966664774136267, -0.5255324099163290, -0.1834346424956498, 0.1834346424956498, 0.5255324099163290, 0.7966664774136267, 0.9602898564975363];
     const W: [f64; 8] = [0.1012285362903763, 0.2223810344533745, 0.3137066458778873, 0.3626837833783620, 0.3626837833783620, 0.3137066458778873, 0.2223810344533745, 0.1012285362903763];
     let (mut area, mut perimeter) = (0.0, 0.0);
@@ -389,3 +412,102 @@ fn a_fitted_fillet_rolls_over_the_edge_of_a_face_it_runs_off() {
     assert!(least >= -30.0 - 1e-9, "it reaches x = {least}");
     close(check(&fillet(&part, &base, 5.0, 3).unwrap()) - check(&part), 348.374, 1e-4, "a plain fillet rolls too");
 }
+
+/// Gauss-Legendre over `pieces` stretches of `lo..hi`.
+fn integral(lo: f64, hi: f64, pieces: usize, f: &dyn Fn(f64) -> f64) -> f64 {
+    const X: [f64; 8] = [-0.9602898564975363, -0.7966664774136267, -0.5255324099163290, -0.1834346424956498, 0.1834346424956498, 0.5255324099163290, 0.7966664774136267, 0.9602898564975363];
+    const W: [f64; 8] = [0.1012285362903763, 0.2223810344533745, 0.3137066458778873, 0.3626837833783620, 0.3626837833783620, 0.3137066458778873, 0.2223810344533745, 0.1012285362903763];
+    let mut sum = 0.0;
+    for k in 0..pieces {
+        let (a, b) = (lo + (hi - lo) * k as f64 / pieces as f64, lo + (hi - lo) * (k + 1) as f64 / pieces as f64);
+        for (x, w) in X.iter().zip(W) {
+            sum += w * (b - a) / 2.0 * f((a + b) / 2.0 + (b - a) / 2.0 * x);
+        }
+    }
+    sum
+}
+
+/// A convex prism of height `h` over the outline of `sides`, its top rim rounded at `big`, then its uprights and bottom rim at
+/// `small`, no bigger. The prism is convex, so that's what balls of `small` inside it reach, which is K grown by the ball,
+/// K being the prism moved in by `small`: the outline moved in by `small`, `h - 2 small` high, its top rim rounded at
+/// `big - small` about the same axes and mitred alike, so each level through it is the outline moved in further by
+/// d = rho (1 - cos t), at height rho sin t up the rounding. By Steiner, K grown by r is V + S r + M r^2 + 4 pi r^3 / 3,
+/// M being the integral of mean curvature: half the sum of the curvatures over the smooth faces, and along each edge, its
+/// length by half the angle between its faces' normals. Up the rounding, the curvatures are 1 / rho across and the level's
+/// own curvature by cos t along, and the level turns all the way round less what it turns at its corners. The mitres are
+/// edges, where normals (n1 cos t, sin t) and (n2 cos t, sin t) meet.
+fn opened(sides: &[Side], h: f64, big: f64, small: f64) -> f64 {
+    let (r, rho, height) = (small, big - small, h - 2.0 * small);
+    let below = height - rho;
+    let d = |t: f64| r + rho * (1.0 - t.cos());
+    let (area, perimeter) = moved_in(sides, r);
+    let pieces = 8;
+    let v = area * below + integral(0.0, PI / 2.0, pieces, &|t| moved_in(sides, d(t)).0 * rho * t.cos());
+    let s = area + moved_in(sides, r + rho).0 + perimeter * below + integral(0.0, PI / 2.0, pieces, &|t| moved_in(sides, d(t)).1 * rho);
+    let rounding = integral(0.0, PI / 2.0, pieces, &|t| {
+        let turned: f64 = corners_moved_in(sides, d(t)).iter().map(|c| c.1).sum();
+        0.5 * (moved_in(sides, d(t)).1 + rho * t.cos() * (2.0 * PI - turned))
+    });
+    let mitres = integral(0.0, PI / 2.0, pieces, &|t| {
+        let e = 1e-5;
+        let (lo, hi) = ((t - e).max(0.0), (t + e).min(PI / 2.0));
+        let (here, before, after) = (corners_moved_in(sides, d(t)), corners_moved_in(sides, d(lo)), corners_moved_in(sides, d(hi)));
+        here.iter()
+            .zip(before.iter().zip(&after))
+            .map(|((_, turn), ((p, _), (q, _)))| {
+                let angle = (t.cos().powi(2) * turn.cos() + t.sin().powi(2)).clamp(-1.0, 1.0).acos();
+                let speed = ((*q - *p).norm() / (hi - lo)).hypot(rho * t.cos());
+                angle / 2.0 * speed
+            })
+            .sum()
+    });
+    let m = PI * below + PI * perimeter / 4.0 + rounding + mitres;
+    v + s * r + m * r * r + 4.0 * PI * r.powi(3) / 3.0
+}
+
+#[test]
+fn a_second_fillet_of_a_smaller_radius_runs_on_up_between_the_first_ones() {
+    // The top rim first, then the uprights at a smaller radius, then the bottom rim at that one too. Each upright's fillet
+    // runs on up the mitre where two of the rim's fillets meet, narrowing to nothing at the top face's corner, where its
+    // ball touches the top and both of them at one point. Up there the planes square to the mitre fold over before they
+    // reach the ball's centre, so its stations follow the centre's own path instead.
+    let upright = |b: &Body| -> Vec<usize> {
+        (0..b.edges.len())
+            .filter(|&i| {
+                let e = &b.edges[i];
+                let (p, q) = (e.curve.eval(e.t0), e.curve.eval(e.t1));
+                (p.x - q.x).abs() < 1e-9 && (p.y - q.y).abs() < 1e-9 && (p.z - q.z).abs() > 1e-6
+            })
+            .collect()
+    };
+    let level = |b: &Body, z: f64| -> Vec<usize> {
+        (0..b.edges.len())
+            .filter(|&i| {
+                let e = &b.edges[i];
+                [e.curve.eval(e.t0), e.curve.eval(e.t1), b.edge_midpoint(i)].iter().all(|p| (p.z - z).abs() < 1e-9)
+            })
+            .collect()
+    };
+    let in_turn = |b: &Body, h: f64, big: f64, small: f64| -> f64 {
+        let top = fillet(b, &level(b, h), big, 2).unwrap();
+        let ups = fillet(&top, &upright(&top), small, 3).unwrap();
+        check(&fillet(&ups, &level(&ups, 0.0), small, 4).unwrap())
+    };
+    let square = |a: f64, b: f64| -> Vec<Side> {
+        let line = |p: Vec2, q: Vec2| -> Side { Box::new(move |t: f64| (p + (q - p) * t, q - p)) };
+        vec![line(v2(0.0, 0.0), v2(a, 0.0)), line(v2(a, 0.0), v2(a, b)), line(v2(a, b), v2(0.0, b)), line(v2(0.0, b), v2(0.0, 0.0))]
+    };
+    // With equal radii it's every edge rounded at once.
+    let a = 34.0 * 24.0 * 14.0 + 6.0 * (34.0 * 24.0 + 24.0 * 14.0 + 34.0 * 14.0) + 9.0 * PI * 72.0 + 36.0 * PI;
+    close(opened(&square(40.0, 30.0), 20.0, 3.0, 3.0), a, 1e-12, "the closed form at one radius");
+    let block = box_solid(&Frame::WORLD, 40.0, 30.0, 20.0, 1).unwrap();
+    for small in [1.0, 1.5, 1.9, 1.999] {
+        close(in_turn(&block, 20.0, 2.0, small), opened(&square(40.0, 30.0), 20.0, 2.0, small), 1e-10, &format!("a block's rim at 2, the rest at {small}"));
+    }
+    let (profile, sides) = pad();
+    let pad = extrude(&profile, &Frame::WORLD, 12.0, 1).unwrap();
+    for small in [1.0, 1.5, 1.9] {
+        close(in_turn(&pad, 12.0, 2.0, small), opened(&sides, 12.0, 2.0, small), 1e-8, &format!("a spline pad's rim at 2, the rest at {small}"));
+    }
+}
+

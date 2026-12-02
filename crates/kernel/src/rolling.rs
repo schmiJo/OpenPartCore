@@ -549,8 +549,13 @@ impl<'a> Solver<'a> {
         // the ball goes on with that face's surface.
         let reach = 4.0 * self.kind.size();
         let within: Vec<usize> = list.iter().copied().filter(|f| faces[*f].surface.foot_within(p) && faces[*f].surface.sdf(p).abs() <= reach).collect();
+        let holds = |f: usize| self.index.locate_on_face(f, faces[f].surface.project(p), 1e-6) != FaceLoc::Outside;
         match within.as_slice() {
             [] => list[0],
+            // One that doesn't hold it either, where the element's own face is out of reach only because the foot is
+            // past its surface's edge: the ball goes on with that surface carried on, as a ball much like the one its
+            // face was made by does by a mitre, where where it touches races ahead of its centre.
+            [only] if *only != list[0] && !holds(*only) && faces[list[0]].surface.sdf(p).abs() <= reach => list[0],
             [only] => *only,
             // Pieces of one surface, as two halves of a cylinder are: whichever it's on, it's the same surface.
             [first, rest @ ..] if rest.iter().all(|f| faces[*f].surface == faces[*first].surface && faces[*f].flipped == faces[*first].flipped) => *first,
@@ -582,6 +587,23 @@ impl<'a> Solver<'a> {
 
     fn fillet_station(&self, p: Vec3, n: Vec3, r: f64, near: Option<Vec3>) -> Option<Station> {
         let target = self.side * r;
+        let c = self.ball_center(p, n, r, near)?;
+        let (pa, pb) = (c - out_normal(self.holding(&self.lefts, c), c) * target, c - out_normal(self.holding(&self.rights, c), c) * target);
+        let (a, b) = ((pa - c).normalized(), (pb - c).normalized());
+        let half = 0.5 * a.dot(b).clamp(-1.0, 1.0).acos();
+        // Close to a half turn, the faces nearly face each other and there's no sensible arc.
+        if half > 87f64.to_radians() || half < 1e-3 {
+            return None;
+        }
+        let w = half.cos();
+        let across = ((pa + pb) * 0.5 - c).normalized();
+        let peak = c + across * (r / w);
+        Some(Station { section: vec![Hom::of(pa, 1.0), Hom::of(peak, w), Hom::of(pb, 1.0)], mid: c + across * r, center: c })
+    }
+
+    /// The centre of a ball of radius `r` touching both sides, in the plane through `p` with normal `n`.
+    fn ball_center(&self, p: Vec3, n: Vec3, r: f64, near: Option<Vec3>) -> Option<Vec3> {
+        let target = self.side * r;
         let mut c = match near {
             Some(c) => c + n * n.dot(p - c),
             None => {
@@ -602,20 +624,25 @@ impl<'a> Solver<'a> {
                 return None;
             }
         }
-        if !converged {
-            return None;
-        }
-        let (pa, pb) = (c - out_normal(self.holding(&self.lefts, c), c) * target, c - out_normal(self.holding(&self.rights, c), c) * target);
-        let (a, b) = ((pa - c).normalized(), (pb - c).normalized());
-        let half = 0.5 * a.dot(b).clamp(-1.0, 1.0).acos();
-        // Close to a half turn, the faces nearly face each other and there's no sensible arc.
-        if half > 87f64.to_radians() || half < 1e-3 {
-            return None;
-        }
-        let w = half.cos();
-        let across = ((pa + pb) * 0.5 - c).normalized();
-        let peak = c + across * (r / w);
-        Some(Station { section: vec![Hom::of(pa, 1.0), Hom::of(peak, w), Hom::of(pb, 1.0)], mid: c + across * r, center: c })
+        converged.then_some(c)
+    }
+
+    /// Whether a section's two sides are on the faces that hold them, not out on those faces' surfaces carried on.
+    fn touches_on_faces(&self, st: &Station) -> bool {
+        let (a, b) = (st.section[0].point(), st.section[st.section.len() - 1].point());
+        let on = |list: &[usize], q: Vec3| {
+            let f = self.holding_of(list, q);
+            self.index.locate_on_face(f, self.body.faces[f].surface.project(q), 1e-6) != FaceLoc::Outside
+        };
+        on(&self.lefts, a) && on(&self.rights, b)
+    }
+
+    /// Which way the centre of a ball touching both sides at `c` goes on: square to both faces' normals where it touches
+    /// them, the way `along` points. Where they're nearly parallel, as where the faces become tangent, there's no telling.
+    fn center_heading(&self, c: Vec3, along: Vec3) -> Option<Vec3> {
+        let (a, b) = (out_normal(self.holding(&self.lefts, c), c), out_normal(self.holding(&self.rights, c), c));
+        let d = a.cross(b);
+        (d.norm() > 1e-6).then(|| if d.dot(along) < 0.0 { -d.normalized() } else { d.normalized() })
     }
 
     /// A ball of radius `r` in the plane through `p` with normal `n`, touching one side's faces as usual, and on the other
@@ -708,11 +735,12 @@ fn past_edges(patch: &Patch, local: Vec3) -> u8 {
 /// Where along an element a blend's side crosses a knot line of a free-form face, or goes past one of its surface's edges,
 /// since a surface can have a real kink there, which a fit should stop at instead of trying to bend through. As fractions
 /// along the element.
-fn knot_crossings(body: &Body, e: &Element, solver: &Solver, kind_at: &dyn Fn(f64) -> Kind) -> Vec<f64> {
+fn knot_crossings(body: &Body, e: &Element, solver: &Solver, kind_at: &dyn Fn(f64) -> Kind, plane: &dyn Fn(f64) -> Plane) -> Vec<f64> {
     const SAMPLES: usize = 48;
     let mut out = Vec::new();
     let contact = |s: f64| -> Option<(Vec3, Vec3)> {
-        let st = solver.station_as(kind_at(s), e.point(body, s), e.tangent(body, s), None)?;
+        let (p, n, near) = plane(s);
+        let st = solver.station_as(kind_at(s), p, n, near)?;
         Some((st.section[0].point(), st.section[st.section.len() - 1].point()))
     };
     // Where a side goes from one face to the next away from the joint, as across a slanted seam, the surface it's fitted to
@@ -817,6 +845,126 @@ fn knot_crossings(body: &Body, e: &Element, solver: &Solver, kind_at: &dyn Fn(f6
     out.sort_by(f64::total_cmp);
     out.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
     out
+}
+
+/// The plane a station is found in, and a centre to start from where the plane alone doesn't say which ball.
+type Plane = (Vec3, Vec3, Option<Vec3>);
+
+/// Whether the planes square to an element fold over before they reach the ball's centre, so that one plane can cut the
+/// centre's path twice, once back where it's been. Where an edge bends more tightly than the ball is from it, toward the
+/// ball, as up where a second fillet runs onto the curve between two of a first one's that meet in a mitre, they do. Each
+/// plane's normal turns as it moves on, and at the centre the plane goes back where that turn outruns how fast it moves.
+/// Also the centre at the element's end, carried along from `near` at its start.
+fn normal_planes_fold(body: &Body, e: &Element, solver: &Solver, r: f64, mut near: Option<Vec3>) -> (bool, Option<Vec3>) {
+    const SAMPLES: usize = 32;
+    let mut folds = false;
+    for k in 0..=SAMPLES {
+        let s = k as f64 / SAMPLES as f64;
+        let (p, t) = (e.point(body, s), e.tangent(body, s));
+        let Some(c) = solver.ball_center(p, t, r, near) else { continue };
+        near = Some(c);
+        let h = 1e-4;
+        let (a, b) = ((s - h).max(0.0), (s + h).min(1.0));
+        let (dt, dp) = ((e.tangent(body, b) - e.tangent(body, a)) / (b - a), (e.point(body, b) - e.point(body, a)) / (b - a));
+        if dt.dot(c - p) > 0.8 * dp.dot(t) {
+            folds = true;
+        }
+    }
+    (folds, near)
+}
+
+/// The path of a ball's centre along an element, marched along it, for an element whose own normal planes fold: its
+/// stations are found in planes square to this path instead, which never fold near it. By length along the path, each
+/// centre and which way the path goes there.
+struct Guide {
+    at: Vec<f64>,
+    centers: Vec<Vec3>,
+    headings: Vec<Vec3>,
+}
+
+impl Guide {
+    /// From the ball in the plane square to the element at its start, to the plane square to it at its end, or to the ball
+    /// `end` where the element's faces become tangent and the blend narrows to nothing. Measured by how far the section's
+    /// middle moves as well as the centre: a ball nearly the size of the fillets it runs between hardly moves its centre
+    /// while its section sweeps right across them.
+    fn march(body: &Body, e: &Element, solver: &Solver, r: f64, start: Vec3, end: Option<Vec3>) -> Option<Guide> {
+        let (p1, t1) = (e.point(body, 1.0), e.tangent(body, 1.0));
+        let first = solver.center_heading(start, e.tangent(body, 0.0)).unwrap_or(e.tangent(body, 0.0));
+        let mut guide = Guide { at: vec![0.0], centers: vec![start], headings: vec![first] };
+        let mut mid = solver.fillet_station(e.point(body, 0.0), e.tangent(body, 0.0), r, Some(start))?.mid;
+        let most = r / 4.0;
+        let mut h = r / 32.0;
+        let shorter = |h: &mut f64| {
+            *h /= 2.0;
+            *h >= 1e-9 * r
+        };
+        for _ in 0..100_000 {
+            let (c, d) = (guide.centers[guide.centers.len() - 1], guide.headings[guide.headings.len() - 1]);
+            let push = |guide: &mut Guide, to: Vec3, heading: Vec3, moved: f64| {
+                guide.at.push(guide.at[guide.at.len() - 1] + moved.max(to.dist(c)));
+                guide.centers.push(to);
+                guide.headings.push(heading);
+            };
+            match end {
+                Some(z) if c.dist(z) <= 1.5 * h && mid.dist(body.vertices[e.end]) <= r / 8.0 => {
+                    push(&mut guide, z, (z - c).normalized(), mid.dist(body.vertices[e.end]));
+                    return Some(guide);
+                }
+                None if t1.dot(c + d * h - p1) >= 0.0 => {
+                    let st = solver.fillet_station(p1, t1, r, Some(c))?;
+                    if (st.center - c).dot(d) < 0.0 || st.center.dist(c) > 2.0 * h || st.mid.dist(mid) > r / 4.0 {
+                        if !shorter(&mut h) {
+                            return None;
+                        }
+                        continue;
+                    }
+                    let heading = solver.center_heading(st.center, d).unwrap_or(t1);
+                    push(&mut guide, st.center, heading, st.mid.dist(mid));
+                    return Some(guide);
+                }
+                _ => {}
+            }
+            let found = solver.fillet_station(c + d * h, d, r, Some(c)).filter(|st| solver.touches_on_faces(st));
+            let Some(st) = found else {
+                // Right by where the faces become tangent there's no telling the ball from its neighbours.
+                if let Some(z) = end.filter(|z| c.dist(*z) <= 8.0 * h && mid.dist(body.vertices[e.end]) <= r / 4.0) {
+                    push(&mut guide, z, (z - c).normalized(), mid.dist(body.vertices[e.end]));
+                    return Some(guide);
+                }
+                if !shorter(&mut h) {
+                    return None;
+                }
+                continue;
+            };
+            let next = st.center;
+            let heading = solver.center_heading(next, d).unwrap_or_else(|| (next - c).normalized());
+            let turn = heading.dot(d).clamp(-1.0, 1.0).acos();
+            if (next - c).dot(d) < 0.5 * h || turn > 0.15 || st.mid.dist(mid) > r / 8.0 {
+                if !shorter(&mut h) {
+                    return None;
+                }
+                continue;
+            }
+            push(&mut guide, next, heading, st.mid.dist(mid));
+            if turn < 0.03 && st.mid.dist(mid) < r / 32.0 {
+                h = (h * 1.5).min(most);
+            }
+            mid = st.mid;
+        }
+        None
+    }
+
+    /// The plane at `s` of the way along, by length along the path, and the centre there to start from.
+    fn plane(&self, s: f64) -> Plane {
+        let total = self.at[self.at.len() - 1];
+        let x = s.clamp(0.0, 1.0) * total;
+        let k = self.at.partition_point(|a| *a <= x).clamp(1, self.at.len() - 1);
+        let (a, b) = (self.at[k - 1], self.at[k]);
+        let w = if b > a { ((x - a) / (b - a)).clamp(0.0, 1.0) } else { 0.0 };
+        let c = self.centers[k - 1] + (self.centers[k] - self.centers[k - 1]) * w;
+        let n = (self.headings[k - 1] * (1.0 - w) + self.headings[k] * w).normalized();
+        (c, n, Some(c))
+    }
 }
 
 /// A patch through stations, with `params` along it. A fit only converges quickly where the faces are smooth, and a
@@ -2259,6 +2407,39 @@ fn fit_chain(
     // Where it isn't the same all along, what it is at each place.
     let law = varying.map(|v| Law::new(v, chain, body, &lengths)).transpose()?;
     let kind_at = |i: usize, s: f64| -> Kind { law.as_ref().map_or(kind, |l| Kind::Fillet(l.radius(i, s))) };
+    // Where an element's own normal planes fold over before they reach the ball, its stations go by the path of the
+    // ball's centre instead. With one radius all along, and the whole element.
+    let mut guides: Vec<Option<Guide>> = (0..els.len()).map(|_| None).collect();
+    if let (None, Kind::Fillet(r)) = (&law, kind) {
+        let mut near: Option<Vec3> = None;
+        for (i, e) in els.iter().enumerate() {
+            let solver = solver_at(e);
+            // The ball the element before ends with, which this one starts with: a traced edge's direction right at its
+            // end can be a little off, and the plane square to it there with it.
+            let start = if i > 0 { near } else { solver.ball_center(e.point(body, 0.0), e.tangent(body, 0.0), r, None) };
+            let (folds, end) = normal_planes_fold(body, e, &solver, r, near);
+            near = end;
+            if !folds || bounds[i] != (0.0, 1.0) {
+                continue;
+            }
+            let Some(start) = start else { continue };
+            // Narrowing to nothing at the chain's end, the last ball is the one at the vertex.
+            let point_end = (i + 1 == els.len() && matches!(finish_end, Some(Finish::Point))).then(|| {
+                let p = body.vertices[e.end];
+                p + out_normal(&body.faces[e.left], p) * (side * r)
+            });
+            if let Some(g) = Guide::march(body, e, &solver, r, start, point_end) {
+                near = Some(g.centers[g.centers.len() - 1]);
+                guides[i] = Some(g);
+            }
+        }
+    }
+    let plane_at = |i: usize, s: f64| -> Plane {
+        match &guides[i] {
+            Some(g) => g.plane(s),
+            None => (els[i].point(body, s), els[i].tangent(body, s), None),
+        }
+    };
     // A closed chain's patches join partway along elements, and each part needs enough for a cubic.
     let least = if chain.closed { 8 } else { 4 };
     let mut per_element: Vec<usize> = lengths.iter().map(|l| ((l / (0.75 * size)).ceil() as usize).clamp(least, 64)).collect();
@@ -2266,7 +2447,13 @@ fn fit_chain(
         .iter()
         .enumerate()
         .map(|(i, e)| {
-            let mut list = knot_crossings(body, e, &solver_at(e), &|s| kind_at(i, s));
+            let mut list = knot_crossings(body, e, &solver_at(e), &|s| kind_at(i, s), &|s| plane_at(i, s));
+            // Not right by a joint or another restart: where a side moves onto the next face just past a joint, it crosses
+            // that face's edge a hair along, and a stretch that short has stations nearly on top of each other, which a
+            // cubic can fold between. The fit is still checked all along, kink or no kink.
+            let close = 2e-3 * size / lengths[i].max(1e-12);
+            list.retain(|x| *x > close && *x < 1.0 - close);
+            list.dedup_by(|a, b| (*a - *b).abs() < close);
             if let Some(l) = &law {
                 list.extend(l.kinks[i].iter().copied());
                 list.sort_by(f64::total_cmp);
@@ -2314,7 +2501,10 @@ fn fit_chain(
             }
             // Where a side runs off its face part of the way along, the ball rides on that face's edge instead. Where riding
             // starts and ends, the contact is just on the edge, and the fit starts afresh there.
-            let regular = |s: f64, near: Option<Vec3>| solver.station_as(kind_at(i, s), e.point(body, s), e.tangent(body, s), near);
+            let regular = |s: f64, near: Option<Vec3>| {
+                let (p, n, hint) = plane_at(i, s);
+                solver.station_as(kind_at(i, s), p, n, near.or(hint))
+            };
             let chain_edges: Vec<usize> = els.iter().map(|x| x.edge).collect();
             let chain_ends: Vec<usize> = if chain.closed { Vec::new() } else { vec![els[0].start, els[els.len() - 1].end] };
             let mode = |st: &Station| runs_off(body, index, &solver, st, &chain_edges, &chain_ends);
@@ -2411,7 +2601,8 @@ fn fit_chain(
                         Kind::Fillet(r) | Kind::Chamfer(r) => r,
                     };
                     let from = near.ok_or_else(|| Error::Internal("a ride with no station before it".into()))?;
-                    let (st, t) = solver.riding_station(e.point(body, s), e.tangent(body, s), r, which, &body.edges[edge], from).ok_or_else(|| Error::InvalidInput(format!("{}: it can't ride on the edge of the face it runs off", too_big(kind_at(i, s)))))?;
+                    let (p, n, _) = plane_at(i, s);
+                    let (st, t) = solver.riding_station(p, n, r, which, &body.edges[edge], from).ok_or_else(|| Error::InvalidInput(format!("{}: it can't ride on the edge of the face it runs off", too_big(kind_at(i, s)))))?;
                     near = Some(st.center);
                     stations.push(st);
                     marks.push(Some(RideMark { which, edge, t, transition: false }));
@@ -2419,7 +2610,7 @@ fn fit_chain(
                 }
                 if let Some((_, list, (which, edge), _)) = rides_here.iter().find(|r| r.0 == i) {
                     if list.iter().any(|x| *x == s) {
-                        let st = solver.station_as(kind_at(i, s), e.point(body, s), e.tangent(body, s), near).ok_or_else(|| Error::InvalidInput(too_big(kind_at(i, s))))?;
+                        let st = regular(s, near).ok_or_else(|| Error::InvalidInput(too_big(kind_at(i, s))))?;
                         let q = if *which == 0 { st.section[0].point() } else { st.section[st.section.len() - 1].point() };
                         let g = &body.edges[*edge];
                         let (t, d) = g.curve.closest(q, g.t0, g.t1);
@@ -2445,12 +2636,12 @@ fn fit_chain(
                     let reach = match kind_at(i, s) {
                         Kind::Fillet(r) | Kind::Chamfer(r) => r,
                     };
-                    let center = p - out_normal(&body.faces[e.left], p) * (side * reach);
+                    let center = p + out_normal(&body.faces[e.left], p) * (side * reach);
                     stations.push(Station { section, mid: p, center });
                     near = Some(center);
                     continue;
                 }
-                let st = solver.station_as(kind_at(i, s), e.point(body, s), e.tangent(body, s), near).ok_or_else(|| Error::InvalidInput(too_big(kind_at(i, s))))?;
+                let st = regular(s, near).ok_or_else(|| Error::InvalidInput(too_big(kind_at(i, s))))?;
                 near = Some(st.center);
                 stations.push(st);
             }
