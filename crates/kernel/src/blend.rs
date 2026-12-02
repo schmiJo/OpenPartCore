@@ -156,6 +156,47 @@ fn edge_is_convex(body: &Body, uses: &[Vec<(usize, usize, usize, bool)>], e: usi
 
 /// At each vertex where three selected edges meet that aren't all convex or all concave, the one that's different. The same
 /// goes for one too short to be a wall for the others, as on a thin plate: rounded first, the others run around it.
+/// Whether the ball touching the three faces round a corner where `edges` meet keeps clear of the faces at the other end of
+/// the short one of them. On a plate thinner than the ball, it doesn't, and the short edge is a wall too short for the
+/// others to run along; where corners are merely close together, as on a slanted solid, it does, and all three can go at
+/// once.
+fn ball_fits_by(body: &Body, uses: &[Vec<(usize, usize, usize, bool)>], edges: [usize; 3], short: usize, radius: f64, convex: bool) -> bool {
+    let e = &body.edges[short];
+    let at = |e: usize| [body.edges[e].v0, body.edges[e].v1];
+    let Some(&corner) = at(edges[0]).iter().find(|v| at(edges[1]).contains(v) && at(edges[2]).contains(v)) else {
+        return false;
+    };
+    let far = if e.v0 == corner { e.v1 } else { e.v0 };
+    let mut faces: Vec<usize> = Vec::new();
+    for &g in &edges {
+        for u in &uses[g] {
+            if !faces.contains(&u.0) {
+                faces.push(u.0);
+            }
+        }
+    }
+    let [f1, f2, f3] = faces.as_slice() else {
+        return false;
+    };
+    let side = if convex { -1.0 } else { 1.0 };
+    let Some(centre) = crate::rolling::ball_touching(body, [*f1, *f2, *f3], body.vertices[corner], radius, side) else {
+        return false;
+    };
+    // Every face at the far end that isn't one of the three.
+    let mut others: Vec<usize> = Vec::new();
+    for (g, edge) in body.edges.iter().enumerate() {
+        if edge.v0 == far || edge.v1 == far {
+            for u in &uses[g] {
+                if !faces.contains(&u.0) && !others.contains(&u.0) {
+                    others.push(u.0);
+                }
+            }
+        }
+    }
+    let tol = 1e-9 * (1.0 + radius);
+    others.iter().all(|&f| (crate::rolling::out_sdf(&body.faces[f], centre) - side * radius) * side >= -tol)
+}
+
 pub(crate) fn odd_ones_at_corners(body: &Body, selected: &[usize], radius: f64) -> Vec<usize> {
     let uses = body.edge_uses();
     let mut at_vertex: Vec<Vec<usize>> = vec![Vec::new(); body.vertices.len()];
@@ -184,7 +225,7 @@ pub(crate) fn odd_ones_at_corners(body: &Body, selected: &[usize], radius: f64) 
             *y
         } else if b == c && a != b {
             *x
-        } else if length(shortest) < radius * (1.0 - 1e-9) {
+        } else if length(shortest) < radius * (1.0 - 1e-9) && !ball_fits_by(body, &uses, [*x, *y, *z], shortest, radius, a) {
             shortest
         } else {
             continue;
@@ -1383,10 +1424,16 @@ fn blend(body: &Body, edges: &[usize], kind: Kind, feature: u32, square_on_curve
     }
 
     // Corners where three blended edges meet, all convex or all concave, get a sphere, the shape a
-    // rolling ball actually makes. The tools alone would leave a sharp peak there.
+    // rolling ball actually makes. The tools alone would leave a sharp peak there. Where four or more meet, no one ball
+    // touches all their faces, and the fitted route splits the corner into balls of three joined by short blends.
     if let Kind::Fillet(r) = kind {
+        let mut centres: Vec<Option<Vec3>> = vec![None; body.vertices.len()];
         for v in 0..body.vertices.len() {
-            if let Some((mut tool, convex)) = sphere_corner(body, &runs, &corners, v, r, feature)? {
+            if runs.iter().filter(|run| !run.closed && (run.v0 == v || run.v1 == v)).count() >= 4 {
+                return Err(Error::Unsupported("four or more fillets meeting at a corner go by the fitted route".into()));
+            }
+            if let Some((mut tool, convex, centre)) = sphere_corner(body, &runs, &corners, v, r, feature)? {
+                centres[v] = Some(centre);
                 let meeting: Vec<usize> =
                     runs.iter().filter(|run| !run.closed && (run.v0 == v || run.v1 == v)).flat_map(|run| run.faces).collect();
                 mark_source(&mut tool, body, &meeting);
@@ -1394,6 +1441,15 @@ fn blend(body: &Body, edges: &[usize], kind: Kind, feature: u32, square_on_curve
                     cuts.push(tool);
                 } else {
                     adds.push(tool);
+                }
+            }
+        }
+        // An edge with a ball corner at each end needs the first ball's plane before the second's along it, or the two
+        // corners' blocks overlap.
+        for run in &runs {
+            if let (Curve::Line { origin, dir }, Some(a), Some(b)) = (&run.curve, centres[run.v0], centres[run.v1]) {
+                if (a - *origin).dot(*dir) >= (b - *origin).dot(*dir) {
+                    return Err(Error::Unsupported("ball corners at both ends of an edge too short for them go by the fitted route".into()));
                 }
             }
         }
@@ -1493,7 +1549,7 @@ fn sphere_corner(
     v: usize,
     r: f64,
     feature: u32,
-) -> Result<Option<(Body, bool)>> {
+) -> Result<Option<(Body, bool, Vec3)>> {
     let here: Vec<usize> = runs
         .iter()
         .enumerate()
@@ -1536,6 +1592,19 @@ fn sphere_corner(
     let (d1, d2, d3) = (n1.dot(p1.origin) + off, n2.dot(p2.origin) + off, n3.dot(p3.origin) + off);
     let centre = (n2.cross(n3) * d1 + n3.cross(n1) * d2 + n1.cross(n2) * d3) / det;
     let corner_point = body.vertices[v];
+    // The block below runs from the corner to the plane through the centre square to each edge. Where that's past the
+    // edge's other end, as where corners are close together on a slant, it would cut into the next corner: the fitted
+    // route takes those, running the blend along the edge's line.
+    for &i in &[*a, *b, *c] {
+        let run = &runs[i];
+        if let Curve::Line { origin, dir } = run.curve {
+            let foot = (centre - origin).dot(dir);
+            let span = run.t1 - run.t0;
+            if foot <= run.t0 + 1e-9 * span.max(1.0) || foot >= run.t1 - 1e-9 * span.max(1.0) {
+                return Err(Error::Unsupported("a ball corner reaching past the end of one of its edges goes by the fitted route".into()));
+            }
+        }
+    }
 
     // A block between the three face planes and the three planes through the centre
     // perpendicular to each edge. Outside the ball within it is what must go.
@@ -1565,7 +1634,7 @@ fn sphere_corner(
     }
     let block = block.unwrap();
     let ball = sphere(&Frame::new(centre, (corner_point - centre).normalized(), Vec3::X), r, feature)?;
-    Ok(Some((boolean_with(&block, &ball, BoolOp::Subtract, Checks::Interim)?, convex)))
+    Ok(Some((boolean_with(&block, &ball, BoolOp::Subtract, Checks::Interim)?, convex, centre)))
 }
 
 // ----- Picking edges -----

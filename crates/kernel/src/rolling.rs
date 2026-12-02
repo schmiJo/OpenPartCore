@@ -60,7 +60,7 @@ fn sign(face: &Face) -> f64 {
     }
 }
 
-fn out_sdf(face: &Face, p: Vec3) -> f64 {
+pub(crate) fn out_sdf(face: &Face, p: Vec3) -> f64 {
     face.surface.sdf(p) * sign(face)
 }
 
@@ -316,11 +316,26 @@ struct Ball {
     /// and the other vertex chains end at it by, besides the one it's listed with.
     grooves: Vec<usize>,
     also: Vec<usize>,
+    /// Where more than three blends meet at a corner and it takes more than one ball, the edges whose chains end at this
+    /// one there. Empty where every chain ending at its vertex does.
+    ends: Vec<usize>,
+}
+
+/// A short blend between two balls of a corner where four or more blends meet, along an edge the part doesn't have: where
+/// the two faces it's between would meet if the corner were split into corners of three. Its ends are at balls `from`
+/// and `to`, and it runs from `start` to `end` along that edge's line, a little past each.
+struct Phantom {
+    left: usize,
+    right: usize,
+    from: usize,
+    to: usize,
+    start: Vec3,
+    end: Vec3,
 }
 
 /// The center of a ball of radius `r` touching all three faces, on the side `side` says, starting from a vertex where they
 /// meet.
-fn ball_touching(body: &Body, faces: [usize; 3], from: Vec3, r: f64, side: f64) -> Option<Vec3> {
+pub(crate) fn ball_touching(body: &Body, faces: [usize; 3], from: Vec3, r: f64, side: f64) -> Option<Vec3> {
     let target = side * r;
     let n = |f: usize, c: Vec3| out_normal(&body.faces[f], c);
     let mut c = from + solve3(n(faces[0], from), n(faces[1], from), n(faces[2], from), target, target, target)?;
@@ -1466,8 +1481,34 @@ fn blend_with(body: &Body, edges: &[usize], kind: Kind, varying: Option<&Varying
     if let (Kind::Fillet(r), None) = (kind, varying) {
         (chains, resting) = grooves_of(body, &index, chains, r)?;
     }
-    let (mut balls, mut mitres, mut pyramids) = corners_of(body, &chains, kind, varying, &at_vertex, &uses)?;
+    let (mut balls, mut mitres, mut pyramids, phantoms) = corners_of(body, &chains, kind, varying, &at_vertex, &uses)?;
     balls.extend(resting);
+    // The short blends between a corner's balls run along edges the part doesn't have, so they're added to a copy of it,
+    // in no face. Where they meet a face, their sides go into its loop afterwards.
+    let original = body;
+    let real = chains.len();
+    let with_phantoms;
+    let (body, uses, at_vertex, index) = if phantoms.is_empty() {
+        (body, uses, at_vertex, index)
+    } else {
+        let mut copy = body.clone();
+        for ph in &phantoms {
+            let (a, b) = (copy.add_vertex(ph.start), copy.add_vertex(ph.end));
+            let length = ph.end.dist(ph.start);
+            let edge = copy.add_edge(Curve::Line { origin: ph.start, dir: (ph.end - ph.start) / length }, 0.0, length, a, b).edge;
+            balls[ph.from].1.also.push(a);
+            balls[ph.to].1.also.push(b);
+            chains.push(Chain { elements: vec![Element { edge, forward: true, left: ph.left, right: ph.right, start: a, end: b }], closed: false });
+        }
+        with_phantoms = copy;
+        let uses = with_phantoms.edge_uses();
+        let mut at_vertex: Vec<Vec<usize>> = vec![Vec::new(); with_phantoms.vertices.len()];
+        for (i, e) in with_phantoms.edges.iter().enumerate() {
+            at_vertex[e.v0].push(i);
+            at_vertex[e.v1].push(i);
+        }
+        (&with_phantoms, uses, at_vertex, Index::new(&with_phantoms))
+    };
     let fitted: Vec<Fitted> = chains.iter().map(|chain| fit_chain(body, &index, chain, kind, varying, &uses, &at_vertex, &balls, &mitres, &pyramids)).collect::<Result<_>>()?;
     for m in &mut mitres {
         meet(body, &chains, &fitted, m, kind)?;
@@ -1479,9 +1520,15 @@ fn blend_with(body: &Body, edges: &[usize], kind: Kind, varying: Option<&Varying
     let mut new_faces: Vec<Face> = Vec::new();
     let mut placed: Vec<Placed> = Vec::new();
     let mut ridden: Vec<Ridden> = Vec::new();
+    let mut inserts: Vec<(usize, Vec<Coedge>)> = Vec::new();
     for (chain_index, (chain, f)) in chains.iter().zip(fitted).enumerate() {
         let shape = Shape { surfaces: &f.surfaces, params: &f.params, cuts: &f.cuts, joints: &f.joints, lead: f.lead, side: f.side, rides: &f.rides };
-        assemble(body, &mut work, &index, chain, kind, feature, &uses, &at_vertex, &mut new_faces, &mut placed, &shape, f.start, f.finish, &mut balls, &mut mitres, &mut pyramids, chain_index, &mut ridden)?;
+        let inserted = (chain_index >= real).then_some(&mut inserts);
+        assemble(body, &mut work, &index, chain, kind, feature, &uses, &at_vertex, &mut new_faces, &mut placed, &shape, f.start, f.finish, &mut balls, &mut mitres, &mut pyramids, chain_index, &mut ridden, inserted)?;
+    }
+    // Each short blend's sides go into its faces' loops, across the gap between the balls at either end.
+    for (f, pieces) in &inserts {
+        put_between(&mut work, *f, pieces)?;
     }
     // Each edge ridden on: split where riding starts and stops, the middle now the blend's, and the face the side would
     // have been on joined up again round the blend's side.
@@ -1546,7 +1593,7 @@ fn blend_with(body: &Body, edges: &[usize], kind: Kind, varying: Option<&Varying
     // faces here, so one point each is enough to see that the blend went the right way, and finding a point among
     // free-form faces is slow.
     let mut along = Vec::new();
-    for chain in &chains {
+    for chain in &chains[..real] {
         for e in &chain.elements {
             let (p, t) = (e.point(body, 0.5), e.tangent(body, 0.5));
             let turn = out_normal(&body.faces[e.left], p).cross(out_normal(&body.faces[e.right], p)).dot(t);
@@ -1557,8 +1604,31 @@ fn blend_with(body: &Body, edges: &[usize], kind: Kind, varying: Option<&Varying
         Kind::Fillet(_) => "fillet",
         Kind::Chamfer(_) => "chamfer",
     };
-    crate::blend::check_blend(body, &out, &along, name)?;
+    crate::blend::check_blend(original, &out, &along, name)?;
     Ok(out)
+}
+
+/// Puts a run of coedges into a face's loop where it fits: between a coedge ending where the run starts and one starting
+/// where it ends, either way round.
+fn put_between(work: &mut Body, f: usize, pieces: &[Coedge]) -> Result<()> {
+    let start_of = |c: Coedge, w: &[Edge]| if c.reversed { w[c.edge].v1 } else { w[c.edge].v0 };
+    let end_of = |c: Coedge, w: &[Edge]| if c.reversed { w[c.edge].v0 } else { w[c.edge].v1 };
+    let forward = pieces.to_vec();
+    let backward: Vec<Coedge> = pieces.iter().rev().map(|c| c.flipped()).collect();
+    for run in [forward, backward] {
+        let (a, z) = (start_of(run[0], &work.edges), end_of(run[run.len() - 1], &work.edges));
+        let edges = work.edges.clone();
+        for lp in &mut work.faces[f].loops {
+            let n = lp.len();
+            if let Some(i) = (0..n).find(|&i| end_of(lp[i], &edges) == a && start_of(lp[(i + 1) % n], &edges) == z) {
+                for (k, c) in run.iter().enumerate() {
+                    lp.insert(i + 1 + k, *c);
+                }
+                return Ok(());
+            }
+        }
+    }
+    Err(Error::Internal("a corner's short blend doesn't fit between its balls in the face beside it".into()))
 }
 
 /// Where a chain runs along a blend of its own radius, as a rim does round the end of an upright's fillet, or an upright
@@ -1657,7 +1727,7 @@ fn grooves_of(body: &Body, index: &Index, chains: Vec<Chain>, r: f64) -> Result<
             between.sort_unstable();
             between.dedup();
             let copies = faces.iter().map(|&f| &body.faces[f].origin.copies).max().cloned().unwrap_or_default();
-            balls.push((e.start, Ball { center: c, radius: r, side, contacts, arcs: Vec::new(), between, copies, grooves: vec![e.edge], also: vec![e.end] }));
+            balls.push((e.start, Ball { center: c, radius: r, side, contacts, arcs: Vec::new(), between, copies, grooves: vec![e.edge], also: vec![e.end], ends: Vec::new() }));
         }
         if !piece.is_empty() {
             out.push(Chain { elements: piece, closed: false });
@@ -1738,7 +1808,8 @@ fn into_grooves(work: &mut Body, original: &Body, uses: &[Vec<(usize, usize, usi
 
 /// Vertices where chains end together, each made a ball corner, or refused by name. Each comes with its vertex.
 #[allow(clippy::type_complexity)]
-fn corners_of(body: &Body, chains: &[Chain], kind: Kind, varying: Option<&Varying>, at_vertex: &[Vec<usize>], uses: &[Vec<(usize, usize, usize, bool)>]) -> Result<(Vec<(usize, Ball)>, Vec<Mitre>, Vec<Pyramid>)> {
+#[allow(clippy::type_complexity)]
+fn corners_of(body: &Body, chains: &[Chain], kind: Kind, varying: Option<&Varying>, at_vertex: &[Vec<usize>], uses: &[Vec<(usize, usize, usize, bool)>]) -> Result<(Vec<(usize, Ball)>, Vec<Mitre>, Vec<Pyramid>, Vec<Phantom>)> {
     // Each chain's open ends, with whether each is its finish. One chain can have both at one vertex.
     let mut ends: Vec<Vec<(usize, bool)>> = vec![Vec::new(); body.vertices.len()];
     for (i, c) in chains.iter().enumerate() {
@@ -1750,6 +1821,7 @@ fn corners_of(body: &Body, chains: &[Chain], kind: Kind, varying: Option<&Varyin
     let mut balls = Vec::new();
     let mut mitres = Vec::new();
     let mut pyramids = Vec::new();
+    let mut phantoms = Vec::new();
     for (v, here) in ends.iter().enumerate() {
         if here.len() < 2 {
             continue;
@@ -1829,6 +1901,17 @@ fn corners_of(body: &Body, chains: &[Chain], kind: Kind, varying: Option<&Varyin
         if varying.is_some() {
             return refuse("with a radius that varies");
         }
+        if here.len() >= 4 && here.len() == at_vertex[v].len() && here.iter().all(|x| here.iter().filter(|y| y.0 == x.0).count() == 1) {
+            let sides: Vec<f64> = here.iter().map(|x| side_of(body, &chains[x.0])).collect::<Result<_>>()?;
+            if sides.iter().any(|s| *s != sides[0]) {
+                return refuse("where convex and concave edges meet");
+            }
+            let list: Vec<Element> = here.iter().map(end_of).collect();
+            let (corner_balls, corner_phantoms) = many_at_corner(body, v, &list, r, sides[0], balls.len())?;
+            balls.extend(corner_balls);
+            phantoms.extend(corner_phantoms);
+            continue;
+        }
         if here.len() != 3 || at_vertex[v].len() != 3 || here.iter().any(|x| here.iter().filter(|y| y.0 == x.0).count() > 1) {
             return refuse(&format!("where {} of its {} edges are blended", here.len(), at_vertex[v].len()));
         }
@@ -1860,9 +1943,156 @@ fn corners_of(body: &Body, chains: &[Chain], kind: Kind, varying: Option<&Varyin
         between.dedup();
         let copies = faces.iter().map(|&f| &body.faces[f].origin.copies).max().cloned().unwrap_or_default();
         let contacts = faces.iter().map(|&f| (f, center - out_normal(&body.faces[f], center) * (side * r), None)).collect();
-        balls.push((v, Ball { center, radius: r, side, contacts, arcs: Vec::new(), between, copies, grooves: Vec::new(), also: Vec::new() }));
+        balls.push((v, Ball { center, radius: r, side, contacts, arcs: Vec::new(), between, copies, grooves: Vec::new(), also: Vec::new(), ends: Vec::new() }));
     }
-    Ok((balls, mitres, pyramids))
+    Ok((balls, mitres, pyramids, phantoms))
+}
+
+/// The ways to cut a polygon with corners `list` into triangles, each as its triangles.
+fn triangulations(list: &[usize]) -> Vec<Vec<[usize; 3]>> {
+    if list.len() < 3 {
+        return vec![Vec::new()];
+    }
+    let (first, last) = (list[0], list[list.len() - 1]);
+    let mut out = Vec::new();
+    for k in 1..list.len() - 1 {
+        for a in triangulations(&list[..=k]) {
+            for b in triangulations(&list[k..]) {
+                let mut t = vec![[first, list[k], last]];
+                t.extend(a.iter().copied());
+                t.extend(b.iter().copied());
+                out.push(t);
+            }
+        }
+    }
+    out
+}
+
+/// A corner where four or more blends of radius `r` meet, every edge there blended. Seen from the corner, its faces go
+/// round in a ring, a blend between each and the next. No one ball touches them all, in general: what balls inside reach
+/// is the corner moved in by r, which has corners of three of its faces each, joined by short edges between faces that
+/// aren't next to each other, and grown by the ball. So the corner is split into triangles of faces, each with the ball
+/// touching its three, the one way round where each ball keeps clear of all the other faces. Each blend ends at the ball of
+/// the triangle it's a side of, and where two triangles share a side that isn't a blend, a short blend between those two
+/// faces runs from one's ball to the other's, along where the faces would meet. Balls that come out as one, as at the tip
+/// of an even pyramid, are one ball, touching all of their faces. `first` is how many balls there are already.
+fn many_at_corner(body: &Body, v: usize, list: &[Element], r: f64, side: f64, first: usize) -> Result<(Vec<(usize, Ball)>, Vec<Phantom>)> {
+    let refuse = |why: &str| Error::Unsupported(format!("blended edges meeting at a corner {why}, which needs a corner blend this kernel doesn't have yet"));
+    let n = list.len();
+    if n > 8 {
+        return Err(refuse(&format!("{n} at once")));
+    }
+    let point = body.vertices[v];
+    // The faces in order round the corner, and which blend is between each and the next.
+    let mut faces = vec![list[0].left, list[0].right];
+    let mut between = vec![0usize];
+    let mut used = vec![false; n];
+    used[0] = true;
+    while faces.len() <= n {
+        let last = faces[faces.len() - 1];
+        let k = (0..n).find(|&k| !used[k] && (list[k].left == last || list[k].right == last)).ok_or_else(|| refuse("in a way this can't follow"))?;
+        used[k] = true;
+        faces.push(if list[k].left == last { list[k].right } else { list[k].left });
+        between.push(k);
+    }
+    if faces[n] != faces[0] {
+        return Err(refuse("in a way this can't follow"));
+    }
+    faces.pop();
+    if (0..n).any(|i| faces[i + 1..].contains(&faces[i])) {
+        return Err(refuse("where one face comes round twice"));
+    }
+    // Each triangle's ball, and how far it keeps clear of the corner's other faces.
+    let tol = 1e-9 * (1.0 + r);
+    let ball_of = |t: [usize; 3]| -> Option<(Vec3, f64)> {
+        let c = ball_touching(body, [faces[t[0]], faces[t[1]], faces[t[2]]], point, r, side)?;
+        let clear = (0..n).filter(|k| !t.contains(k)).map(|k| (out_sdf(&body.faces[faces[k]], c) - side * r) * side).fold(f64::INFINITY, f64::min);
+        Some((c, clear))
+    };
+    let ring: Vec<usize> = (0..n).collect();
+    let mut best: Option<(f64, Vec<[usize; 3]>, Vec<Vec3>)> = None;
+    for t in triangulations(&ring) {
+        let found: Option<Vec<(Vec3, f64)>> = t.iter().map(|x| ball_of(*x)).collect();
+        let Some(found) = found else { continue };
+        let worst = found.iter().map(|x| x.1).fold(f64::INFINITY, f64::min);
+        if worst >= -tol && best.as_ref().is_none_or(|b| worst > b.0) {
+            best = Some((worst, t, found.iter().map(|x| x.0).collect()));
+        }
+    }
+    let Some((_, triangles, centers)) = best else {
+        return Err(Error::InvalidInput(format!("a fillet of radius {r} has no ball that fits the corner at ({:.4}, {:.4}, {:.4})", point.x, point.y, point.z)));
+    };
+    // Triangles whose balls come out as one are one ball.
+    let m = triangles.len();
+    let mut group: Vec<usize> = (0..m).collect();
+    let find = |group: &Vec<usize>, mut a: usize| {
+        while group[a] != a {
+            a = group[a];
+        }
+        a
+    };
+    let side_of_ring = |a: usize, b: usize| (a + 1) % n == b || (b + 1) % n == a;
+    let shares = |x: [usize; 3], y: [usize; 3]| -> Option<(usize, usize)> {
+        let common: Vec<usize> = x.iter().copied().filter(|a| y.contains(a)).collect();
+        (common.len() == 2).then(|| (common[0], common[1]))
+    };
+    for i in 0..m {
+        for j in i + 1..m {
+            if shares(triangles[i], triangles[j]).is_some() && centers[i].dist(centers[j]) < 1e-7 * (1.0 + r) {
+                let (a, b) = (find(&group, i), find(&group, j));
+                group[a] = b;
+            }
+        }
+    }
+    let roots: Vec<usize> = (0..m).filter(|&i| find(&group, i) == i).collect();
+    let index_of = |i: usize| first + roots.iter().position(|x| *x == find(&group, i)).unwrap_or(0);
+    let mut balls = Vec::new();
+    for &root in &roots {
+        let members: Vec<usize> = (0..m).filter(|&i| find(&group, i) == root).collect();
+        let center = members.iter().fold(Vec3::ZERO, |a, i| a + centers[*i]) / members.len() as f64;
+        let mut touched: Vec<usize> = Vec::new();
+        let mut ends = Vec::new();
+        for &i in &members {
+            for &k in &triangles[i] {
+                if !touched.contains(&faces[k]) {
+                    touched.push(faces[k]);
+                }
+            }
+            for (a, b) in [(0, 1), (1, 2), (0, 2)] {
+                let (x, y) = (triangles[i][a], triangles[i][b]);
+                if side_of_ring(x, y) {
+                    let k = if (x + 1) % n == y { x } else { y };
+                    ends.push(list[between[k]].edge);
+                }
+            }
+        }
+        let mut tags: Vec<FaceTag> = touched.iter().map(|f| body.faces[*f].tag).collect();
+        tags.sort_unstable();
+        tags.dedup();
+        let copies = touched.iter().map(|&f| &body.faces[f].origin.copies).max().cloned().unwrap_or_default();
+        let contacts = touched.iter().map(|&f| (f, center - out_normal(&body.faces[f], center) * (side * r), None)).collect();
+        balls.push((v, Ball { center, radius: r, side, contacts, arcs: Vec::new(), between: tags, copies, grooves: Vec::new(), also: Vec::new(), ends }));
+    }
+    // A short blend along each side two triangles share that isn't a blend already, between two balls.
+    let mut phantoms = Vec::new();
+    for i in 0..m {
+        for j in i + 1..m {
+            let Some((a, b)) = shares(triangles[i], triangles[j]) else { continue };
+            if side_of_ring(a, b) || find(&group, i) == find(&group, j) {
+                continue;
+            }
+            let (fa, fb) = (faces[a], faces[b]);
+            let (from, to) = (index_of(i), index_of(j));
+            let (c0, c1) = (balls[from - first].1.center, balls[to - first].1.center);
+            let d = (c1 - c0).normalized();
+            let (na, nb) = (out_normal(&body.faces[fa], point), out_normal(&body.faces[fb], point));
+            // Convex, it turns from left to right the way it runs, seen from outside, and concave the other way.
+            let (left, right) = if (na.cross(nb).dot(d) > 0.0) == (side < 0.0) { (fa, fb) } else { (fb, fa) };
+            let (t0, t1) = ((c0 - point).dot(d), (c1 - point).dot(d));
+            phantoms.push(Phantom { left, right, from, to, start: point + d * (t0 - r), end: point + d * (t1 + r) });
+        }
+    }
+    Ok((balls, phantoms))
 }
 
 /// Where two curves cross, as parameters along each and the point, by Gauss-Newton from a start on each. Each gives its
@@ -2151,7 +2381,7 @@ fn ball_face(work: &Body, ball: &Ball, feature: u32) -> Result<Face> {
         }
     };
     let mut left: Vec<Coedge> = ball.arcs.clone();
-    if left.len() < 2 || (ball.grooves.is_empty() && left.len() != 3) {
+    if left.len() < 2 || (ball.grooves.is_empty() && left.len() < 3) {
         return Err(Error::Internal(format!("a ball corner has {} arcs", left.len())));
     }
     let mut lp = vec![left.remove(0)];
@@ -2305,7 +2535,7 @@ fn fit_chain(
         if vanishes_at(body, e, vertex) {
             return Ok(Finish::Point);
         }
-        if let Some(k) = balls.iter().position(|(v, b)| *v == vertex || b.also.contains(&vertex)) {
+        if let Some(k) = balls.iter().position(|(v, b)| (*v == vertex && (b.ends.is_empty() || b.ends.contains(&e.edge))) || b.also.contains(&vertex)) {
             return Ok(Finish::Ball(k));
         }
         let end = end_at(at_vertex, uses, vertex, e)?;
@@ -2326,7 +2556,18 @@ fn fit_chain(
     // How much of each element it runs along: all of it, except where it stops short of a ball corner.
     let mut bounds: Vec<(f64, f64)> = vec![(0.0, 1.0); els.len()];
     let stop_at_ball = |k: usize, e: &Element, from_end: bool| -> Result<f64> {
-        station_through(body, e, balls[k].1.center, from_end).filter(|s| *s > 1e-6 && *s < 1.0 - 1e-6).ok_or_else(|| {
+        let c = balls[k].1.center;
+        // Along a straight edge, the ball can be past the edge's end, where corners are close together and the faces
+        // meet at a slant: the blend runs on along the edge's line to it. Whether there's room between the two ends is
+        // seen below.
+        if let Curve::Line { .. } = body.edges[e.edge].curve {
+            let (a, b) = (e.point(body, 0.0), e.point(body, 1.0));
+            let s = (c - a).dot(b - a) / (b - a).norm2();
+            if (-1.0..=2.0).contains(&s) {
+                return Ok(s);
+            }
+        }
+        station_through(body, e, c, from_end).filter(|s| *s > 1e-6 && *s < 1.0 - 1e-6).ok_or_else(|| {
             Error::InvalidInput(format!("{}: there's no room for its corner", too_big(kind)))
         })
     };
@@ -2975,6 +3216,7 @@ fn assemble(
     pyramids: &mut [Pyramid],
     chain_index: usize,
     ridden: &mut Vec<Ridden>,
+    mut inserted: Option<&mut Vec<(usize, Vec<Coedge>)>>,
 ) -> Result<()> {
     let els = &chain.elements;
     let Shape { surfaces, params, cuts, joints, lead, side, rides } = *shape;
@@ -3334,6 +3576,10 @@ fn assemble(
         for (f, mut list) in pieces_of_face {
             if which == 1 {
                 list.reverse();
+            }
+            if let Some(out) = inserted.as_deref_mut() {
+                out.push((f, list));
+                continue;
             }
             let gone: Vec<usize> = els.iter().filter(|e| face_of(e) == f).map(|e| e.edge).collect();
             replace_in_loop(&mut work.faces[f], &gone, &list)?;

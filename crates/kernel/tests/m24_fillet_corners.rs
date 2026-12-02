@@ -4,6 +4,7 @@
 //! walls is held to a closed form worked out with none of the kernel.
 
 use coreshape::profile::{PathBuilder, Profile, Wire};
+use std::collections::HashSet;
 use coreshape::rolling::fillet_fitted;
 use coreshape::spline::Spline;
 use coreshape::surface::Surface;
@@ -511,3 +512,160 @@ fn a_second_fillet_of_a_smaller_radius_runs_on_up_between_the_first_ones() {
     }
 }
 
+/// A convex polytope's vertices and, for each half-space n . x <= d that has a face, its vertices in order round it,
+/// counterclockwise seen from outside.
+fn polytope(planes: &[(Vec3, f64)]) -> (Vec<Vec3>, Vec<(usize, Vec<usize>)>) {
+    let mut points: Vec<Vec3> = Vec::new();
+    let n = planes.len();
+    for i in 0..n {
+        for j in i + 1..n {
+            for k in j + 1..n {
+                let (a, b, c) = (planes[i].0, planes[j].0, planes[k].0);
+                let det = a.dot(b.cross(c));
+                if det.abs() < 1e-12 {
+                    continue;
+                }
+                let p = (b.cross(c) * planes[i].1 + c.cross(a) * planes[j].1 + a.cross(b) * planes[k].1) / det;
+                if planes.iter().all(|(m, d)| m.dot(p) <= d + 1e-9) && !points.iter().any(|q| q.dist(p) < 1e-9) {
+                    points.push(p);
+                }
+            }
+        }
+    }
+    let mut faces = Vec::new();
+    for (i, (m, d)) in planes.iter().enumerate() {
+        let mut on: Vec<usize> = (0..points.len()).filter(|&k| (m.dot(points[k]) - d).abs() < 1e-9).collect();
+        if on.len() < 3 {
+            continue;
+        }
+        let mid = on.iter().fold(Vec3::ZERO, |s, k| s + points[*k]) / on.len() as f64;
+        let x = (points[on[0]] - mid).normalized();
+        let y = m.cross(x);
+        on.sort_by(|a, b| {
+            let (p, q) = (points[*a] - mid, points[*b] - mid);
+            p.dot(y).atan2(p.dot(x)).total_cmp(&q.dot(y).atan2(q.dot(x)))
+        });
+        faces.push((i, on));
+    }
+    (points, faces)
+}
+
+/// The polytope as a solid: each face filled and all sewn together.
+fn polytope_solid(planes: &[(Vec3, f64)]) -> Body {
+    let (points, faces) = polytope(planes);
+    let sheets: Vec<Body> = faces
+        .iter()
+        .map(|(i, on)| {
+            let origin = points[on[0]];
+            let frame = Frame::new(origin, planes[*i].0, (points[on[1]] - origin).normalized());
+            let local: Vec<Vec2> = on
+                .iter()
+                .map(|k| {
+                    let q = frame.to_local(points[*k]);
+                    v2(q.x, q.y)
+                })
+                .collect();
+            fill(&Profile::new(Wire::polygon(&local)), &frame, 1).unwrap()
+        })
+        .collect();
+    let refs: Vec<&Body> = sheets.iter().collect();
+    sew(&refs, 1e-7).unwrap()
+}
+
+/// The volume of the polytope moved in by r and grown by a ball of r, by Steiner's formula: the volume, area and edges
+/// of the polytope moved in, which is its half-spaces each moved in.
+fn polytope_opened(planes: &[(Vec3, f64)], r: f64) -> f64 {
+    let inner: Vec<(Vec3, f64)> = planes.iter().map(|(m, d)| (*m, d - r)).collect();
+    let (points, faces) = polytope(&inner);
+    let (mut volume, mut area, mut mean) = (0.0, 0.0, 0.0);
+    for (i, on) in &faces {
+        let (m, d) = inner[*i];
+        let mut a = Vec3::ZERO;
+        for k in 0..on.len() {
+            a += points[on[k]].cross(points[on[(k + 1) % on.len()]]);
+        }
+        let a = a.dot(m) / 2.0;
+        area += a;
+        volume += d * a / 3.0;
+    }
+    for x in 0..faces.len() {
+        for y in x + 1..faces.len() {
+            let shared: HashSet<usize> = faces[x].1.iter().copied().filter(|k| faces[y].1.contains(k)).collect();
+            if shared.len() == 2 {
+                let ends: Vec<usize> = shared.into_iter().collect();
+                let angle = inner[faces[x].0].0.dot(inner[faces[y].0].0).clamp(-1.0, 1.0).acos();
+                mean += points[ends[0]].dist(points[ends[1]]) * angle / 2.0;
+            }
+        }
+    }
+    volume + area * r + mean * r * r + 4.0 * PI * r.powi(3) / 3.0
+}
+
+/// A block 20 by 20 by 10 with a pyramid on top up to `apex`, as half-spaces.
+fn pyramid_on_block(apex: Vec3) -> Vec<(Vec3, f64)> {
+    let inside = v3(10.0, 10.0, 5.0);
+    let base = [v3(0.0, 0.0, 10.0), v3(20.0, 0.0, 10.0), v3(20.0, 20.0, 10.0), v3(0.0, 20.0, 10.0)];
+    let mut planes = vec![(-Vec3::Z, 0.0), (-Vec3::X, 0.0), (Vec3::X, 20.0), (-Vec3::Y, 0.0), (Vec3::Y, 20.0)];
+    for k in 0..4 {
+        let (a, b) = (base[k], base[(k + 1) % 4]);
+        let mut n = (b - a).cross(apex - a).normalized();
+        if n.dot(inside - a) > 0.0 {
+            n = -n;
+        }
+        planes.push((n, n.dot(a)));
+    }
+    planes
+}
+
+/// An octahedron, each face moved out by its offset, and tilted a little by `tilt` so no two edges are in line.
+fn octahedron(offsets: [f64; 8], tilt: f64) -> Vec<(Vec3, f64)> {
+    let mut planes = Vec::new();
+    let mut k = 0;
+    for sx in [-1.0, 1.0] {
+        for sy in [-1.0, 1.0] {
+            for sz in [-1.0, 1.0] {
+                let w = k as f64;
+                let n = v3(sx * (1.0 + tilt * (0.7 * w).sin()), sy * (1.0 + tilt * (1.3 * w + 1.0).sin()), sz * (1.0 + tilt * (2.1 * w + 2.0).sin()));
+                planes.push((n.normalized(), offsets[k]));
+                k += 1;
+            }
+        }
+    }
+    planes
+}
+
+#[test]
+fn four_or_more_fillets_at_a_corner_meet_as_balls_of_three_joined_by_short_blends() {
+    // With every edge rounded, a convex polyhedron becomes what balls inside it reach: the polyhedron moved in, grown by
+    // the ball, held here to Steiner's formula worked out with none of the kernel. Where four faces meet at a point, no
+    // one ball touches them all unless they're even, as at an even pyramid's tip or an octahedron's corners: in general
+    // the corner moved in has two corners of three faces joined by a short edge, so the blend has a ball for each and a
+    // short blend between them along that edge, which the part doesn't have. The exact route used to leave a peak there.
+    let r = 1.0;
+    for (what, planes, faces) in [
+        ("an even pyramid's tip, one ball touching four faces", pyramid_on_block(v3(10.0, 10.0, 20.0)), 34),
+        ("a pyramid's tip off centre, two balls and a short blend", pyramid_on_block(v3(7.0, 12.0, 22.0)), 44),
+        ("an octahedron", octahedron([10.0; 8], 0.0), 26),
+    ] {
+        let body = polytope_solid(&planes);
+        let all: Vec<usize> = (0..body.edges.len()).collect();
+        let out = fillet(&body, &all, r, 2).unwrap();
+        close(check(&out), polytope_opened(&planes, r), 1e-12, what);
+        assert_eq!(out.faces.len(), faces, "{what}: faces");
+    }
+    // Corners close together on a slant, where each ball's centre is past the short edge between them, along its line:
+    // the exact route's blocks cut into the next corner there, 15 too much at radius 1, and it hands them over now.
+    let planes = octahedron([10.0, 11.0, 9.5, 10.5, 10.2, 9.0, 11.5, 10.0], 0.15);
+    let body = polytope_solid(&planes);
+    let all: Vec<usize> = (0..body.edges.len()).collect();
+    for r in [1.0, 2.5] {
+        close(check(&fillet(&body, &all, r, 2).unwrap()), polytope_opened(&planes, r), 1e-12, &format!("a tilted octahedron at {r}"));
+    }
+    // Concave too: a hollow inside a block, every edge of it filled in, is the block less what balls in the hollow reach.
+    for (what, planes) in [("an octahedral hollow", octahedron([6.0; 8], 0.0)), ("a tilted octahedral hollow", octahedron([6.0, 6.5, 5.5, 6.2, 6.1, 5.8, 6.4, 6.0], 0.15))] {
+        let block = box_solid(&Frame { origin: v3(-15.0, -15.0, -15.0), ..Frame::WORLD }, 30.0, 30.0, 30.0, 1).unwrap();
+        let hollow = boolean::subtract(&block, &polytope_solid(&planes)).unwrap();
+        let inside: Vec<usize> = (0..hollow.edges.len()).filter(|&e| hollow.edge_midpoint(e).norm() < 14.0).collect();
+        close(check(&fillet(&hollow, &inside, 1.0, 2).unwrap()), 27000.0 - polytope_opened(&planes, 1.0), 1e-12, what);
+    }
+}
