@@ -28,6 +28,15 @@ pub(crate) enum Kind {
     Chamfer(f64),
 }
 
+impl Kind {
+    /// The radius, or the chamfer's distance.
+    pub(crate) fn size(self) -> f64 {
+        match self {
+            Kind::Fillet(r) | Kind::Chamfer(r) => r,
+        }
+    }
+}
+
 /// A face's trace in the cross-section plane, near the corner.
 #[derive(Clone, Copy, Debug)]
 enum Trace {

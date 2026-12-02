@@ -158,6 +158,23 @@ fn is_sharp_at(body: &Body, uses: &[Vec<(usize, usize, usize, bool)>], e: usize,
     out_normal(&body.faces[a.0], p).cross(out_normal(&body.faces[b.0], p)).norm() > 1e-3
 }
 
+/// Whether an edge is a crease where a blend's ball touches it, near one of its ends: sharp right at the end, or turning
+/// sharp within `reach` of it, as the rails of a loft that are smooth only right at the end section do.
+fn creases_near(body: &Body, uses: &[Vec<(usize, usize, usize, bool)>], g: usize, v: usize, reach: f64) -> bool {
+    if is_sharp_at(body, uses, g, v) {
+        return true;
+    }
+    let e = &body.edges[g];
+    let length = (e.t1 - e.t0) * e.curve.speed_bound();
+    let along = (2.0 * reach / length.max(1e-12)).min(1.0);
+    let t = if e.v0 == v { e.t0 + (e.t1 - e.t0) * along } else { e.t1 - (e.t1 - e.t0) * along };
+    let p = e.curve.eval(t);
+    let [x, y] = uses[g].as_slice() else {
+        return false;
+    };
+    out_normal(&body.faces[x.0], p).cross(out_normal(&body.faces[y.0], p)).norm() > 2e-3
+}
+
 /// Whether an element's two faces are tangent at one of its ends, so a blend along it narrows to nothing there.
 fn vanishes_at(body: &Body, e: &Element, v: usize) -> bool {
     let p = body.vertices[v];
@@ -231,6 +248,37 @@ fn chains_of(body: &Body, selected: &[usize], uses: &[Vec<(usize, usize, usize, 
         chains.push(Chain { elements, closed });
     }
     Ok(chains)
+}
+
+/// Splits chains where they pass a vertex at which an edge that isn't theirs creases near the ball, so each part ends
+/// there and the two meet in a mitre, as two blends ending at a corner whose third edge is left sharp do. A closed chain
+/// with one such vertex becomes one open chain that starts and finishes there.
+fn split_at_creases(body: &Body, chains: Vec<Chain>, uses: &[Vec<(usize, usize, usize, bool)>], at_vertex: &[Vec<usize>], reach: f64) -> Vec<Chain> {
+    let mut out = Vec::new();
+    for chain in chains {
+        let els = &chain.elements;
+        let mine = |g: usize| els.iter().any(|e| e.edge == g);
+        let creased = |v: usize| at_vertex[v].iter().any(|&g| !mine(g) && creases_near(body, uses, g, v, reach));
+        let joints: Vec<usize> = (0..els.len()).filter(|&j| (j > 0 || chain.closed) && creased(els[j].start)).collect();
+        if joints.is_empty() {
+            out.push(chain);
+            continue;
+        }
+        // From the first such place round, or from the chain's start.
+        let mut order: Vec<Element> = els.clone();
+        if chain.closed {
+            order.rotate_left(joints[0]);
+        }
+        let mut piece: Vec<Element> = Vec::new();
+        for (k, e) in order.iter().enumerate() {
+            if k > 0 && creased(e.start) && !piece.is_empty() {
+                out.push(Chain { elements: std::mem::take(&mut piece), closed: false });
+            }
+            piece.push(*e);
+        }
+        out.push(Chain { elements: piece, closed: false });
+    }
+    out
 }
 
 /// Which way a chain's ball sits: -1 inside the body on a convex chain, +1 outside on a concave one. It has to be the same
@@ -636,8 +684,22 @@ impl<'a> Solver<'a> {
     }
 }
 
-/// Where along an element a blend's side crosses a knot line of a free-form face, since a surface can have a real kink
-/// there, which a fit should stop at instead of trying to bend through. As fractions along the element.
+/// Past which of a free-form surface's edges the foot of a point is, in the surface's own coordinates, as bits: none, or 1
+/// and then one bit for each of the low and high ends in u and in v it's clamped to. Past an edge the surface carries on
+/// along its tangents there, and past a corner as the corner's tangent plane, so its curvature jumps where this changes.
+fn past_edges(patch: &Patch, local: Vec3) -> u8 {
+    let foot = patch.foot(local);
+    if !foot.boundary {
+        return 0;
+    }
+    let ((u0, u1), (v0, v1)) = patch.domain();
+    let at = |x: f64, y: f64, span: f64| u8::from((x - y).abs() <= 1e-9 * span.max(1e-300));
+    1 | at(foot.u, u0, u1 - u0) << 1 | at(foot.u, u1, u1 - u0) << 2 | at(foot.v, v0, v1 - v0) << 3 | at(foot.v, v1, v1 - v0) << 4
+}
+
+/// Where along an element a blend's side crosses a knot line of a free-form face, or goes past one of its surface's edges,
+/// since a surface can have a real kink there, which a fit should stop at instead of trying to bend through. As fractions
+/// along the element.
 fn knot_crossings(body: &Body, e: &Element, solver: &Solver, kind_at: &dyn Fn(f64) -> Kind) -> Vec<f64> {
     const SAMPLES: usize = 48;
     let mut out = Vec::new();
@@ -688,6 +750,36 @@ fn knot_crossings(body: &Body, e: &Element, solver: &Solver, kind_at: &dyn Fn(f6
             let foot = patch.foot(frame.to_local(if which == 0 { a } else { b }));
             Some([foot.u, foot.v])
         };
+        // Past which of the surface's edges a side is, where it carries on along its tangents, and how that changes too.
+        let past = |s: f64| -> Option<u8> {
+            let (a, b) = contact(s)?;
+            Some(past_edges(patch, frame.to_local(if which == 0 { a } else { b })))
+        };
+        let mut was = past(0.0);
+        for k in 1..=SAMPLES {
+            let (lo, hi) = ((k - 1) as f64 / SAMPLES as f64, k as f64 / SAMPLES as f64);
+            let now = past(hi);
+            if let (Some(a), Some(b)) = (was, now) {
+                if a != b {
+                    let (mut x, mut y) = (lo, hi);
+                    for _ in 0..40 {
+                        let m = (x + y) / 2.0;
+                        if past(m) == Some(a) {
+                            x = m;
+                        } else {
+                            y = m;
+                        }
+                    }
+                    // A hair before it: right on the edge, how far a point is from the surface jumps a little, and a
+                    // section there can't settle.
+                    let at = x - 2e-7;
+                    if at > 1e-6 && at < 1.0 - 1e-6 {
+                        out.push(at);
+                    }
+                }
+            }
+            was = now;
+        }
         let mut before = at(0.0);
         for k in 1..=SAMPLES {
             let (lo, hi) = ((k - 1) as f64 / SAMPLES as f64, k as f64 / SAMPLES as f64);
@@ -1209,7 +1301,10 @@ fn blend_with(body: &Body, edges: &[usize], kind: Kind, varying: Option<&Varying
         at_vertex[e.v0].push(i);
         at_vertex[e.v1].push(i);
     }
-    let chains = chains_of(body, edges, &uses, &at_vertex)?;
+    let mut chains = chains_of(body, edges, &uses, &at_vertex)?;
+    if varying.is_none() {
+        chains = split_at_creases(body, chains, &uses, &at_vertex, kind.size());
+    }
     let index = Index::new(body);
     let (mut balls, mut mitres, mut pyramids) = corners_of(body, &chains, kind, varying, &at_vertex, &uses)?;
     let fitted: Vec<Fitted> = chains.iter().map(|chain| fit_chain(body, &index, chain, kind, varying, &uses, &at_vertex, &balls, &mitres, &pyramids)).collect::<Result<_>>()?;
@@ -1340,7 +1435,7 @@ fn corners_of(body: &Body, chains: &[Chain], kind: Kind, varying: Option<&Varyin
                 let (Some(third), Some(shared)) = (third, shared) else {
                     return refuse("in a way this can't follow");
                 };
-                if !is_sharp_at(body, uses, third, v) {
+                if !creases_near(body, uses, third, v, kind.size()) {
                     return refuse("where the edge left between them is smooth");
                 }
                 if side_of(body, &chains[a.0])? != side_of(body, &chains[b.0])? {
@@ -1509,6 +1604,9 @@ fn meet_three(body: &Body, chains: &[Chain], fitted: &[Fitted], p: &mut Pyramid,
         if !(va > da.0 && va < da.1 && vb > db.0 && vb < db.1) {
             return Err(Error::InvalidInput(format!("{}: there isn't room for the corner", too_big(kind))));
         }
+        if !(fits_out_to(body, pa, ua, face, va0, va, kind.size()) && fits_out_to(body, pb, ub, face, vb0, vb, kind.size())) {
+            return Err(Error::NearDegenerate(format!("{}: it doesn't keep to its faces as far past the corner as it meets the others", too_big(kind))));
+        }
         let points = trace_between(surface(a), surface(b), q, p.apex).ok_or_else(|| Error::NearDegenerate(format!("{}: where it meets the others at a corner couldn't be traced", too_big(kind))))?;
         let pair = &mut p.pairs[k];
         pair.q = q;
@@ -1547,6 +1645,40 @@ fn trace_between(a: &Surface, b: &Surface, from: Vec3, to: Vec3) -> Option<Vec<V
     Some(points)
 }
 
+/// How far past a chain's end, in its radius or distance, the fit is held to `FIT` while fitting. A corner that meets the
+/// other further out checks the fit out to there with `fits_out_to`.
+const PAST_CHECKED: f64 = 1.0;
+
+/// Whether one side of a chain's patch, `u` fixed, is within the fit of its face from where the fit was checked past the
+/// end, at `vertex` plus or minus `PAST_CHECKED` times `size`, out to `to`. Nearer in than that, it was checked already.
+fn fits_out_to(body: &Body, patch: &Patch, u: f64, face: usize, vertex: f64, to: f64, size: f64) -> bool {
+    let reach = PAST_CHECKED * size;
+    if (to - vertex).abs() <= reach {
+        return true;
+    }
+    let from = vertex + reach * (to - vertex).signum();
+    let surface = &body.faces[face].surface;
+    (0..=64).all(|k| surface.sdf(patch.eval(u, from + (to - from) * k as f64 / 64.0)).abs() <= 2.0 * FIT)
+}
+
+/// The curve where two surfaces meet, through traced points from one given end to the other. Followed on both surfaces as
+/// usual, unless they meet so nearly tangentially that following them moves its ends off the points it was asked to run
+/// between, as where a corner's third edge is only a little sharp: then a spline through the points, which ends exactly
+/// there and is as close to both as the points are.
+fn meeting_curve(points: Vec<Vec3>, x: &Surface, y: &Surface) -> Result<Curve> {
+    let (first, last) = (points[0], points[points.len() - 1]);
+    let followed = sampled_from_points(points.clone(), x, y)?;
+    let (t0, t1) = match &followed {
+        Curve::Sampled(c) => (0.0, (c.points.len() - 1) as f64),
+        _ => return Ok(followed),
+    };
+    let off = followed.eval(t0).dist(first).max(followed.eval(t1).dist(last));
+    if off <= 1e-9 * (1.0 + first.norm().max(last.norm())) {
+        return Ok(followed);
+    }
+    Ok(Curve::Spline(Arc::new(Spline::through(&points)?)))
+}
+
 /// Where two chains meeting at a mitre cut each other: from where their sides on the face they share cross, to where their
 /// other sides reach the third edge, which at a regular corner they do at one point.
 fn meet(body: &Body, chains: &[Chain], fitted: &[Fitted], m: &mut Mitre, kind: Kind) -> Result<()> {
@@ -1563,7 +1695,13 @@ fn meet(body: &Body, chains: &[Chain], fitted: &[Fitted], m: &mut Mitre, kind: K
     let (pa, ua, va0, da) = info(0);
     let (pb, ub, vb0, db) = info(1);
     let gap = 4.0 * FIT;
-    let (va_q, vb_q, q) = cross_curves(&along(pa, ua, da), &along(pb, ub, db), va0, vb0, gap).ok_or_else(|| refuse("have sides on the face they share that don't cross"))?;
+    // Where the two chains carry on smoothly from each other and the ball at the corner already touches all three faces,
+    // as by a loft's rail that's square to the rim, their sides on the face they share only touch there.
+    let touching = || -> Option<(f64, f64, Vec3)> {
+        let (p, q) = (pa.eval(ua, va0), pb.eval(ub, vb0));
+        (p.dist(q) <= gap).then_some((va0, vb0, (p + q) * 0.5))
+    };
+    let (va_q, vb_q, q) = cross_curves(&along(pa, ua, da), &along(pb, ub, db), va0, vb0, gap).or_else(touching).ok_or_else(|| refuse("have sides on the face they share that don't cross"))?;
     let c = &body.edges[m.third_edge];
     let tc = if c.v0 == m.vertex { c.t0 } else { c.t1 };
     let on_c = |t: f64| -> (Vec3, Vec3) { (c.curve.eval(t), c.curve.derivative(t)) };
@@ -1576,11 +1714,30 @@ fn meet(body: &Body, chains: &[Chain], fitted: &[Fitted], m: &mut Mitre, kind: K
     if !(ta.min(tb) > c.t0 && ta.max(tb) < c.t1) {
         return Err(Error::InvalidInput(format!("{}: it uses up the whole of the edge left sharp at its corner", too_big(kind))));
     }
+    // Where they meet further past their ends than the fit was held to, it has to hold out to there too.
+    let other = |k: usize| -> usize {
+        let (i, at_finish) = m.chains[k];
+        let els = &chains[i].elements;
+        let e = if at_finish { &els[els.len() - 1] } else { &els[0] };
+        if e.left == m.shared {
+            e.right
+        } else {
+            e.left
+        }
+    };
+    let size = kind.size();
+    let held = fits_out_to(body, pa, ua, m.shared, va0, va_q, size)
+        && fits_out_to(body, pb, ub, m.shared, vb0, vb_q, size)
+        && fits_out_to(body, pa, 1.0 - ua, other(0), va0, va_m, size)
+        && fits_out_to(body, pb, 1.0 - ub, other(1), vb0, vb_m, size);
+    if !held {
+        return Err(Error::NearDegenerate(format!("{}: it doesn't keep to its faces as far past the corner as it meets the other", too_big(kind))));
+    }
     let (sa, sb) = (&fitted[m.chains[0].0].surfaces, &fitted[m.chains[1].0].surfaces);
     let (sa, sb) = (&sa[if m.chains[0].1 { sa.len() - 1 } else { 0 }], &sb[if m.chains[1].1 { sb.len() - 1 } else { 0 }]);
     let traced = |x: &Surface, y: &Surface, from: Vec3, to: Vec3| -> Result<Curve> {
         let points = trace_between(x, y, from, to).ok_or_else(|| Error::NearDegenerate(format!("{}: where it meets the other at a corner couldn't be traced", too_big(kind))))?;
-        sampled_from_points(points, x, y)
+        meeting_curve(points, x, y)
     };
     m.q = q;
     if ma.dist(mb) <= 2.0 * gap {
@@ -1855,31 +2012,36 @@ fn fit_chain(
             if in_chain(g) {
                 continue;
             }
-            if is_sharp_at(body, uses, g, v) {
-                return Err(crease());
-            }
             // Smooth at the vertex isn't enough: the ball touches a little way along, and rolling over a crease there
-            // is a corner blend too, as on the rails of a loft that are only smooth right at the end.
-            let e = &body.edges[g];
-            let length = (e.t1 - e.t0) * e.curve.speed_bound();
-            let along = (2.0 * reach / length.max(1e-12)).min(1.0);
-            let t = if e.v0 == v { e.t0 + (e.t1 - e.t0) * along } else { e.t1 - (e.t1 - e.t0) * along };
-            let p = e.curve.eval(t);
-            if let [x, y] = uses[g].as_slice() {
-                if out_normal(&body.faces[x.0], p).cross(out_normal(&body.faces[y.0], p)).norm() > 2e-3 {
-                    return Err(crease());
-                }
+            // is a corner too, as on the rails of a loft that are only smooth right at the end. Chains are split at such
+            // places to meet in a mitre, except where the radius varies.
+            if creases_near(body, uses, g, v, reach) {
+                return Err(crease());
             }
         }
     }
 
     // Stations, doubling until the fit holds.
     let lengths: Vec<f64> = els.iter().map(|e| (0..8).map(|k| e.point(body, k as f64 / 8.0).dist(e.point(body, (k + 1) as f64 / 8.0))).sum::<f64>()).collect();
-    let along = |left: bool| -> Vec<usize> {
+    // The faces a ball by an element can be touching: its own, and those of the elements near it along the chain, since by
+    // a joint it can be touching the next one along. Only near ones: a chain split at a crease can come back round to the
+    // face across it, and a ball by that end mustn't take that face for its own.
+    let gap_between = |i: usize, k: usize| -> f64 {
+        let n = els.len();
+        let forward = |a: usize, b: usize| -> f64 { (1..(b + n - a) % n).map(|j| lengths[(a + j) % n]).sum() };
+        if chain.closed {
+            forward(i, k).min(forward(k, i))
+        } else if k > i {
+            lengths[i + 1..k].iter().sum()
+        } else {
+            lengths[k + 1..i].iter().sum()
+        }
+    };
+    let near_faces = |i: usize, left: bool| -> Vec<usize> {
         let mut list: Vec<usize> = Vec::new();
-        for e in els {
+        for (k, e) in els.iter().enumerate() {
             let f = if left { e.left } else { e.right };
-            if !list.contains(&f) {
+            if (k == i || gap_between(i, k) < 4.0 * size) && !list.contains(&f) {
                 list.push(f);
             }
         }
@@ -1887,12 +2049,15 @@ fn fit_chain(
     };
     // The current element's face first, for where a point is equally on two.
     let solver_at = |e: &Element| {
-        let mut lefts = along(true);
-        let mut rights = along(false);
+        let i = els.iter().position(|x| x.edge == e.edge).unwrap_or(0);
+        let mut lefts = near_faces(i, true);
+        let mut rights = near_faces(i, false);
         lefts.sort_by_key(|f| *f != e.left);
         rights.sort_by_key(|f| *f != e.right);
         Solver { lefts, rights, kind, side, body, index }
     };
+    // Past an open end, on the end element's own faces as they carry on.
+    let solver_past = |e: &Element, kind: Kind| Solver { lefts: vec![e.left], rights: vec![e.right], kind, side, body, index };
     // Where it isn't the same all along, what it is at each place.
     let law = varying.map(|v| Law::new(v, chain, body, &lengths)).transpose()?;
     let kind_at = |i: usize, s: f64| -> Kind { law.as_ref().map_or(kind, |l| Kind::Fillet(l.radius(i, s))) };
@@ -2114,22 +2279,25 @@ fn fit_chain(
         // Past open ends, far enough that the end's third face cuts the whole section.
         let mut before: Vec<Station> = Vec::new();
         let mut after: Vec<Station> = Vec::new();
+        let (mut breaks_before, mut breaks_after): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
         if let Some(Finish::Cut(a) | Finish::Mitre(_, a) | Finish::Pyramid(_, a)) = &start_end {
             let step = lengths[0] / per_element[0] as f64;
-            let solver = Solver { kind: kind_at(0, 0.0), ..solver_at(&els[0]) };
+            let solver = solver_past(&els[0], kind_at(0, 0.0));
             // Into a mitre, as far as it might take to reach where the other chain's side crosses this one's, which at a
             // reflex corner is past the corner.
             let at_least = if matches!(start_end, Some(Finish::Mitre(..) | Finish::Pyramid(..))) { 4.0 * size } else { 0.0 };
-            before = extend(body, &solver, els[0].point(body, 0.0), els[0].tangent(body, 0.0), -step.min(size * 0.5).max(size * 0.05), a.third, stations[0].clone(), els[0].point(body, 0.5), kind, at_least)?;
+            (before, breaks_before) = extend(body, &solver, els[0].point(body, 0.0), els[0].tangent(body, 0.0), -step.min(size * 0.5).max(size * 0.05), a.third, stations[0].clone(), els[0].point(body, 0.5), kind, at_least)?;
         }
         if let Some(Finish::Cut(z) | Finish::Mitre(_, z) | Finish::Pyramid(_, z)) = &finish_end {
             let l = els.len() - 1;
             let step = lengths[l] / per_element[l] as f64;
-            let solver = Solver { kind: kind_at(l, 1.0), ..solver_at(&els[l]) };
+            let solver = solver_past(&els[l], kind_at(l, 1.0));
             let at_least = if matches!(finish_end, Some(Finish::Mitre(..) | Finish::Pyramid(..))) { 4.0 * size } else { 0.0 };
-            after = extend(body, &solver, els[l].point(body, 1.0), els[l].tangent(body, 1.0), step.min(size * 0.5).max(size * 0.05), z.third, stations[stations.len() - 1].clone(), els[l].point(body, 0.5), kind, at_least)?;
+            (after, breaks_after) = extend(body, &solver, els[l].point(body, 1.0), els[l].tangent(body, 1.0), step.min(size * 0.5).max(size * 0.05), z.third, stations[stations.len() - 1].clone(), els[l].point(body, 0.5), kind, at_least)?;
         }
         let lead = before.len();
+        // Where fits start afresh past the ends, among all the stations.
+        let past_breaks: Vec<usize> = breaks_before.iter().map(|k| lead - 1 - k).chain(breaks_after.iter().map(|k| lead + stations.len() + k)).collect();
         let mut all: Vec<Station> = before.into_iter().rev().collect();
         all.extend(stations.iter().cloned());
         all.extend(after);
@@ -2173,7 +2341,7 @@ fn fit_chain(
         let mut patches = Vec::with_capacity(cuts.len());
         let mut worst = 0.0f64;
         for &(a, b) in &cuts {
-            let mut breaks: Vec<usize> = joints.iter().chain(stops.iter()).map(|j| lead + j).filter(|j| *j > a && *j < b).map(|j| j - a).collect();
+            let mut breaks: Vec<usize> = joints.iter().chain(stops.iter()).map(|j| lead + j).chain(past_breaks.iter().copied()).filter(|j| *j > a && *j < b).map(|j| j - a).collect();
             breaks.sort_unstable();
             breaks.dedup();
             let patch = patch_through(&all[a..=b], &params[a..=b], &breaks).map_err(|e| match e {
@@ -2181,12 +2349,27 @@ fn fit_chain(
                 other => other,
             })?;
             // Halfway between stations, where a fit is at its worst, measured on the faces themselves. What's past
-            // an open end gets cut off, so it doesn't count.
-            for j in a.max(lead)..b.min(lead + stations.len() - 1) {
+            // an open end gets cut off, so it doesn't count, except into a mitre or where chamfers meet at a point, where
+            // what's past the end can be where it meets the other.
+            let keeps = |end: &Option<Finish>| matches!(end, Some(Finish::Mitre(..) | Finish::Pyramid(..)));
+            let first = if keeps(&start_end) { a } else { a.max(lead) };
+            let last = if keeps(&finish_end) { b } else { b.min(lead + stations.len() - 1) };
+            for j in first..last {
                 let v = (params[j] + params[j + 1]) / 2.0;
+                // Past an end, only as far as a corner usually reaches: where it meets the other further out, that's
+                // checked once it's known.
+                if (j < lead && params[lead] - v > PAST_CHECKED * size) || (j >= lead + stations.len() - 1 && v - params[lead + stations.len() - 1] > PAST_CHECKED * size) {
+                    continue;
+                }
                 let (pa, pb) = (patch.eval(0.0, v), patch.eval(1.0, v));
                 // By a joint it can be on the next element's face, whose surface may not be this one's.
-                let solver = solver_at(&els[owner[j - lead]]);
+                let solver = if j < lead {
+                    solver_past(&els[0], kind)
+                } else if j >= lead + stations.len() - 1 {
+                    solver_past(&els[els.len() - 1], kind)
+                } else {
+                    solver_at(&els[owner[j - lead]])
+                };
                 // Where a side rides on an edge, it has to stay on the edge.
                 let off = |which: usize, q: Vec3, list: &[usize]| -> f64 {
                     match riding_at(v, which) {
@@ -2238,14 +2421,37 @@ struct Ridden {
 /// Stations beyond an open end, until the third face has been passed by every point of the section. `inside` is a
 /// point of the edge away from its end, which says which side of that face is the near one. A section's plane keeps
 /// the direction of travel, which says which face is on which side, also going backward from a chain's start, where
-/// the step is negative.
+/// the step is negative. With them, where among them a fit has to start afresh: where a side crosses a knot line of
+/// its face's surface or goes past one of its edges, where the surface carries on only along its tangents. That
+/// matters into a mitre, which keeps some of what's past the end, so those are looked for only when `at_least` asks to
+/// go some way past.
 #[allow(clippy::too_many_arguments)]
-fn extend(body: &Body, solver: &Solver, from: Vec3, travel: Vec3, step: f64, third: usize, first: Station, inside: Vec3, kind: Kind, at_least: f64) -> Result<Vec<Station>> {
+fn extend(body: &Body, solver: &Solver, from: Vec3, travel: Vec3, step: f64, third: usize, first: Station, inside: Vec3, kind: Kind, at_least: f64) -> Result<(Vec<Station>, Vec<usize>)> {
     let c = &body.faces[third];
     let near_side = c.surface.sdf(inside);
     let points = |s: &Station| -> Vec<Vec3> { s.section.iter().map(|q| q.point()).chain([s.mid]).collect() };
+    // For each side, between which knot lines of its face's surface it is, where it has them, and past which of the
+    // surface's edges, where past an edge the surface carries on along its tangents there, and past a corner along the
+    // corner's tangent plane.
+    let cell = |face: usize, p: Vec3| -> (u8, usize, usize) {
+        let surface = &body.faces[face].surface;
+        let Surface::Free { frame, patch } = surface else {
+            return (u8::from(!surface.foot_within(p)), 0, 0);
+        };
+        let local = frame.to_local(p);
+        let foot = patch.foot(local);
+        let knots = patch.interior_knots();
+        let count = |list: &[f64], x: f64| list.iter().filter(|k| **k < x).count();
+        (past_edges(patch, local), count(&knots[0], foot.u), count(&knots[1], foot.v))
+    };
+    let within = |s: &Station| -> [(u8, usize, usize); 2] {
+        let (a, b) = (s.section[0].point(), s.section[s.section.len() - 1].point());
+        [cell(solver.lefts[0], a), cell(solver.rights[0], b)]
+    };
     let mut out = Vec::new();
+    let mut breaks = Vec::new();
     let mut near = Some(first.center);
+    let mut was = within(&first);
     let mut passed = 0;
     let enough = |passed: usize, count: usize| passed >= 2 && count >= 3;
     let steps = ((at_least / step.abs()).ceil() as usize).max(200);
@@ -2253,10 +2459,52 @@ fn extend(body: &Body, solver: &Solver, from: Vec3, travel: Vec3, step: f64, thi
         // Further than it has to go, it stops where the faces stop giving a ball.
         let Some(st) = solver.station(from + travel * (step * k as f64), travel, near) else {
             if enough(passed, out.len()) {
-                return Ok(out);
+                return Ok((out, breaks));
             }
             return Err(Error::InvalidInput(too_big(kind)));
         };
+        let now = within(&st);
+        if at_least > 0.0 && now != was {
+            // Just where it goes past.
+            let (mut lo, mut hi) = (step * (k - 1) as f64, step * k as f64);
+            let mut at = None;
+            for _ in 0..48 {
+                let m = (lo + hi) / 2.0;
+                let Some(x) = solver.station(from + travel * m, travel, near) else { break };
+                if within(&x) == was {
+                    lo = m;
+                } else {
+                    hi = m;
+                    at = Some((m, x));
+                }
+            }
+            let start = step * (k - 1) as f64;
+            if let Some((m, x)) = at.filter(|(m, _)| (m - start).abs() > 1e-6 * step.abs() && (step * k as f64 - m).abs() > 1e-6 * step.abs()) {
+                // A fit needs three stretches between where it starts afresh: more stations before this one if it's
+                // close after the last such place.
+                let since = out.len() - breaks.last().map_or(0, |b| b + 1) + 1;
+                let more = 3usize.saturating_sub(since);
+                let mut ok = true;
+                let mut extra = Vec::new();
+                let mut from_near = near;
+                for j in 1..=more {
+                    let d = start + (m - start) * j as f64 / (more + 1) as f64;
+                    match solver.station(from + travel * d, travel, from_near) {
+                        Some(y) => {
+                            from_near = Some(y.center);
+                            extra.push(y);
+                        }
+                        None => ok = false,
+                    }
+                }
+                if ok {
+                    out.extend(extra);
+                    breaks.push(out.len());
+                    out.push(x);
+                }
+            }
+        }
+        was = now;
         near = Some(st.center);
         let beyond = points(&st).iter().all(|p| c.surface.sdf(*p) * near_side < 0.0);
         out.push(st);
@@ -2264,7 +2512,7 @@ fn extend(body: &Body, solver: &Solver, from: Vec3, travel: Vec3, step: f64, thi
             passed += 1;
         }
         if enough(passed, out.len()) && (step * k as f64).abs() >= at_least {
-            return Ok(out);
+            return Ok((out, breaks));
         }
     }
     Err(Error::NearDegenerate("a blend's end never gets past the face that should cut it".into()))
@@ -2783,6 +3031,7 @@ fn assemble(
         let sampled = |c: &Curve| -> Result<(f64, f64)> {
             match c {
                 Curve::Sampled(s) => Ok((0.0, (s.points.len() - 1) as f64)),
+                Curve::Spline(s) => Ok(s.domain()),
                 _ => Err(Error::Internal("a mitre's curve isn't sampled".into())),
             }
         };

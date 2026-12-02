@@ -268,15 +268,68 @@ fn the_rim_of_a_loft_can_be_filleted() {
     assert!(got < volume(&b));
 }
 
+/// Where a ball of radius `r` under the plane `z = top`, touching one face beside a rail, touches it right on the rail:
+/// the point of the rail whose ball centre, `r` in from the face, is `r` under the top. Found along the rail from its top.
+fn ball_on_rail(b: &Body, rail: usize, face: usize, top: f64, r: f64) -> Vec3 {
+    let e = &b.edges[rail];
+    let f = &b.faces[face];
+    let h = |t: f64| {
+        let p = e.curve.eval(t);
+        (p - f.surface.normal(p) * (r * if f.flipped { -1.0 } else { 1.0 })).z - (top - r)
+    };
+    let (start, end) = if (e.curve.eval(e.t0).z - top).abs() < 1e-9 { (e.t0, e.t1) } else { (e.t1, e.t0) };
+    let (mut a, mut fa) = (start, h(start));
+    for k in 1..=2000 {
+        let t = start + (end - start) * k as f64 / 2000.0;
+        if fa * h(t) <= 0.0 {
+            let (mut x, mut y) = (a, t);
+            for _ in 0..100 {
+                let m = (x + y) / 2.0;
+                if h(m) * fa <= 0.0 {
+                    y = m;
+                } else {
+                    x = m;
+                }
+            }
+            return e.curve.eval((x + y) / 2.0);
+        }
+        (a, fa) = (t, h(t));
+    }
+    panic!("no ball on the rail");
+}
+
 #[test]
-fn a_ball_rolling_over_a_crease_is_refused_by_name() {
-    // The sides of a square-to-circle loft are smooth where they meet at the circle, but only exactly there.
+fn a_rim_passing_creased_rails_meets_itself_in_mitres() {
+    // The sides of a square-to-circle loft are smooth where they meet at the circle, but only exactly there: a little way
+    // down, the rails are creases. The rim's blend is split at each rail and the two halves meet in a mitre, as two blends
+    // meeting at a box's corner with its upright left sharp do. OpenCASCADE does the same for this part, read from STEP:
+    // ten faces, each rail cut short where the deeper half's side reaches it, and a short cut across the other half's
+    // face from there. Where the halves meet on the top depends on how each kernel carries a face on past its rail, so
+    // the volumes differ a little, by the 4th power of the radius; OpenCASCADE puts the end of each rail 0.0022 off where
+    // the ball really touches it at radius 2, where this kernel has it to 1e-5.
     let at = |z: f64| Frame::translation(v3(0.0, 0.0, z));
     let square = Profile::new(Wire::polygon(&[v2(-10.0, -10.0), v2(10.0, -10.0), v2(10.0, 10.0), v2(-10.0, 10.0)]));
     let circle = Profile::new(Wire::circle(v2(0.0, 0.0), 7.0));
-    let b = loft(&[(&square, at(0.0)), (&circle, at(20.0))], 1).unwrap();
-    let why = fillet(&b, &edges_where(&b, at_height(20.0)), 1.0, 2).err().expect("refused").to_string();
-    assert!(why.contains("corner blend"), "{why}");
+    for (turn, occt) in [(0.0, 4867.852371914), (0.3, 5166.087385778)] {
+        let top = Frame::new(v3(0.0, 0.0, 20.0), Vec3::Z, v3(f64::cos(turn), f64::sin(turn), 0.0));
+        let b = loft(&[(&square, at(0.0)), (&circle, top)], 1).unwrap();
+        let before = volume(&b);
+        let r = fillet(&b, &edges_where(&b, at_height(20.0)), 1.0, 2).unwrap();
+        let got = check(&r);
+        assert_eq!(r.faces.len(), 10);
+        // A thousandth of what it takes away.
+        assert!((got - occt).abs() < 1e-3 * (before - occt), "turned {turn}: {got} against OpenCASCADE's {occt}");
+        // Each rail, a line from a corner of the square, now ends where the deeper of the two balls beside it touches it.
+        let uses = b.edge_uses();
+        let rails: Vec<usize> = (0..b.edges.len()).filter(|&e| matches!(b.edges[e].curve, Curve::Line { .. }) && b.edges[e].curve.eval(b.edges[e].t0).z.min(b.edges[e].curve.eval(b.edges[e].t1).z).abs() < 1e-9 && b.edges[e].curve.eval(b.edges[e].t0).z.max(b.edges[e].curve.eval(b.edges[e].t1).z) > 19.0).collect();
+        assert_eq!(rails.len(), 4);
+        for &g in &rails {
+            let deeper = uses[g].iter().map(|u| ball_on_rail(&b, g, u.0, 20.0, 1.0)).min_by(|p, q| p.z.total_cmp(&q.z)).unwrap();
+            let ends: Vec<Vec3> = r.edges.iter().filter(|e| matches!(e.curve, Curve::Line { .. })).flat_map(|e| [e.curve.eval(e.t0), e.curve.eval(e.t1)]).filter(|p| p.z > 1.0).collect();
+            let nearest = ends.iter().map(|p| p.dist(deeper)).fold(f64::INFINITY, f64::min);
+            assert!(nearest < 1e-6, "turned {turn}: rail {g} ends {nearest} from where the ball touches it");
+        }
+    }
 }
 
 // ----- What holds true of every result -----

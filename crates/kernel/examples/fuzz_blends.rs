@@ -1,4 +1,5 @@
-//! Fitted fillets and chamfers on random curved edges. Usage: fuzz_blends [cases] [first seed]
+//! Fitted fillets and chamfers on random curved edges. Usage: fuzz_blends [cases] [first seed], or fuzz_blends one <seed>;
+//! LIST=1 lists every refusal with its seed.
 //! Refusing is allowed. A result has to be valid, mesh closed, change the volume the right way by a believable amount,
 //! keep every point away from the edge the same as before, and survive a Boolean.
 use coreshape::boolean::classify::{BodyLoc, Index};
@@ -140,6 +141,9 @@ fn main() {
         done += usize::from(r.done);
         if let Some(why) = &r.refused {
             refused += 1;
+            if std::env::var("LIST").is_ok() {
+                println!("refused seed {seed}: {why}");
+            }
             let key: String = why.chars().take(58).collect();
             reasons.entry(key).or_insert((0, *seed)).0 += 1;
         }
