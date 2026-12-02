@@ -2303,8 +2303,9 @@ fn fit_chain(
             let mut stop_at: Vec<f64> = Vec::new();
             for (k, &to) in edges.iter().enumerate() {
                 let count = ((per_element[i] as f64 * (to - from)).ceil() as usize).max(3);
+                // The last one is the crossing itself, exactly, as it's found again among them by value.
                 for j in 1..=count {
-                    fractions.push(from + (to - from) * j as f64 / count as f64);
+                    fractions.push(if j == count { to } else { from + (to - from) * j as f64 / count as f64 });
                 }
                 if k + 1 < edges.len() {
                     stop_at.push(to);

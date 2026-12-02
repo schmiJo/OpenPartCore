@@ -599,6 +599,20 @@ fn spline_pad(doc: &mut Document, _: usize) {
     doc.with(Op::fillet(EdgeSelect::All, "r"));
 }
 
+/// A loft from a square up to a circle, both rims rounded. At the round end the loft's rails are smooth right at the rim
+/// and turn sharp a little way down, so the rim's fillet is split at each rail and meets itself in a mitre there; at the
+/// square end the rails are sharp and the fillets mitre as at any corner.
+fn transition(doc: &mut Document, _: usize) {
+    let base = doc.with(Op::sketch(xy(), vec![Region::new(Shape::centered("side", "side"))]));
+    let top = doc.with(Op::sketch(
+        Placement::new(point3(0.0, 0.0, "height"), point3(0.0, 0.0, 1.0), point3("cos(turn)", "sin(turn)", 0.0)),
+        vec![Region::new(Shape::circle(0.0, 0.0, "radius"))],
+    ));
+    let lofted = doc.with(Op::Loft { sections: vec![base.into(), top.into()], mode: Mode::Add, thin: None, shape: Default::default() });
+    doc.with(Op::fillet(EdgeSelect::OnFace(lofted.end_cap()), "top"));
+    doc.with(Op::fillet(EdgeSelect::OnFace(lofted.start_cap()), "bottom"));
+}
+
 fn rounded_block(doc: &mut Document, _: usize) {
     let s = doc.with(Op::sketch(xy(), vec![Region::new(Shape::centered("w", "d"))]));
     doc.with(Op::extrude(s, 0.0, "h", Mode::Add));
@@ -1128,7 +1142,15 @@ pub fn catalog() -> &'static [ModelDef] {
     static SPLINE_PAD: [ParamDef; 4] = [mm("bulge", "Bulge", 2.0, 10.0, 6.0), mm("width", "Width", 18.0, 36.0, 25.0), mm("h", "Height", 8.0, 20.0, 12.0), mm("r", "Fillet radius", 0.5, 3.0, 2.0)];
     static DUMBBELL: [ParamDef; 2] = [mm("neck", "Neck width", 4.0, 16.0, 10.0), mm("wall", "Wall", 1.0, 7.0, 3.0)];
     static SLIDER_CRANK: [ParamDef; 3] = [mm("crank", "Crank length", 15.0, 80.0, 30.0), mm("rod", "Rod length", 40.0, 160.0, 100.0), deg("angle", "Crank angle", 0.0, 720.0, 30.0)];
-    static MODELS: [ModelDef; 30] = [
+    static TRANSITION: [ParamDef; 6] = [
+        mm("side", "Square side", 24.0, 40.0, 30.0),
+        mm("radius", "Circle radius", 9.0, 16.0, 11.0),
+        mm("height", "Height", 20.0, 45.0, 30.0),
+        deg("turn", "Circle turned by", 0.0, 30.0, 0.0),
+        mm("top", "Top fillet", 0.5, 3.0, 2.0),
+        mm("bottom", "Bottom fillet", 0.5, 3.0, 2.0),
+    ];
+    static MODELS: [ModelDef; 31] = [
         ModelDef {
             id: "bracket",
             name: "Bracket",
@@ -1183,6 +1205,14 @@ pub fn catalog() -> &'static [ModelDef] {
             blurb: "Every edge of a pad with spline ends rounded. Where three edges meet, the ball that touches all three faces makes the corner, a true sphere; along the splines the fillets are fitted.",
             params: &SPLINE_PAD,
             build: spline_pad,
+            assembly: None,
+        },
+        ModelDef {
+            id: "transition",
+            name: "Lofted transition",
+            blurb: "A loft from a square to a circle with both rims filleted. At the round end the rails are smooth right at the rim but turn sharp a little way down, so the rim's fillet is split at each rail and its halves meet in a mitre, as OpenCASCADE does for the same part.",
+            params: &TRANSITION,
+            build: transition,
             assembly: None,
         },
         ModelDef {

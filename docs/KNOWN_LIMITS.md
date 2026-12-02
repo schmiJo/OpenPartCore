@@ -411,13 +411,13 @@ Works, but differs from commercial CAD:
 
 | Demo | Refused | Why |
 |---|---|---|
-| Bracket | 18 | The chamfer doesn't fit or runs off its neighbour (8), or one of the two edges it picks no longer exists at those dimensions (5), and 5 more |
-| Mounting plate | 8 | The holes cross (3), or a fillet meets another tangentially (4), and 1 more |
-| Stress cases | 19 | Always the deliberate known-limit case |
-| Screw | 12 | **Open:** the helix's union fails its own check, "the result does not close: an edge is used by 1 faces", for example at `[9.5, 40, 6, 1]`. Found on 2026-11-22, when a new demo moved the positions the scan draws; the commit before fails there too. Refused, not wrong. Mine to fix if asked |
-| Flange, sheet metal tray, ribbed tray, thin duct, hole plate, name plate, rocket, drafted mould, shelled dumbbell, rounded block, rounded spline pad, crossed cylinders, sliding pockets, vase, joint, crank, panel, spring, cup, healed, walls, tee, nozzle, cam, knob, ring sector | 0 | |
+| Bracket | 15 | The chamfer doesn't fit or runs off its neighbour (8), where a hole reaches the bend, or one of the two edges it picks no longer exists at those dimensions (5), and 2 more. Was 18 at the same positions before 2026-12-02's fixes |
+| Mounting plate | 9 | A fillet on a wall between holes thinner than twice its radius meets another tangentially (5), or the holes cross (4) |
+| Stress cases | 14 | Always the deliberate known-limit case |
+| Screw | 6 | **Open:** the helix's union fails its own check, "the result does not close: an edge is used by 1 faces", for example at `[9.5, 40, 6, 1]`. Found on 2026-11-22, when a new demo moved the positions the scan draws; the commit before fails there too. Refused, not wrong. Mine to fix if asked |
+| Flange, sheet metal tray, ribbed tray, thin duct, hole plate, name plate, rocket, drafted mould, shelled dumbbell, rounded block, rounded spline pad, lofted transition, crossed cylinders, sliding pockets, vase, joint, crank, panel, spring, cup, healed, walls, tee, nozzle, cam, knob, ring sector | 0 | |
 
-Rerun on 2026-11-30 with the rounded spline pad added, which moved every later demo's positions. The positions are drawn in turn from one seeded generator, so adding a demo moves every later demo's positions: crossed cylinders were refused at 7 of 200 before, at exact tangencies, and now aren't, and the screw's refusals only showed up then.
+Rerun on 2026-12-02 with the lofted transition added, which moved the positions of every demo after it; the bracket, first, kept its positions. Before that, on 2026-11-30, with the rounded spline pad added. The positions are drawn in turn from one seeded generator, so adding a demo moves every later demo's positions: crossed cylinders were refused at 7 of 200 before, at exact tangencies, and now aren't, and the screw's refusals only showed up then.
 
 The vase was refused at 13 of 200 until this scan was rerun on 2026-11-08. That was a bug and not a limit: when a point lay exactly where the closest-point search halves
 a span, the search missed it and reported the point as 32 mm from its own curve. The validity check refused every one, so no wrong shape came out. It's fixed, with a test. The fuzz
