@@ -669,3 +669,91 @@ fn four_or_more_fillets_at_a_corner_meet_as_balls_of_three_joined_by_short_blend
         close(check(&fillet(&hollow, &inside, 1.0, 2).unwrap()), 27000.0 - polytope_opened(&planes, 1.0), 1e-12, what);
     }
 }
+
+#[test]
+fn a_radius_that_varies_meets_a_ball_corner_at_the_radius_its_chains_have_there() {
+    // A block's corner, each of its three edges going from 3 at the corner to 2 at its far end, measured from the corner.
+    // Each blend's radius gets to 3 where it meets the corner's ball, a sphere of 3. The faces are square, so each section is
+    // exactly the ball's: what's taken off is the integral of (1 - pi/4) r^2 along each edge from 3 from the corner to its
+    // end, with r in a straight line from 3 to 2 over that, plus the corner, the cube of 3 less the ball's eighth.
+    let (a, b, c) = (40.0, 30.0, 20.0);
+    let block = box_solid(&Frame::WORLD, a, b, c, 1).unwrap();
+    let corner = v3(a, b, c);
+    let at_corner: Vec<usize> = (0..block.edges.len()).filter(|&e| block.vertices[block.edges[e].v0].dist(corner) < 1e-9 || block.vertices[block.edges[e].v1].dist(corner) < 1e-9).collect();
+    let k = 1.0 - PI / 4.0;
+    for (near, far) in [(3.0, 2.0), (2.0, 3.0)] {
+        let out = fillet_radii(&block, &[(at_corner.clone(), Radius::Along { stations: vec![(0.0, near), (1.0, far)], start: Some(corner) })], 2).unwrap();
+        let removed = k * (near * near + near * far + far * far) / 3.0 * ((a - near) + (b - near) + (c - near)) + near.powi(3) * (1.0 - PI / 6.0);
+        close(check(&out), a * b * c - removed, 1e-8, &format!("{near} at the corner, {far} at the far ends"));
+        let balls: Vec<f64> = out.faces.iter().filter_map(|f| match f.surface {
+            Surface::Sphere { radius, .. } => Some(radius),
+            _ => None,
+        }).collect();
+        assert_eq!(balls, vec![near]);
+    }
+    // Measured from the end nearest the far end of one of them, they come to the corner with different radii, which no
+    // one ball has.
+    assert!(fillet_radii(&block, &[(at_corner, Radius::Along { stations: vec![(0.0, 3.0), (1.0, 2.0)], start: Some(v3(0.0, b, c)) })], 2).is_err());
+}
+
+#[test]
+fn a_radius_along_one_side_runs_smoothly_into_the_others_at_their_own() {
+    // A rounded rectangle's rim, one straight side dipping from 2 to 1 halfway and back, the rest at 2. On a straight
+    // edge between square faces each section is exactly the ball's, so what's left differs from the rim all at 2 by
+    // (1 - pi/4) times the integral of 4 - r^2 along that side, 5 L / 3. Either set can be given first.
+    let path = PathBuilder::new(v2(5.0, 0.0))
+        .line_to(v2(45.0, 0.0))
+        .arc_to(v2(50.0, 5.0), v2(45.0, 5.0), true)
+        .line_to(v2(50.0, 25.0))
+        .arc_to(v2(45.0, 30.0), v2(45.0, 25.0), true)
+        .line_to(v2(5.0, 30.0))
+        .arc_to(v2(0.0, 25.0), v2(5.0, 25.0), true)
+        .line_to(v2(0.0, 5.0))
+        .arc_to(v2(5.0, 0.0), v2(5.0, 5.0), true)
+        .close();
+    let pad = extrude(&Profile::new(path), &Frame::WORLD, 10.0, 1).unwrap();
+    let rim = edges_where(&pad, |m| (m.z - 10.0).abs() < 1e-9);
+    let side: Vec<usize> = rim.iter().copied().filter(|&e| pad.edge_midpoint(e).y.abs() < 1e-9).collect();
+    let rest: Vec<usize> = rim.iter().copied().filter(|e| !side.contains(e)).collect();
+    let want = check(&fillet(&pad, &rim, 2.0, 2).unwrap()) + (1.0 - PI / 4.0) * 5.0 * 40.0 / 3.0;
+    let dip = Radius::Along { stations: vec![(0.0, 2.0), (0.5, 1.0), (1.0, 2.0)], start: None };
+    close(check(&fillet_radii(&pad, &[(side.clone(), dip.clone()), (rest.clone(), Radius::Constant(2.0))], 2).unwrap()), want, 1e-8, "the dip given first");
+    close(check(&fillet_radii(&pad, &[(rest, Radius::Constant(2.0)), (side, dip)], 2).unwrap()), want, 1e-8, "the rest given first");
+}
+
+#[test]
+fn a_radius_varying_along_a_rim_passes_a_lofts_creased_rails() {
+    // A rim whose chain is split where a loft's rails turn sharp, meeting itself in mitres, keeps its radius measured along
+    // the whole rim: held at one radius it's the plain fillet exactly, and going up and down it comes out between.
+    let square = Profile::new(Wire::polygon(&[v2(-10.0, -10.0), v2(10.0, -10.0), v2(10.0, 10.0), v2(-10.0, 10.0)]));
+    let circle = Profile::new(Wire::circle(v2(0.0, 0.0), 7.0));
+    let lofted = loft(&[(&square, Frame::translation(Vec3::ZERO)), (&circle, Frame::translation(v3(0.0, 0.0, 20.0)))], 1).unwrap();
+    let rim = edges_where(&lofted, |m| (m.z - 20.0).abs() < 1e-9);
+    let at = |r: f64| check(&fillet(&lofted, &rim, r, 2).unwrap());
+    let held = fillet_radii(&lofted, &[(rim.clone(), Radius::Along { stations: vec![(0.0, 1.0), (1.0, 1.0)], start: None })], 2).unwrap();
+    close(check(&held), at(1.0), 1e-12, "held at 1");
+    let varied = check(&fillet_radii(&lofted, &[(rim.clone(), Radius::Along { stations: vec![(0.0, 1.0), (0.5, 1.5), (1.0, 1.0)], start: None })], 2).unwrap());
+    assert!(varied < at(1.0) && varied > at(1.5), "{varied}");
+}
+
+#[test]
+fn a_convex_fillet_meeting_a_concave_one_with_the_third_edge_sharp_fades_out_round_its_end() {
+    // An L's inside corner and the edge of its end along the floor, the end's upright edge left sharp. The two never meet,
+    // one above the floor and one below. The concave one goes first, and the convex one runs on round its end, along the
+    // arc where it meets the end face, its radius going smoothly to nothing where that arc meets the edge left sharp.
+    // OpenCASCADE makes 11992.072263498 at radius 2, its corner a patch of its own; the two as if alone would leave the
+    // concave one overhanging the other's groove, at 12000 + 17.168 - 25.752.
+    let outline = Wire::polygon(&[v2(-10.0, -10.0), v2(30.0, -10.0), v2(30.0, 0.0), v2(0.0, 0.0), v2(0.0, 20.0), v2(-10.0, 20.0)]);
+    let l = extrude(&Profile::new(outline), &Frame::new(Vec3::ZERO, v3(0.0, -1.0, 0.0), Vec3::X), -20.0, 1).unwrap();
+    let inner = edges_where(&l, |m| m.x.abs() < 1e-9 && m.z.abs() < 1e-9);
+    let floor_end = edges_where(&l, |m| m.y.abs() < 1e-9 && m.z.abs() < 1e-9 && m.x > 0.0);
+    let out = fillet(&l, &[inner[0], floor_end[0]], 2.0, 2).unwrap();
+    let v = check(&out);
+    assert!(v > 12000.0 + 17.168146928 - 25.752220392 && v < 12000.0, "{v}");
+    // The end's upright edge is still there, sharp, from where the fade ends to the top.
+    let upright = edges_where(&out, |m| m.x.abs() < 1e-9 && m.y.abs() < 1e-9 && m.z > 2.0);
+    assert_eq!(upright.len(), 1);
+    let e = &out.edges[upright[0]];
+    let low = e.curve.eval(e.t0).z.min(e.curve.eval(e.t1).z);
+    assert!((low - 2.0).abs() < 1e-7, "it starts at {low}");
+}

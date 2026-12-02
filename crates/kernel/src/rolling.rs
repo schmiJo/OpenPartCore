@@ -1238,9 +1238,124 @@ pub(crate) enum Varying {
     Along { stations: Vec<(f64, f64)>, start: Option<Vec3> },
     /// By edge. Edges in the chain with none take it smoothly from the radius before them to the one after.
     ByEdge(Vec<(usize, f64)>),
+    /// By edge, each in straight lines between radii at fractions along it, from its start to its end as the edge runs.
+    /// Edges in the chain with none take it smoothly from the radius before them to the one after, as with `ByEdge`.
+    Spans(Vec<(usize, Vec<(f64, f64)>)>),
+}
+
+/// Each edge's part of a radius that varies along the chains it's in, worked out on the chains as picked, before they're
+/// split at creases, so that a radius measured along a chain stays measured along the whole of it.
+type Laws = std::collections::HashMap<usize, (Span, Vec<f64>)>;
+
+fn chain_lengths(body: &Body, chain: &Chain) -> Vec<f64> {
+    chain.elements.iter().map(|e| (0..8).map(|k| e.point(body, k as f64 / 8.0).dist(e.point(body, (k + 1) as f64 / 8.0))).sum::<f64>()).collect()
+}
+
+fn laws_of(body: &Body, chains: &[Chain], varying: &Varying) -> Result<Laws> {
+    let mut out = Laws::default();
+    for chain in chains {
+        let law = Law::new(varying, chain, body, &chain_lengths(body, chain))?;
+        for (i, e) in chain.elements.iter().enumerate() {
+            out.insert(e.edge, (law.spans[i].clone(), law.kinks[i].clone()));
+        }
+    }
+    Ok(out)
+}
+
+/// A chain with the elements where the radius is nothing all along taken out, in the pieces either side.
+fn without_nothing(chain: Chain, laws: &Laws) -> Vec<Chain> {
+    let nothing = |e: &Element| match laws.get(&e.edge) {
+        Some((Span::Lines(points), _)) => points.iter().all(|p| p.1 <= 0.0),
+        Some((Span::Smooth { from, to, .. }, _)) => *from <= 0.0 && *to <= 0.0,
+        None => false,
+    };
+    if !chain.elements.iter().any(nothing) {
+        return vec![chain];
+    }
+    let mut order = chain.elements.clone();
+    if chain.closed {
+        let k = order.iter().position(nothing).unwrap_or(0);
+        order.rotate_left(k);
+    }
+    let mut out = Vec::new();
+    let mut piece: Vec<Element> = Vec::new();
+    for e in order {
+        if nothing(&e) {
+            if !piece.is_empty() {
+                out.push(Chain { elements: std::mem::take(&mut piece), closed: false });
+            }
+        } else {
+            piece.push(e);
+        }
+    }
+    if !piece.is_empty() {
+        out.push(Chain { elements: piece, closed: false });
+    }
+    out
+}
+
+fn law_for(chain: &Chain, laws: &Laws) -> Result<Law> {
+    let mut spans = Vec::with_capacity(chain.elements.len());
+    let mut kinks = Vec::with_capacity(chain.elements.len());
+    for e in &chain.elements {
+        let (span, kink) = laws.get(&e.edge).ok_or_else(|| Error::Internal("an edge of a chain has no radius worked out".into()))?;
+        spans.push(span.clone());
+        kinks.push(kink.clone());
+    }
+    Ok(Law { spans, kinks })
+}
+
+/// A radius by how far along the chains of `edges`, as each edge's own radius from its start to its end as it runs, for
+/// running on smoothly into edges with radii of their own.
+pub(crate) fn along_spans(body: &Body, edges: &[usize], stations: &[(f64, f64)], start: Option<Vec3>) -> Result<Vec<(usize, Vec<(f64, f64)>)>> {
+    let uses = body.edge_uses();
+    let mut at_vertex: Vec<Vec<usize>> = vec![Vec::new(); body.vertices.len()];
+    for (i, e) in body.edges.iter().enumerate() {
+        at_vertex[e.v0].push(i);
+        at_vertex[e.v1].push(i);
+    }
+    let varying = Varying::Along { stations: stations.to_vec(), start };
+    // Chains carry on along smooth edges whether they're picked or not; this radius is along these edges' own runs.
+    let mut runs: Vec<Chain> = Vec::new();
+    for chain in chains_of(body, edges, &uses, &at_vertex)? {
+        let mine = |e: &Element| edges.contains(&e.edge);
+        if chain.elements.iter().all(mine) {
+            runs.push(chain);
+            continue;
+        }
+        let mut order = chain.elements.clone();
+        if chain.closed {
+            let k = order.iter().position(|e| !mine(e)).unwrap_or(0);
+            order.rotate_left(k);
+        }
+        let mut piece: Vec<Element> = Vec::new();
+        for e in order {
+            if mine(&e) {
+                piece.push(e);
+            } else if !piece.is_empty() {
+                runs.push(Chain { elements: std::mem::take(&mut piece), closed: false });
+            }
+        }
+        if !piece.is_empty() {
+            runs.push(Chain { elements: piece, closed: false });
+        }
+    }
+    let mut out = Vec::new();
+    for chain in runs {
+        let law = Law::new(&varying, &chain, body, &chain_lengths(body, &chain))?;
+        for (i, e) in chain.elements.iter().enumerate() {
+            let Span::Lines(points) = &law.spans[i] else {
+                return Err(Error::Internal("a radius along a chain came out smooth".into()));
+            };
+            let list: Vec<(f64, f64)> = if e.forward { points.clone() } else { points.iter().rev().map(|(f, r)| (1.0 - f, *r)).collect() };
+            out.push((e.edge, list));
+        }
+    }
+    Ok(out)
 }
 
 /// A radius worked out for each element of one chain.
+#[derive(Clone)]
 struct Law {
     /// For each element, its radius at each end, and whether it goes between them smoothly or in a straight line.
     spans: Vec<Span>,
@@ -1248,6 +1363,7 @@ struct Law {
     kinks: Vec<Vec<f64>>,
 }
 
+#[derive(Clone)]
 enum Span {
     /// In straight lines between these fractions along the element.
     Lines(Vec<(f64, f64)>),
@@ -1374,6 +1490,67 @@ impl Law {
                 }
                 Ok(Law { spans, kinks })
             }
+            Varying::Spans(list) => {
+                // Each element's own radii, the way it runs.
+                let of = |k: usize| -> Option<Vec<(f64, f64)>> {
+                    let points = &list.iter().find(|x| x.0 == els[k].edge)?.1;
+                    Some(if els[k].forward { points.clone() } else { points.iter().rev().map(|(f, r)| (1.0 - f, *r)).collect() })
+                };
+                let n = els.len();
+                let pairs = if chain.closed { n } else { n - 1 };
+                for k in 0..pairs {
+                    if let (Some(a), Some(b)) = (of(k), of((k + 1) % n)) {
+                        let (x, y) = (a[a.len() - 1].1, b[0].1);
+                        if (x - y).abs() > 1e-9 * x.max(y) {
+                            return Err(Error::Unsupported(format!(
+                                "two edges running smoothly into each other with radii {x} and {y} need an edge between them for the radius to go from one to the other"
+                            )));
+                        }
+                    }
+                }
+                let mut spans = Vec::with_capacity(n);
+                let mut kinks = Vec::with_capacity(n);
+                for i in 0..n {
+                    if let Some(points) = of(i) {
+                        kinks.push(points.iter().map(|p| p.0).filter(|f| *f > 1e-9 && *f < 1.0 - 1e-9).collect());
+                        spans.push(Span::Lines(points));
+                        continue;
+                    }
+                    let step = |k: usize, forward: bool| -> Option<usize> {
+                        if forward {
+                            (k + 1 < n).then_some(k + 1).or(chain.closed.then_some(0))
+                        } else {
+                            (k > 0).then(|| k - 1).or(chain.closed.then_some(n - 1))
+                        }
+                    };
+                    // The radius where the nearest edges with radii back and on meet this stretch, and how far.
+                    let walk = |forward: bool| -> (Option<f64>, f64) {
+                        let (mut k, mut gone) = (i, 0.0);
+                        for _ in 0..n {
+                            let Some(next) = step(k, forward) else {
+                                return (None, gone);
+                            };
+                            if let Some(points) = of(next) {
+                                return (Some(if forward { points[0].1 } else { points[points.len() - 1].1 }), gone);
+                            }
+                            gone += lengths[next];
+                            k = next;
+                        }
+                        (None, gone)
+                    };
+                    let ((from, back), (to, on)) = (walk(false), walk(true));
+                    let (from, to) = match (from, to) {
+                        (Some(a), Some(b)) => (a, b),
+                        (Some(a), None) => (a, a),
+                        (None, Some(b)) => (b, b),
+                        (None, None) => return Err(Error::InvalidInput("none of this chain's edges has a radius".into())),
+                    };
+                    let stretch = back + lengths[i] + on;
+                    spans.push(Span::Smooth { from, to, start: back / stretch, end: (back + lengths[i]) / stretch });
+                    kinks.push(Vec::new());
+                }
+                Ok(Law { spans, kinks })
+            }
             Varying::ByEdge(list) => {
                 let of = |e: usize| list.iter().find(|x| x.0 == e).map(|x| x.1);
                 let n = els.len();
@@ -1456,6 +1633,7 @@ pub(crate) fn blend_varying(body: &Body, edges: &[usize], varying: &Varying, fea
     let largest = match varying {
         Varying::Along { stations, .. } => stations.iter().map(|s| s.1).fold(0.0, f64::max),
         Varying::ByEdge(list) => list.iter().map(|x| x.1).fold(0.0, f64::max),
+        Varying::Spans(list) => list.iter().flat_map(|x| x.1.iter().map(|p| p.1)).fold(0.0, f64::max),
     };
     blend_with(body, edges, Kind::Fillet(largest), Some(varying), feature)
 }
@@ -1473,15 +1651,18 @@ fn blend_with(body: &Body, edges: &[usize], kind: Kind, varying: Option<&Varying
         at_vertex[e.v1].push(i);
     }
     let mut chains = chains_of(body, edges, &uses, &at_vertex)?;
-    if varying.is_none() {
-        chains = split_at_creases(body, chains, &uses, &at_vertex, kind.size());
+    let laws = varying.map(|v| laws_of(body, &chains, v)).transpose()?;
+    // Where a radius comes to nothing and stays there, as where a blend fades out into an edge left sharp, the chain ends.
+    if let Some(laws) = &laws {
+        chains = chains.into_iter().flat_map(|c| without_nothing(c, laws)).collect();
     }
+    chains = split_at_creases(body, chains, &uses, &at_vertex, kind.size());
     let index = Index::new(body);
     let mut resting = Vec::new();
     if let (Kind::Fillet(r), None) = (kind, varying) {
         (chains, resting) = grooves_of(body, &index, chains, r)?;
     }
-    let (mut balls, mut mitres, mut pyramids, phantoms) = corners_of(body, &chains, kind, varying, &at_vertex, &uses)?;
+    let (mut balls, mut mitres, mut pyramids, phantoms) = corners_of(body, &chains, kind, laws.as_ref(), &at_vertex, &uses)?;
     balls.extend(resting);
     // The short blends between a corner's balls run along edges the part doesn't have, so they're added to a copy of it,
     // in no face. Where they meet a face, their sides go into its loop afterwards.
@@ -1509,7 +1690,7 @@ fn blend_with(body: &Body, edges: &[usize], kind: Kind, varying: Option<&Varying
         }
         (&with_phantoms, uses, at_vertex, Index::new(&with_phantoms))
     };
-    let fitted: Vec<Fitted> = chains.iter().map(|chain| fit_chain(body, &index, chain, kind, varying, &uses, &at_vertex, &balls, &mitres, &pyramids)).collect::<Result<_>>()?;
+    let fitted: Vec<Fitted> = chains.iter().map(|chain| fit_chain(body, &index, chain, kind, laws.as_ref(), &uses, &at_vertex, &balls, &mitres, &pyramids)).collect::<Result<_>>()?;
     for m in &mut mitres {
         meet(body, &chains, &fitted, m, kind)?;
     }
@@ -1809,7 +1990,7 @@ fn into_grooves(work: &mut Body, original: &Body, uses: &[Vec<(usize, usize, usi
 /// Vertices where chains end together, each made a ball corner, or refused by name. Each comes with its vertex.
 #[allow(clippy::type_complexity)]
 #[allow(clippy::type_complexity)]
-fn corners_of(body: &Body, chains: &[Chain], kind: Kind, varying: Option<&Varying>, at_vertex: &[Vec<usize>], uses: &[Vec<(usize, usize, usize, bool)>]) -> Result<(Vec<(usize, Ball)>, Vec<Mitre>, Vec<Pyramid>, Vec<Phantom>)> {
+fn corners_of(body: &Body, chains: &[Chain], kind: Kind, laws: Option<&Laws>, at_vertex: &[Vec<usize>], uses: &[Vec<(usize, usize, usize, bool)>]) -> Result<(Vec<(usize, Ball)>, Vec<Mitre>, Vec<Pyramid>, Vec<Phantom>)> {
     // Each chain's open ends, with whether each is its finish. One chain can have both at one vertex.
     let mut ends: Vec<Vec<(usize, bool)>> = vec![Vec::new(); body.vertices.len()];
     for (i, c) in chains.iter().enumerate() {
@@ -1895,12 +2076,26 @@ fn corners_of(body: &Body, chains: &[Chain], kind: Kind, varying: Option<&Varyin
                 continue;
             }
         }
-        let Kind::Fillet(r) = kind else {
+        let Kind::Fillet(largest) = kind else {
             return refuse("as chamfers");
         };
-        if varying.is_some() {
-            return refuse("with a radius that varies");
-        }
+        // Where the radius varies, the ball's is what each chain's comes to at the corner, which has to be the same.
+        let r = match laws {
+            None => largest,
+            Some(laws) => {
+                let mut radii = Vec::with_capacity(here.len());
+                for &(i, at_finish) in here {
+                    let law = law_for(&chains[i], laws)?;
+                    let n = chains[i].elements.len();
+                    radii.push(if at_finish { law.radius(n - 1, 1.0) } else { law.radius(0, 0.0) });
+                }
+                if radii.iter().any(|x| (x - radii[0]).abs() > 1e-9 * radii[0]) {
+                    let list: Vec<String> = radii.iter().map(|x| format!("{x}")).collect();
+                    return refuse(&format!("with radii {} there, which a ball corner needs to be one", list.join(", ")));
+                }
+                radii[0]
+            }
+        };
         if here.len() >= 4 && here.len() == at_vertex[v].len() && here.iter().all(|x| here.iter().filter(|y| y.0 == x.0).count() == 1) {
             let sides: Vec<f64> = here.iter().map(|x| side_of(body, &chains[x.0])).collect::<Result<_>>()?;
             if sides.iter().any(|s| *s != sides[0]) {
@@ -2517,7 +2712,7 @@ fn fit_chain(
     index: &Index,
     chain: &Chain,
     kind: Kind,
-    varying: Option<&Varying>,
+    laws: Option<&Laws>,
     uses: &[Vec<(usize, usize, usize, bool)>],
     at_vertex: &[Vec<usize>],
     balls: &[(usize, Ball)],
@@ -2531,8 +2726,11 @@ fn fit_chain(
     // Convex or concave, the same all the way along.
     let side = side_of(body, chain)?;
 
+    // Where the radius comes to nothing at an end, the blend narrows to the vertex there.
+    let end_radius = laws.map(|m| law_for(chain, m)).transpose()?.map(|l| (l.radius(0, 0.0), l.radius(els.len() - 1, 1.0)));
     let finish_at = |vertex: usize, e: &Element| -> Result<Finish> {
-        if vanishes_at(body, e, vertex) {
+        let none_left = end_radius.is_some_and(|(a, z)| if vertex == els[0].start && e.edge == els[0].edge && !chain.closed { a <= 0.0 } else { z <= 0.0 && vertex == els[els.len() - 1].end });
+        if vanishes_at(body, e, vertex) || none_left {
             return Ok(Finish::Point);
         }
         if let Some(k) = balls.iter().position(|(v, b)| (*v == vertex && (b.ends.is_empty() || b.ends.contains(&e.edge))) || b.also.contains(&vertex)) {
@@ -2589,7 +2787,7 @@ fn fit_chain(
     // Vertices along the way may only have seams besides the chain's own edges.
     let in_chain = |g: usize| els.iter().any(|e| e.edge == g);
     let joints: Vec<usize> = if chain.closed { (0..els.len()).collect() } else { (1..els.len()).collect() };
-    let crease = || Error::Unsupported("a blended edge passing a vertex where a sharp edge meets it needs a corner blend, which isn't available on these edges yet".into());
+    let crease = || Error::Unsupported("a blended edge passing a vertex where a sharp edge meets it, which it can't be split at, needs a corner blend this kernel doesn't have".into());
     let reach = match kind {
         Kind::Fillet(r) | Kind::Chamfer(r) => r,
     };
@@ -2646,8 +2844,13 @@ fn fit_chain(
     // Past an open end, on the end element's own faces as they carry on.
     let solver_past = |e: &Element, kind: Kind| Solver { lefts: vec![e.left], rights: vec![e.right], kind, side, body, index };
     // Where it isn't the same all along, what it is at each place.
-    let law = varying.map(|v| Law::new(v, chain, body, &lengths)).transpose()?;
-    let kind_at = |i: usize, s: f64| -> Kind { law.as_ref().map_or(kind, |l| Kind::Fillet(l.radius(i, s))) };
+    let law = laws.map(|m| law_for(chain, m)).transpose()?;
+    // Where the chain stops short of a ball corner, its radius gets to its value at the corner there, at the ball.
+    let law_s = |i: usize, s: f64| -> f64 {
+        let (lo, hi) = bounds[i];
+        ((s - lo) / (hi - lo)).clamp(0.0, 1.0)
+    };
+    let kind_at = |i: usize, s: f64| -> Kind { law.as_ref().map_or(kind, |l| Kind::Fillet(l.radius(i, law_s(i, s)))) };
     // Where an element's own normal planes fold over before they reach the ball, its stations go by the path of the
     // ball's centre instead. With one radius all along, and the whole element.
     let mut guides: Vec<Option<Guide>> = (0..els.len()).map(|_| None).collect();
@@ -2696,7 +2899,8 @@ fn fit_chain(
             list.retain(|x| *x > close && *x < 1.0 - close);
             list.dedup_by(|a, b| (*a - *b).abs() < close);
             if let Some(l) = &law {
-                list.extend(l.kinks[i].iter().copied());
+                let (lo, hi) = bounds[i];
+                list.extend(l.kinks[i].iter().map(|k| lo + k * (hi - lo)));
                 list.sort_by(f64::total_cmp);
                 list.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
             }

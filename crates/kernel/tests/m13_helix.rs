@@ -204,3 +204,23 @@ fn a_thread_at_many_sizes_is_valid_or_refused_and_never_panics() {
     }
     assert!(built >= 4, "only {built} of 6 built");
 }
+
+#[test]
+fn a_thread_whose_half_turns_meet_the_bars_seam_cuts_cleanly() {
+    // The screw demo's thread at radius 9.5, 40 long, pitch 6, 1 deep: the bar's seam and the thread's half-turn edges are
+    // both at angle 0, and at height 39 they cross right where two of the thread's faces meet. The closest-point search
+    // there was cut short by its depth limit and reported the most it could prove, nothing, as the distance, so each face
+    // put a point on the seam a little off the true one and the result didn't close. The groove is half of every pitch, so
+    // the bar loses half the ring between 8.5 and 9.5 all the way up.
+    let (radius, length, pitch, depth) = (9.5, 40.0, 6.0, 1.0);
+    let bar = cylinder(&Frame::WORLD, radius, length, 1).unwrap();
+    let frame = Frame::new(Vec3::ZERO, v3(0.0, -1.0, 0.0), Vec3::X);
+    let (x0, y0, w, h) = (radius - depth, -pitch * 1.5, depth + 1.0, pitch * 0.5);
+    let rect = Wire::polygon(&[v2(x0, y0), v2(x0 + w, y0), v2(x0 + w, y0 + h), v2(x0, y0 + h)]);
+    let tool = helix(&Profile::new(rect), &frame, &Helix { origin: Vec3::ZERO, axis: Vec3::Z, pitch, turns: length / pitch + 2.0, left_handed: false }, 2).unwrap();
+    let screw = subtract(&bar, &tool).unwrap();
+    validate(&screw).unwrap();
+    let want = PI * radius * radius * length - 0.5 * PI * (radius * radius - (radius - depth) * (radius - depth)) * length;
+    let got = mass_properties(&screw).volume;
+    assert!((got - want).abs() < 1e-8 * want, "{got} against {want}");
+}

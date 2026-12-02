@@ -100,6 +100,9 @@ pub fn fillet_with(body: &Body, edges: &[usize], radius: f64, options: BlendOpti
         return Err(Error::InvalidInput(format!("fillet radius {radius} is too small")));
     }
     let selected = if options.propagate { propagate_tangents(body, edges)? } else { edges.to_vec() };
+    if let Some(done) = mixed_corners(body, &selected, radius, feature)? {
+        return Ok(done);
+    }
     // A corner where convex edges and concave ones meet has no ball that touches them all. It does once the odd one out
     // is done first, as the others then run smoothly around it.
     let first = odd_ones_at_corners(body, &selected, radius);
@@ -115,6 +118,80 @@ pub fn fillet_with(body: &Body, edges: &[usize], radius: f64, options: BlendOpti
         return fillet_route(&done, &chain, &left, radius, feature);
     }
     fillet_route(body, &selected, edges, radius, feature)
+}
+
+/// A convex blend and a concave one meeting at a corner with the third edge there left sharp, as an L's inside corner and
+/// the edge of its end along the floor. The two never meet: one is above the face they share and the other below it, so
+/// there's no mitre, and each as if alone leaves the concave one overhanging the other's groove. So the concave ones go
+/// first; then each convex chain runs on round the end of the concave blend, along the arc where that meets the face
+/// across, which carries on smoothly into the edge left sharp. Along that arc its radius goes smoothly to nothing, so it
+/// ends at the point where the arc meets that edge, and the edge stays sharp.
+fn mixed_corners(body: &Body, selected: &[usize], radius: f64, feature: u32) -> Result<Option<Body>> {
+    let uses = body.edge_uses();
+    let mut at_vertex: Vec<Vec<usize>> = vec![Vec::new(); body.vertices.len()];
+    for (i, e) in body.edges.iter().enumerate() {
+        at_vertex[e.v0].push(i);
+        at_vertex[e.v1].push(i);
+    }
+    let mut concave: Vec<usize> = Vec::new();
+    for list in &at_vertex {
+        if list.len() != 3 {
+            continue;
+        }
+        let picked: Vec<usize> = list.iter().copied().filter(|e| selected.contains(e)).collect();
+        let [x, y] = picked.as_slice() else {
+            continue;
+        };
+        let (Some(cx), Some(cy)) = (edge_is_convex(body, &uses, *x), edge_is_convex(body, &uses, *y)) else {
+            continue;
+        };
+        if cx == cy {
+            continue;
+        }
+        let c = if cx { *y } else { *x };
+        if !concave.contains(&c) {
+            concave.push(c);
+        }
+    }
+    if concave.is_empty() {
+        return Ok(None);
+    }
+    let chain = propagate_tangents(body, &concave)?;
+    let first: Vec<usize> = chain.iter().copied().filter(|e| selected.contains(e)).collect();
+    let done = fillet_route(body, &chain, &first, radius, feature)?;
+    let rest = same_edges_in(body, &selected.iter().copied().filter(|e| !first.contains(e)).collect::<Vec<_>>(), &done);
+    if rest.is_empty() {
+        return Ok(Some(done));
+    }
+    // The arcs at the concave blends' ends that the rest runs on into: edges of a face that blend made, smooth with them.
+    let reach = propagate_tangents(&done, &rest)?;
+    let new_uses = done.edge_uses();
+    let made = |e: usize| new_uses[e].iter().any(|u| done.faces[u.0].tag.feature == feature && !body.faces.iter().any(|f| f.tag == done.faces[u.0].tag));
+    let arcs: Vec<usize> = reach.iter().copied().filter(|e| !rest.contains(e) && made(*e)).collect();
+    if arcs.is_empty() {
+        let chain = propagate_tangents(&done, &rest)?;
+        return fillet_route(&done, &chain, &rest, radius, feature).map(Some);
+    }
+    // The rest at the radius; each arc from the radius where it meets them to nothing at its other end, smoothly.
+    let ease = |x: f64| radius * (1.0 - x * x * (3.0 - 2.0 * x));
+    let mut spans: Vec<(usize, Vec<(f64, f64)>)> = rest.iter().map(|e| (*e, vec![(0.0, radius), (1.0, radius)])).collect();
+    let ends_of = |e: usize| [done.edges[e].v0, done.edges[e].v1];
+    for &a in &arcs {
+        let [v0, v1] = ends_of(a);
+        let touches = |v: usize| rest.iter().chain(arcs.iter().filter(|x| **x != a)).any(|e| ends_of(*e).contains(&v));
+        let from_start = match (touches(v0), touches(v1)) {
+            (true, false) => true,
+            (false, true) => false,
+            _ => return Err(Error::Unsupported("a convex blend running on round the end of a concave one meets it in a way this can't follow".into())),
+        };
+        let points: Vec<(f64, f64)> = (0..=8).map(|k| {
+            let f = k as f64 / 8.0;
+            (f, if from_start { ease(f) } else { ease(1.0 - f) })
+        }).collect();
+        spans.push((a, points));
+    }
+    let picked: Vec<usize> = spans.iter().map(|x| x.0).collect();
+    crate::rolling::blend_varying(&done, &picked, &crate::rolling::Varying::Spans(spans), feature).map(Some)
 }
 
 /// An exact surface where there is one. Where there isn't, a fitted one, held to a stated tolerance.

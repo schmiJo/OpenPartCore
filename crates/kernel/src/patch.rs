@@ -1447,7 +1447,10 @@ impl Patch {
         // whichever way it was reached, and there the height above the tangent plane is what's used.
         let r = p - at;
         let boundary = (r - normal * r.dot(normal)).norm() > 1e-8 * (1.0 + r.norm());
-        PatchFoot { u: best.1, v: best.2, at, normal, distance: best.0.min(proven.max(0.0)), boundary }
+        // What a search cut short could prove is a lower bound, and nothing at all where that's no more than nothing: close
+        // to the surface, next to an edge, the boxes it stopped at can be bigger than the distance itself.
+        let distance = if proven > 0.0 { best.0.min(proven) } else { best.0 };
+        PatchFoot { u: best.1, v: best.2, at, normal, distance, boundary }
     }
 
     #[allow(clippy::too_many_arguments)]

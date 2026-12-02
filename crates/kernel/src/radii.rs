@@ -10,7 +10,7 @@
 use crate::blend::{fillet_route, odd_ones_at_corners, propagate_tangents, same_edges_in};
 use crate::error::{Error, Result};
 use crate::math::*;
-use crate::rolling::{blend_varying, Varying};
+use crate::rolling::{along_spans, blend_varying, Varying};
 use crate::topo::Body;
 
 /// What radius a set of edges has.
@@ -83,29 +83,44 @@ pub fn fillet_radii(body: &Body, sets: &[(Vec<usize>, Radius)], feature: u32) ->
     let mut left: Vec<Set> = sets.iter().filter(|s| !s.0.is_empty()).map(|s| Set { edges: s.0.clone(), radius: s.1.clone() }).collect();
     while !left.is_empty() {
         let (next, this) = next_group(&work, &mut left);
-        let done = match &this {
-            Radius::Constant(r) => {
-                let chain = propagate_tangents(&work, &next)?;
-                let others: Vec<(usize, Radius)> = left.iter().flat_map(|s| s.edges.iter().map(|e| (*e, s.radius.clone()))).filter(|x| chain.contains(&x.0)).collect();
-                if others.is_empty() {
-                    fillet_route(&work, &chain, &next, *r, feature)?
-                } else {
-                    // They run into each other smoothly, so they're one chain with its radius going from one to the other.
-                    let mut by_edge: Vec<(usize, f64)> = next.iter().map(|e| (*e, *r)).collect();
-                    for (e, radius) in &others {
-                        let Radius::Constant(other) = radius else {
-                            return Err(Error::Unsupported("a radius that varies along its edges can't yet run smoothly into edges with another radius".into()));
-                        };
-                        by_edge.push((*e, *other));
-                    }
-                    let picked: Vec<usize> = by_edge.iter().map(|x| x.0).collect();
-                    for s in &mut left {
-                        s.edges.retain(|e| !picked.contains(e));
-                    }
-                    blend_varying(&work, &picked, &Varying::ByEdge(by_edge), feature)?
+        let chain = propagate_tangents(&work, &next)?;
+        let others: Vec<(Vec<usize>, Radius)> = left
+            .iter()
+            .map(|s| (s.edges.iter().copied().filter(|e| chain.contains(e)).collect::<Vec<usize>>(), s.radius.clone()))
+            .filter(|x| !x.0.is_empty())
+            .collect();
+        let done = match (&this, others.is_empty()) {
+            (Radius::Constant(r), true) => fillet_route(&work, &chain, &next, *r, feature)?,
+            (Radius::Constant(r), false) if others.iter().all(|o| matches!(o.1, Radius::Constant(_))) => {
+                // They run into each other smoothly, so they're one chain with its radius going from one to the other.
+                let mut by_edge: Vec<(usize, f64)> = next.iter().map(|e| (*e, *r)).collect();
+                for (edges, radius) in &others {
+                    let Radius::Constant(other) = radius else { unreachable!() };
+                    by_edge.extend(edges.iter().map(|e| (*e, *other)));
                 }
+                let picked: Vec<usize> = by_edge.iter().map(|x| x.0).collect();
+                for s in &mut left {
+                    s.edges.retain(|e| !picked.contains(e));
+                }
+                blend_varying(&work, &picked, &Varying::ByEdge(by_edge), feature)?
             }
-            Radius::Along { stations, start } => blend_varying(&work, &next, &Varying::Along { stations: stations.clone(), start: *start }, feature)?,
+            (Radius::Along { stations, start }, true) => blend_varying(&work, &next, &Varying::Along { stations: stations.clone(), start: *start }, feature)?,
+            _ => {
+                // A radius along some of them runs smoothly into edges with radii of their own: one chain, each edge with
+                // its own radius from its start to its end, and those with none in between going from one to the other.
+                let mut spans: Vec<(usize, Vec<(f64, f64)>)> = Vec::new();
+                for (edges, radius) in std::iter::once((next.clone(), this.clone())).chain(others.iter().cloned()) {
+                    match radius {
+                        Radius::Constant(r) => spans.extend(edges.iter().map(|e| (*e, vec![(0.0, r), (1.0, r)]))),
+                        Radius::Along { stations, start } => spans.extend(along_spans(&work, &edges, &stations, start)?),
+                    }
+                }
+                let picked: Vec<usize> = spans.iter().map(|x| x.0).collect();
+                for s in &mut left {
+                    s.edges.retain(|e| !picked.contains(e));
+                }
+                blend_varying(&work, &picked, &Varying::Spans(spans), feature)?
+            }
         };
         for s in &mut left {
             s.edges = same_edges_in(&work, &s.edges, &done);

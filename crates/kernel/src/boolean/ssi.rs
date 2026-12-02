@@ -461,6 +461,187 @@ fn plane_on_torus_waist(f: &Frame, frame: &Frame, major: f64, minor: f64, size: 
     Some(Ssi::Curves { curves: vec![loop_of(1.0)?, loop_of(-1.0)?], crossings: vec![touching] })
 }
 
+/// Two tori side by side, their axes parallel, their middle circles in one plane and crossing, and their tubes the same
+/// size, as two fillets of one radius on a wall thinner than twice that. Where the middle circles cross, the tubes touch,
+/// top and bottom, and the curves where they meet cross there, which a tracer can't follow. In closed form: a point is on
+/// both where it's as far from each middle circle as the tube is thick, so its distances in the plane from the two circles,
+/// d_a = |p - A| - R_a and d_b = |p - B| - R_b, are equal or opposite, and it's a height sqrt(m^2 - d_a^2) off the plane.
+/// Equal, it's over a hyperbola with foci A and B; opposite, over an ellipse. Each, lifted, is a loop through the points
+/// where the tubes touch, and those are where the loops are cut and where they cross each other.
+#[allow(clippy::too_many_arguments)]
+fn equal_tubes(a: &Surface, b: &Surface, f: &Frame, ra: f64, ma: f64, g: &Frame, rb: f64, mb: f64, size: f64) -> Option<Ssi> {
+    let z = f.z;
+    if !parallel(f.z, g.z, size) || (ma - mb).abs() > TOL || (g.origin - f.origin).dot(z).abs() > TOL {
+        return None;
+    }
+    let (ca, cb) = (f.origin, g.origin - z * (g.origin - f.origin).dot(z));
+    let gap = cb - ca;
+    let d = gap.norm();
+    // Only where the middle circles cross: otherwise the tubes don't touch and tracing does.
+    if !(d > (ra - rb).abs() + TOL && d < ra + rb - TOL) {
+        return None;
+    }
+    let m = ma;
+    let u = gap / d;
+    let w = z.cross(u);
+    let centre = (ca + cb) * 0.5;
+    let half = d / 2.0;
+    // Where the middle circles cross, in the plane.
+    let x = (d * d + ra * ra - rb * rb) / (2.0 * d);
+    let y = (ra * ra - x * x).max(0.0).sqrt();
+    let crossings_in_plane = [ca + u * x + w * y, ca + u * x - w * y];
+    let off_a = |p: Vec3| (p - ca).norm() - ra;
+    // The two conics, each as a point by a parameter, and the range that parameter covers well past the band of interest.
+    let ellipse_a = (ra + rb) / 2.0;
+    let ellipse_b = (ellipse_a * ellipse_a - half * half).max(0.0).sqrt();
+    let k = (ra - rb) / 2.0;
+    let hyper_b = (half * half - k * k).max(0.0).sqrt();
+    let ellipse = move |t: f64| centre + u * (ellipse_a * t.cos()) + w * (ellipse_b * t.sin());
+    // |p - A| - |p - B| = R_a - R_b: the branch nearer B where that's positive, nearer A where it's negative, a straight
+    // line square to AB through the middle where it's nothing.
+    let hyperbola = move |t: f64| {
+        if k.abs() < 1e-12 * size.max(1.0) {
+            centre + w * (hyper_b * t)
+        } else {
+            centre + u * (k * t.cosh()) + w * (hyper_b * t.sinh())
+        }
+    };
+    let reach = 2.0 * (ra + rb + m) + d;
+    let hyper_range = if k.abs() < 1e-12 * size.max(1.0) { reach / hyper_b.max(1e-12) } else { (reach / hyper_b.max(1e-12)).asinh() };
+    let conics: [(&dyn Fn(f64) -> Vec3, f64, f64, bool); 2] = [(&ellipse, -PI, PI, true), (&hyperbola, -hyper_range, hyper_range, false)];
+    let lift = |p: Vec3, up: bool| -> Option<Vec3> {
+        let h2 = m * m - off_a(p).powi(2);
+        (h2 >= -1e-15).then(|| p + z * if up { h2.max(0.0).sqrt() } else { -h2.max(0.0).sqrt() })
+    };
+    let mut curves = Vec::new();
+    for (conic, lo, hi, closed) in conics {
+        // Stretches of the conic where it's within the tube's reach of circle A, found by sampling and bisection.
+        const SAMPLES: usize = 2048;
+        let inside = |t: f64| off_a(conic(t)).abs() <= m;
+        let edge = |mut x: f64, mut y: f64| -> f64 {
+            let want = inside(x);
+            for _ in 0..80 {
+                let mid = (x + y) / 2.0;
+                if inside(mid) == want {
+                    x = mid;
+                } else {
+                    y = mid;
+                }
+            }
+            if want {
+                x
+            } else {
+                y
+            }
+        };
+        let at = |k: usize| lo + (hi - lo) * k as f64 / SAMPLES as f64;
+        let mut stretches: Vec<(f64, f64)> = Vec::new();
+        let mut start: Option<f64> = inside(at(0)).then_some(at(0));
+        for k in 1..=SAMPLES {
+            match (start, inside(at(k))) {
+                (None, true) => start = Some(edge(at(k), at(k - 1))),
+                (Some(s0), false) => {
+                    stretches.push((s0, edge(at(k - 1), at(k))));
+                    start = None;
+                }
+                _ => {}
+            }
+        }
+        if let Some(s0) = start {
+            stretches.push((s0, at(SAMPLES)));
+        }
+        // An ellipse's stretch across where its parameter wraps is one stretch.
+        if closed && stretches.len() > 1 && stretches[0].0 <= lo + 1e-12 && stretches[stretches.len() - 1].1 >= hi - 1e-12 {
+            let last = stretches.pop().unwrap();
+            stretches[0] = (last.0 - TAU, stretches[0].1);
+        }
+        for (s0, s1) in stretches {
+            // Where on this stretch the middle circles cross, which the loop passes through on top and below.
+            let mut cuts: Vec<f64> = Vec::new();
+            for q in crossings_in_plane {
+                let mut best = (f64::INFINITY, 0.0);
+                for k in 0..=256 {
+                    let t = s0 + (s1 - s0) * k as f64 / 256.0;
+                    let dd = conic(t).dist(q);
+                    if dd < best.0 {
+                        best = (dd, t);
+                    }
+                }
+                // Golden-section polish.
+                let step = (s1 - s0) / 256.0;
+                let (mut x, mut y) = ((best.1 - step).max(s0), (best.1 + step).min(s1));
+                for _ in 0..100 {
+                    let (p, q2) = (x + (y - x) * 0.382, x + (y - x) * 0.618);
+                    if conic(p).dist(q) < conic(q2).dist(q) {
+                        y = q2;
+                    } else {
+                        x = p;
+                    }
+                }
+                let t = (x + y) / 2.0;
+                if conic(t).dist(q) < 1e-9 * size.max(1.0) && t > s0 && t < s1 {
+                    cuts.push(t);
+                }
+            }
+            cuts.sort_by(f64::total_cmp);
+            // Points along the stretch, closer together toward its ends, where the loop turns over, with the crossings
+            // exactly; then the top half one way and the bottom half back.
+            let near_cut = |t: f64| cuts.iter().any(|c| (c - t).abs() < 1e-9 * (s1 - s0));
+            let mut ts: Vec<f64> = (0..=96).map(|k| s0 + (s1 - s0) * (1.0 - (PI * k as f64 / 96.0).cos()) / 2.0).filter(|t| !near_cut(*t)).collect();
+            ts.extend(cuts.iter().copied());
+            ts.sort_by(f64::total_cmp);
+            let mut ring: Vec<(Vec3, bool)> = Vec::new();
+            for &t in &ts {
+                let Some(p) = lift(conic(t), true) else { continue };
+                ring.push((p, cuts.contains(&t)));
+            }
+            for &t in ts.iter().rev().skip(1) {
+                let Some(p) = lift(conic(t), false) else { continue };
+                ring.push((p, cuts.contains(&t)));
+            }
+            // Polish onto both surfaces, keeping the crossings and the turning points as they are.
+            let points: Vec<(Vec3, bool)> = ring.into_iter().map(|(p, cut)| (if cut { p } else { refine_on_two(a, b, p).unwrap_or(p) }, cut)).collect();
+            // Cut at the crossings into open pieces, or keep the loop whole where it passes none.
+            let firsts: Vec<usize> = (0..points.len()).filter(|&i| points[i].1).collect();
+            if firsts.is_empty() {
+                let mut loop_points: Vec<Vec3> = points.iter().map(|x| x.0).collect();
+                loop_points.push(loop_points[0]);
+                let curve = sampled_from_points(loop_points, a, b).ok()?;
+                let n = match &curve {
+                    Curve::Sampled(c) => c.points.len() - 1,
+                    _ => return None,
+                };
+                curves.push(SsiCurve { curve, closed: true, t0: 0.0, t1: n as f64 });
+                continue;
+            }
+            let count = points.len();
+            for (j, &from) in firsts.iter().enumerate() {
+                let to = firsts[(j + 1) % firsts.len()];
+                let mut piece = vec![points[from].0];
+                let mut i = (from + 1) % count;
+                loop {
+                    piece.push(points[i].0);
+                    if i == to {
+                        break;
+                    }
+                    i = (i + 1) % count;
+                }
+                if piece.len() < 3 {
+                    continue;
+                }
+                let curve = sampled_from_points(piece, a, b).ok()?;
+                let n = match &curve {
+                    Curve::Sampled(c) => c.points.len() - 1,
+                    _ => return None,
+                };
+                curves.push(SsiCurve { curve, closed: false, t0: 0.0, t1: n as f64 });
+            }
+        }
+    }
+    let crossings: Vec<Vec3> = crossings_in_plane.iter().flat_map(|q| [*q + z * m, *q - z * m]).collect();
+    Some(Ssi::Curves { curves, crossings })
+}
+
 fn cylinder_cylinder(f: &Frame, r: f64, g: &Frame, s: f64, region: &Aabb) -> Ssi {
     let size = region.diagonal();
     if parallel(f.z, g.z, size) {
@@ -641,6 +822,9 @@ pub fn intersect(a: &Surface, b: &Surface, region: &Aabb) -> Ssi {
         | (Surface::Torus { frame, major, minor }, Surface::Plane(f)) => plane_torus(f, frame, *major, *minor, size),
         (Surface::Cylinder { frame: f, radius: r }, Surface::Cylinder { frame: g, radius: s }) => {
             cylinder_cylinder(f, *r, g, *s, region)
+        }
+        (Surface::Torus { frame: f, major: ra, minor: ma }, Surface::Torus { frame: g, major: rb, minor: mb }) => {
+            equal_tubes(a, b, f, *ra, *ma, g, *rb, *mb, size).unwrap_or(Ssi::General)
         }
         (Surface::Extruded { frame, curve }, other) | (other, Surface::Extruded { frame, curve }) if unchanged_along(other, frame.z, size) => {
             along_rulings(frame, curve, other, region)

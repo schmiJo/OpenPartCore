@@ -1076,8 +1076,18 @@ mod tests {
                     continue;
                 }
                 let step = if values[which] + p.step <= p.max { p.step } else { -p.step };
+                // A key can name a group of faces, as the pieces of a shaft a thread winds round are one piece of
+                // surface: where it is, is where the whole group is.
                 let index = |b: &coreshape::Body| -> HashMap<FaceKey, (&'static str, coreshape::math::Vec3)> {
-                    face_keys(b).into_iter().enumerate().map(|(i, k)| (k, (b.faces[i].surface.name(), b.face_aabb(i).center()))).collect()
+                    let mut boxes: HashMap<FaceKey, (&'static str, coreshape::math::Aabb)> = HashMap::new();
+                    for (i, k) in face_keys(b).into_iter().enumerate() {
+                        let bx = b.face_aabb(i);
+                        boxes
+                            .entry(k)
+                            .and_modify(|e| e.1 = coreshape::math::Aabb { min: e.1.min.min(bx.min), max: e.1.max.max(bx.max) })
+                            .or_insert((b.faces[i].surface.name(), bx));
+                    }
+                    boxes.into_iter().map(|(k, (name, bx))| (k, (name, bx.center()))).collect()
                 };
                 let mut doc = m.document(m.variant(&values));
                 m.apply(&mut doc, &values);

@@ -345,3 +345,42 @@ fn the_slivers_that_used_to_be_refused_come_out_right() {
     let got = mass_properties(&crescent).volume;
     assert!((got - 2.0 * 5.0 * 1e-5 * 10.0).abs() < 1e-8, "{got}");
 }
+
+#[test]
+fn two_holes_closer_than_twice_the_fillet_meet_in_a_ridge() {
+    // Two equal holes whose rims are filleted, the wall between them thinner than twice the radius. The two fillets'
+    // tori touch where their middle circles cross, and the curve where they meet crosses itself there, which a tracer
+    // can't follow; it's an ellipse and a hyperbola lifted onto the tubes, in closed form. Each point keeps the cut of the
+    // nearer hole's fillet, so what's taken off is twice the integral over the half nearer one hole of the depth cut there,
+    // which is r - sqrt(r^2 - (R + r - rho)^2) at rho from its axis. OpenCASCADE refuses these.
+    let gauss = |f: &dyn Fn(f64) -> f64, a: f64, b: f64, n: usize| -> f64 {
+        const X: [f64; 8] = [-0.9602898564975363, -0.7966664774136267, -0.5255324099163290, -0.1834346424956498, 0.1834346424956498, 0.5255324099163290, 0.7966664774136267, 0.9602898564975363];
+        const W: [f64; 8] = [0.1012285362903763, 0.2223810344533745, 0.3137066458778873, 0.3626837833783620, 0.3626837833783620, 0.3137066458778873, 0.2223810344533745, 0.1012285362903763];
+        let mut sum = 0.0;
+        for k in 0..n {
+            let (p, q) = (a + (b - a) * k as f64 / n as f64, a + (b - a) * (k + 1) as f64 / n as f64);
+            sum += X.iter().zip(W).map(|(x, w)| w * f((p + q) / 2.0 + (q - p) / 2.0 * x)).sum::<f64>() * (q - p) / 2.0;
+        }
+        sum
+    };
+    for (hole, apart, r) in [(4.25, 10.0, 2.0), (4.25, 9.0, 1.5), (5.0, 11.0, 2.0)] {
+        // Out to rho, with R + r - rho = r cos(t).
+        let out_to = |rho: f64| {
+            let top = ((hole + r - rho) / r).clamp(-1.0, 1.0).acos();
+            gauss(&|t: f64| (r - r * t.sin()) * (hole + r - r * t.cos()) * r * t.sin(), 0.0, top, 32)
+        };
+        let wedge = ((apart / 2.0) / (hole + r)).acos();
+        let removed = 2.0 * ((TAU - 2.0 * wedge) * out_to(hole + r) + gauss(&|p: f64| out_to((apart / 2.0) / p.cos()), -wedge, wedge, 128));
+        let mut part = box_solid(&Frame { origin: v3(-30.0, -20.0, 0.0), ..Frame::WORLD }, 60.0, 40.0, 10.0, 1).unwrap();
+        for x in [-apart / 2.0, apart / 2.0] {
+            part = subtract(&part, &cylinder(&Frame { origin: v3(x, 0.0, -1.0), ..Frame::WORLD }, hole, 12.0, 2).unwrap()).unwrap();
+        }
+        let rims: Vec<usize> = (0..part.edges.len()).filter(|&e| { let m = part.edge_midpoint(e); (m.z - 10.0).abs() < 1e-9 && m.x.abs() < 25.0 && m.y.abs() < 15.0 }).collect();
+        assert_eq!(rims.len(), 4);
+        let out = fillet(&part, &rims, r, 3).unwrap();
+        validate(&out).unwrap();
+        assert_eq!(tessellate(&out, &TessParams::for_size(out.aabb().diagonal())).unwrap().open_edge_count(), 0);
+        let got = mass_properties(&part).volume - mass_properties(&out).volume;
+        assert!((got - removed).abs() < 1e-9 * removed, "holes {hole} {apart} apart at {r}: {got} against {removed}");
+    }
+}
