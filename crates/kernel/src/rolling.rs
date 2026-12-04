@@ -48,9 +48,16 @@ use crate::topo::{Body, Coedge, Edge, Face, FaceOrigin, FaceTag};
 use crate::validate::validate;
 use std::sync::Arc;
 
+mod gap;
+mod runout;
+use gap::{gap_at, Gap};
+pub(crate) use runout::{blend_running_out, fillet_running_out, opposites_meet};
+
 /// How far the patch's long sides may be from the faces they lie on. The validator allows 5e-7.
 pub const FIT: f64 = 1.5e-7;
 const MAX_STATIONS: usize = 1024;
+/// How far off the way its sides head may be where it ends at a corner that's filled, in radians.
+const TURN: f64 = 1e-5;
 
 fn sign(face: &Face) -> f64 {
     if face.flipped {
@@ -186,7 +193,8 @@ fn vanishes_at(body: &Body, e: &Element, v: usize) -> bool {
 fn chains_of(body: &Body, selected: &[usize], uses: &[Vec<(usize, usize, usize, bool)>], at_vertex: &[Vec<usize>]) -> Result<Vec<Chain>> {
     let continuing = |e: usize, v: usize| -> Option<usize> {
         let out = -leaving(body, e, v);
-        at_vertex[v].iter().copied().find(|&g| g != e && is_sharp(body, uses, g) && leaving(body, g, v).dot(out) > 1.0 - 1e-4)
+        let convex = |g: usize| crate::blend::edge_is_convex(body, uses, g);
+        at_vertex[v].iter().copied().find(|&g| g != e && is_sharp(body, uses, g) && leaving(body, g, v).dot(out) > 1.0 - 1e-4 && convex(g) == convex(e))
     };
     let mut done = vec![false; body.edges.len()];
     let mut chains = Vec::new();
@@ -319,6 +327,8 @@ struct Ball {
     /// Where more than three blends meet at a corner and it takes more than one ball, the edges whose chains end at this
     /// one there. Empty where every chain ending at its vertex does.
     ends: Vec<usize>,
+    /// Where no ball fits, what fills the corner instead.
+    gap: Option<Gap>,
 }
 
 /// A short blend between two balls of a corner where four or more blends meet, along an edge the part doesn't have: where
@@ -969,6 +979,15 @@ impl Guide {
         None
     }
 
+    /// The same path, run the other way.
+    fn reversed(mut self) -> Guide {
+        let total = self.at[self.at.len() - 1];
+        self.at = self.at.iter().rev().map(|a| total - a).collect();
+        self.centers.reverse();
+        self.headings = self.headings.iter().rev().map(|h| -*h).collect();
+        self
+    }
+
     /// The plane at `s` of the way along, by length along the path, and the centre there to start from.
     fn plane(&self, s: f64) -> Plane {
         let total = self.at[self.at.len() - 1];
@@ -1239,7 +1258,8 @@ pub(crate) enum Varying {
     /// By edge. Edges in the chain with none take it smoothly from the radius before them to the one after.
     ByEdge(Vec<(usize, f64)>),
     /// By edge, each in straight lines between radii at fractions along it, from its start to its end as the edge runs.
-    /// Edges in the chain with none take it smoothly from the radius before them to the one after, as with `ByEdge`.
+    /// Edges in the chain with none take it smoothly from the radius before them to the one after, as with `ByEdge`, and one
+    /// that goes from a radius to nothing starts level.
     Spans(Vec<(usize, Vec<(f64, f64)>)>),
 }
 
@@ -1266,7 +1286,7 @@ fn laws_of(body: &Body, chains: &[Chain], varying: &Varying) -> Result<Laws> {
 fn without_nothing(chain: Chain, laws: &Laws) -> Vec<Chain> {
     let nothing = |e: &Element| match laws.get(&e.edge) {
         Some((Span::Lines(points), _)) => points.iter().all(|p| p.1 <= 0.0),
-        Some((Span::Smooth { from, to, .. }, _)) => *from <= 0.0 && *to <= 0.0,
+        Some((Span::Smooth { from, to, .. } | Span::Fading { from, to }, _)) => *from <= 0.0 && *to <= 0.0,
         None => false,
     };
     if !chain.elements.iter().any(nothing) {
@@ -1369,6 +1389,10 @@ enum Span {
     Lines(Vec<(f64, f64)>),
     /// From one radius to another, level at both ends, between these fractions of the stretch it's in.
     Smooth { from: f64, to: f64, start: f64, end: f64 },
+    /// From a radius to nothing, or the other way, one of these being that. It's level where there's a radius, so it carries
+    /// on smoothly from there, and comes to nothing in a point. Level there as well, it would be a cusp, so thin for so long
+    /// that nothing could tell its two sides apart.
+    Fading { from: f64, to: f64 },
 }
 
 impl Law {
@@ -1512,6 +1536,13 @@ impl Law {
                 let mut kinks = Vec::with_capacity(n);
                 for i in 0..n {
                     if let Some(points) = of(i) {
+                        if let [(_, from), (_, to)] = points.as_slice() {
+                            if (*from <= 0.0) != (*to <= 0.0) {
+                                spans.push(Span::Fading { from: *from, to: *to });
+                                kinks.push(Vec::new());
+                                continue;
+                            }
+                        }
                         kinks.push(points.iter().map(|p| p.0).filter(|f| *f > 1e-9 && *f < 1.0 - 1e-9).collect());
                         spans.push(Span::Lines(points));
                         continue;
@@ -1624,6 +1655,7 @@ impl Law {
                 let x = start + (end - start) * s;
                 from + (to - from) * x * x * (3.0 - 2.0 * x)
             }
+            Span::Fading { from, to } => from * (1.0 - s * s) + to * s * (2.0 - s),
         }
     }
 }
@@ -1767,7 +1799,10 @@ fn blend_with(body: &Body, edges: &[usize], kind: Kind, varying: Option<&Varying
         }
     }
     for (_, ball) in &balls {
-        new_faces.push(ball_face(&work, ball, feature)?);
+        match &ball.gap {
+            Some(gap) => new_faces.extend(gap.fill(&mut work, body, &index, ball, kind, feature)?),
+            None => new_faces.push(ball_face(&work, ball, feature)?),
+        }
     }
     let out = finish(work, new_faces, body, &index, &placed, kind)?;
     // At the middle of each edge, whether it's convex, as the chain says. The edges themselves have been taken out of their
@@ -1908,7 +1943,7 @@ fn grooves_of(body: &Body, index: &Index, chains: Vec<Chain>, r: f64) -> Result<
             between.sort_unstable();
             between.dedup();
             let copies = faces.iter().map(|&f| &body.faces[f].origin.copies).max().cloned().unwrap_or_default();
-            balls.push((e.start, Ball { center: c, radius: r, side, contacts, arcs: Vec::new(), between, copies, grooves: vec![e.edge], also: vec![e.end], ends: Vec::new() }));
+            balls.push((e.start, Ball { center: c, radius: r, side, contacts, arcs: Vec::new(), between, copies, grooves: vec![e.edge], also: vec![e.end], ends: Vec::new(), gap: None }));
         }
         if !piece.is_empty() {
             out.push(Chain { elements: piece, closed: false });
@@ -2017,6 +2052,28 @@ fn corners_of(body: &Body, chains: &[Chain], kind: Kind, laws: Option<&Laws>, at
                 els[0]
             }
         };
+        // Where every edge is blended and nothing exact fits, what's between the chains' ends is filled. It can take nearly all
+        // of an edge with nothing at its other end.
+        let whole = here.len() == at_vertex[v].len() && here.iter().all(|x| here.iter().filter(|y| y.0 == x.0).count() == 1);
+        let filled = |sizes: &[f64]| -> Result<(usize, Ball)> {
+            let list: Vec<(Element, f64, f64)> = here
+                .iter()
+                .zip(sizes)
+                .map(|(x, size)| {
+                    let e = end_of(x);
+                    let free = chains[x.0].elements.len() > 1 || ends[if e.start == v { e.end } else { e.start }].len() < 2;
+                    (e, *size, if free { 0.75 } else { 0.45 })
+                })
+                .collect();
+            let level = laws.is_none_or(|laws| {
+                here.iter().all(|&(i, at_finish)| {
+                    let Ok(law) = law_for(&chains[i], laws) else { return false };
+                    let (k, s, next) = if at_finish { (chains[i].elements.len() - 1, 1.0, 1.0 - 1e-6) } else { (0, 0.0, 1e-6) };
+                    (law.radius(k, next) - law.radius(k, s)).abs() < 1e-10 * law.radius(k, s)
+                })
+            });
+            Ok((v, gap_at(body, v, &list, kind, level)?))
+        };
         // Blends that each narrow to nothing here only touch.
         if here.iter().all(|x| vanishes_at(body, &end_of(x), v)) {
             continue;
@@ -2062,7 +2119,8 @@ fn corners_of(body: &Body, chains: &[Chain], kind: Kind, laws: Option<&Laws>, at
                 let list = [*a, *b, *c];
                 let sides: Vec<f64> = list.iter().map(|x| side_of(body, &chains[x.0])).collect::<Result<_>>()?;
                 if sides.iter().any(|s| *s != sides[0]) {
-                    return refuse("where convex and concave edges meet");
+                    balls.push(filled(&[kind.size(); 3])?);
+                    continue;
                 }
                 let mut pairs = Vec::new();
                 for (i, j) in [(0, 1), (1, 2), (2, 0)] {
@@ -2077,6 +2135,10 @@ fn corners_of(body: &Body, chains: &[Chain], kind: Kind, laws: Option<&Laws>, at
             }
         }
         let Kind::Fillet(largest) = kind else {
+            if whole {
+                balls.push(filled(&vec![kind.size(); here.len()])?);
+                continue;
+            }
             return refuse("as chamfers");
         };
         // Where the radius varies, the ball's is what each chain's comes to at the corner, which has to be the same.
@@ -2090,21 +2152,31 @@ fn corners_of(body: &Body, chains: &[Chain], kind: Kind, laws: Option<&Laws>, at
                     radii.push(if at_finish { law.radius(n - 1, 1.0) } else { law.radius(0, 0.0) });
                 }
                 if radii.iter().any(|x| (x - radii[0]).abs() > 1e-9 * radii[0]) {
+                    if whole {
+                        balls.push(filled(&radii)?);
+                        continue;
+                    }
                     let list: Vec<String> = radii.iter().map(|x| format!("{x}")).collect();
                     return refuse(&format!("with radii {} there, which a ball corner needs to be one", list.join(", ")));
                 }
                 radii[0]
             }
         };
-        if here.len() >= 4 && here.len() == at_vertex[v].len() && here.iter().all(|x| here.iter().filter(|y| y.0 == x.0).count() == 1) {
+        if here.len() >= 4 && whole {
             let sides: Vec<f64> = here.iter().map(|x| side_of(body, &chains[x.0])).collect::<Result<_>>()?;
             if sides.iter().any(|s| *s != sides[0]) {
-                return refuse("where convex and concave edges meet");
+                balls.push(filled(&vec![r; here.len()])?);
+                continue;
             }
             let list: Vec<Element> = here.iter().map(end_of).collect();
-            let (corner_balls, corner_phantoms) = many_at_corner(body, v, &list, r, sides[0], balls.len())?;
-            balls.extend(corner_balls);
-            phantoms.extend(corner_phantoms);
+            match many_at_corner(body, v, &list, r, sides[0], balls.len()) {
+                Ok((corner_balls, corner_phantoms)) => {
+                    balls.extend(corner_balls);
+                    phantoms.extend(corner_phantoms);
+                }
+                // More than it can sort out, or no balls that fit.
+                Err(why) => balls.push(filled(&vec![r; here.len()]).map_err(|_| why)?),
+            }
             continue;
         }
         if here.len() != 3 || at_vertex[v].len() != 3 || here.iter().any(|x| here.iter().filter(|y| y.0 == x.0).count() > 1) {
@@ -2112,7 +2184,8 @@ fn corners_of(body: &Body, chains: &[Chain], kind: Kind, laws: Option<&Laws>, at
         }
         let sides: Vec<f64> = here.iter().map(|x| side_of(body, &chains[x.0])).collect::<Result<_>>()?;
         if sides.iter().any(|s| *s != sides[0]) {
-            return refuse("where convex and concave edges meet");
+            balls.push(filled(&[r; 3])?);
+            continue;
         }
         let side = sides[0];
         // The three faces around it.
@@ -2138,7 +2211,7 @@ fn corners_of(body: &Body, chains: &[Chain], kind: Kind, laws: Option<&Laws>, at
         between.dedup();
         let copies = faces.iter().map(|&f| &body.faces[f].origin.copies).max().cloned().unwrap_or_default();
         let contacts = faces.iter().map(|&f| (f, center - out_normal(&body.faces[f], center) * (side * r), None)).collect();
-        balls.push((v, Ball { center, radius: r, side, contacts, arcs: Vec::new(), between, copies, grooves: Vec::new(), also: Vec::new(), ends: Vec::new() }));
+        balls.push((v, Ball { center, radius: r, side, contacts, arcs: Vec::new(), between, copies, grooves: Vec::new(), also: Vec::new(), ends: Vec::new(), gap: None }));
     }
     Ok((balls, mitres, pyramids, phantoms))
 }
@@ -2266,7 +2339,7 @@ fn many_at_corner(body: &Body, v: usize, list: &[Element], r: f64, side: f64, fi
         tags.dedup();
         let copies = touched.iter().map(|&f| &body.faces[f].origin.copies).max().cloned().unwrap_or_default();
         let contacts = touched.iter().map(|&f| (f, center - out_normal(&body.faces[f], center) * (side * r), None)).collect();
-        balls.push((v, Ball { center, radius: r, side, contacts, arcs: Vec::new(), between: tags, copies, grooves: Vec::new(), also: Vec::new(), ends }));
+        balls.push((v, Ball { center, radius: r, side, contacts, arcs: Vec::new(), between: tags, copies, grooves: Vec::new(), also: Vec::new(), ends, gap: None }));
     }
     // A short blend along each side two triangles share that isn't a blend already, between two balls.
     let mut phantoms = Vec::new();
@@ -2754,6 +2827,10 @@ fn fit_chain(
     // How much of each element it runs along: all of it, except where it stops short of a ball corner.
     let mut bounds: Vec<(f64, f64)> = vec![(0.0, 1.0); els.len()];
     let stop_at_ball = |k: usize, e: &Element, from_end: bool| -> Result<f64> {
+        let too_tight = || Error::InvalidInput(format!("{}: there's no room for its corner", too_big(kind)));
+        if let Some(gap) = &balls[k].1.gap {
+            return gap.stop(body, e, from_end).ok_or_else(too_tight);
+        }
         let c = balls[k].1.center;
         // Along a straight edge, the ball can be past the edge's end, where corners are close together and the faces
         // meet at a slant: the blend runs on along the edge's line to it. Whether there's room between the two ends is
@@ -2765,9 +2842,7 @@ fn fit_chain(
                 return Ok(s);
             }
         }
-        station_through(body, e, c, from_end).filter(|s| *s > 1e-6 && *s < 1.0 - 1e-6).ok_or_else(|| {
-            Error::InvalidInput(format!("{}: there's no room for its corner", too_big(kind)))
-        })
+        station_through(body, e, c, from_end).filter(|s| *s > 1e-6 && *s < 1.0 - 1e-6).ok_or_else(too_tight)
     };
     // A ball resting in a groove is where the chain's own end is.
     if let Some(Finish::Ball(k)) = &start_end {
@@ -2850,17 +2925,45 @@ fn fit_chain(
         let (lo, hi) = bounds[i];
         ((s - lo) / (hi - lo)).clamp(0.0, 1.0)
     };
-    let kind_at = |i: usize, s: f64| -> Kind { law.as_ref().map_or(kind, |l| Kind::Fillet(l.radius(i, law_s(i, s)))) };
+    let kind_at = |i: usize, s: f64| -> Kind { law.as_ref().map_or(kind, |l| kind.sized(l.radius(i, law_s(i, s)))) };
     // Where an element's own normal planes fold over before they reach the ball, its stations go by the path of the
-    // ball's centre instead. With one radius all along, and the whole element.
+    // ball's centre instead. With one radius all along the element, and the whole of it.
     let mut guides: Vec<Option<Guide>> = (0..els.len()).map(|_| None).collect();
-    if let (None, Kind::Fillet(r)) = (&law, kind) {
+    if let Kind::Fillet(largest) = kind {
         let mut near: Option<Vec3> = None;
         for (i, e) in els.iter().enumerate() {
             let solver = solver_at(e);
+            let r = match &law {
+                None => largest,
+                Some(l) => {
+                    let r = l.radius(i, 0.0);
+                    if (1..=4).any(|k| (l.radius(i, k as f64 / 4.0) - r).abs() > 1e-9 * r.max(1e-9)) || r <= 0.0 {
+                        // Where it varies, only the ball it ends with matters here, for the element after to start from.
+                        let last = l.radius(i, 1.0);
+                        near = if last > 0.0 { solver.ball_center(e.point(body, 1.0), e.tangent(body, 1.0), last, None) } else { None };
+                        continue;
+                    }
+                    r
+                }
+            };
+            // Narrowing to nothing at the chain's start, it's marched from its other end, where the next one starts.
+            if i == 0 && matches!(start_end, Some(Finish::Point)) {
+                let back = Element { edge: e.edge, forward: !e.forward, left: e.right, right: e.left, start: e.end, end: e.start };
+                let solver = Solver { lefts: solver.rights.clone(), rights: solver.lefts.clone(), kind, side, body, index };
+                let start = match els.get(1) {
+                    Some(next) => solver_at(next).ball_center(next.point(body, 0.0), next.tangent(body, 0.0), r, None),
+                    None => solver.ball_center(back.point(body, 0.0), back.tangent(body, 0.0), r, None),
+                };
+                near = start;
+                let Some(start) = start.filter(|c| bounds[0] == (0.0, 1.0) && normal_planes_fold(body, &back, &solver, r, Some(*c)).0) else { continue };
+                let p = body.vertices[back.end];
+                let end = p + out_normal(&body.faces[back.left], p) * (side * r);
+                guides[0] = Guide::march(body, &back, &solver, r, start, Some(end)).map(Guide::reversed);
+                continue;
+            }
             // The ball the element before ends with, which this one starts with: a traced edge's direction right at its
             // end can be a little off, and the plane square to it there with it.
-            let start = if i > 0 { near } else { solver.ball_center(e.point(body, 0.0), e.tangent(body, 0.0), r, None) };
+            let start = if i > 0 && near.is_some() { near } else { solver.ball_center(e.point(body, 0.0), e.tangent(body, 0.0), r, None) };
             let (folds, end) = normal_planes_fold(body, e, &solver, r, near);
             near = end;
             if !folds || bounds[i] != (0.0, 1.0) {
@@ -2907,6 +3010,24 @@ fn fit_chain(
             list
         })
         .collect();
+    // Which way its sides head where it ends at a corner that's filled, from the sections right by there.
+    let heading = |finish: &Option<Finish>, i: usize, s: f64, step: f64| -> Option<[Vec3; 2]> {
+        match finish {
+            Some(Finish::Ball(k)) if balls[*k].1.gap.is_some() => {}
+            _ => return None,
+        }
+        let solver = solver_at(&els[i]);
+        let at = |k: f64| -> Option<(Vec3, Vec3)> {
+            let (p, n, near) = plane_at(i, s + k * step);
+            let st = solver.station_as(kind_at(i, s + k * step), p, n, near)?;
+            Some((st.section[0].point(), st.section[st.section.len() - 1].point()))
+        };
+        let (a, b, c) = (at(0.0)?, at(1.0)?, at(2.0)?);
+        let of = |a: Vec3, b: Vec3, c: Vec3| (b * 4.0 - a * 3.0 - c).normalized() * step.signum();
+        Some([of(a.0, b.0, c.0), of(a.1, b.1, c.1)])
+    };
+    let last = els.len() - 1;
+    let headings = [heading(&start_end, 0, bounds[0].0, 1e-4), heading(&finish_end, last, bounds[last].1, -1e-4)];
     let mut last_error = f64::INFINITY;
     loop {
         let total: usize = per_element.iter().sum();
@@ -3175,6 +3296,8 @@ fn fit_chain(
         };
         let mut patches = Vec::with_capacity(cuts.len());
         let mut worst = 0.0f64;
+        // Which elements the fit is off on.
+        let mut off_on = vec![false; els.len()];
         for &(a, b) in &cuts {
             let mut breaks: Vec<usize> = joints.iter().chain(stops.iter()).map(|j| lead + j).chain(past_breaks.iter().copied()).filter(|j| *j > a && *j < b).map(|j| j - a).collect();
             breaks.sort_unstable();
@@ -3215,14 +3338,37 @@ fn fit_chain(
                         None => solver.holding(list, q).surface.sdf(q).abs(),
                     }
                 };
-                worst = worst.max(off(0, pa, &solver.lefts)).max(off(1, pb, &solver.rights));
+                let here = off(0, pa, &solver.lefts).max(off(1, pb, &solver.rights));
+                if here > FIT {
+                    off_on[if j < lead { 0 } else { owner.get(j - lead).copied().unwrap_or(els.len() - 1) }] = true;
+                }
+                worst = worst.max(here);
             }
             patches.push(patch);
         }
         last_error = worst;
-        if worst > FIT {
-            for n in &mut per_element {
-                *n *= 2;
+        // Where a corner is filled, the surface there carries on from this one, so its sides have to head the right way there as
+        // well as being in the right place.
+        let mut square = true;
+        for (there, e, patch, v) in [(0, 0, &patches[0], params[0]), (1, els.len() - 1, &patches[patches.len() - 1], params[params.len() - 1])] {
+            let Some(want) = &headings[there] else { continue };
+            for (u, d) in [(0.0, want[0]), (1.0, want[1])] {
+                if patch.derivs(u, v).2.normalized().cross(d).norm() > TURN {
+                    off_on[e] = true;
+                    square = false;
+                }
+            }
+        }
+        if !square && worst <= FIT && 2 * total > MAX_STATIONS {
+            square = true;
+        }
+        if worst > FIT || !square {
+            // More stations all along, while there's room for that. After, only where it's still off.
+            let room = 2 * total <= MAX_STATIONS;
+            for (n, off) in per_element.iter_mut().zip(&off_on) {
+                if room || *off {
+                    *n *= 2;
+                }
             }
             continue;
         }
@@ -3832,7 +3978,7 @@ fn assemble(
         Ok(c)
     };
     // At a ball corner: the section there, which is an arc of the ball, from the left side to the right.
-    let ball_arc = |work: &mut Body, balls: &mut [(usize, Ball)], k: usize, at_start: bool| -> Result<Coedge> {
+    let ball_arc = |work: &mut Body, balls: &mut [(usize, Ball)], k: usize, at_start: bool| -> Result<Vec<Coedge>> {
         let (seg, v) = if at_start { (0, params[0]) } else { (surfaces.len() - 1, params[params.len() - 1]) };
         let side_vertex = |which: usize| -> usize {
             let (_, _, c) = if at_start { piece_edges[which][0] } else { piece_edges[which][piece_edges[which].len() - 1] };
@@ -3844,6 +3990,9 @@ fn assemble(
             }
         };
         let (left, right) = (side_vertex(0), side_vertex(1));
+        if let Some(gap) = &mut balls[k].1.gap {
+            return gap.end_chain(work, if at_start { &els[0] } else { &els[els.len() - 1] }, patch_of(&surfaces[seg]), v, at_start, left, right);
+        }
         let curve = patch_of(&surfaces[seg]).iso_curve(v, false)?;
         let (t0, t1) = curve.domain();
         let c = work.add_edge(Curve::Spline(Arc::new(curve)), t0, t1, left, right);
@@ -3851,7 +4000,7 @@ fn assemble(
         // runs each the other way from that.
         let used = if at_start { c } else { c.flipped() };
         balls[k].1.arcs.push(used.flipped());
-        Ok(used)
+        Ok(vec![used])
     };
     // At a mitre: the curve where the two chains meet, from Q to M, made once and run whichever way this loop goes. At an
     // irregular one it runs from Q to K, and the deeper chain's end goes on across the other's face from K to M.
@@ -3960,14 +4109,14 @@ fn assemble(
     };
     let start_coedge: Option<Vec<Coedge>> = match (&start_end, &start_trace, start_ball, start_mitre, start_pyramid) {
         (Some(end), Some(trace), _, _, _) => Some(vec![add_end(work, end, trace, true, &piece_edges)?]),
-        (_, _, Some(k), _, _) => Some(vec![ball_arc(work, balls, k, true)?]),
+        (_, _, Some(k), _, _) => Some(ball_arc(work, balls, k, true)?),
         (_, _, _, Some((k, which)), _) => Some(mitre_path(work, mitres, k, which, true)?),
         (_, _, _, _, Some((k, which))) => Some(pyramid_path(work, pyramids, k, which, true)?),
         _ => None,
     };
     let finish_coedge: Option<Vec<Coedge>> = match (&finish_end, &finish_trace, finish_ball, finish_mitre, finish_pyramid) {
         (Some(end), Some(trace), _, _, _) => Some(vec![add_end(work, end, trace, false, &piece_edges)?]),
-        (_, _, Some(k), _, _) => Some(vec![ball_arc(work, balls, k, false)?]),
+        (_, _, Some(k), _, _) => Some(ball_arc(work, balls, k, false)?),
         (_, _, _, Some((k, which)), _) => Some(mitre_path(work, mitres, k, which, false)?),
         (_, _, _, _, Some((k, which))) => Some(pyramid_path(work, pyramids, k, which, false)?),
         _ => None,

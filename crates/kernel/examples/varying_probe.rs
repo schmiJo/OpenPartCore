@@ -47,6 +47,26 @@ fn main() {
         None,
     );
 
+    // The three edges coming to the corner with radii of their own. One at R and the other two with r there: R's blend goes
+    // first, and the others' run round its end, along an arc of R on the face across. Square faces all the way, so what's
+    // taken off is the integral of (1 - pi/4) r^2 along each, and round the arc, by Pappus, its section's area by how far
+    // its centroid goes: r (5/6 - pi/4) / (1 - pi/4) in from the arc.
+    println!("== a block's corner, its edges coming to it with different radii");
+    let edge = |d: Vec3| -> usize { *at_corner.iter().find(|&&e| (block.edge_midpoint(e) - corner).normalized().dot(d).abs() > 0.999).unwrap() };
+    let (x, y, z) = (edge(Vec3::X), edge(Vec3::Y), edge(Vec3::Z));
+    let law = |near: f64, far: f64| Radius::Along { stations: vec![(0.0, near), (1.0, far)], start: Some(corner) };
+    let square = |a: f64, b: f64| k * (a * a + a * b + b * b) / 3.0;
+    for (big, near, far) in [(3.0, 2.0, 1.0), (3.0, 1.0, 2.0), (2.5, 2.4, 2.4)] {
+        let arc = PI / 2.0 * (big - near * (5.0 / 6.0 - PI / 4.0) / k) * k * near * near;
+        let removed = k * big * big * a + square(near, far) * ((b - big) + (c - big)) + arc;
+        let want = Some(a * b * c - removed);
+        show(&format!("{big} and two from {near} to {far}"), fillet_radii(&block, &[(vec![x], law(big, big)), (vec![y], law(near, far)), (vec![z], law(near, far))], 2), want);
+    }
+    for (rx, ry, rz) in [(2.0, 3.0, 3.0), (1.0, 3.0, 3.0), (2.0, 2.5, 3.0), (3.0, 2.0, 1.0)] {
+        show(&format!("{rx}, {ry} and {rz} there, 1.5 at the far ends"), fillet_radii(&block, &[(vec![x], law(rx, 1.5)), (vec![y], law(ry, 1.5)), (vec![z], law(rz, 1.5))], 2), None);
+    }
+    show("one set, from one edge's far end", fillet_radii(&block, &[(at_corner.clone(), Radius::Along { stations: vec![(0.0, 3.0), (1.0, 2.0)], start: Some(v3(0.0, b, c)) })], 2), None);
+
     // A rounded rectangle's rim, one straight side dipping from 2 to 1 halfway and back, the rest at 2: what's left differs
     // from the rim all at 2 by (1 - pi/4) times the integral of 4 - r^2 along that side, 5 L / 3.
     let path = PathBuilder::new(v2(5.0, 0.0)).line_to(v2(45.0, 0.0)).arc_to(v2(50.0, 5.0), v2(45.0, 5.0), true).line_to(v2(50.0, 25.0)).arc_to(v2(45.0, 30.0), v2(45.0, 25.0), true).line_to(v2(5.0, 30.0)).arc_to(v2(0.0, 25.0), v2(5.0, 25.0), true).line_to(v2(0.0, 5.0)).arc_to(v2(5.0, 0.0), v2(5.0, 5.0), true).close();

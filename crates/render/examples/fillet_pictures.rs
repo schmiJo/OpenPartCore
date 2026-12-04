@@ -1,5 +1,6 @@
 //! Pictures of the fillet work of 2026-12-02: a second radius after a first, four fillets at a pyramid's tip, a convex
-//! and a concave fillet with the third edge sharp, fillets meeting over a thin wall, and the screw's thread.
+//! and a concave fillet with the third edge sharp, fillets meeting over a thin wall, and the screw's thread. And of 2026-12-04:
+//! corners no ball fits, where ridges meet valleys, with different radii, and with some edges left sharp.
 //! Usage: fillet_pictures <output directory>
 use coreshape::profile::{PathBuilder, Profile, Wire};
 use coreshape::spline::Spline;
@@ -104,4 +105,33 @@ fn main() {
     let rect = Wire::polygon(&[v2(8.5, -9.0), v2(10.5, -9.0), v2(10.5, -6.0), v2(8.5, -6.0)]);
     let tool = helix(&Profile::new(rect), &Frame::new(Vec3::ZERO, v3(0.0, -1.0, 0.0), Vec3::X), &Helix { origin: Vec3::ZERO, axis: Vec3::Z, pitch: 6.0, turns: 40.0 / 6.0 + 2.0, left_handed: false }, 2).unwrap();
     save("5_screw", &subtract(&bar, &tool).unwrap(), View::Orbit { azimuth: -30.0, elevation: 15.0 });
+    // Steps 15, 10, 10 and 5 high round one point, three convex edges and three concave ones, all at 2, and each at its own.
+    let slab = |x: f64, y: f64, z: f64| box_solid(&Frame::translation(v3(x, y, 0.0)), 10.0, 10.0, z, 1).unwrap();
+    let steps = [(-10.0, 0.0, 10.0), (0.0, -10.0, 10.0), (-10.0, -10.0, 5.0)].iter().fold(slab(0.0, 0.0, 15.0), |b, (x, y, z)| union(&b, &slab(*x, *y, *z)).unwrap());
+    let at = |b: &Body, p: Vec3| -> Vec<usize> { (0..b.edges.len()).filter(|&e| { let ed = &b.edges[e]; ed.curve.eval(ed.t0).dist(p) < 1e-9 || ed.curve.eval(ed.t1).dist(p) < 1e-9 }).collect() };
+    let here = at(&steps, v3(0.0, 0.0, 10.0));
+    let view = View::Orbit { azimuth: -135.0, elevation: 35.0 };
+    save("6_ridges_and_valleys", &fillet(&steps, &here, 2.0, 2).unwrap(), view);
+    let each: Vec<(Vec<usize>, Radius)> = here.iter().enumerate().map(|(k, e)| (vec![*e], Radius::Constant(1.0 + 0.4 * k as f64))).collect();
+    save("7_a_radius_each", &fillet_radii(&steps, &each, 2).unwrap(), view);
+    // Gables crossing: ridges and valleys meeting at the top.
+    let gable = |a: f64, from: f64| -> Body {
+        let d = v3(a.cos(), a.sin(), 0.0);
+        let frame = Frame { origin: d * from, x: Vec3::Z.cross(d), y: Vec3::Z, z: d };
+        extrude(&Profile::new(Wire::polygon(&[v2(-10.0, 0.0), v2(10.0, 0.0), v2(0.0, 10.0)])), &frame, 20.0 - from, 1).unwrap()
+    };
+    let half = std::f64::consts::PI / 2.0;
+    let roof = union(&union(&gable(0.0, -20.0), &gable(half, 0.0)).unwrap(), &gable(-half, 0.0)).unwrap();
+    save("8_roof", &fillet(&roof, &at(&roof, v3(0.0, 0.0, 10.0)), 1.5, 2).unwrap(), View::Orbit { azimuth: -25.0, elevation: 40.0 });
+    // A tip between four cylinders, two edges across from each other picked and the others left sharp.
+    let tip = v3(0.0, 0.0, 12.0);
+    let solid = (0..4).fold(box_solid(&Frame::translation(v3(-15.0, -15.0, 0.0)), 30.0, 30.0, 14.0, 1).unwrap(), |b, k| {
+        let d = v3((half * k as f64).cos(), (half * k as f64).sin(), 0.0);
+        let m = (d * 1.2 + Vec3::Z).normalized();
+        let axis = Vec3::Z.cross(d);
+        intersect(&b, &cylinder(&Frame::new(tip - m * 40.0 - axis * 60.0, axis, d), 40.0, 120.0, 10 + k).unwrap()).unwrap()
+    });
+    let mut round = at(&solid, tip);
+    round.sort_by(|a, b| { let way = |e: usize| { let m = solid.edge_midpoint(e); m.y.atan2(m.x) }; way(*a).total_cmp(&way(*b)) });
+    save("9_some_left_sharp", &fillet(&solid, &[round[0], round[2]], 1.0, 50).unwrap(), View::Orbit { azimuth: -20.0, elevation: 40.0 });
 }

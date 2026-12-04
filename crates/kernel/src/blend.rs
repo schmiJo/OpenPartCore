@@ -35,6 +35,18 @@ impl Kind {
             Kind::Fillet(r) | Kind::Chamfer(r) => r,
         }
     }
+
+    /// The same kind of blend, of another size.
+    pub(crate) fn sized(self, size: f64) -> Kind {
+        match self {
+            Kind::Fillet(_) => Kind::Fillet(size),
+            Kind::Chamfer(_) => Kind::Chamfer(size),
+        }
+    }
+
+    pub(crate) fn is_fillet(self) -> bool {
+        matches!(self, Kind::Fillet(_))
+    }
 }
 
 /// A face's trace in the cross-section plane, near the corner.
@@ -100,6 +112,9 @@ pub fn fillet_with(body: &Body, edges: &[usize], radius: f64, options: BlendOpti
         return Err(Error::InvalidInput(format!("fillet radius {radius} is too small")));
     }
     let selected = if options.propagate { propagate_tangents(body, edges)? } else { edges.to_vec() };
+    if let Some(done) = opposite_corners(body, &selected, Kind::Fillet(radius), feature) {
+        return done;
+    }
     if let Some(done) = mixed_corners(body, &selected, radius, feature)? {
         return Ok(done);
     }
@@ -173,7 +188,6 @@ fn mixed_corners(body: &Body, selected: &[usize], radius: f64, feature: u32) -> 
         return fillet_route(&done, &chain, &rest, radius, feature).map(Some);
     }
     // The rest at the radius; each arc from the radius where it meets them to nothing at its other end, smoothly.
-    let ease = |x: f64| radius * (1.0 - x * x * (3.0 - 2.0 * x));
     let mut spans: Vec<(usize, Vec<(f64, f64)>)> = rest.iter().map(|e| (*e, vec![(0.0, radius), (1.0, radius)])).collect();
     let ends_of = |e: usize| [done.edges[e].v0, done.edges[e].v1];
     for &a in &arcs {
@@ -184,11 +198,7 @@ fn mixed_corners(body: &Body, selected: &[usize], radius: f64, feature: u32) -> 
             (false, true) => false,
             _ => return Err(Error::Unsupported("a convex blend running on round the end of a concave one meets it in a way this can't follow".into())),
         };
-        let points: Vec<(f64, f64)> = (0..=8).map(|k| {
-            let f = k as f64 / 8.0;
-            (f, if from_start { ease(f) } else { ease(1.0 - f) })
-        }).collect();
-        spans.push((a, points));
+        spans.push((a, if from_start { vec![(0.0, radius), (1.0, 0.0)] } else { vec![(0.0, 0.0), (1.0, radius)] }));
     }
     let picked: Vec<usize> = spans.iter().map(|x| x.0).collect();
     crate::rolling::blend_varying(&done, &picked, &crate::rolling::Varying::Spans(spans), feature).map(Some)
@@ -204,18 +214,30 @@ pub(crate) fn fillet_route(body: &Body, selected: &[usize], asked: &[usize], rad
 /// The exact route, and the fitted one where that can't. An end on a curved wall goes to the fitted route, which cuts the
 /// blend by the wall; where that can't either, the exact route stops square there, as it always did.
 fn exact_then_fitted(body: &Body, selected: &[usize], asked: &[usize], kind: Kind, feature: u32) -> Result<Body> {
-    match blend(body, selected, kind, feature, false) {
+    let why = match blend(body, selected, kind, feature, false) {
+        Ok(done) => return Ok(done),
         Err(Error::Unsupported(_)) => match crate::rolling::blend(body, asked, kind, feature) {
-            Ok(done) => Ok(done),
-            Err(why) => blend(body, selected, kind, feature, true).map_err(|_| why),
+            Ok(done) => return Ok(done),
+            Err(why) => match blend(body, selected, kind, feature, true) {
+                Ok(done) => return Ok(done),
+                Err(_) => why,
+            },
         },
-        Err(why @ (Error::NearDegenerate(_) | Error::Internal(_))) => crate::rolling::blend(body, asked, kind, feature).map_err(|_| why),
-        other => other,
+        Err(why @ (Error::NearDegenerate(_) | Error::Internal(_))) => match crate::rolling::blend(body, asked, kind, feature) {
+            Ok(done) => return Ok(done),
+            Err(_) => why,
+        },
+        Err(why) => why,
+    };
+    // At a corner of four or more edges with some left sharp, where they can't just end, they run out along those.
+    match crate::rolling::blend_running_out(body, selected, kind, feature) {
+        Some(Ok(done)) => Ok(done),
+        _ => Err(why),
     }
 }
 
 /// Whether an edge is convex, with the material inside the angle its faces make.
-fn edge_is_convex(body: &Body, uses: &[Vec<(usize, usize, usize, bool)>], e: usize) -> Option<bool> {
+pub(crate) fn edge_is_convex(body: &Body, uses: &[Vec<(usize, usize, usize, bool)>], e: usize) -> Option<bool> {
     let [a, b] = uses[e].as_slice() else {
         return None;
     };
@@ -381,8 +403,9 @@ pub(crate) fn propagate_tangents(body: &Body, selected: &[usize]) -> Result<Vec<
         for v in [edge.v0, edge.v1] {
             let out_dir = -leaving(e, v);
             for &g in &at_vertex[v] {
-                // Continuing means leaving the vertex in the direction we arrived.
-                if !seen[g] && leaving(g, v).dot(out_dir) > 1.0 - 1e-9 && is_corner(g) {
+                // Continuing means leaving the vertex in the direction we arrived, and being convex if that was: where steps
+                // of one height meet at a corner, a convex edge has a concave one straight on from it.
+                if !seen[g] && leaving(g, v).dot(out_dir) > 1.0 - 1e-9 && is_corner(g) && edge_is_convex(body, &uses, g) == edge_is_convex(body, &uses, e) {
                     seen[g] = true;
                     out.push(g);
                     stack.push(g);
@@ -406,7 +429,19 @@ pub fn chamfer_with(body: &Body, edges: &[usize], distance: f64, options: BlendO
         return Err(Error::InvalidInput(format!("chamfer distance {distance} is too small")));
     }
     let selected = if options.propagate { propagate_tangents(body, edges)? } else { edges.to_vec() };
+    if let Some(done) = opposite_corners(body, &selected, Kind::Chamfer(distance), feature) {
+        return done;
+    }
     exact_then_fitted(body, &selected, edges, Kind::Chamfer(distance), feature)
+}
+
+/// Corners of four or more edges where convex blends meet concave ones, which have their own surface. If every edge there is
+/// blended, that's all; otherwise they run out along the others.
+fn opposite_corners(body: &Body, selected: &[usize], kind: Kind, feature: u32) -> Option<Result<Body>> {
+    if !crate::rolling::opposites_meet(body, selected) {
+        return None;
+    }
+    Some(crate::rolling::blend_running_out(body, selected, kind, feature).unwrap_or_else(|| crate::rolling::blend(body, selected, kind, feature)))
 }
 
 fn same_curve(a: &Curve, b: &Curve) -> bool {
@@ -449,7 +484,8 @@ fn build_runs(body: &Body, selected: &[usize]) -> Result<Vec<Run>> {
         };
         let surf = |i: usize| &body.faces[i].surface;
         let same = |x: usize, y: usize| coincident(surf(x), surf(y), size).is_some();
-        (same(fa[0], fb[0]) && same(fa[1], fb[1])) || (same(fa[0], fb[1]) && same(fa[1], fb[0]))
+        // Where steps of one height meet at a corner, a convex edge and a concave one are in line, between the same planes.
+        ((same(fa[0], fb[0]) && same(fa[1], fb[1])) || (same(fa[0], fb[1]) && same(fa[1], fb[0]))) && edge_is_convex(body, &uses, e) == edge_is_convex(body, &uses, f)
     };
 
     let mut done = vec![false; body.edges.len()];
@@ -1500,13 +1536,26 @@ fn blend(body: &Body, edges: &[usize], kind: Kind, feature: u32, square_on_curve
         }
     }
 
-    // Corners where three blended edges meet, all convex or all concave, get a sphere, the shape a
-    // rolling ball actually makes. The tools alone would leave a sharp peak there. Where four or more meet, no one ball
-    // touches all their faces, and the fitted route splits the corner into balls of three joined by short blends.
+    // Corners where three edges meet, every one blended, all convex or all concave, get a sphere, the shape a
+    // rolling ball actually makes. The tools alone would leave a sharp peak there. Where four or more meet, every one
+    // blended, no one ball touches all their faces, and the fitted route splits the corner into balls of three joined by
+    // short blends. Where an edge there is left sharp, the tools meet in mitres, which is right.
     if let Kind::Fillet(r) = kind {
         let mut centres: Vec<Option<Vec3>> = vec![None; body.vertices.len()];
+        let uses = body.edge_uses();
+        let mut sharp = vec![0usize; body.vertices.len()];
+        for (e, edge) in body.edges.iter().enumerate() {
+            if edge_is_convex(body, &uses, e).is_some() {
+                sharp[edge.v0] += 1;
+                sharp[edge.v1] += 1;
+            }
+        }
         for v in 0..body.vertices.len() {
-            if runs.iter().filter(|run| !run.closed && (run.v0 == v || run.v1 == v)).count() >= 4 {
+            let here = runs.iter().filter(|run| !run.closed && (run.v0 == v || run.v1 == v)).count();
+            if here < sharp[v] {
+                continue;
+            }
+            if here >= 4 {
                 return Err(Error::Unsupported("four or more fillets meeting at a corner go by the fitted route".into()));
             }
             if let Some((mut tool, convex, centre)) = sphere_corner(body, &runs, &corners, v, r, feature)? {

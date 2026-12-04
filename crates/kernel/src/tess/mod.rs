@@ -177,7 +177,38 @@ fn spline_params(s: &crate::spline::Spline, t0: f64, t1: f64, params: &TessParam
         let f = if b > a { (want - a) / (b - a) } else { 0.5 };
         out.push(ta + (tb - ta) * f);
     }
-    out
+    // Where the curve bends only at one end of a stretch, as where a straight part runs into an arc, the chord over it is up to
+    // four times as far off as over an even bend.
+    let mut close = Vec::with_capacity(out.len());
+    let mut from = (t0, s.eval(t0));
+    for t in out.into_iter().chain([t1]) {
+        let to = (t, s.eval(t));
+        keep_close(s, from, to, 1.5 * params.chord, 6, &mut close);
+        if t < t1 {
+            close.push(t);
+        }
+        from = to;
+    }
+    close
+}
+
+/// Adds parameters between two on a curve until no chord is further from it than `most`.
+fn keep_close(s: &crate::spline::Spline, a: (f64, Vec3), b: (f64, Vec3), most: f64, depth: usize, out: &mut Vec<f64>) {
+    let d = b.1 - a.1;
+    let mut worst = (most, None);
+    for k in 1..8 {
+        let t = a.0 + (b.0 - a.0) * k as f64 / 8.0;
+        let p = s.eval(t);
+        let off = p.dist(a.1 + d * ((p - a.1).dot(d) / d.dot(d).max(1e-300)).clamp(0.0, 1.0));
+        if off > worst.0 {
+            worst = (off, Some((t, p)));
+        }
+    }
+    if let (Some(m), true) = (worst.1, depth > 0) {
+        keep_close(s, a, m, most, depth - 1, out);
+        out.push(m.0);
+        keep_close(s, m, b, most, depth - 1, out);
+    }
 }
 
 pub fn edge_polyline(
@@ -546,6 +577,7 @@ fn build_face(
                 _ => None,
             };
             let n = chain.len();
+            let mut near = None;
             let mut out = Vec::with_capacity(n + 2);
             for i in 0..n {
                 let p = chain[i];
@@ -558,7 +590,7 @@ fn build_face(
                             out.push((b, p));
                         }
                     }
-                    _ => out.push((at(p), p)),
+                    _ => out.push((surface.to_chart_near(chart, p, &mut near), p)),
                 }
             }
             out
@@ -631,7 +663,9 @@ fn build_face(
             out[k] = *remap.entry(v).or_insert_with(|| {
                 let p = point_of[&v];
                 mesh.positions.push(p);
-                mesh.normals.push(surface.normal(p) * sign);
+                // Its place in the chart says which way the surface faces there, except at a pole, where it has no one place.
+                let n = surface.normal_near(chart, frame.from_grid(cdt.pts[v as usize]), p);
+                mesh.normals.push(if n.is_finite() && n.norm2() > 0.5 { n } else { surface.normal(p) } * sign);
                 base + (mesh.positions.len() as u32 - 1 - base)
             });
         }
@@ -654,6 +688,9 @@ fn refine(
     params: &TessParams,
 ) {
     const MAX_POINTS: usize = 40_000;
+    // A side shorter than this can't be off the surface by what the chord allows, however far it turns. Where a blend narrows
+    // to a point, it turns as far as ever however thin it gets.
+    let least = params.chord / 8.0;
     // A triangle that needed nothing last pass needs nothing this pass, if it's still there. On a surface
     // where each distance costs a search, looking again at every triangle on every pass was most of the time.
     let mut settled: crate::hash::HashSet<[u32; 3]> = crate::hash::HashSet::default();
@@ -669,6 +706,10 @@ fn refine(
             }
             let grid = [cdt.pts[v[0] as usize], cdt.pts[v[1] as usize], cdt.pts[v[2] as usize]];
             let world = [point_of[&v[0]], point_of[&v[1]], point_of[&v[2]]];
+            if (0..3).all(|i| world[i].dist(world[(i + 1) % 3]) < least) {
+                settled.insert(key);
+                continue;
+            }
             let mut worst = 0.0;
             let mut candidate = None;
             // Interior edges: split one when its midpoint leaves the surface or
@@ -680,7 +721,7 @@ fn refine(
                 let (a, b) = ((i + 1) % 3, (i + 2) % 3);
                 let (ga, gb) = (grid[a], grid[b]);
                 let m = [(ga[0] + gb[0]) / 2, (ga[1] + gb[1]) / 2];
-                if m == ga || m == gb {
+                if m == ga || m == gb || world[a].dist(world[b]) < least {
                     continue;
                 }
                 // Distance from the chord to the surface. This is the mesh error;

@@ -332,6 +332,43 @@ impl Surface {
     }
 
     /// Maps a point on (or near) the surface into chart coordinates.
+    /// `to_chart` for a point on the surface that's near the last one asked for, which `near` is where that was on a free-form
+    /// surface. Newton's method from there does it in place of a search over the whole surface, which is most of the cost, and
+    /// the search is still what happens wherever that doesn't land on the surface. Points along an edge go this way.
+    pub fn to_chart_near(&self, ch: &Chart, p: Vec3, near: &mut Option<(f64, f64)>) -> Vec2 {
+        let Surface::Free { frame, patch } = self else { return self.to_chart(ch, p) };
+        let l = frame.to_local(p);
+        if let Some((u, v)) = *near {
+            if let Some(foot) = patch.foot_from(l, u, v).filter(|f| f.distance < TOL) {
+                let ((u0, u1), (v0, v1)) = patch.domain();
+                // On the seam of a surface that closes up, a point has two places, and which is meant is for the search to say.
+                let at_seam = (foot.u == u0 || foot.u == u1) && patch.closes_up(false) || (foot.v == v0 || foot.v == v1) && patch.closes_up(true);
+                if !at_seam {
+                    *near = Some((foot.u, foot.v));
+                    return patch.to_chart_at(l, &foot);
+                }
+            }
+        }
+        let foot = patch.foot(l);
+        *near = Some((foot.u, foot.v));
+        patch.to_chart_at(l, &foot)
+    }
+
+    /// `sdf` and `normal` for a point close to the surface and to the last one asked for, the same way as `to_chart_near`. A
+    /// nearer part of the surface than the one it's followed to would be closer to it than `BESIDE`.
+    pub fn side_near(&self, p: Vec3, near: &mut Option<(f64, f64)>) -> (f64, Vec3) {
+        let Surface::Free { frame, patch } = self else { return (self.sdf(p), self.normal(p)) };
+        if let Some((d, n, off)) = near_side(self, p, near) {
+            if off < BESIDE {
+                return (d, n);
+            }
+        }
+        let l = frame.to_local(p);
+        let foot = patch.foot(l);
+        *near = Some((foot.u, foot.v));
+        (patch.signed_distance_at(l, &foot), frame.dir_to_world(foot.normal))
+    }
+
     pub fn to_chart(&self, ch: &Chart, p: Vec3) -> Vec2 {
         let f = self.frame();
         match *self {
@@ -605,8 +642,8 @@ fn hint_at(s: &Surface, seed: Vec3) -> Option<(f64, f64)> {
 }
 
 /// A surface's signed distance and normal at a point near it, for a free-form one by Newton's method from `hint`, which it
-/// moves along, and how far the point is from a point on the surface, which the true distance can't be more than. Nothing
-/// if that doesn't settle.
+/// moves along, and how far the point is from a point on the surface, which the true distance can't be more than, or beside a
+/// side of the patch, its height there. Nothing if that doesn't settle.
 fn near_side(s: &Surface, p: Vec3, hint: &mut Option<(f64, f64)>) -> Option<(f64, Vec3, f64)> {
     match s {
         Surface::Free { frame, patch } => {
@@ -616,7 +653,9 @@ fn near_side(s: &Surface, p: Vec3, hint: &mut Option<(f64, f64)>) -> Option<(f64
             let normal = frame.dir_to_world(foot.normal);
             let height = (frame.to_local(p) - foot.at).dot(foot.normal);
             let distance = if foot.boundary { height } else if height < 0.0 { -foot.distance } else { foot.distance };
-            Some((distance, normal, foot.distance))
+            // Beside a side of the patch a point is measured by its height over the tangent plane there, as `sdf` measures it.
+            let off = if foot.boundary && foot.distance < BESIDE { height.abs() } else { foot.distance };
+            Some((distance, normal, off))
         }
         _ => {
             let d = s.sdf(p);
@@ -625,12 +664,31 @@ fn near_side(s: &Surface, p: Vec3, hint: &mut Option<(f64, f64)>) -> Option<(f64
     }
 }
 
+/// How far past a patch's side an edge may run, for its points to be measured by their height there. Past this the nearest
+/// point could be on another part of the patch, which only a search can rule out.
+const BESIDE: f64 = 1e-3;
+
 /// Where on two surfaces to start looking for the feet of a point: for each free-form one, the parameters of a foot of a
 /// point close by.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Hints(Option<(f64, f64)>, Option<(f64, f64)>);
 
 impl Hints {
+
+    /// The same for points one after another, each found from the one before.
+    pub(crate) fn along(a: &Surface, b: &Surface, points: &[Vec3]) -> Vec<Hints> {
+        let next = |s: &Surface, p: Vec3, last: Option<(f64, f64)>| -> Option<(f64, f64)> {
+            let Surface::Free { frame, patch } = s else { return None };
+            let near = last.and_then(|(u, v)| patch.foot_from(frame.to_local(p), u, v)).filter(|f| f.distance < TOL);
+            near.map(|f| (f.u, f.v)).or_else(|| hint_at(s, p))
+        };
+        let mut last = Hints(None, None);
+        points.iter().map(|p| {
+            last = Hints(next(a, *p, last.0), next(b, *p, last.1));
+            last
+        }).collect()
+    }
+
     /// From `seed`, a point on or close to both surfaces.
     pub fn at(a: &Surface, b: &Surface, seed: Vec3) -> Hints {
         Hints(hint_at(a, seed), hint_at(b, seed))

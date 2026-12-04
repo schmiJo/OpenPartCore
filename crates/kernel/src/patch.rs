@@ -1510,7 +1510,11 @@ impl Patch {
     /// Signed distance, positive on the side the normal points to. Past the boundary, the height above the
     /// tangent plane at the nearest boundary point, which is what carries the surface on smoothly.
     pub fn signed_distance(&self, p: Vec3) -> f64 {
-        let foot = self.foot(p);
+        self.signed_distance_at(p, &self.foot(p))
+    }
+
+    /// The same for a point whose foot is known.
+    pub(crate) fn signed_distance_at(&self, p: Vec3, foot: &PatchFoot) -> f64 {
         let height = (p - foot.at).dot(foot.normal);
         if foot.boundary {
             height
@@ -1621,12 +1625,8 @@ impl Patch {
 
     /// The normal at a chart position in the domain.
     pub fn normal_at_chart(&self, uv: Vec2) -> Vec3 {
-        if self.offset != 0.0 {
-            let ((u0, u1), (v0, v1)) = self.domain();
-            return self.normal_at((uv.x / self.scale.0).clamp(u0, u1), (uv.y / self.scale.1).clamp(v0, v1));
-        }
-        let (_, dx, dy) = self.from_chart(uv);
-        dx.cross(dy).normalized()
+        let ((u0, u1), (v0, v1)) = self.domain();
+        self.normal_at((uv.x / self.scale.0).clamp(u0, u1), (uv.y / self.scale.1).clamp(v0, v1))
     }
 
     /// How many Gauss points integrate one chart direction of a flux or area exactly, or nearly.
@@ -1642,7 +1642,11 @@ impl Patch {
     /// Chart position: `u` and `v` in units that keep 3D distance at or below chart distance. Past the
     /// boundary, by the tangent plane.
     pub fn to_chart(&self, p: Vec3) -> Vec2 {
-        let foot = self.foot(p);
+        self.to_chart_at(p, &self.foot(p))
+    }
+
+    /// The same for a point whose foot is known.
+    pub(crate) fn to_chart_at(&self, p: Vec3, foot: &PatchFoot) -> Vec2 {
         let (mut u, mut v) = (foot.u, foot.v);
         if foot.boundary {
             let (_, du, dv) = self.derivs(u, v);

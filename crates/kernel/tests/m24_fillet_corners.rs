@@ -691,9 +691,46 @@ fn a_radius_that_varies_meets_a_ball_corner_at_the_radius_its_chains_have_there(
         }).collect();
         assert_eq!(balls, vec![near]);
     }
-    // Measured from the end nearest the far end of one of them, they come to the corner with different radii, which no
-    // one ball has.
-    assert!(fillet_radii(&block, &[(at_corner, Radius::Along { stations: vec![(0.0, 3.0), (1.0, 2.0)], start: Some(v3(0.0, b, c)) })], 2).is_err());
+}
+
+#[test]
+fn edges_coming_to_a_corner_with_different_radii_run_round_the_end_of_the_largest() {
+    // A block's corner, one edge at R and the other two with a radius that varies, coming to the corner with r. R's blend goes
+    // first, and the other two's run on round its end, along an arc of R on the face across. The faces are square all the
+    // way, so what's taken off is the integral of (1 - pi/4) r^2 along each edge, and round the arc, by Pappus, the section's
+    // area there by how far its centroid goes, r (5/6 - pi/4) / (1 - pi/4) in from the arc.
+    let (a, b, c) = (40.0, 30.0, 20.0);
+    let block = box_solid(&Frame::WORLD, a, b, c, 1).unwrap();
+    let corner = v3(a, b, c);
+    let k = 1.0 - PI / 4.0;
+    let along = |d: Vec3| edges_where(&block, |m| (m - corner).cross(d).norm() < 1e-9);
+    let (x, y, z) = (along(Vec3::X), along(Vec3::Y), along(Vec3::Z));
+    let law = |near: f64, far: f64| Radius::Along { stations: vec![(0.0, near), (1.0, far)], start: Some(corner) };
+    for (big, near, far) in [(3.0, 2.0, 1.0), (3.0, 1.0, 2.0)] {
+        let out = fillet_radii(&block, &[(x.clone(), law(big, big)), (y.clone(), law(near, far)), (z.clone(), law(near, far))], 2).unwrap();
+        let arc = PI / 2.0 * (big - near * (5.0 / 6.0 - PI / 4.0) / k) * k * near * near;
+        let removed = k * big * big * a + k * (near * near + near * far + far * far) / 3.0 * ((b - big) + (c - big)) + arc;
+        close(check(&out), a * b * c - removed, 1e-9, &format!("{big} and two from {near} to {far}"));
+    }
+    // With the two larger ones alike, they meet in a mitre, and the third runs on up it. Whichever edge is which and
+    // whichever corner it's at, it's the same corner turned over.
+    let mut volumes = Vec::new();
+    for corner in [v3(0.0, 0.0, 0.0), v3(30.0, 30.0, 0.0), v3(0.0, 30.0, 30.0)] {
+        let cube = box_solid(&Frame::WORLD, 30.0, 30.0, 30.0, 1).unwrap();
+        let law = |near: f64, far: f64| Radius::Along { stations: vec![(0.0, near), (1.0, far)], start: Some(corner) };
+        for last in [Vec3::X, Vec3::Z] {
+            let here = edges_where(&cube, |m| [Vec3::X, Vec3::Y, Vec3::Z].iter().any(|d| (m - corner).cross(*d).norm() < 1e-9));
+            let (one, two): (Vec<usize>, Vec<usize>) = here.iter().partition(|e| (cube.edge_midpoint(**e) - corner).cross(last).norm() < 1e-9);
+            let out = fillet_radii(&cube, &[(one, law(2.0, 1.5)), (two, law(3.0, 2.0))], 2).unwrap();
+            volumes.push(check(&out));
+        }
+    }
+    for v in &volumes {
+        close(*v, volumes[0], 1e-9, "the same corner turned over");
+    }
+    // One radius measured from the far end of one of the edges comes to the corner at 2 there and at 3 on the others.
+    let here: Vec<usize> = x.iter().chain(&y).chain(&z).copied().collect();
+    check(&fillet_radii(&block, &[(here, Radius::Along { stations: vec![(0.0, 3.0), (1.0, 2.0)], start: Some(v3(0.0, b, c)) })], 2).unwrap());
 }
 
 #[test]
@@ -741,19 +778,277 @@ fn a_convex_fillet_meeting_a_concave_one_with_the_third_edge_sharp_fades_out_rou
     // An L's inside corner and the edge of its end along the floor, the end's upright edge left sharp. The two never meet,
     // one above the floor and one below. The concave one goes first, and the convex one runs on round its end, along the
     // arc where it meets the end face, its radius going smoothly to nothing where that arc meets the edge left sharp.
-    // OpenCASCADE makes 11992.072263498 at radius 2, its corner a patch of its own; the two as if alone would leave the
-    // concave one overhanging the other's groove, at 12000 + 17.168 - 25.752.
+    // OpenCASCADE makes 11992.072263498 at radius 2, its corner a patch of its own.
     let outline = Wire::polygon(&[v2(-10.0, -10.0), v2(30.0, -10.0), v2(30.0, 0.0), v2(0.0, 0.0), v2(0.0, 20.0), v2(-10.0, 20.0)]);
     let l = extrude(&Profile::new(outline), &Frame::new(Vec3::ZERO, v3(0.0, -1.0, 0.0), Vec3::X), -20.0, 1).unwrap();
     let inner = edges_where(&l, |m| m.x.abs() < 1e-9 && m.z.abs() < 1e-9);
     let floor_end = edges_where(&l, |m| m.y.abs() < 1e-9 && m.z.abs() < 1e-9 && m.x > 0.0);
     let out = fillet(&l, &[inner[0], floor_end[0]], 2.0, 2).unwrap();
     let v = check(&out);
-    assert!(v > 12000.0 + 17.168146928 - 25.752220392 && v < 12000.0, "{v}");
+    // Square to the edge at any place, it takes off a square as wide as the radius there less a quarter of a disc. Round the
+    // quarter of a circle of radius r where it fades, as r (1 - x^2), that's further from the circle's middle and so longer.
+    let r: f64 = 2.0;
+    let fading = PI / 2.0 * r.powi(3) * ((1.0 - PI / 4.0) * 8.0 / 15.0 + (5.0 / 6.0 - PI / 4.0) * 16.0 / 35.0);
+    let want = 12000.0 + (1.0 - PI / 4.0) * r * r * (20.0 - 28.0) - fading;
+    assert!((v - want).abs() < 1e-5, "{v} against {want}");
     // The end's upright edge is still there, sharp, from where the fade ends to the top.
     let upright = edges_where(&out, |m| m.x.abs() < 1e-9 && m.y.abs() < 1e-9 && m.z > 2.0);
     assert_eq!(upright.len(), 1);
     let e = &out.edges[upright[0]];
     let low = e.curve.eval(e.t0).z.min(e.curve.eval(e.t1).z);
     assert!((low - 2.0).abs() < 1e-7, "it starts at {low}");
+}
+
+/// A pyramid with `n` sides, 10 out to its base's corners and 12 high, its planes and its tip.
+fn pyramid(n: usize) -> (Vec<(Vec3, f64)>, Vec3) {
+    let tip = v3(0.0, 0.0, 12.0);
+    let at = |k: usize| {
+        let a = TAU * (k as f64 + 0.5) / n as f64;
+        v3(10.0 * a.cos(), 10.0 * a.sin(), 0.0)
+    };
+    let mut planes = vec![(-Vec3::Z, 0.0)];
+    for k in 0..n {
+        let m = (at(k + 1) - at(k)).cross(tip - at(k)).normalized();
+        planes.push((m, m.dot(tip)));
+    }
+    (planes, tip)
+}
+
+/// By Simpson's rule, halving wherever it isn't settled.
+fn adaptive(f: &mut dyn FnMut(f64) -> f64, a: f64, b: f64, tol: f64) -> f64 {
+    #[allow(clippy::too_many_arguments)]
+    fn go(f: &mut dyn FnMut(f64) -> f64, a: f64, fa: f64, m: f64, fm: f64, b: f64, fb: f64, whole: f64, tol: f64, depth: usize) -> f64 {
+        let (l, r) = ((a + m) / 2.0, (m + b) / 2.0);
+        let (fl, fr) = (f(l), f(r));
+        let (left, right) = ((m - a) / 6.0 * (fa + 4.0 * fl + fm), (b - m) / 6.0 * (fm + 4.0 * fr + fb));
+        let d = left + right - whole;
+        if depth == 0 || d.abs() <= 15.0 * tol {
+            return left + right + d / 15.0;
+        }
+        go(f, a, fa, l, fl, m, fm, left, tol / 2.0, depth - 1) + go(f, m, fm, r, fr, b, fb, right, tol / 2.0, depth - 1)
+    }
+    let pieces = 16;
+    (0..pieces).map(|k| {
+        let (x, y) = (a + (b - a) * k as f64 / pieces as f64, a + (b - a) * (k + 1) as f64 / pieces as f64);
+        let m = (x + y) / 2.0;
+        let (fx, fm, fy) = (f(x), f(m), f(y));
+        go(f, x, fx, m, fm, y, fy, (y - x) / 6.0 * (fx + 4.0 * fm + fy), tol / pieces as f64, 24)
+    }).sum()
+}
+
+#[test]
+fn a_corner_of_four_or_more_edges_with_some_left_sharp_meets_in_mitres() {
+    // Chamfering an edge of a convex solid takes off one more half-space, whichever others are chamfered, so every subset of
+    // a pyramid's slanted edges has a closed form.
+    let d = 1.0;
+    for n in [4, 5] {
+        let (planes, tip) = pyramid(n);
+        let solid = polytope_solid(&planes);
+        let slanted: Vec<usize> = (0..n).map(|k| edges_where(&solid, |m| near(m, (tip + v3(10.0 * (TAU * (k as f64 + 0.5) / n as f64).cos(), 10.0 * (TAU * (k as f64 + 0.5) / n as f64).sin(), 0.0)) * 0.5))[0]).collect();
+        for mask in 1u32..1 << n {
+            let picked: Vec<usize> = (0..n).filter(|k| mask >> k & 1 == 1).collect();
+            let mut cut = planes.clone();
+            for &k in &picked {
+                // Between the side before the base's corner k and the one after it.
+                let (a, b) = (planes[1 + (k + n - 1) % n].0, planes[1 + k].0);
+                let edge = a.cross(b).normalized();
+                let m = (a + b).normalized();
+                // `d` from the edge, along one of its faces and into it.
+                let into = a.cross(edge);
+                let into = if into.dot(b) < 0.0 { into } else { -into };
+                cut.push((m, m.dot(tip + into * d)));
+            }
+            let want = polytope_opened(&cut, 0.0);
+            let edges: Vec<usize> = picked.iter().map(|k| slanted[*k]).collect();
+            close(check(&chamfer(&solid, &edges, d, 2).unwrap()), want, 1e-10, &format!("{n} sides, chamfers on {picked:?}"));
+        }
+        // Filleting one, as if alone, leaves what a ball reaches between its two faces, which is convex, so some of them
+        // leave what's in all of those: at each point of the base, how high that goes.
+        let r = 1.0;
+        let picked: Vec<usize> = (0..n - 1).collect();
+        let pairs: Vec<[(Vec3, f64); 2]> = picked.iter().map(|k| [planes[1 + (k + n - 1) % n], planes[1 + k]]).collect();
+        // How far a point is past the ball's reach between two planes: the ball's centre stays r inside both.
+        let past = |p: Vec3, [a, b]: &[(Vec3, f64); 2]| -> f64 {
+            let (x, y) = (a.0.dot(p) - a.1 + r, b.0.dot(p) - b.1 + r);
+            let c = a.0.dot(b.0);
+            // In the section, from the corner of the two planes moved in: within the angle of their normals, the distance.
+            let (u, v) = ((x - c * y) / (1.0 - c * c), (y - c * x) / (1.0 - c * c));
+            if u > 0.0 && v > 0.0 { (u * u + v * v + 2.0 * u * v * c).sqrt() - r } else { x.max(y) - r }
+        };
+        let lost = |x: f64, y: f64| -> f64 {
+            let top = planes[1..].iter().map(|(m, d)| (d - m.x * x - m.y * y) / m.z).fold(f64::INFINITY, f64::min);
+            if top <= 0.0 || pairs.iter().all(|q| past(v3(x, y, top), q) <= 0.0) {
+                return 0.0;
+            }
+            let (mut lo, mut hi) = (0.0f64, top);
+            if pairs.iter().any(|q| past(v3(x, y, 0.0), q) > 0.0) {
+                return top;
+            }
+            for _ in 0..40 {
+                let m = (lo + hi) / 2.0;
+                if pairs.iter().all(|q| past(v3(x, y, m), q) <= 0.0) { lo = m } else { hi = m }
+            }
+            top - (lo + hi) / 2.0
+        };
+        // Round the tip, by angle and distance out.
+        let out = |a: f64| 10.0 * (PI / n as f64).cos() / ((a + PI / n as f64).rem_euclid(TAU / n as f64) - PI / n as f64).cos();
+        let want = adaptive(&mut |a| adaptive(&mut |t| t * lost(t * a.cos(), t * a.sin()), 0.0, out(a), 1e-7), 0.0, TAU, 1e-6);
+        let edges: Vec<usize> = picked.iter().map(|k| slanted[*k]).collect();
+        let removed = check(&solid) - check(&fillet(&solid, &edges, r, 2).unwrap());
+        close(removed, want, 1e-5, &format!("{n} sides, all but one slanted edge filleted"));
+    }
+}
+
+/// Steps 15, 10, 10 and 5 high round one point, and that point.
+fn stepped_corner() -> (Body, Vec3) {
+    let slab = |x: f64, y: f64, z: f64| box_solid(&Frame::translation(v3(x, y, 0.0)), 10.0, 10.0, z, 1).unwrap();
+    let steps = [(-10.0, 0.0, 10.0), (0.0, -10.0, 10.0), (-10.0, -10.0, 5.0)].iter().fold(slab(0.0, 0.0, 15.0), |b, (x, y, z)| union(&b, &slab(*x, *y, *z)).unwrap());
+    (steps, v3(0.0, 0.0, 10.0))
+}
+
+/// The edges that end at a point.
+fn edges_at(b: &Body, p: Vec3) -> Vec<usize> {
+    (0..b.edges.len()).filter(|&e| [b.edges[e].v0, b.edges[e].v1].iter().any(|v| b.vertices[*v].dist(p) < 1e-6)).collect()
+}
+
+/// The most the surface turns across any edge within `reach` of a point, in radians.
+fn turn_near(b: &Body, p: Vec3, reach: f64) -> f64 {
+    let uses = b.edge_uses();
+    let mut worst = 0.0f64;
+    for (e, edge) in b.edges.iter().enumerate() {
+        let [x, y] = uses[e].as_slice() else { panic!("edge {e} isn't between two faces") };
+        for k in 0..=16 {
+            let q = edge.curve.eval(edge.t0 + (edge.t1 - edge.t0) * k as f64 / 16.0);
+            if q.dist(p) < reach {
+                worst = worst.max(b.faces[x.0].outward_normal(q).cross(b.faces[y.0].outward_normal(q)).norm());
+            }
+        }
+    }
+    worst
+}
+
+#[test]
+fn a_convex_edge_doesnt_carry_on_into_a_concave_one_in_line_with_it() {
+    // Steps 15, 10, 10 and 5 high round one point. Three convex edges and three concave ones meet there, each convex one
+    // straight on into a concave one, between the same planes.
+    let (steps, corner) = stepped_corner();
+    let edge = |d: Vec3, long: f64| edges_where(&steps, |m| near(m, corner + d * (long / 2.0)))[0];
+    let (up, left, front) = (edge(Vec3::Z, 5.0), edge(-Vec3::X, 10.0), edge(-Vec3::Y, 10.0));
+    let (down, right, back) = (edge(-Vec3::Z, 5.0), edge(Vec3::X, 10.0), edge(Vec3::Y, 10.0));
+    let base = check(&steps);
+    // Each takes off or adds its section's area all along.
+    for (edges, long) in [(vec![up], -5.0), (vec![left], -10.0), (vec![back], 10.0), (vec![down], 5.0), (vec![up, left], -15.0), (vec![right, back], 20.0), (vec![up, left, front], -25.0), (vec![down, right, back], 25.0), (vec![up, down], 0.0)] {
+        let name = format!("{edges:?}");
+        close(check(&fillet(&steps, &edges, 1.0, 2).unwrap()), base + long * (1.0 - PI / 4.0), 1e-10, &name);
+        close(check(&chamfer(&steps, &edges, 1.0, 2).unwrap()), base + long / 2.0, 1e-10, &name);
+    }
+}
+
+#[test]
+fn convex_and_concave_blends_meet_at_a_corner_in_a_smooth_patch() {
+    // Turned inside out through the corner, the stepped one is itself, so what rounding all six edges takes off in one place
+    // it adds in another, and what one set of edges takes off, the opposite ones add.
+    let (steps, corner) = stepped_corner();
+    let base = check(&steps);
+    let here = edges_at(&steps, corner);
+    assert_eq!(here.len(), 6);
+    for r in [0.5, 2.0] {
+        let out = fillet(&steps, &here, r, 2).unwrap();
+        assert!((check(&out) - base).abs() < 1e-6, "{r}: {}", check(&out) - base);
+        assert!(turn_near(&out, corner, 2.5 * r) < 1e-4, "{r} isn't smooth: {}", turn_near(&out, corner, 2.5 * r));
+        let cut = chamfer(&steps, &here, r, 2).unwrap();
+        close(check(&cut), base, 1e-12, "chamfered");
+        // Six chamfers and the flat hexagon between them.
+        assert_eq!(cut.faces.len(), steps.faces.len() + 7);
+    }
+    let along = |d: Vec3| here.iter().copied().find(|e| (steps.edge_midpoint(*e) - corner).normalized().dist(d) < 1e-9).unwrap();
+    let (x, y, z) = (Vec3::X, Vec3::Y, Vec3::Z);
+    for set in [vec![z, y], vec![z, -x, y], vec![z, y, -z], vec![x, -y, z, -x]] {
+        let one: Vec<usize> = set.iter().map(|d| along(*d)).collect();
+        let other: Vec<usize> = set.iter().map(|d| along(-*d)).collect();
+        for (name, blend) in [("filleted", fillet as fn(&Body, &[usize], f64, u32) -> Result<Body>), ("chamfered", chamfer)] {
+            let (a, b) = (check(&blend(&steps, &one, 1.0, 2).unwrap()) - base, check(&blend(&steps, &other, 1.0, 2).unwrap()) - base);
+            assert!((a + b).abs() < 1e-5, "{set:?} {name}: {a} and {b}");
+        }
+        let out = fillet(&steps, &one, 1.0, 2).unwrap();
+        assert!(turn_near(&out, corner, 1.8) < 1e-4, "{set:?} isn't smooth: {}", turn_near(&out, corner, 1.8));
+    }
+    // Every edge with a radius of its own, and one set's still changing as it gets there.
+    let each: Vec<(Vec<usize>, Radius)> = here.iter().zip([0.5, 1.0, 1.5, 1.0, 0.5, 0.7]).map(|(e, r)| (vec![*e], Radius::Constant(r))).collect();
+    let changing = vec![(here[..3].to_vec(), Radius::Constant(1.0)), (here[3..].to_vec(), Radius::Along { stations: vec![(0.0, 1.0), (1.0, 0.5)], start: Some(corner) })];
+    for sets in [each, changing] {
+        let out = fillet_radii(&steps, &sets, 2).unwrap();
+        check(&out);
+        assert!(turn_near(&out, corner, 2.0) < 1e-4, "{sets:?} isn't smooth: {}", turn_near(&out, corner, 2.0));
+    }
+}
+
+#[test]
+fn ten_fillets_meet_at_a_corner() {
+    // More than balls are tried for, so they meet in a smooth patch.
+    let (planes, tip) = pyramid(10);
+    let solid = polytope_solid(&planes);
+    let here = edges_at(&solid, tip);
+    assert_eq!(here.len(), 10);
+    let out = fillet(&solid, &here, 1.0, 2).unwrap();
+    assert!(check(&out) < check(&solid));
+    assert!(turn_near(&out, tip, 1.5) < 1e-4, "it isn't smooth: {}", turn_near(&out, tip, 1.5));
+}
+
+#[test]
+fn ridges_and_valleys_of_a_roof_meet_in_a_smooth_patch() {
+    // Gables crossing, with three ridges or four and a valley between each two that turn a corner. There's no closed form for
+    // the corner, but OpenCASCADE has its own, and they can only differ there. Of the whole change in volume, that's 1.6% and
+    // 1.8% for the fillets and 4.0% and 0.5% for the chamfers.
+    let gable = |a: f64, from: f64| -> Body {
+        let d = v3(a.cos(), a.sin(), 0.0);
+        let frame = Frame { origin: d * from, x: Vec3::Z.cross(d), y: Vec3::Z, z: d };
+        extrude(&Profile::new(Wire::polygon(&[v2(-10.0, 0.0), v2(10.0, 0.0), v2(0.0, 10.0)])), &frame, 20.0 - from, 1).unwrap()
+    };
+    let three = union(&gable(0.0, -20.0), &gable(PI / 2.0, 0.0)).unwrap();
+    let four = union(&three, &gable(-PI / 2.0, 0.0)).unwrap();
+    let top = v3(0.0, 0.0, 10.0);
+    for (roof, edges, theirs) in [(&three, 5, [-11.008449, -15.412035]), (&four, 8, [-13.512567, -11.708969])] {
+        let here = edges_at(roof, top);
+        assert_eq!(here.len(), edges);
+        let base = check(roof);
+        let out = fillet(roof, &here, 1.0, 2).unwrap();
+        close(check(&out) - base, theirs[0], 0.02, "filleted");
+        assert!(turn_near(&out, top, 2.0) < 1e-4, "{edges} edges aren't smooth: {}", turn_near(&out, top, 2.0));
+        close(check(&chamfer(roof, &here, 1.0, 2).unwrap()) - base, theirs[1], 0.05, "chamfered");
+        // With just one of them picked, it runs out along the others.
+        for e in &here {
+            check(&fillet(roof, &[*e], 1.0, 2).unwrap());
+            check(&chamfer(roof, &[*e], 1.0, 2).unwrap());
+        }
+    }
+}
+
+#[test]
+fn some_of_the_edges_at_a_curved_tip_run_out_along_the_rest() {
+    // A tip between four cylinders. Whichever corner round it the picking starts from, it comes out the same.
+    let tip = v3(0.0, 0.0, 12.0);
+    let solid = (0..4).fold(box_solid(&Frame::translation(v3(-15.0, -15.0, 0.0)), 30.0, 30.0, 14.0, 1).unwrap(), |b, k| {
+        let a = TAU * k as f64 / 4.0;
+        let d = v3(a.cos(), a.sin(), 0.0);
+        let m = (d * 1.2 + Vec3::Z).normalized();
+        let axis = Vec3::Z.cross(d);
+        intersect(&b, &cylinder(&Frame::new(tip - m * 40.0 - axis * 60.0, axis, d), 40.0, 120.0, 10 + k as u32).unwrap()).unwrap()
+    });
+    let base = check(&solid);
+    let mut here = edges_at(&solid, tip);
+    assert_eq!(here.len(), 4);
+    here.sort_by(|a, b| {
+        let at = |e: usize| { let m = solid.edge_midpoint(e); m.y.atan2(m.x) };
+        at(*a).total_cmp(&at(*b))
+    });
+    for set in [vec![0], vec![0, 1], vec![0, 2], vec![0, 1, 2]] {
+        for (name, blend) in [("filleted", fillet as fn(&Body, &[usize], f64, u32) -> Result<Body>), ("chamfered", chamfer)] {
+            let lost: Vec<f64> = (0..4).map(|k| {
+                let edges: Vec<usize> = set.iter().map(|i| here[(i + k) % 4]).collect();
+                base - check(&blend(&solid, &edges, 1.0, 50).unwrap())
+            }).collect();
+            assert!(lost.iter().all(|x| *x > 0.0 && (x - lost[0]).abs() < 1e-4), "{set:?} {name}: {lost:?}");
+        }
+    }
 }

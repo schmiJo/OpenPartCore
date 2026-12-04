@@ -6,6 +6,7 @@
 //! circle, exactly, because interpolating control points in homogeneous form does that.
 
 use crate::error::{Error, Result};
+use crate::hash::HashMap;
 use crate::math::*;
 use crate::curve::Curve;
 use crate::patch::{interpolation_knots, Collocation, Patch};
@@ -519,6 +520,27 @@ fn rows_knots(t: &[f64], degree: usize, cuts: &[Vec<f64>]) -> Vec<f64> {
     }
     knots.extend(vec![t[t.len() - 1]; degree + 1]);
     knots
+}
+
+/// The knots for the rows of control points from one to another, of a surface whose pieces along it meet at both.
+fn knots_between(degree: usize, knots: &[f64], from: usize, to: usize) -> Vec<f64> {
+    let mut k = knots[from..=to + degree + 1].to_vec();
+    k[0] = k[1];
+    let last = k.len() - 1;
+    k[last] = k[last - 1];
+    k
+}
+
+/// A side's surface between two rows of control points where its pieces meet. `grid` is by column.
+fn side_patch(degree: usize, knots: &[f64], grid: &[Vec<Hom>], degree_v: usize, knots_v: &[f64], from: usize, to: usize) -> Result<Patch> {
+    let rows = || grid.iter().flat_map(|c| &c[from..=to]);
+    let (points, weights) = (rows().map(|q| q.point()).collect(), rows().map(|q| q.w).collect());
+    Patch::new((degree, degree_v), (knots.to_vec(), knots_between(degree_v, knots_v, from, to)), (grid.len(), to - from + 1), points, weights)
+}
+
+/// Whether two directions are further apart than what counts as smooth.
+fn turns(a: Vec3, b: Vec3) -> bool {
+    a.cross(b).norm().atan2(a.dot(b)) > 1e-4
 }
 
 /// Solves a small dense system with points for its right-hand side, by elimination with partial pivoting.
@@ -1232,19 +1254,73 @@ pub fn loft_through(sections: &[Section], options: &LoftOptions, feature: u32) -
                 (degree_rows, rows_knots(&params[a..=b], degree_rows, &cuts[a..b]))
             }
         };
-        let rails: Vec<Vec<Coedge>> = bands
-            .iter()
-            .map(|&(a, b, sa, sb)| {
-                let (dv, kv) = band_knots(a, b);
-                (0..count)
-                    .map(|i| -> Result<Coedge> {
-                        let column = &pieces[i].grid[0][section_row(a)..=section_row(b)];
-                        let (curve, t0, t1) = edge_curve(dv, &kv, column)?;
-                        Ok(body.add_edge(curve, t0, t1, stop_vertex[sa][i], stop_vertex[sb][i]))
-                    })
-                    .collect::<Result<Vec<_>>>()
-            })
-            .collect::<Result<_>>()?;
+        // Where a guide turns a corner, the sides it bends are creased. They're split there, as a crease inside a face can't be
+        // filleted or picked, and meshing it takes as many triangles as there's time for. A side that stays smooth, as a flat one
+        // does, stays whole, and only its edges have the corner.
+        let mut creases: Vec<Vec<usize>> = vec![Vec::new(); count];
+        let mut corners: Vec<Vec<usize>> = vec![Vec::new(); count];
+        if bent {
+            let (dv, kv) = band_knots(0, n - 1);
+            for row in (dv..last_row).step_by(dv) {
+                for (i, piece) in pieces.iter().enumerate() {
+                    let below = side_patch(piece.degree, &piece.knots, &piece.grid, dv, &kv, row - dv, row)?;
+                    let above = side_patch(piece.degree, &piece.knots, &piece.grid, dv, &kv, row, row + dv)?;
+                    let ((u0, u1), (_, top)) = below.domain();
+                    let creased = (0..=8).any(|k| {
+                        let u = u0 + (u1 - u0) * k as f64 / 8.0;
+                        let normal = |p: &Patch, v: f64| {
+                            let (_, du, dv) = p.derivs(u, v);
+                            du.cross(dv)
+                        };
+                        turns(normal(&below, top), normal(&above, above.domain().1 .0))
+                    });
+                    if creased {
+                        creases[i].push(row);
+                    }
+                    let rail: Vec<Vec3> = piece.grid[0][row - 1..=row + 1].iter().map(|q| q.point()).collect();
+                    if turns(rail[1] - rail[0], rail[2] - rail[1]) {
+                        corners[i].push(row);
+                    }
+                }
+            }
+            for i in 0..count {
+                let both: Vec<usize> = creases[i].iter().chain(&creases[(i + count - 1) % count]).copied().collect();
+                corners[i].extend(both);
+                corners[i].sort_unstable();
+                corners[i].dedup();
+            }
+        }
+        // Each piece's starting edge, from stop to stop, cut at its corners: the row each part starts at and ends at.
+        let mut corner_vertex: HashMap<(usize, usize), usize> = HashMap::default();
+        let mut rails: Vec<Vec<Vec<(usize, usize, Coedge)>>> = Vec::with_capacity(bands.len());
+        for &(a, b, sa, sb) in &bands {
+            let (dv, kv) = band_knots(a, b);
+            let (r0, r1) = (section_row(a), section_row(b));
+            let mut list = Vec::with_capacity(count);
+            for i in 0..count {
+                let mut rows = vec![r0];
+                rows.extend(corners[i].iter().copied());
+                rows.push(r1);
+                let mut parts = Vec::with_capacity(rows.len() - 1);
+                for w in rows.windows(2) {
+                    let column = &pieces[i].grid[0][w[0]..=w[1]];
+                    let (curve, t0, t1) = edge_curve(dv, &knots_between(dv, &kv, w[0] - r0, w[1] - r0), column)?;
+                    let mut vertex = |row: usize| -> usize {
+                        if row == r0 {
+                            stop_vertex[sa][i]
+                        } else if row == r1 {
+                            stop_vertex[sb][i]
+                        } else {
+                            *corner_vertex.entry((i, row)).or_insert_with(|| body.add_vertex(pieces[i].grid[0][row].point()))
+                        }
+                    };
+                    let (va, vb) = (vertex(w[0]), vertex(w[1]));
+                    parts.push((w[0], w[1], body.add_edge(curve, t0, t1, va, vb)));
+                }
+                list.push(parts);
+            }
+            rails.push(list);
+        }
         let (mut bottom, mut top) = (Vec::with_capacity(count), Vec::with_capacity(count));
         let mut patches: Vec<Vec<Arc<Patch>>> = vec![Vec::with_capacity(count); bands.len()];
         for i in 0..count {
@@ -1268,25 +1344,32 @@ pub fn loft_through(sections: &[Section], options: &LoftOptions, feature: u32) -
             for (bi, &(a, b, sa, sb)) in bands.iter().enumerate() {
                 let (dv, kv) = band_knots(a, b);
                 let (r0, r1) = (section_row(a), section_row(b));
-                let (nu, nv) = (piece.grid.len(), r1 - r0 + 1);
-                let mut points = Vec::with_capacity(nu * nv);
-                let mut weights = Vec::with_capacity(nu * nv);
-                for column in &piece.grid {
-                    for q in &column[r0..=r1] {
-                        points.push(q.point());
-                        weights.push(q.w);
-                    }
+                let rows: Vec<Vec<Hom>> = piece.grid.iter().map(|c| c[r0..=r1].to_vec()).collect();
+                let whole = Arc::new(side_patch(piece.degree, &piece.knots, &rows, dv, &kv, 0, r1 - r0)?);
+                patches[bi].push(whole.clone());
+                let mut stops = vec![r0];
+                stops.extend(creases[i].iter().copied());
+                stops.push(r1);
+                let mut low = along[sa];
+                for s in stops.windows(2) {
+                    let patch = if stops.len() == 2 { whole.clone() } else { Arc::new(side_patch(piece.degree, &piece.knots, &rows, dv, &kv, s[0] - r0, s[1] - r0)?) };
+                    let high = if s[1] == r1 {
+                        along[sb]
+                    } else {
+                        let (curve, t0, t1) = edge_curve(piece.degree, &piece.knots, &at_row(s[1]))?;
+                        Some(body.add_edge(curve, t0, t1, corner_vertex[&(i, s[1])], corner_vertex[&(j, s[1])]))
+                    };
+                    // A flat piece is a plane, which everything downstream handles better and more exactly.
+                    let surface = flat_frame(&patch).map_or_else(|| Surface::Free { frame: Frame::WORLD, patch }, Surface::Plane);
+                    let within = |x: &&(usize, usize, Coedge)| x.0 >= s[0] && x.1 <= s[1];
+                    let mut edges = Vec::with_capacity(4);
+                    edges.extend(low);
+                    edges.extend(rails[bi][j].iter().filter(within).map(|x| x.2));
+                    edges.extend(high.map(|e| e.flipped()));
+                    edges.extend(rails[bi][i].iter().rev().filter(within).map(|x| x.2.flipped()));
+                    body.add_face(surface, false, vec![edges], tag(SLOT_SEG_BASE + piece.id));
+                    low = high;
                 }
-                let patch = Arc::new(Patch::new((piece.degree, dv), (piece.knots.clone(), kv), (nu, nv), points, weights)?);
-                patches[bi].push(patch.clone());
-                // A flat piece is a plane, which everything downstream handles better and more exactly.
-                let surface = flat_frame(&patch).map_or_else(|| Surface::Free { frame: Frame::WORLD, patch }, Surface::Plane);
-                let mut edges = Vec::with_capacity(4);
-                edges.extend(along[sa]);
-                edges.push(rails[bi][j]);
-                edges.extend(along[sb].map(|e| e.flipped()));
-                edges.push(rails[bi][i].flipped());
-                body.add_face(surface, false, vec![edges], tag(SLOT_SEG_BASE + piece.id));
             }
         }
         if !closed {

@@ -15,6 +15,7 @@ pub mod curve;
 pub mod delete;
 pub mod error;
 pub mod export;
+mod filling;
 pub mod flat;
 pub mod fuzz;
 pub mod hash;

@@ -1169,14 +1169,16 @@ const MAX_SAMPLE_TURN: f64 = 12.0 * PI / 180.0;
 fn curve_tangents(points: &[Vec3], a: &Surface, b: &Surface) -> Result<Vec<Vec3>> {
     let mut tangents = Vec::with_capacity(points.len());
     let last = points.len().saturating_sub(1);
+    let (mut na, mut nb) = (None, None);
+    let across: Vec<Vec3> = points.iter().map(|&p| a.side_near(p, &mut na).1.cross(b.side_near(p, &mut nb).1)).collect();
     for (i, &p) in points.iter().enumerate() {
-        let t = a.normal(p).cross(b.normal(p));
+        let t = across[i];
         if t.norm() < 1e-7 {
             // A curve can run up to a place where its surfaces just touch, as where two loops cross, and stop there. It's well
             // defined up to there, and its direction there is the way it came.
             if (i == 0 || i == last) && points.len() >= 3 {
-                let (near, along) = if i == 0 { (points[2], points[1] - p) } else { (points[last - 2], p - points[last - 1]) };
-                let n = a.normal(near).cross(b.normal(near));
+                let along = if i == 0 { points[1] - p } else { p - points[last - 1] };
+                let n = across[if i == 0 { 2 } else { last - 2 }];
                 if along.norm() > 0.0 && n.norm() >= 1e-7 {
                     tangents.push(along.normalized());
                     continue;
@@ -1192,7 +1194,7 @@ fn curve_tangents(points: &[Vec3], a: &Surface, b: &Surface) -> Result<Vec<Vec3>
     }
     // The cross product's sign comes out the same all along, but what was worked out from the curve's own points already
     // goes the right way, so it's only the rest that can need turning round.
-    let from_points: Vec<bool> = points.iter().map(|&p| a.normal(p).cross(b.normal(p)).norm() < 1e-7).collect();
+    let from_points: Vec<bool> = across.iter().map(|t| t.norm() < 1e-7).collect();
     let mut agreement = 0.0;
     for (i, w) in points.windows(2).enumerate() {
         if !from_points[i] {

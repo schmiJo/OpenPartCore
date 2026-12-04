@@ -129,33 +129,51 @@ fn traced_nodes(body: &Body, edge: usize, e: &crate::topo::Edge, rule: &[(f64, f
 
 /// The nodes of a traced edge, for a rule, worked out afresh.
 fn traced_nodes_of(e: &crate::topo::Edge, rule: &[(f64, f64)]) -> TracedNodes {
-    let mut nodes = Vec::new();
-    if ROUGHLY.with(|r| r.get()) {
-        let (a, b) = (e.t0, e.t1);
-        for k in 0..ROUGH_PIECES {
-            let (from, to) = (a + (b - a) * k as f64 / ROUGH_PIECES as f64, a + (b - a) * (k + 1) as f64 / ROUGH_PIECES as f64);
-            let (mid, half) = ((from + to) / 2.0, (to - from) / 2.0);
-            for &(x, weight) in gauss_legendre(2).iter() {
+    let on_free = matches!(&e.curve, Curve::Sampled(c) if c.touches_free_form());
+    let (breaks, rule) = if ROUGHLY.with(|r| r.get()) {
+        ((0..=ROUGH_PIECES).map(|k| e.t0 + (e.t1 - e.t0) * k as f64 / ROUGH_PIECES as f64).collect(), gauss_legendre(2))
+    } else {
+        // Between its samples and the knot lines it crosses, a traced curve's pieces are short and smooth, so a third
+        // of the points does it, and on a free-form surface each point costs enough to be worth saving. The comparison
+        // between the two rules still reports what's left.
+        (traced_breaks(e), if on_free { gauss_legendre(rule.len() / 3) } else { rule.to_vec() })
+    };
+    let mut nodes = Vec::with_capacity((breaks.len() - 1) * rule.len());
+    if !on_free {
+        for w in breaks.windows(2) {
+            let (mid, half) = ((w[0] + w[1]) / 2.0, (w[1] - w[0]) / 2.0);
+            for &(x, weight) in &rule {
                 let t = mid + half * x;
                 nodes.push((e.curve.eval(t), e.curve.derivative(t) * (weight * half)));
             }
         }
         return std::sync::Arc::new(nodes);
     }
-    // Between its samples and the knot lines it crosses, a traced curve's pieces are short and smooth, so a third
-    // of the points does it, and on a free-form surface each point costs enough to be worth saving. The comparison
-    // between the two rules still reports what's left.
-    let on_free = matches!(&e.curve, Curve::Sampled(c) if c.touches_free_form());
-    let fewer = on_free.then(|| gauss_legendre(rule.len() / 3));
-    let rule = fewer.as_deref().unwrap_or(rule);
-    for w in traced_breaks(e).windows(2) {
+    // Which way it's going at a point takes four searches more than the point. The polynomial through a piece's points and its
+    // two ends is going nearly the same way, and as its ends are right, what it's out by all but cancels along the piece.
+    let places: Vec<f64> = std::iter::once(-1.0).chain(rule.iter().map(|r| r.0)).chain([1.0]).collect();
+    let slopes = slopes_at(&places);
+    let mut points = vec![e.curve.eval(breaks[0]); places.len()];
+    for w in breaks.windows(2) {
         let (mid, half) = ((w[0] + w[1]) / 2.0, (w[1] - w[0]) / 2.0);
-        for &(x, weight) in rule {
-            let t = mid + half * x;
-            nodes.push((e.curve.eval(t), e.curve.derivative(t) * (weight * half)));
+        points[0] = points[places.len() - 1];
+        for (p, x) in points.iter_mut().zip(&places).skip(1) {
+            *p = e.curve.eval(if *x == 1.0 { w[1] } else { mid + half * x });
+        }
+        for ((_, weight), (p, slope)) in rule.iter().zip(points.iter().zip(&slopes).skip(1)) {
+            let way = slope.iter().zip(&points).fold(Vec3::ZERO, |sum, (d, q)| sum + (*q - *p) * *d);
+            nodes.push((*p, way * *weight));
         }
     }
     std::sync::Arc::new(nodes)
+}
+
+/// For each of these places, what to multiply a polynomial's values at all of them by, to add up to its slope there. What's
+/// for the place itself is left at nothing, for values less the one there.
+fn slopes_at(places: &[f64]) -> Vec<Vec<f64>> {
+    let others = |j: usize| (0..places.len()).filter(move |k| *k != j);
+    let weights: Vec<f64> = (0..places.len()).map(|j| 1.0 / others(j).map(|k| places[j] - places[k]).product::<f64>()).collect();
+    (0..places.len()).map(|i| (0..places.len()).map(|j| if i == j { 0.0 } else { weights[j] / weights[i] / (places[i] - places[j]) }).collect()).collect()
 }
 
 /// Where to break a traced edge for quadrature: at its samples, and wherever it crosses a knot line of a free-form
@@ -338,7 +356,7 @@ fn face_integrals_with(body: &Body, face: &Face, reference: Vec3, along_edges: &
                     for_each_boundary_node(body, c, along_edges, |p, dp| {
                         vector_area += (p - reference).cross(dp) * 0.5;
                         // The chart is isometric, so area is plain chart area.
-                        let (uv, duv) = chart_velocity(surface, chart, p, dp);
+                        let (uv, duv) = chart_velocity(surface, chart, p, dp, &mut None);
                         chart_area += 0.5 * uv.cross(duv);
                     });
                 }
@@ -420,8 +438,9 @@ fn face_integrals_with(body: &Body, face: &Face, reference: Vec3, along_edges: &
             let (mut flux, mut area) = (0.0, 0.0);
             for lp in &face.loops {
                 for &c in lp {
+                    let mut near = None;
                     for_each_boundary_node(body, c, along_edges, |p, dp| {
-                        let (uv, duv) = chart_velocity(surface, chart, p, dp);
+                        let (uv, duv) = chart_velocity(surface, chart, p, dp, &mut near);
                         if duv.x == 0.0 {
                             return;
                         }
@@ -461,8 +480,9 @@ fn face_integrals_with(body: &Body, face: &Face, reference: Vec3, along_edges: &
             let (mut flux, mut area) = (0.0, 0.0);
             for lp in &face.loops {
                 for &c in lp {
+                    let mut near = None;
                     for_each_boundary_node(body, c, along_edges, |p, dp| {
-                        let (uv, duv) = chart_velocity(surface, chart, p, dp);
+                        let (uv, duv) = chart_velocity(surface, chart, p, dp, &mut near);
                         if duv.y == 0.0 {
                             return;
                         }
@@ -514,8 +534,9 @@ fn face_integrals_with(body: &Body, face: &Face, reference: Vec3, along_edges: &
             let mut area = 0.0;
             for lp in &face.loops {
                 for &c in lp {
+                    let mut near = None;
                     for_each_boundary_node(body, c, along_edges, |p, dp| {
-                        let (uv, duv) = chart_velocity(surface, chart, p, dp);
+                        let (uv, duv) = chart_velocity(surface, chart, p, dp, &mut near);
                         if duv.y == 0.0 {
                             return;
                         }
@@ -541,8 +562,9 @@ fn face_integrals_with(body: &Body, face: &Face, reference: Vec3, along_edges: &
 
 /// Chart coordinates of a point, and the chart displacement for a 3D displacement
 /// along the surface.
-fn chart_velocity(surface: &Surface, chart: &crate::surface::Chart, p: Vec3, dp: Vec3) -> (Vec2, Vec2) {
-    let uv = surface.to_chart(chart, p);
+/// `near` is where the last point was, on the same edge.
+fn chart_velocity(surface: &Surface, chart: &crate::surface::Chart, p: Vec3, dp: Vec3, near: &mut Option<(f64, f64)>) -> (Vec2, Vec2) {
+    let uv = surface.to_chart_near(chart, p, near);
     let (_, sx, sy) = surface.chart_derivs(chart, uv);
     // Solve the 2x2 normal equations for dp = a * sx + b * sy.
     let (e, f, g) = (sx.dot(sx), sx.dot(sy), sy.dot(sy));
@@ -565,8 +587,9 @@ fn body_chart_range_y(body: &Body, face: &Face) -> (f64, f64) {
     let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
     for lp in &face.loops {
         for &c in lp {
+            let mut near = None;
             for i in 0..=8 {
-                let uv = face.surface.to_chart(&face.chart, body.coedge_point(c, i as f64 / 8.0));
+                let uv = face.surface.to_chart_near(&face.chart, body.coedge_point(c, i as f64 / 8.0), &mut near);
                 lo = lo.min(uv.y);
                 hi = hi.max(uv.y);
             }
@@ -579,8 +602,9 @@ fn body_chart_range(body: &Body, face: &Face) -> (f64, f64) {
     let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
     for lp in &face.loops {
         for &c in lp {
+            let mut near = None;
             for i in 0..=8 {
-                let uv = face.surface.to_chart(&face.chart, body.coedge_point(c, i as f64 / 8.0));
+                let uv = face.surface.to_chart_near(&face.chart, body.coedge_point(c, i as f64 / 8.0), &mut near);
                 lo = lo.min(uv.x);
                 hi = hi.max(uv.x);
             }

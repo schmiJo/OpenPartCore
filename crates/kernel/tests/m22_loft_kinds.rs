@@ -316,3 +316,24 @@ fn guides_that_miss_are_refused_saying_how() {
     let e = loft_through(&sections, &LoftOptions { guides: vec![(&short, guide_frame(5.0))], ..Default::default() }, 1).unwrap_err();
     assert!(e.to_string().contains("section 1"), "{e}");
 }
+
+#[test]
+fn a_guide_with_a_corner_creases_the_loft_at_an_edge() {
+    // A crease inside a face took 179,000 triangles. Cut there, each half is smooth, and the volume is what it was.
+    let (a, b) = (Profile::new(Wire::circle(v2(0.0, 0.0), 10.0)), Profile::new(Wire::circle(v2(0.0, 0.0), 15.0)));
+    let guide = PathBuilder::new(v2(10.0, 0.0)).line_to(v2(18.0, 15.0)).line_to(v2(15.0, 30.0)).open();
+    let options = LoftOptions { guides: vec![(&guide, guide_frame(0.0))], ..Default::default() };
+    let out = loft_through(&[outline(&a, at(0.0)), outline(&b, at(30.0))], &options, 1).unwrap();
+    close(check(&out), 15078.406144, 1e-9, "volume");
+    assert!(edge_distance(&out, v3(18.0, 0.0, 15.0)) < 1e-9);
+    assert!(out.vertices.iter().any(|p| p.dist(v3(18.0, 0.0, 15.0)) < 1e-9));
+    let mesh = tessellate(&out, &TessParams::for_size(out.aabb().diagonal())).unwrap();
+    assert!(mesh.triangles.len() < 2000, "{} triangles", mesh.triangles.len());
+    // Flat sides bent within their own planes stay whole: a box's two sides along the guides' planes, with a corner in their edges.
+    let r = rect(20.0, 10.0);
+    let bend = PathBuilder::new(v2(10.0, 0.0)).line_to(v2(16.0, 20.0)).line_to(v2(10.0, 40.0)).open();
+    let both = LoftOptions { guides: vec![(&bend, guide_frame(5.0)), (&bend, guide_frame(-5.0))], ..Default::default() };
+    let out = loft_through(&[outline(&r, at(0.0)), outline(&r, at(40.0))], &both, 1).unwrap();
+    assert_eq!(out.faces.len(), 2 + 2 + 4);
+    assert!(out.faces.iter().all(|f| matches!(f.surface, Surface::Plane(_))), "every side is flat");
+}

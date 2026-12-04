@@ -2262,7 +2262,8 @@ fn settle(b: &mut Builder, faces: &[RawFace]) -> Result<()> {
                 let (sa, sb) = (&faces[list[0]].surface, &faces[list[1]].surface);
                 // An exact spline stays one. Anything else lies only near its surfaces, and goes onto both if they cross.
                 let samples: Vec<Vec3> = (0..=32).map(|i| s.eval(t0 + (t1 - t0) * i as f64 / 32.0)).collect();
-                let ok = samples.iter().all(|&p| sa.sdf(p).abs() <= TOL && sb.sdf(p).abs() <= TOL);
+                let (mut na, mut nb) = (None, None);
+                let ok = samples.iter().all(|&p| sa.side_near(p, &mut na).0.abs() <= TOL && sb.side_near(p, &mut nb).0.abs() <= TOL);
                 if ok {
                     continue;
                 }
@@ -2273,6 +2274,7 @@ fn settle(b: &mut Builder, faces: &[RawFace]) -> Result<()> {
                 let mut crossing = true;
                 // Each point is found from the one before it, on both surfaces, starting from the vertex.
                 let mut hints = crate::surface::Hints::at(sa, sb, a);
+                let (mut na, mut nb) = (None, None);
                 'walk: for w in breaks.windows(2) {
                     // A knot a hair from an end is no stretch of curve, and samples on top of each other are no use.
                     if w[1] - w[0] <= 1e-9 * (t1 - t0) {
@@ -2282,7 +2284,7 @@ fn settle(b: &mut Builder, faces: &[RawFace]) -> Result<()> {
                         let on_curve = s.eval(w[0] + (w[1] - w[0]) * i as f64 / SAMPLES_PER_SPAN as f64);
                         // Where the surfaces are close to tangent the place they cross can be a long way along from
                         // the curve, for a gap that's far smaller, and following it would only put a kink in the edge.
-                        let off = sa.sdf(on_curve).abs().max(sb.sdf(on_curve).abs());
+                        let off = sa.side_near(on_curve, &mut na).0.abs().max(sb.side_near(on_curve, &mut nb).0.abs());
                         match crate::surface::refine_on_two_hinted(sa, sb, on_curve, &mut hints) {
                             Some(p) if p.dist(on_curve) <= (8.0 * off).max(1e-5) => points.push(p),
                             _ => {
@@ -2335,10 +2337,11 @@ fn area_in_chart(b: &Builder, surface: &Surface, chart: &crate::surface::Chart, 
     let (mut coarse, mut fine) = (Vec::new(), Vec::new());
     for c in lp {
         let e = &b.edges[c.edge];
+        let mut near = None;
         for k in 0..STEPS {
             let f = k as f64 / STEPS as f64;
             let u = if c.reversed { 1.0 - f } else { f };
-            let p = surface.to_chart(chart, e.curve.eval(e.t0 + (e.t1 - e.t0) * u));
+            let p = surface.to_chart_near(chart, e.curve.eval(e.t0 + (e.t1 - e.t0) * u), &mut near);
             if k % 2 == 0 {
                 coarse.push(p);
             }

@@ -66,7 +66,7 @@ impl SampledCurve {
             return refine_on_two(a, b, p).unwrap_or(p);
         }
         // The nearer sample is on both surfaces, and says where on them to look.
-        let hints = self.hints.get_or_init(|| self.points.iter().map(|q| Hints::at(a, b, *q)).collect());
+        let hints = self.hints.get_or_init(|| Hints::along(a, b, &self.points));
         let mut near = hints[if s < 0.5 { i } else { i + 1 }];
         refine_on_two_hinted(a, b, p, &mut near).unwrap_or(p)
     }
