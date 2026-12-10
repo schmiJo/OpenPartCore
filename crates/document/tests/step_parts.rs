@@ -49,7 +49,7 @@ fn an_import_brings_in_what_it_can_and_says_what_it_left_out() {
     for parts in [false, true] {
         let mut doc = Document::new();
         let text = file(false);
-        let op = if parts { Op::ImportStepParts { text } } else { Op::ImportStep { text, mode: Mode::NewBody } };
+        let op = if parts { Op::ImportStepParts { text: text.into() } } else { Op::ImportStep { text: text.into(), mode: Mode::NewBody } };
         let o = feature(&mut doc, op);
         assert_eq!(o.failed, None, "{:?}", o.steps);
         let step = &o.steps[0];
@@ -72,7 +72,7 @@ fn an_import_brings_in_what_it_can_and_says_what_it_left_out() {
 #[test]
 fn copies_of_a_part_say_what_they_are_copies_of() {
     let mut doc = Document::new();
-    let o = feature(&mut doc, Op::ImportStep { text: file(true), mode: Mode::NewBody });
+    let o = feature(&mut doc, Op::ImportStep { text: file(true).into(), mode: Mode::NewBody });
     assert_eq!(o.bodies.len(), 3);
     let of = |k: usize| o.bodies[k].copy_of.as_ref().unwrap().body.clone();
     // The two screws are the same in the file, entity for entity, so they're copies of one body. The hub isn't.
@@ -94,7 +94,7 @@ fn an_import_with_nothing_that_can_come_in_fails_saying_why() {
         // Just the one with a face missing.
         let mut doc = Document::new();
         let text = bad.replace("FACETED_BREP('M3x8 screw'", "FACETED_BREPX('M3x8 screw'");
-        let o = feature(&mut doc, Op::ImportStep { text, mode: Mode::NewBody });
+        let o = feature(&mut doc, Op::ImportStep { text: text.into(), mode: Mode::NewBody });
         o.steps[0].state.clone()
     };
     match only_bad {
@@ -112,7 +112,7 @@ fn copies_placed_by_an_assembly_are_their_part_moved() {
     let turned = Frame::rotation(Vec3::ZERO, Vec3::Z, std::f64::consts::FRAC_PI_2);
     let text = coreshape::export::step::write_step_assembly(&[("plate", &plate)], &[(0, "first", moved), (0, "second", turned)], "kit");
     let mut doc = Document::new();
-    let o = feature(&mut doc, Op::ImportStep { text, mode: Mode::NewBody });
+    let o = feature(&mut doc, Op::ImportStep { text: text.into(), mode: Mode::NewBody });
     assert_eq!(o.bodies.len(), 2);
     let (a, b) = (o.bodies[0].copy_of.as_ref().unwrap(), o.bodies[1].copy_of.as_ref().unwrap());
     assert!(Arc::ptr_eq(&a.body, &b.body));

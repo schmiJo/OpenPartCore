@@ -57,7 +57,7 @@ pub use radii::{fillet_radii, Radius};
 pub use multi::{boolean_many, compound, merged_tools, sweep, sweep_along, PathCurve, PathStep};
 pub use spline::{FacePiece, PlaneCurve, Spline};
 pub use surface::{Chart, Surface};
-pub use tess::{tessellate, Mesh, TessParams};
+pub use tess::{reach_points, tessellate, Mesh, TessParams};
 pub use sheet::{extrude_open, fill, revolve_open, sew, sheet_from_faces, sides_of, turned_over};
 pub use thicken::thicken;
 pub use topo::{Body, Coedge, Edge, Face, FaceTag};

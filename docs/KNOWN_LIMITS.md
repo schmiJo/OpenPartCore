@@ -893,6 +893,34 @@ up with how busy the machine was that night. Programs that run threads of their 
 kernel's off with `coreshape::par::set_threads(1)`, and however many share work out at once, there are never more helper
 threads than cores.
 
+**Opening it again, and undoing, since 2026-12-10.** SchmiShape opens the whole document again after a crash, Stop or a
+reload, and for undo once it has let go of an engine it kept aside, and every open built everything again. A rebuild where
+nothing had changed took most of a second too, as its key copied the 110 MB text and wrote it all out to hash it, and the
+2,218 bodies were put side by side again. Now an open keeps what the open document built for every feature the new one has
+with the same id and the same inputs, and lets go of the rest before it builds anything; a deleted feature's result is kept,
+for the last eight, for putting it back under its id with `feature_add`; a file's text is shared and hashed once, and keeps
+its SHA-256; and the bodies are put side by side only when they've changed. Through the tools, natively on three cores of
+this desktop, `crates/mcp/examples/reopen_timing.rs`:
+
+| The rover in a document | Before | After |
+|---|---|---|
+| A rebuild with nothing changed | 0.30 s | 0.03 s |
+| `planes_list`, `holes_list` | 0.3 s each | under 0.01 s |
+| `document_show`, big texts left out | 0.5 s each time | 0.6 s the first time, then under 0.01 s |
+| `document_open` of the same document | 23 s, and 5.4 GB at most | 0.5 s, and no more memory |
+| Deleting the import and putting it back under its id | 23 s, under a new id | 0.2 s |
+| `document_open` of it after `document_new` | 22 s, 5.7 GB at most | built again, 3.2 GB at most |
+
+What isn't kept: anything after `document_new`, a feature deleted more than eight deletes ago, and everything when the
+WebAssembly instance is a new one, as after a crash, Stop or a reload. Those still build it all.
+
+**The summary's bounds** came from a mesh of each shape at its finest, which was a third of measuring them. They come from
+`reach_points` now, in half the time on the rover, 3.7 s against 7.0 s on one core: every edge's polyline and its extremes
+along the axes, and meshes of only the faces that can bulge past their edges, four times coarser, followed from their
+farthest points to the surface's top. Over the rover's 273 shapes their boxes are never short of the fine meshes' boxes,
+and over its 2,218 placed copies, many turned, by at most 2.1e-4 of a part's size, inside the fine mesh's own 4e-4. Balls,
+tori and circles are bounded exactly. The volumes are still most of measuring, 19 s of 29 s on one core.
+
 ## Slider speed
 
 Measured in Chrome as WebAssembly on this desktop, for one step of a slider, in milliseconds. The two figures are the last and the first

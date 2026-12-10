@@ -183,17 +183,44 @@ impl Session {
         Ok(())
     }
 
-    /// Replaces everything with this project.
+    /// Replaces everything with this project. Each of its Part Studios keeps what the old one with its id built for the
+    /// features it has too, unchanged, so opening a document again builds only what differs. Everything else of the old
+    /// project is let go of before anything is built, as a large import and a second copy of it may not fit together.
     pub(super) fn replace_project(&mut self, mut project: Project) {
         // There's always a Part Studio to work on.
         let first = project.tabs.iter().find(|t| matches!(t.content, TabContent::PartStudio(_))).map(|t| t.id);
         let studio = first.unwrap_or_else(|| project.add_studio("Part Studio 1"));
-        self.project = project;
+        // The Part Studio being worked on goes back among the old tabs first.
+        self.swap_studio();
+        let mut old = std::mem::replace(&mut self.project, project);
+        self.outcome = None;
+        for tab in self.project.tabs.iter_mut() {
+            if let (TabContent::PartStudio(doc), Ok(was)) = (&mut tab.content, old.studio_mut(tab.id)) {
+                doc.keep_built_from(std::mem::take(was));
+            }
+        }
+        drop(old);
         self.doc = Document::new();
         self.studio = studio;
         self.active = studio;
-        self.outcome = None;
         self.swap_studio();
+        self.forget_unheld();
+    }
+
+    /// Lets go of the facts, bounds and meshes kept for bodies that nothing but these holds any more.
+    fn forget_unheld(&mut self) {
+        let facts = std::mem::take(self.facts.get_mut());
+        let bounds = std::mem::take(self.bounds.get_mut());
+        let meshes = std::mem::take(&mut self.meshes);
+        let mut ours: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+        let bodies = facts.values().map(|(b, _)| b).chain(bounds.values().map(|(b, _)| b)).chain(meshes.iter().map(|(b, _, _)| b));
+        for b in bodies {
+            *ours.entry(Arc::as_ptr(b) as usize).or_default() += 1;
+        }
+        let held = |b: &Arc<Body>| Arc::strong_count(b) > ours[&(Arc::as_ptr(b) as usize)];
+        *self.facts.get_mut() = facts.into_iter().filter(|(_, (b, _))| held(b)).collect();
+        *self.bounds.get_mut() = bounds.into_iter().filter(|(_, (b, _))| held(b)).collect();
+        self.meshes = meshes.into_iter().filter(|(b, _, _)| held(b)).collect();
     }
 
     /// The tab that's selected.

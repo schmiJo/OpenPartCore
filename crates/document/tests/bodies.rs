@@ -45,7 +45,7 @@ fn parts_that_touch_all_around_stay_apart() {
     let (plate, bolt) = plate_and_bolt();
     let text = write_step_bodies(&[&plate, &bolt], "joint");
     let mut doc = Document::new();
-    let f = doc.with(Op::ImportStep { text: text.clone(), mode: Mode::NewBody });
+    let f = doc.with(Op::ImportStep { text: text.clone().into(), mode: Mode::NewBody });
     let o = ok(&mut doc);
     assert_eq!(o.bodies.len(), 2);
     // Joined, they'd be one shell.
@@ -67,13 +67,13 @@ fn merging_a_files_parts_says_how_to_keep_them_apart_when_it_fails() {
     let b = cylinder(&Frame::translation(v3(12.0, 0.0, -40.0)), 18.0, 80.0, 2).unwrap();
     let text = write_step_bodies(&[&a, &b], "too close");
     let mut doc = Document::new();
-    let f = doc.with(Op::ImportStep { text: text.clone(), mode: Mode::Add });
+    let f = doc.with(Op::ImportStep { text: text.clone().into(), mode: Mode::Add });
     let o = doc.rebuild(None);
     assert_eq!(o.failed, Some(0), "this merged, so it doesn't test the message");
     let StepState::Failed(why) = &o.steps[0].state else { panic!() };
     assert!(why.contains("2 solids") && why.contains("new_body"), "{why}");
     // And that does what it says.
-    doc.edit(f, Op::ImportStep { text, mode: Mode::NewBody }).unwrap();
+    doc.edit(f, Op::ImportStep { text: text.into(), mode: Mode::NewBody }).unwrap();
     assert_eq!(ok(&mut doc).bodies.len(), 2);
 }
 
@@ -684,7 +684,7 @@ fn copies_follow_what_they_copy_whichever_body_that_changed() {
 fn its_all_saved_and_comes_back() {
     let (plate, bolt) = plate_and_bolt();
     let mut doc = Document::new();
-    let f = doc.with(Op::ImportStep { text: write_step_bodies(&[&plate, &bolt], "joint"), mode: Mode::NewBody });
+    let f = doc.with(Op::ImportStep { text: write_step_bodies(&[&plate, &bolt], "joint").into(), mode: Mode::NewBody });
     let cut = doc.with(Op::solid(Primitive::Cylinder { radius: 1.0.into(), height: 50.0.into() }, Placement::at(point3(5.0, 5.0, -5.0)), Mode::Remove));
     let on = BodyId { feature: f, index: 0 };
     doc.set_scope(cut, vec![on]).unwrap();
@@ -956,7 +956,7 @@ fn every_body_goes_to_a_step_file_and_comes_back_where_it_was() {
 
     // And the same through a document.
     let mut doc = Document::new();
-    doc.with(Op::ImportStep { text, mode: Mode::NewBody });
+    doc.with(Op::ImportStep { text: text.into(), mode: Mode::NewBody });
     doc.with(block(5.0, 5.0, 5.0, 300.0));
     let o = ok(&mut doc);
     assert_eq!(o.bodies.len(), 3);

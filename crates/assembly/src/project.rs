@@ -1001,7 +1001,7 @@ impl Project {
     pub fn import_step(&mut self, text: &str, name: &str) -> Result<(TabId, TabId)> {
         let structure = coreshape::import::step::read_step_structure(text)?;
         let studio = self.add_studio(name);
-        let feature = self.studio_mut(studio)?.add(Op::ImportStepParts { text: text.to_string() })?;
+        let feature = self.studio_mut(studio)?.add(Op::ImportStepParts { text: text.into() })?;
         let outcome = self.studio_mut(studio)?.rebuild(None);
         if let Some(i) = outcome.failed {
             let why = match &outcome.steps[i].state {
@@ -1069,8 +1069,13 @@ impl Project {
     /// Reads a project, or a plain document as a project of one Part Studio.
     pub fn load_text(text: &str) -> Result<Project> {
         let v = json::parse(text).map_err(|e| Error::InvalidInput(format!("not valid JSON: {e}")))?;
+        Project::from_json(&v)
+    }
+
+    /// Reads a project, or a plain document as a project of one Part Studio, from its JSON.
+    pub fn from_json(v: &Value) -> Result<Project> {
         if v.get("format").and_then(Value::as_str) != Some(FORMAT) {
-            return Ok(Project::from_document(Document::from_json(&v)?));
+            return Ok(Project::from_document(Document::from_json(v)?));
         }
         let version = v.get("version").and_then(Value::as_f64).ok_or_else(|| Error::InvalidInput("the project has no version".into()))?;
         if version != FORMAT_VERSION {

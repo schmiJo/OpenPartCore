@@ -393,6 +393,153 @@ pub fn tessellate(body: &Body, params: &TessParams) -> Result<Mesh> {
     Err(last_error.unwrap())
 }
 
+/// Points on a body that reach as far in every direction as a mesh of it with these settings does, for its bounds in any
+/// frame, at a fraction of the cost: every edge's polyline, and points of each face that can bulge past its edges, on a
+/// sphere, a torus, or a turned or free-form surface. Any other surface is ruled, and a face on it reaches its extremes along
+/// every direction on its edges: along the line through any point of it, its height goes one way, to an edge each side.
+///
+/// A bulging face is meshed four times coarser than `params`, without its angle, and wherever that mesh is farthest along an
+/// axis at a point inside the face, the surface is followed from there to where it turns back. Each edge's farthest points
+/// along the axes are added too, worked out on a circle or an ellipse and narrowed down on another curve. So along the
+/// body's own axes its box is at least a mesh's, and as close to the true one as `params.chord` or closer; along others,
+/// as for a copy turned some other way, it's within four times the chord. A face that won't mesh gives its box's corners in
+/// place of its mesh, which are beyond it.
+pub fn reach_points(body: &Body, params: &TessParams) -> Vec<Vec3> {
+    let mut bounds = Aabb::EMPTY;
+    for &p in &body.vertices {
+        bounds.add(p);
+    }
+    let min_gap = min_sample_gap(bounds.diagonal());
+    let polylines: Vec<Vec<Vec3>> = body.edges.iter().map(|e| edge_polyline(e, &body.vertices, params, 1, false, min_gap)).collect();
+    let bulging: Vec<usize> = (0..body.faces.len())
+        .filter(|&f| matches!(body.faces[f].surface, Surface::Sphere { .. } | Surface::Torus { .. } | Surface::Revolved { .. } | Surface::Free { .. }))
+        .collect();
+    let coarse = TessParams { chord: params.chord * 4.0, angle: params.angle.max(1.0) };
+    let mesh_of = |f: &usize| {
+        let mut piece = Mesh::default();
+        if tessellate_face(body, *f, &polylines, &coarse, &mut piece).is_err() {
+            let b = body.face_aabb(*f);
+            return (0..8).map(|k| v3([b.min.x, b.max.x][k & 1], [b.min.y, b.max.y][(k >> 1) & 1], [b.min.z, b.max.z][k >> 2])).collect();
+        }
+        let face = &body.faces[*f];
+        let on_edge: std::collections::HashSet<[u64; 3]> = face.loops.iter().flatten().flat_map(|c| polylines[c.edge].iter()).map(|p| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]).collect();
+        let mut out = piece.positions.clone();
+        for d in [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z] {
+            let Some(k) = (0..piece.positions.len()).max_by(|&a, &b| d.dot(piece.positions[a]).total_cmp(&d.dot(piece.positions[b]))) else { continue };
+            let p = piece.positions[k];
+            if on_edge.contains(&[p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]) {
+                continue;
+            }
+            // No farther than the triangles round it: the surface is past them by no more than the chord.
+            let reach = piece.triangles.iter().filter(|t| t.contains(&(k as u32))).flat_map(|t| t.iter().map(|&v| piece.positions[v as usize].dist(p))).fold(0.0, f64::max);
+            if let Some(q) = climb(&face.surface, &face.chart, p, d, reach, coarse.chord) {
+                out.push(q);
+            }
+        }
+        out
+    };
+    let slow = bulging.iter().filter(|&&f| matches!(body.faces[f].surface, Surface::Free { .. } | Surface::Revolved { .. })).count();
+    let made: Vec<Vec<Vec3>> = if slow >= 16 { crate::par::map(&bulging, mesh_of, |_| {}) } else { bulging.iter().map(mesh_of).collect() };
+    let mut out: Vec<Vec3> = polylines.into_iter().flatten().collect();
+    out.extend(made.into_iter().flatten());
+    // Each edge's farthest points along the axes, which its polyline can fall short of: a circle's and an ellipse's
+    // worked out, and another curve's found by sampling it and narrowing down on the farthest sample, if that isn't an end.
+    for e in &body.edges {
+        let (frame, a, b) = match &e.curve {
+            Curve::Circle { frame, radius } => (frame, *radius, *radius),
+            Curve::Ellipse { frame, major, minor } => (frame, *major, *minor),
+            Curve::Line { .. } => continue,
+            _ => {
+                let n = 32;
+                let ts: Vec<f64> = (0..=n).map(|i| e.t0 + (e.t1 - e.t0) * i as f64 / n as f64).collect();
+                let ps: Vec<Vec3> = ts.iter().map(|&t| e.curve.eval(t)).collect();
+                for d in [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z] {
+                    let k = (0..=n).max_by(|&i, &j| d.dot(ps[i]).total_cmp(&d.dot(ps[j]))).unwrap();
+                    if k == 0 || k == n {
+                        continue;
+                    }
+                    let height = |t: f64| d.dot(e.curve.eval(t));
+                    let (mut lo, mut hi) = (ts[k - 1], ts[k + 1]);
+                    let golden = 0.5 * (5f64.sqrt() - 1.0);
+                    let (mut x1, mut x2) = (hi - golden * (hi - lo), lo + golden * (hi - lo));
+                    let (mut f1, mut f2) = (height(x1), height(x2));
+                    for _ in 0..48 {
+                        if f1 < f2 {
+                            lo = x1;
+                            (x1, f1) = (x2, f2);
+                            x2 = lo + golden * (hi - lo);
+                            f2 = height(x2);
+                        } else {
+                            hi = x2;
+                            (x2, f2) = (x1, f1);
+                            x1 = hi - golden * (hi - lo);
+                            f1 = height(x1);
+                        }
+                    }
+                    out.push(e.curve.eval(0.5 * (lo + hi)));
+                }
+                continue;
+            }
+        };
+        for (x, y) in [(frame.x.x, frame.y.x), (frame.x.y, frame.y.y), (frame.x.z, frame.y.z)] {
+            let peak = (b * y).atan2(a * x);
+            let first = ((e.t0 - peak) / std::f64::consts::PI).ceil() as i64;
+            let last = ((e.t1 - peak) / std::f64::consts::PI).floor() as i64;
+            for k in first..=last.min(first + 4) {
+                out.push(e.curve.eval(peak + k as f64 * std::f64::consts::PI));
+            }
+        }
+    }
+    out
+}
+
+/// From `start`, a point on a surface, to where the surface is farthest along `d` near it, by Newton's method on the
+/// height over the chart, with derivatives by differences. Nothing if that isn't a top within `reach` of `start`, or would be
+/// higher than `start` by more than `most`.
+fn climb(surface: &Surface, chart: &crate::surface::Chart, start: Vec3, d: Vec3, reach: f64, most: f64) -> Option<Vec3> {
+    let at = |uv: Vec2| surface.from_chart(chart, uv);
+    let mut uv = surface.to_chart(chart, start);
+    if at(uv).dist(start) > 1e-6 * reach.max(1.0) {
+        return None;
+    }
+    // A step in the chart that moves about a ten-thousandth of `reach` on the surface.
+    let probe = |uv: Vec2, e: Vec2| at(uv + e).dist(at(uv - e)) / 2.0;
+    let unit = |e: Vec2| {
+        let m = probe(uv, e * 1e-4);
+        if m > 0.0 { 1e-4 * reach * 1e-4 / m } else { 0.0 }
+    };
+    let (hu, hv) = (unit(v2(1.0, 0.0)), unit(v2(0.0, 1.0)));
+    if !(hu > 0.0 && hv > 0.0) {
+        return None;
+    }
+    let (eu, ev) = (v2(hu, 0.0), v2(0.0, hv));
+    let height = |uv: Vec2| d.dot(at(uv));
+    for _ in 0..12 {
+        let f0 = height(uv);
+        let (fp, fm, gp, gm) = (height(uv + eu), height(uv - eu), height(uv + ev), height(uv - ev));
+        let (gu, gv) = ((fp - fm) / (2.0 * hu), (gp - gm) / (2.0 * hv));
+        let fuu = (fp - 2.0 * f0 + fm) / (hu * hu);
+        let fvv = (gp - 2.0 * f0 + gm) / (hv * hv);
+        let fuv = (height(uv + eu + ev) - height(uv + eu - ev) - height(uv - eu + ev) + height(uv - eu - ev)) / (4.0 * hu * hv);
+        let det = fuu * fvv - fuv * fuv;
+        // Only a top is worth going to.
+        if !(fuu < 0.0 && det > 0.0) {
+            break;
+        }
+        let step = v2(-(fvv * gu - fuv * gv) / det, -(fuu * gv - fuv * gu) / det);
+        let next = uv + step;
+        if at(next).dist(start) > reach || height(next) <= f0 {
+            break;
+        }
+        uv = next;
+        if at(uv + step).dist(at(uv)) < 1e-9 * reach.max(1.0) {
+            break;
+        }
+    }
+    let q = at(uv);
+    (q.dist(start) <= reach && d.dot(q) > d.dot(start) && d.dot(q) - d.dot(start) <= most).then_some(q)
+}
+
 /// Whether the part of a face around its new edges triangulates with its boundary intact:
 /// no crossing edges, and every boundary segment appearing as a mesh edge with nothing
 /// else left open. This is the part of meshing that can fail, since refinement only adds

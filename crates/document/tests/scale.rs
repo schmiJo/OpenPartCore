@@ -105,7 +105,7 @@ fn a_part_from_a_file_in_inches_comes_to_millimetres() {
     let plate = extrude(&Profile::new(Wire::rect_centered(4.0, 2.0)).with_hole(Wire::circle(v2(1.0, 0.0), 0.25)), &Frame::WORLD, 0.25, 1).unwrap();
     let text = write_step(&plate, "plate");
     let mut doc = Document::new();
-    doc.with(Op::ImportStep { text, mode: Mode::NewBody });
+    doc.with(Op::ImportStep { text: text.into(), mode: Mode::NewBody });
     feature(&mut doc, r#"{"type": "transform", "motion": {"type": "scale", "factor": 25.4}}"#);
     let o = ok(&mut doc);
     near(vol(&o), mass_properties(&plate).volume * 25.4f64.powi(3), "in millimetres");

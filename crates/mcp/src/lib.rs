@@ -5,7 +5,7 @@
 //!
 //! Files are read and written only under one root folder, given when the server starts.
 
-mod sha256;
+use coreshape_document::sha256;
 mod tools;
 
 use coreshape_document::json::{self, Value};

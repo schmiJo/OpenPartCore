@@ -116,6 +116,9 @@ fn a_large_text_can_be_kept_out_of_the_document_and_given_back() {
     let blobs = Value::Obj(vec![(hash.clone(), Value::str(&text))]);
     let (opened, refused) = text_of(&ask(&mut server, &heard, 4, "tools/call", call("document_open", Value::obj(vec![("text", Value::str(&small)), ("blobs", blobs)]))).0);
     assert!(!refused, "{opened}");
+    // What was built is kept, as nothing it depends on changed.
+    let state = |summary: &str| json::parse(summary).unwrap().get("features").and_then(Value::as_array).unwrap()[0].get("state").and_then(Value::as_str).unwrap().to_string();
+    assert_eq!(state(&opened), "reused");
     let (again, _) = text_of(&ask(&mut server, &heard, 5, "tools/call", call("document_show", Value::obj(vec![]))).0);
     assert_eq!(again, whole);
     // Without it, or with some other text under its name, it's refused, naming it.
@@ -186,4 +189,43 @@ fn copies_are_measured_once_and_bounded_where_each_one_is() {
     assert_eq!(second.get("name").and_then(Value::as_str), Some("plate"));
     let max: Vec<f64> = second.get("box_max").and_then(Value::as_array).unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
     assert!((max[0] - 0.0).abs() < 1e-6 && (max[1] - 10.0).abs() < 1e-6, "{max:?}");
+}
+
+#[test]
+fn a_deleted_import_put_back_under_its_id_isnt_built_again() {
+    let (mut server, heard) = server();
+    let feature = Value::obj(vec![("type", Value::str("import_step")), ("text", Value::str(file())), ("mode", Value::str("new_body"))]);
+    let (first, _) = text_of(&ask(&mut server, &heard, 1, "tools/call", call("feature_add", Value::obj(vec![("feature", feature.clone())]))).0);
+    let summary = |text: &str| json::parse(text).unwrap();
+    let state = |text: &str| summary(text).get("features").and_then(Value::as_array).unwrap()[0].get("state").and_then(Value::as_str).unwrap().to_string();
+    let volume = |text: &str| summary(text).get("solid").and_then(|s| s.get("volume")).and_then(Value::as_f64).unwrap();
+    let (gone, refused) = text_of(&ask(&mut server, &heard, 2, "tools/call", call("feature_delete", Value::obj(vec![("id", Value::Num(1.0))]))).0);
+    assert!(!refused, "{gone}");
+    let add_back = Value::obj(vec![("feature", feature.clone()), ("id", Value::Num(1.0))]);
+    let (answer, _) = ask(&mut server, &heard, 3, "tools/call", call("feature_add", add_back.clone()));
+    let said = answer.get("result").and_then(|r| r.get("content")).and_then(Value::as_array).unwrap()[0].get("text").and_then(Value::as_str).unwrap().to_string();
+    assert_eq!(said, "Added feature f1 (id 1).");
+    let (back, refused) = text_of(&answer);
+    assert!(!refused, "{back}");
+    assert_eq!(state(&back), "reused");
+    assert!((volume(&back) - volume(&first)).abs() < 1e-9);
+    // Its id is taken now.
+    let (why, refused) = text_of(&ask(&mut server, &heard, 4, "tools/call", call("feature_add", add_back)).0);
+    assert!(refused && why.contains("already a feature with the id 1"), "{why}");
+    // A document of another feature under the same id builds that.
+    let block = Value::obj(vec![
+        ("format", Value::str("coreshape-document")),
+        ("version", Value::Num(1.0)),
+        ("units", Value::str("mm")),
+        ("next_id", Value::Num(2.0)),
+        ("parameters", Value::Arr(vec![])),
+        (
+            "features",
+            Value::Arr(vec![json::parse(r#"{"id": 1, "name": "Block", "type": "solid", "shape": "box", "dx": 1, "dy": 2, "dz": 3, "at": {"origin": [0, 0, 0]}, "mode": "add"}"#).unwrap()]),
+        ),
+    ]);
+    let (other, refused) = text_of(&ask(&mut server, &heard, 5, "tools/call", call("document_open", Value::obj(vec![("text", Value::str(block.to_text()))]))).0);
+    assert!(!refused, "{other}");
+    assert_eq!(state(&other), "rebuilt");
+    assert!((volume(&other) - 6.0).abs() < 1e-9, "{other}");
 }

@@ -7,7 +7,7 @@ mod mesh;
 pub use mesh::{FlatMesh, InstanceMesh};
 
 use coreshape::{mass_properties, tessellate, validate, Body, Curve, Surface, TessParams};
-use coreshape_assembly::{Project, TabId};
+use coreshape_assembly::{Project, TabContent, TabId};
 use coreshape_document::json::{self, Value};
 use coreshape_document::*;
 use coreshape_render::{render, render_four, Colors, Options, View};
@@ -19,9 +19,10 @@ const GUIDE: &str = include_str!("../../../docs/FILE_FORMAT.md");
 
 type R<T> = Result<T, String>;
 
-/// Puts each text that a file gives as `{"bytes": n, "sha256": "..."}` back, from `blobs`, checking it's the one named.
-fn with_blobs(contents: &str, blobs: &[(String, Value)]) -> R<String> {
-    fn fill(v: &mut Value, blobs: &[(String, Value)]) -> R<()> {
+/// A project from a file that gives texts as `{"bytes": n, "sha256": "..."}`, each put back from `blobs` and checked to be
+/// the one named. A file's text in a feature keeps the SHA-256 it's checked by, for showing the document without it later.
+fn with_blobs(contents: &str, blobs: &[(String, Value)]) -> R<Project> {
+    fn fill<'b>(v: &mut Value, blobs: &'b [(String, Value)], used: &mut Vec<(&'b str, &'b str)>) -> R<()> {
         match v {
             Value::Obj(items) => {
                 for (k, item) in items.iter_mut() {
@@ -32,23 +33,31 @@ fn with_blobs(contents: &str, blobs: &[(String, Value)]) -> R<String> {
                     if let Some(hash) = named {
                         let found = blobs.iter().find(|(h, _)| *h == hash).ok_or_else(|| format!("the text with SHA-256 {hash} isn't among the blobs"))?;
                         let t = found.1.as_str().ok_or_else(|| format!("the blob {hash} must be text"))?;
-                        if crate::sha256::hex(t.as_bytes()) != hash {
-                            return Err(format!("the blob given as {hash} has a different SHA-256, so it isn't the text the file names"));
-                        }
+                        used.push((&found.0, t));
                         *item = Value::str(t);
                     } else {
-                        fill(item, blobs)?;
+                        fill(item, blobs, used)?;
                     }
                 }
                 Ok(())
             }
-            Value::Arr(list) => list.iter_mut().try_for_each(|x| fill(x, blobs)),
+            Value::Arr(list) => list.iter_mut().try_for_each(|x| fill(x, blobs, used)),
             _ => Ok(()),
         }
     }
     let mut v = json::parse(contents)?;
-    fill(&mut v, blobs)?;
-    Ok(v.to_text())
+    let mut used = Vec::new();
+    fill(&mut v, blobs, &mut used)?;
+    let project = Project::from_json(&v).map_err(|x| x.to_string())?;
+    drop(v);
+    let texts: Vec<&coreshape_document::FileText> = project.tabs.iter().filter_map(|t| match &t.content { TabContent::PartStudio(doc) => Some(doc), _ => None }).flat_map(|d| d.file_texts()).collect();
+    for (hash, t) in used {
+        let kept = texts.iter().any(|x| x.len() == t.len() && x.sha256() == hash);
+        if !kept && crate::sha256::hex(t.as_bytes()) != hash {
+            return Err(format!("the blob given as {hash} has a different SHA-256, so it isn't the text the file names"));
+        }
+    }
+    Ok(project)
 }
 
 /// Gives each text longer than `limit` bytes as `{"bytes": n, "sha256": "..."}`.
@@ -78,7 +87,7 @@ const TOOLS: &[(&str, &str, &str, &str)] = &[
     ("document_show", "The whole document as JSON, in the file format. With omit_texts_over, a feature's text longer than that many bytes, such as an imported STEP file's, is given as {\"bytes\": n, \"sha256\": \"...\"}, for document_open to take back through blobs.", r#"{"omit_texts_over": {"type": "integer", "description": "Bytes."}}"#, "[]"),
     ("parameter_set", "Creates or changes a named parameter, then rebuilds. The value is a number or an expression over other parameters.", r#"{"name": {"type": "string"}, "value": {"type": ["number", "string"]}}"#, r#"["name", "value"]"#),
     ("parameter_remove", "Removes a parameter nothing uses.", r#"{"name": {"type": "string"}}"#, r#"["name"]"#),
-    ("feature_add", "Adds a feature, then rebuilds. Gives its permanent id and what the rebuild did. See format_guide for the fields. With several bodies it acts on all of them unless the feature lists \"bodies\", like [\"f3.2\"], and it leaves alone any it doesn't reach. The mode new_body makes bodies of their own, so that parts can touch or overlap.", r#"{"feature": {"type": "object", "description": "A feature, without id: {\"type\": \"extrude\", \"sketch\": 1, \"length\": 10}."}, "name": {"type": "string"}, "position": {"type": "integer", "description": "Where in the history. The end, if left out."}}"#, r#"["feature"]"#),
+    ("feature_add", "Adds a feature, then rebuilds. Gives its permanent id and what the rebuild did. See format_guide for the fields. With several bodies it acts on all of them unless the feature lists \"bodies\", like [\"f3.2\"], and it leaves alone any it doesn't reach. The mode new_body makes bodies of their own, so that parts can touch or overlap.", r#"{"feature": {"type": "object", "description": "A feature, without id: {\"type\": \"extrude\", \"sketch\": 1, \"length\": 10}."}, "name": {"type": "string"}, "position": {"type": "integer", "description": "Where in the history. The end, if left out."}, "id": {"type": "integer", "description": "Puts a deleted feature back under the id it had, as an undo does, so that what names it still does. Refused if a feature has it. What the feature built comes back with it, if nothing it depends on has changed. A new id, if left out."}}"#, r#"["feature"]"#),
     ("feature_edit", "Replaces what a feature does, keeping its id, name and position, then rebuilds. It keeps the bodies it acts on unless the feature lists \"bodies\", and an empty list means all of them.", r#"{"id": {"type": "integer"}, "feature": {"type": "object"}}"#, r#"["id", "feature"]"#),
     ("feature_rename", "Renames a feature.", r#"{"id": {"type": "integer"}, "name": {"type": "string"}}"#, r#"["id", "name"]"#),
     ("feature_suppress", "Turns a feature off or on, then rebuilds.", r#"{"id": {"type": "integer"}, "suppressed": {"type": "boolean"}}"#, r#"["id", "suppressed"]"#),
@@ -290,24 +299,18 @@ pub struct Session {
 }
 
 /// What a summary says of one body.
-/// A body's volume, its check, and the points of a mesh of it, worked out once.
+/// A body's volume, its check, and points on it reaching as far as a mesh of it, worked out once.
 fn measure(body: &Body) -> Facts {
     let props = mass_properties(body);
-    let points = match tessellate(body, &TessParams::for_size(body.aabb().diagonal())) {
-        Ok(m) => m.positions,
-        Err(_) => {
-            let b = body.aabb();
-            (0..8).map(|k| coreshape::v3([b.min.x, b.max.x][k & 1], [b.min.y, b.max.y][(k >> 1) & 1], [b.min.z, b.max.z][k >> 2])).collect()
-        }
-    };
+    let points = coreshape::reach_points(body, &TessParams::for_size(body.aabb().diagonal()));
     Facts { props, check: validate(body), points }
 }
 
 struct Facts {
     props: coreshape::MassProps,
     check: Result<coreshape::Report, Vec<String>>,
-    /// The points of its mesh, for its bounds wherever a copy of it is: the B-rep's box is a safe overestimate around
-    /// curves. Its box's corners if it doesn't mesh.
+    /// Points on it reaching as far as its mesh, for its bounds wherever a copy of it is: the B-rep's box is a safe
+    /// overestimate around curves. See `reach_points`.
     points: Vec<coreshape::Vec3>,
 }
 
@@ -367,12 +370,13 @@ impl Session {
                     (None, Some(t)) => t.as_str().ok_or("\"text\" must be text")?.to_string(),
                     (None, None) => return Err("give a path or text".to_string()),
                 };
-                let contents = match args.get("blobs") {
-                    None | Some(Value::Null) => contents,
+                let project = match args.get("blobs") {
+                    None | Some(Value::Null) => Project::load_text(&contents).map_err(e)?,
                     Some(Value::Obj(blobs)) => with_blobs(&contents, blobs)?,
                     Some(_) => return Err("\"blobs\" must be an object of texts by their SHA-256".to_string()),
                 };
-                self.replace_project(Project::load_text(&contents).map_err(e)?);
+                drop(contents);
+                self.replace_project(project);
                 self.rebuilt(None)
             }
             "document_save" => {
@@ -384,7 +388,7 @@ impl Session {
             "document_show" => match args.get("omit_texts_over") {
                 None | Some(Value::Null) => Ok(vec![text(self.doc.save_text())]),
                 Some(Value::Num(n)) if *n >= 0.0 => {
-                    let mut v = self.doc.to_json();
+                    let mut v = self.doc.to_json_omitting(*n as usize);
                     omit_texts(&mut v, *n as usize);
                     Ok(vec![text(v.to_pretty())])
                 }
@@ -409,7 +413,11 @@ impl Session {
                 let scope = read_body_list(spec, "bodies").map_err(e)?;
                 let at = position_arg(args, "position")?.unwrap_or(self.doc.features().len());
                 let name = args.get("name").and_then(Value::as_str).map(str::to_string);
-                let id = self.doc.insert(op, name, at).map_err(e)?;
+                let id = match args.get("id") {
+                    None | Some(Value::Null) => None,
+                    Some(_) => Some(id_arg(args)?),
+                };
+                let id = self.doc.insert_as(op, name, at, id).map_err(e)?;
                 // It's no use with a body it can't have.
                 if let Err(why) = self.doc.set_scope(id, scope) {
                     self.doc.delete(id).map_err(e)?;

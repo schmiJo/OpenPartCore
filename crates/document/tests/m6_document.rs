@@ -985,7 +985,7 @@ fn an_imported_step_file_is_a_feature_like_any_other() {
     let block = coreshape::box_solid(&Frame::WORLD, 30.0, 20.0, 10.0, 1).unwrap();
     let text = coreshape::export::step::write_step(&block, "block");
     let mut doc = Document::new();
-    let part = doc.with(Op::ImportStep { text, mode: Mode::Add });
+    let part = doc.with(Op::ImportStep { text: text.into(), mode: Mode::Add });
     let s = doc.with(Op::sketch(Placement::xy(-1.0), vec![Region::new(Shape::circle(15.0, 10.0, 4.0))]));
     doc.with(Op::extrude(s, 0.0, 12.0, Mode::Remove));
     let o = doc.rebuild(None);

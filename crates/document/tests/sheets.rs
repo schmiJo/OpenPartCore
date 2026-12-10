@@ -638,7 +638,7 @@ fn a_file_of_surfaces_comes_in_as_sheets_whatever_the_mode() {
     for mode in [Mode::Add, Mode::Remove, Mode::Intersect, Mode::NewBody, Mode::Surface] {
         let mut doc = Document::new();
         doc.with(Op::solid(Primitive::Box { dx: 20.0.into(), dy: 20.0.into(), dz: 20.0.into() }, Placement::at(point3(-5.0, -5.0, -5.0)), Mode::Add));
-        doc.with(Op::ImportStep { text: surfaces.clone(), mode });
+        doc.with(Op::ImportStep { text: surfaces.clone().into(), mode });
         let o = ok(&mut doc);
         assert_eq!(o.bodies.len(), 2, "{mode:?}");
         assert!(o.bodies[1].body.sheet);
@@ -648,23 +648,23 @@ fn a_file_of_surfaces_comes_in_as_sheets_whatever_the_mode() {
 
     // With solids in the file, an import means those, as it always has. The mode surface means what's beside them.
     let mut doc = Document::new();
-    doc.with(Op::ImportStep { text: both.clone(), mode: Mode::NewBody });
+    doc.with(Op::ImportStep { text: both.clone().into(), mode: Mode::NewBody });
     let o = ok(&mut doc);
     assert_eq!(o.bodies.len(), 1);
     assert!(!o.bodies[0].body.sheet);
     let mut doc = Document::new();
-    doc.with(Op::ImportStep { text: both, mode: Mode::Surface });
+    doc.with(Op::ImportStep { text: both.into(), mode: Mode::Surface });
     let o = ok(&mut doc);
     assert_eq!(o.bodies.len(), 1);
     assert!(o.bodies[0].body.sheet);
     // And with none to bring in, it says so.
     let mut doc = Document::new();
-    doc.with(Op::ImportStep { text: coreshape::export::step::write_step(&solid, "solid"), mode: Mode::Surface });
+    doc.with(Op::ImportStep { text: coreshape::export::step::write_step(&solid, "solid").into(), mode: Mode::Surface });
     assert!(fails(&mut doc).contains("no surfaces"));
 
     // A file's parts can be its sheets.
     let mut doc = Document::new();
-    doc.with(Op::ImportStepParts { text: surfaces });
+    doc.with(Op::ImportStepParts { text: surfaces.into() });
     let o = ok(&mut doc);
     assert_eq!(o.bodies.len(), 1);
     assert!(o.bodies[0].body.sheet);

@@ -39,10 +39,12 @@ use std::sync::Arc;
 
 #[doc(hidden)]
 pub mod follow;
+mod file_text;
 mod hole;
 mod keys;
 mod picks;
 mod planes;
+pub mod sha256;
 #[doc(hidden)]
 pub mod trace;
 mod rib;
@@ -51,6 +53,7 @@ mod thin;
 mod up_to;
 pub use sheet_metal::{Alignment, BendPosition, Corner, FlatBend, FlatEdge, FlatPattern, HemKind};
 use keys::Keys;
+pub use file_text::FileText;
 pub use rib::RibDirection;
 pub use hole::{hole_sizes, Fit, HoleAt, HoleCallout, HoleEnd, HoleFace, HoleSpec, HoleStyle, Tapped, ThreadCallout};
 pub use planes::{default_x, line_ref_value, plane_ref_value, point_ref_value, read_line_ref, read_plane_ref, read_point_ref, AlongEdge, LineRef, PlaneDef, PlaneRef, PointRef, TangentAt};
@@ -874,9 +877,9 @@ pub enum Op {
     Solid { primitive: Primitive, at: Placement, mode: Mode },
     /// The solids in a STEP file, kept here in full so that the document stands alone. Their faces are named by their
     /// place in the file: `f3:side.0` is the first. A piece cut from a wide face keeps that face's name.
-    ImportStep { text: String, mode: Mode },
+    ImportStep { text: FileText, mode: Mode },
     /// Each distinct solid in a STEP file once, as a new body in its own coordinates, for an assembly to use.
-    ImportStepParts { text: String },
+    ImportStepParts { text: FileText },
     Fillet { edges: EdgeSelect, radius: Expr, propagate: bool },
     /// A fillet with more than one radius: on different edges, which can meet at a corner, or varying along a chain.
     FilletRadii { sets: Vec<RadiusSet> },
@@ -1779,9 +1782,19 @@ impl Outcome {
     }
 }
 
+/// The solids a feature applied, and how, for a pattern or mirror to use again. A new body it made is the same one here.
+type Tools = Option<(Arc<Vec<Arc<Body>>>, Mode)>;
+
+/// Solids, each shared.
+fn shared(list: Vec<Body>) -> Arc<Vec<Arc<Body>>> {
+    Arc::new(list.into_iter().map(Arc::new).collect())
+}
+
 #[derive(Clone)]
 struct Cached {
     key: u64,
+    /// A hash of the feature's own inputs, without what it depends on: see `Document::keep_built_from`.
+    own: u64,
     notes: Vec<String>,
     names: Vec<Option<String>>,
     copies: Vec<Option<CopyOf>>,
@@ -1792,7 +1805,7 @@ struct Cached {
     /// A sketch's output, kept separately because a sketch doesn't touch the body.
     sketch: Option<SketchOutput>,
     /// The solids this feature applied, and how, for a pattern or mirror to use again.
-    tools: Option<(Arc<Vec<Body>>, Mode)>,
+    tools: Tools,
     /// A plane feature's plane.
     plane: Option<Frame>,
     /// A hole feature's holes.
@@ -1805,7 +1818,7 @@ struct RunResult {
     changed: Vec<(BodyId, Option<Arc<Body>>)>,
     added: Vec<Arc<Body>>,
     sketch: Option<SketchOutput>,
-    tools: Option<(Arc<Vec<Body>>, Mode)>,
+    tools: Tools,
     plane: Option<Frame>,
     holes: Vec<HoleCallout>,
     /// What it has to say about what it did, such as what it left out of a file.
@@ -2061,7 +2074,7 @@ impl Changes {
         }
     }
 
-    fn done(self, tools: Option<(Arc<Vec<Body>>, Mode)>) -> RunResult {
+    fn done(self, tools: Tools) -> RunResult {
         RunResult { changed: self.changed, added: self.added, tools, ..RunResult::default() }
     }
 }
@@ -2464,7 +2477,10 @@ fn revolve_frame((point, along): (Vec2, Vec2), frame: &Frame, list: &[Profile], 
 }
 
 /// What a rebuild hands back.
-fn finished(steps: Vec<Step>, held: &[Held], failed: Option<usize>, planes: Vec<PlaneAt>, holes: Vec<HoleCallout>) -> Outcome {
+/// The bodies side by side, as the last rebuild put them together, and which bodies they were.
+type Whole = Option<(Vec<Arc<Body>>, Arc<Body>)>;
+
+fn finished(steps: Vec<Step>, held: &[Held], failed: Option<usize>, planes: Vec<PlaneAt>, holes: Vec<HoleCallout>, whole: &mut Whole) -> Outcome {
     let (mut first_face, mut first_edge) = (0, 0);
     let bodies: Vec<NamedBody> = held
         .iter()
@@ -2475,13 +2491,19 @@ fn finished(steps: Vec<Step>, held: &[Held], failed: Option<usize>, planes: Vec<
             named
         })
         .collect();
+    // With hundreds of parts, putting them side by side takes a while, and it's the same as last time if they are.
     let body = match held {
         [] => None,
         [only] => Some(only.body.clone()),
-        many => {
-            let list: Vec<&Body> = many.iter().map(|h| h.body.as_ref()).collect();
-            Some(Arc::new(Body::side_by_side(&list)))
-        }
+        many => match whole {
+            Some((list, body)) if list.len() == many.len() && list.iter().zip(many).all(|(a, h)| Arc::ptr_eq(a, &h.body)) => Some(body.clone()),
+            _ => {
+                let list: Vec<&Body> = many.iter().map(|h| h.body.as_ref()).collect();
+                let body = Arc::new(Body::side_by_side(&list));
+                *whole = Some((many.iter().map(|h| h.body.clone()).collect(), body.clone()));
+                Some(body)
+            }
+        },
     };
     Outcome { steps, body, bodies, failed, planes, holes }
 }
@@ -2532,9 +2554,8 @@ fn sheets(made: Vec<Body>) -> Result<RunResult> {
     if made.is_empty() {
         return Err(Error::InvalidInput("the sketch has no closed regions, and no open curves".into()));
     }
-    let pieces: Vec<Body> = made.iter().flat_map(Body::solids).collect();
-    let added = pieces.iter().map(|b| Arc::new(b.clone())).collect();
-    Ok(RunResult { added, tools: Some((Arc::new(pieces), Mode::NewBody)), ..RunResult::default() })
+    let pieces = shared(made.iter().flat_map(Body::solids).collect());
+    Ok(RunResult { added: pieces.to_vec(), tools: Some((pieces, Mode::NewBody)), ..RunResult::default() })
 }
 
 /// What regions and open curves made, each kept apart by its place in the sketch, as regions' faces are when they're not named
@@ -2613,7 +2634,14 @@ pub struct Document {
     /// Whatever an app wants kept with the document. It changes nothing in the model.
     app: Option<Value>,
     cache: HashMap<FeatureId, Cached>,
+    /// What deleted features built, latest last, for putting one back under its id: see `delete`.
+    deleted: Vec<(FeatureId, Cached)>,
+    /// The bodies side by side, as the last rebuild left them.
+    whole: Whole,
 }
+
+/// How many deleted features' results are kept.
+const KEEP_DELETED: usize = 8;
 
 /// A sheet's thickness, bend radius (default the thickness) and k-factor (default 0.45), checked.
 fn sheet_sizes(thickness: &Expr, bend_radius: Option<&Expr>, k_factor: Option<&Expr>, env: &Env) -> Result<(f64, f64, f64)> {
@@ -2899,6 +2927,21 @@ impl Document {
 
     /// Adds a feature with a chosen name, at a position in the history.
     pub fn insert(&mut self, op: Op, name: Option<String>, at: usize) -> Result<FeatureId> {
+        self.insert_as(op, name, at, None)
+    }
+
+    /// Adds a feature as `insert` does, and with `id`, under that id: for putting back a deleted feature as it was, as an
+    /// undo does, so that whatever names it still does. Refused if a feature has that id. What the feature built when it
+    /// was deleted comes back with it if its inputs are the same: see `delete`.
+    pub fn insert_as(&mut self, op: Op, name: Option<String>, at: usize, id: Option<FeatureId>) -> Result<FeatureId> {
+        if let Some(id) = id {
+            if id.0 == 0 {
+                return Err(Error::InvalidInput("a feature's id is from 1 up".into()));
+            }
+            if self.features.iter().any(|f| f.id == id) {
+                return Err(Error::InvalidInput(format!("there's already a feature with the id {}, f{}", id.0, id.0)));
+            }
+        }
         let at = at.min(self.features.len());
         for r in op.references() {
             match self.features[..at].iter().find(|f| f.id == r) {
@@ -2907,8 +2950,8 @@ impl Document {
             }
         }
         Self::check_sketch_refs(&op, &self.features[..at])?;
-        let id = FeatureId(self.next_id);
-        self.next_id += 1;
+        let id = id.unwrap_or(FeatureId(self.next_id));
+        self.next_id = self.next_id.max(id.0 + 1);
         let name = name.unwrap_or_else(|| {
             let label = op.label();
             let n = self.features.iter().filter(|f| f.op.label() == label).count();
@@ -3086,8 +3129,35 @@ impl Document {
             )));
         }
         self.features.remove(at);
-        self.cache.remove(&id);
+        // What it built is kept for a while, so that putting it back under its id, as an undo does, needn't build it again.
+        if let Some(built) = self.cache.remove(&id) {
+            self.deleted.retain(|(d, _)| *d != id);
+            self.deleted.push((id, built));
+            if self.deleted.len() > KEEP_DELETED {
+                self.deleted.remove(0);
+            }
+        }
         Ok(())
+    }
+
+    /// Takes over what `old` built for the features this document has too, with the same ids and the same inputs of their
+    /// own, so that opening a document in place of another, or of itself, builds only what differs, and a deleted feature
+    /// that's back comes back as it was. What else `old` built is let go of here, before anything is built. A rebuild still
+    /// checks each result's key, which covers everything it depends on.
+    pub fn keep_built_from(&mut self, old: Document) {
+        let Ok(env) = self.environment() else { return };
+        let own: HashMap<FeatureId, u64> = self.features.iter().filter_map(|f| Self::own_text(f, &env).ok().map(|t| (f.id, hash_text(7, &t)))).collect();
+        let Document { cache, deleted, .. } = old;
+        for (id, built) in cache.into_iter().chain(deleted) {
+            if own.get(&id) == Some(&built.own) && !self.cache.contains_key(&id) {
+                self.cache.insert(id, built);
+            }
+        }
+    }
+
+    /// What a feature's key takes from the feature itself: what it is, with every expression's value, and the bodies it's on.
+    fn own_text(feature: &Feature, env: &Env) -> Result<String> {
+        Ok(format!("{} on {:?}", Self::signature(&feature.op, env)?, feature.scope))
     }
 
     /// Moves a feature to a position in the history. Refused if that would put it before
@@ -3137,7 +3207,7 @@ impl Document {
                     first.state = StepState::Failed(why);
                     failed = Some(0);
                 }
-                return finished(steps, &held, failed, Vec::new(), Vec::new());
+                return finished(steps, &held, failed, Vec::new(), Vec::new(), &mut self.whole);
             }
         };
 
@@ -3160,14 +3230,15 @@ impl Document {
                 continue;
             }
             trace::feature(feature.id.0);
-            let mut own = match Self::signature(&feature.op, &env) {
-                Ok(s) => format!("{s} on {:?}", feature.scope),
+            let mut own = match Self::own_text(&feature, &env) {
+                Ok(text) => text,
                 Err(e) => {
                     failed = Some(i);
                     steps.push(step(StepState::Failed(e.to_string())));
                     continue;
                 }
             };
+            let own_hash = hash_text(7, &own);
             // Following a face or a plane, or naming planes, points or lines, it depends on where they've got to, and nothing
             // else about what they're on.
             match self.resolved_refs(&feature.op, &env, &held) {
@@ -3278,7 +3349,15 @@ impl Document {
                 Op::Pattern { of, .. } | Op::Mirror { of, .. } => hash_text(body_key ^ mixed(of), &own),
                 _ => hash_text(body_key, &own),
             };
-            let cached = self.cache.get(&feature.id).filter(|c| c.key == key).cloned();
+            let mut cached = self.cache.get(&feature.id).filter(|c| c.key == key).cloned();
+            // What it built when it was deleted is taken up if it's for the same key, and otherwise it never will be.
+            if let Some(k) = self.deleted.iter().position(|(d, _)| *d == feature.id) {
+                let (_, built) = self.deleted.remove(k);
+                if cached.is_none() && built.key == key {
+                    self.cache.insert(feature.id, built.clone());
+                    cached = Some(built);
+                }
+            }
             if let Some(c) = cached {
                 keys.insert(feature.id, key);
                 if !feature.op.is_sketch() {
@@ -3310,6 +3389,7 @@ impl Document {
                         feature.id,
                         Cached {
                             key,
+                            own: own_hash,
                             notes: result.notes,
                             names: result.names,
                             copies: result.copies,
@@ -3332,7 +3412,7 @@ impl Document {
             }
         }
         coreshape::progress::report("rebuild", last, last);
-        finished(steps, &held, failed, planes, holes)
+        finished(steps, &held, failed, planes, holes, &mut self.whole)
     }
 
     /// Text covering everything a feature's result depends on: what it is, and the value
@@ -3357,7 +3437,7 @@ impl Document {
                 return sheets(tools.iter().map(sides_of).collect::<Result<Vec<Body>>>()?);
             }
             let done = combined(scope, tools.clone(), mode, tag)?;
-            Ok(done.done(Some((Arc::new(tools), mode))))
+            Ok(done.done(Some((shared(tools), mode))))
         };
         // A feature that works on what's there, one body at a time.
         let each = |what: &str, work: &dyn Fn(&Body) -> Result<Body>| -> Result<RunResult> {
@@ -3816,8 +3896,8 @@ impl Document {
                 }
                 // A file's solids are parts, and each of them can be a body. Merging is only for when that's asked for.
                 if *mode == Mode::NewBody {
-                    let added = solids.iter().map(|b| Arc::new(b.clone())).collect();
-                    return Ok(RunResult { added, tools: Some((Arc::new(solids), *mode)), notes, names, copies, ..RunResult::default() });
+                    let solids = shared(solids);
+                    return Ok(RunResult { added: solids.to_vec(), tools: Some((solids, *mode)), notes, names, copies, ..RunResult::default() });
                 }
                 let count = solids.len();
                 applied(solids, *mode)
@@ -3841,8 +3921,8 @@ impl Document {
                 let names = kept.iter().map(|&k| read.structure.names.get(k).cloned()).collect();
                 // Parts that are the same in the file are one body there, each a copy of it where it is.
                 let copies = kept.iter().map(|&k| read.parts[k].as_ref().ok().map(|b| CopyOf { body: b.clone(), at: Frame::WORLD })).collect();
-                let added = solids.iter().map(|b| Arc::new(b.clone())).collect();
-                Ok(RunResult { added, tools: Some((Arc::new(solids), Mode::NewBody)), notes: read.notes(), names, copies, ..RunResult::default() })
+                let solids = shared(solids);
+                Ok(RunResult { added: solids.to_vec(), tools: Some((solids, Mode::NewBody)), notes: read.notes(), names, copies, ..RunResult::default() })
             }
             Op::Solid { primitive, at, mode } => {
                 let frame = look.placement(at)?;
@@ -4088,7 +4168,7 @@ impl Document {
                         return Err(Error::InvalidInput(format!("a hole would leave a hollow inside part {}, as it starts inside it and doesn't come out: start it from the part, not the sketch", id.text())));
                     }
                 }
-                Ok(RunResult { holes: drilled.callouts, notes: drilled.notes, ..done.done(Some((Arc::new(drilled.tools), Mode::Remove))) })
+                Ok(RunResult { holes: drilled.callouts, notes: drilled.notes, ..done.done(Some((shared(drilled.tools), Mode::Remove))) })
             }
             Op::Rib { sketch, thickness, direction, flip, extend } => {
                 let out = sketch_output(sketch)?;
@@ -4420,7 +4500,7 @@ impl Document {
         let mut current: Vec<(BodyId, Arc<Body>)> = scope.to_vec();
         let mut gone: Vec<BodyId> = Vec::new();
         let mut touched: Vec<BodyId> = Vec::new();
-        let (mut modes, mut all_made, mut mixed): (Vec<Mode>, Vec<Body>, bool) = (Vec::new(), Vec::new(), false);
+        let (mut modes, mut all_made, mut mixed): (Vec<Mode>, Vec<Arc<Body>>, bool) = (Vec::new(), Vec::new(), false);
         for id in of {
             if self.feature(*id).is_some_and(|f| f.suppressed) {
                 return Err(Error::InvalidInput(format!("f{} is suppressed, so it can't be copied", id.0)));
@@ -4430,7 +4510,7 @@ impl Document {
                 .get(id)
                 .and_then(|c| c.tools.clone())
                 .ok_or_else(|| Error::InvalidInput(format!("f{} makes no solid to copy: it must be an extrude, revolve, sweep, solid, or a pattern or mirror of those", id.0)))?;
-            let made: Vec<Body> = tools.iter().flat_map(&copies).collect();
+            let made: Vec<Arc<Body>> = tools.iter().flat_map(|b| copies(b)).map(Arc::new).collect();
             // Another pattern can copy these in turn, each doing what the feature it came from did.
             if modes.iter().all(|m| *m == mode) {
                 modes.push(mode);
@@ -4439,10 +4519,10 @@ impl Document {
                 mixed = true;
             }
             if mode == Mode::NewBody {
-                out.added.extend(made.into_iter().map(Arc::new));
+                out.added.extend(made);
                 continue;
             }
-            let step = combined(&current, made, mode, feature)?;
+            let step = combined(&current, made.iter().map(|b| b.as_ref().clone()).collect(), mode, feature)?;
             for (changed, now) in step.changed {
                 match now {
                     Some(body) => {
@@ -4476,6 +4556,27 @@ impl Document {
 
     /// The document as a JSON value.
     pub fn to_json(&self) -> Value {
+        self.to_json_omitting(usize::MAX)
+    }
+
+    /// The document as `to_json` gives it, with the text of each file longer than `limit` bytes given as `{"bytes": n,
+    /// "sha256": "..."}` in its place, for an app to keep apart from the document. The text keeps its SHA-256, so that's
+    /// worked out once.
+    pub fn to_json_omitting(&self, limit: usize) -> Value {
+        let feature = |f: &Feature| {
+            let mut saved = self.as_saved(f);
+            let left_out = match &mut saved.op {
+                Op::ImportStep { text, .. } | Op::ImportStepParts { text } if text.len() > limit => Some(std::mem::take(text)),
+                _ => None,
+            };
+            let mut v = feature_value(&saved);
+            if let (Some(text), Value::Obj(items)) = (left_out, &mut v) {
+                if let Some((_, slot)) = items.iter_mut().find(|(k, _)| k == "text") {
+                    *slot = Value::obj(vec![("bytes", Value::Num(text.len() as f64)), ("sha256", Value::str(text.sha256()))]);
+                }
+            }
+            v
+        };
         let doc = Value::obj(vec![
             ("format", Value::str(FORMAT)),
             ("version", Value::Num(FORMAT_VERSION)),
@@ -4490,9 +4591,17 @@ impl Document {
                         .collect(),
                 ),
             ),
-            ("features", Value::Arr(self.features.iter().map(|f| feature_value(&self.as_saved(f))).collect())),
+            ("features", Value::Arr(self.features.iter().map(feature).collect())),
         ]);
         with_app(doc, self.app.as_ref())
+    }
+
+    /// The text of every file the features keep, such as imported STEP files'.
+    pub fn file_texts(&self) -> impl Iterator<Item = &FileText> {
+        self.features.iter().filter_map(|f| match &f.op {
+            Op::ImportStep { text, .. } | Op::ImportStepParts { text } => Some(text),
+            _ => None,
+        })
     }
 
     /// A feature as it's saved: a sketch's projected entities are where they last were.
@@ -5663,8 +5772,8 @@ pub fn op_value(op: &Op) -> Value {
             ("tools", body_list_value(tools)),
             ("keep_tools", Value::Bool(*keep_tools)),
         ]),
-        Op::ImportStep { text, mode } => Value::obj(vec![("type", Value::str("import_step")), ("text", Value::str(text)), ("mode", mode_value(*mode))]),
-        Op::ImportStepParts { text } => Value::obj(vec![("type", Value::str("import_step_parts")), ("text", Value::str(text))]),
+        Op::ImportStep { text, mode } => Value::obj(vec![("type", Value::str("import_step")), ("text", Value::str(text.as_str())), ("mode", mode_value(*mode))]),
+        Op::ImportStepParts { text } => Value::obj(vec![("type", Value::str("import_step_parts")), ("text", Value::str(text.as_str()))]),
         Op::Fill { sketch } => Value::obj(vec![("type", Value::str("fill")), ("sketch", Value::Num(sketch.0 as f64))]),
         Op::SheetMetal { sketch, thickness, bend_radius, k_factor, depth, flip, minimal_gap, corner } => {
             let mut items = vec![("type", Value::str("sheet_metal")), ("sketch", Value::Num(sketch.0 as f64)), ("thickness", expr_value(thickness))];
@@ -6250,14 +6359,14 @@ pub fn read_op(v: &Value, extra: &[&str]) -> Result<Op> {
             let text = field(v, "text", "an imported file")?
                 .as_str()
                 .ok_or_else(|| Error::InvalidInput("an imported file's \"text\" must be the STEP file as text".into()))?;
-            Ok(Op::ImportStep { text: text.to_string(), mode: read_mode(v)? })
+            Ok(Op::ImportStep { text: text.into(), mode: read_mode(v)? })
         }
         "import_step_parts" => {
             with(&["type", "text"])?;
             let text = field(v, "text", "imported parts")?
                 .as_str()
                 .ok_or_else(|| Error::InvalidInput("imported parts' \"text\" must be the STEP file as text".into()))?;
-            Ok(Op::ImportStepParts { text: text.to_string() })
+            Ok(Op::ImportStepParts { text: text.into() })
         }
         "fill" => {
             with(&["type", "sketch"])?;
