@@ -911,6 +911,17 @@ this desktop, `crates/mcp/examples/reopen_timing.rs`:
 | Deleting the import and putting it back under its id | 23 s, under a new id | 0.2 s |
 | `document_open` of it after `document_new` | 22 s, 5.7 GB at most | built again, 3.2 GB at most |
 
+As SchmiShape runs it, its engine as WebAssembly in Node, the one before and this one side by side on the same cores at the
+same time, `scripts/time_schmishape_engine.mjs`:
+
+| The rover in SchmiShape's engine | Before | After |
+|---|---|---|
+| Adding it, summary and all | 118 s, 2.7 GB | 102 s, 2.4 GB |
+| A rebuild with nothing changed | 0.5 s | 0.03 s |
+| `planes_list`, `holes_list` | 0.4 s each | under 0.01 s |
+| `document_open` of the same document | out of memory at 4 GB after 43 s | 1.6 s, 3.0 GB at most |
+| Deleting the import and putting it back under its id | | 1.1 s, and the display mesh is kept |
+
 What isn't kept: anything after `document_new`, a feature deleted more than eight deletes ago, and everything when the
 WebAssembly instance is a new one, as after a crash, Stop or a reload. Those still build it all.
 
