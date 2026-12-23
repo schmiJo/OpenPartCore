@@ -23,8 +23,11 @@ for line in open(work + "/expected.txt"):
         bad += 1
         continue
     # A curved edge's area is integrated by each kernel in its own way, so to 1 part in a million.
-    fine = abs(r["area"] - float(area)) < 1e-6 * max(float(area), 1.0) and r["valid"] and r["shells"] == int(shells)
-    print("  " + ("ok   " if fine else "WRONG"), name, "area", r["area"], "of", area, "valid", r["valid"], "shells", r["shells"], "faces", r["faces"], "free edges", r["free"], "of", boundary)
+    # Where its integral is the one that's out, the lengths it reads say what the area is.
+    close = lambda x, by: x is not None and abs(x - float(area)) < by * max(float(area), 1.0)
+    measured = not close(r["area"], 1e-6)
+    fine = (close(r["area"], 1e-6) or (close(r["area"], 1e-3) and close(r["measured"], 1e-6))) and r["valid"] and r["shells"] == int(shells)
+    print("  " + ("ok   " if fine else "WRONG"), name, "area", r["area"], "of", area, *(["measured by its edges", r["measured"]] if measured else []), "valid", r["valid"], "shells", r["shells"], "faces", r["faces"], "free edges", r["free"], "of", boundary)
     bad += not fine
 print("Written by OpenCASCADE, read here:")
 for line in open(work + "/read_back.txt"):

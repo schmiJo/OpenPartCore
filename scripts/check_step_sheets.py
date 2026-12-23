@@ -4,6 +4,30 @@ import glob, json, math, os
 import Part, FreeCAD
 work = os.environ["KR"]
 out = {"read": {}, "wrote": {}}
+
+
+def measured(shape):
+    """The area of a lone face from what it's made of, as read: a curve's length times how far it was swept, or a cap's height
+    round its sphere. OpenCASCADE's own integral stops short on a curve whose curvature jumps, and on a cap with one edge loop:
+    its meshes, refined, go past it toward these."""
+    if len(shape.Faces) != 1:
+        return None
+    face = shape.Faces[0]
+    kind = type(face.Surface).__name__
+    straight = [e for e in face.Edges if type(e.Curve).__name__ == "Line"]
+    others = [e for e in face.Edges if type(e.Curve).__name__ != "Line"]
+    if kind == "SurfaceOfExtrusion" and len(straight) == 2 and len(others) == 2 and abs(others[0].Length - others[1].Length) < 1e-9:
+        return others[0].Length * straight[0].Length
+    if kind == "Sphere" and len(face.Wires) == 1 and all(type(e.Curve).__name__ == "Circle" for e in others) and not straight:
+        ball, rim = face.Surface, others[0].Curve
+        off = rim.Center - ball.Center
+        middle = face.CenterOfMass - ball.Center
+        if all((e.Curve.Center - rim.Center).Length < 1e-9 for e in others):
+            up = off.Length if off.dot(middle) > 0 else -off.Length
+            return 2 * math.pi * ball.Radius * (ball.Radius - up)
+    return None
+
+
 for path in sorted(glob.glob(os.path.join(work, "*.step"))):
     name = os.path.basename(path)[:-5]
     if name.startswith("occt_"):
@@ -13,7 +37,7 @@ for path in sorted(glob.glob(os.path.join(work, "*.step"))):
     free = 0
     for s in shape.Shells:
         free += len(s.getFreeEdges().Edges)
-    out["read"][name] = {"area": shape.Area, "valid": shape.isValid(), "shells": len(shape.Shells), "solids": len(shape.Solids), "faces": len(shape.Faces), "free": free}
+    out["read"][name] = {"area": shape.Area, "valid": shape.isValid(), "shells": len(shape.Shells), "solids": len(shape.Solids), "faces": len(shape.Faces), "free": free, "measured": measured(shape)}
 
 v = FreeCAD.Vector
 def wrote(name, shape):

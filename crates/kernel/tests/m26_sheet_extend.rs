@@ -104,6 +104,12 @@ fn a_hole_and_a_whole_disc() {
     let e = extend_sheet(&ring, &inner, 3.5).unwrap_err().to_string();
     assert!(e.contains("shrink away"), "{e}");
     assert!(extend_sheet(&ring, &inner, -5.5).is_err());
+    // A side pulled in past a hole altogether, so that neither crosses the other, and the hole is out in the open.
+    let plate = fill(&Profile::new(Wire::rect(0.0, 0.0, 10.0, 6.0)).with_hole(Wire::circle(v2(8.0, 3.0), 1.0).reversed()), &f, 1).unwrap();
+    let end = edges(&plate, &f, |q| q.x > 9.9);
+    near(area(&extend_sheet(&plate, &end, -0.5).unwrap()), 57.0 - PI, "short of the hole");
+    assert!(extend_sheet(&plate, &end, -2.0).is_err(), "through the hole");
+    assert!(extend_sheet(&plate, &end, -5.0).is_err(), "past the hole");
 }
 
 #[test]
