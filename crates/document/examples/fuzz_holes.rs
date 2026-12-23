@@ -184,11 +184,15 @@ fn one(seed: u64) -> std::result::Result<String, String> {
     let inside = |p: Vec3| -> f64 {
         let l = across.to_local(p);
         let (rho, h) = (l.x.hypot(l.y), l.z);
-        let mut room = width(h) - rho;
+        // The drill's point ends the bore, and not a wider top that reaches down beside where its cone would go on up.
+        let mut room = r - rho;
         if tip > 0.0 && depth.is_finite() {
             room = room.min((depth + tip - h) * r / tip - rho);
         } else {
             room = room.min(depth - h);
+        }
+        if width(h) > r {
+            room = room.max(width(h) - rho);
         }
         // Whether it's short of the first place the surface is crossed, straight in from its own place across the hole.
         if !matches!(limit, Limit::None) {

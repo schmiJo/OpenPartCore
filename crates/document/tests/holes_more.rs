@@ -359,6 +359,26 @@ fn a_hole_goes_up_to_a_part() {
 }
 
 #[test]
+fn a_hole_that_would_run_into_the_part_it_goes_up_to_is_refused() {
+    // The other part has a V groove facing the hole, whose valley is within the hole: either slope, carried on past the
+    // valley, is inside the part. A hole beside the valley only meets one slope, and ends on it.
+    let mut doc = Document::new();
+    let s = doc.with(Op::sketch(Placement::xy(0.0), vec![Region::new(Shape::rect(-30.0, -20.0, 60.0, 40.0))]));
+    doc.with(Op::extrude(s, 0.0, 10.0, Mode::NewBody));
+    let outline = [(-30.0, 12.0), (0.0, 27.0), (30.0, 12.0), (30.0, 40.0), (-30.0, 40.0)].iter().map(|(x, y): &(f64, f64)| [(*x).into(), (*y).into()]).collect();
+    let side = Placement::new([0.0.into(), 20.0.into(), 0.0.into()], [0.0.into(), (-1.0).into(), 0.0.into()], [1.0.into(), 0.0.into(), 0.0.into()]);
+    let s = doc.with(Op::sketch(side, vec![Region::new(Shape::polygon(outline))]));
+    let v = doc.with(Op::extrude(s, 0.0, 40.0, Mode::NewBody));
+    let text = |x: f64| format!(r#"{{"type": "hole", "plane": "top", "opposite": true, "points": [[{x}, 0]], "diameter": 6, "end": {{"type": "up_to_part", "part": "f{}"}}}}"#, v.0);
+    let before = vol(&ok(&mut doc));
+    let h = feature(&mut doc, &text(1.0));
+    let said = failure(&mut doc);
+    assert!(said.contains(&format!("would run into part f{}", v.0)), "{said}");
+    doc.edit(h, op(&text(12.0))).unwrap();
+    near(vol(&ok(&mut doc)), before - PI * 90.0, "beside the valley, through the plate alone");
+}
+
+#[test]
 fn a_hole_goes_from_a_tubes_outside_to_its_bore() {
     // A tube 20 and 12 in radius, standing. A hole at a height, up to the bore's face, goes through one wall.
     let mut doc = Document::new();
@@ -469,6 +489,56 @@ fn a_hole_is_made_again_when_what_it_goes_up_to_changes() {
 }
 
 #[test]
+fn a_hole_is_made_again_when_the_round_face_its_on_moves() {
+    // The cylinder is one part and the hole's scope is another beside it, so only the cylinder says where the hole goes.
+    let mut doc = Document::new();
+    let rod = |y: f64| Op::solid(Primitive::Cylinder { radius: 5.0.into(), height: 40.0.into() }, Placement::new([0.0.into(), y.into(), 0.0.into()], [0.0.into(), 0.0.into(), 1.0.into()], [1.0.into(), 0.0.into(), 0.0.into()]), Mode::NewBody);
+    let a = doc.with(rod(0.0));
+    let s = doc.with(Op::sketch(Placement::xy(0.0), vec![Region::new(Shape::rect(-30.0, -20.0, 20.0, 40.0))]));
+    let block = doc.with(Op::extrude(s, 0.0, 40.0, Mode::NewBody));
+    let o = ok(&mut doc);
+    let b = &o.bodies.iter().find(|b| b.id.feature == a).unwrap().body;
+    let side = b.faces.iter().position(|f| matches!(f.surface, Surface::Cylinder { .. })).unwrap();
+    let key = face_keys(b)[side].text();
+    let h = feature(&mut doc, &format!(r#"{{"type": "hole", "face": "{key}", "points": [[15, 0]], "diameter": 4, "end": "through_all"}}"#));
+    doc.set_scope(h, vec![BodyId::parse(&format!("f{}", block.0)).unwrap()]).unwrap();
+    for y in [0.0, 7.0] {
+        doc.edit(a, rod(y)).unwrap();
+        let o = ok(&mut doc);
+        assert!((o.holes[0].start.y - y).abs() < 1e-9, "{:?} with the rod at {y}", o.holes[0]);
+    }
+    assert!(doc.feature(h).unwrap().op.references().contains(&a));
+}
+
+#[test]
+fn a_hole_is_made_again_when_a_parameter_in_its_end_changes() {
+    let mut doc = Document::new();
+    doc.set_parameter("deep", 6.0).unwrap();
+    let s = doc.with(Op::sketch(Placement::xy(0.0), vec![Region::new(Shape::rect(0.0, 0.0, 40.0, 40.0))]));
+    doc.with(Op::extrude(s, 0.0, 30.0, Mode::NewBody));
+    feature(&mut doc, r#"{"type": "hole", "plane": "top", "opposite": true, "points": [[20, 20]], "diameter": 6, "end": {"type": "up_to_vertex", "vertex": {"point": [1, 2, "deep"]}}}"#);
+    for deep in [6.0, 11.0] {
+        doc.set_parameter("deep", deep).unwrap();
+        near(vol(&ok(&mut doc)), 48000.0 - PI * 9.0 * deep, "as deep as the parameter says");
+    }
+}
+
+#[test]
+fn a_hole_goes_up_to_a_plane_feature_and_follows_it() {
+    let mut doc = Document::new();
+    doc.set_parameter("h", 6.0).unwrap();
+    let s = doc.with(Op::sketch(Placement::xy(0.0), vec![Region::new(Shape::rect(0.0, 0.0, 40.0, 40.0))]));
+    doc.with(Op::extrude(s, 0.0, 30.0, Mode::NewBody));
+    let plane = feature(&mut doc, r#"{"type": "plane", "plane_type": "offset", "plane": "top", "distance": "h"}"#);
+    let hole = feature(&mut doc, &format!(r#"{{"type": "hole", "plane": "top", "opposite": true, "points": [[20, 20]], "diameter": 6, "end": {{"type": "up_to_face", "face": {}}}}}"#, plane.0));
+    for h in [6.0, 11.0] {
+        doc.set_parameter("h", h).unwrap();
+        near(vol(&ok(&mut doc)), 48000.0 - PI * 9.0 * h, "as deep as the plane is high");
+    }
+    assert!(doc.feature(hole).unwrap().op.references().contains(&plane));
+}
+
+#[test]
 fn the_new_holes_save_and_load() {
     let (mut doc, at, _) = block_with_points(&[(20.0, 20.0)]);
     for text in [
@@ -528,10 +598,14 @@ fn a_countersink_into_a_round_face_is_its_cone() {
         let want = slices(15.0, false, 3.0, wide / 2.0, half, 10.0);
         assert!((whole - vol(&o) - want).abs() < 2e-3 * want, "shaft, {angle}: {} against {want}", whole - vol(&o));
         assert!(names(&o, h).contains(&format!("f{}:csink.0", h.0)));
-        // Another part well over it changes nothing.
-        doc.with(Op::solid(Primitive::Box { dx: 60.0.into(), dy: 60.0.into(), dz: 60.0.into() }, Placement::new([17.0.into(), 0.0.into(), 0.0.into()], [0.0.into(), 0.0.into(), 1.0.into()], [1.0.into(), 0.0.into(), 0.0.into()]), Mode::NewBody));
-        let both = doc.rebuild(None);
-        assert_eq!(both.failed, None, "{:?}", both.steps);
+        // A sleeve round the shaft, 3 clear of it, is over the hole and well behind it, and changes nothing.
+        doc.delete(h).unwrap();
+        let s = doc.with(Op::sketch(Placement::xy(0.0), vec![Region::new(Shape::circle(0.0, 0.0, 25.0)).hole(Shape::circle(0.0, 0.0, 18.0))]));
+        doc.with(Op::extrude(s, 0.0, 60.0, Mode::NewBody));
+        let sleeved = vol(&ok(&mut doc));
+        feature(&mut doc, &format!(r#"{{"type": "hole", "face": "f{}:side.0", "points": [[30, 50]], "diameter": 6, "style": "countersink", "csink_diameter": {wide}, "csink_angle": {angle}, "depth": 10, "tip_angle": 180}}"#, e.0));
+        let gone = sleeved - vol(&ok(&mut doc));
+        assert!((gone - want).abs() < 2e-3 * want, "shaft in a sleeve, {angle}: {gone} against {want}");
         // The same from a bore of 15 in a sleeve.
         let mut doc = Document::new();
         let s = doc.with(Op::sketch(Placement::xy(0.0), vec![Region::new(Shape::circle(0.0, 0.0, 40.0)).hole(Shape::circle(0.0, 0.0, 15.0))]));

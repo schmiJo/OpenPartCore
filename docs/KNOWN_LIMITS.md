@@ -683,9 +683,10 @@ though not its bore's, is refused, where a real cutter would do it. The hole's e
 
 A countersink on a shaft's side was refused, with an internal error about two edges: its rim touches the shaft along the way the shaft is straight. Its cone now carries on a fiftieth past the rim where there's nothing behind it to cut, which takes nothing more.
 `fuzz_holes` drills holes of every kind into blocks, wedges, shafts and tubes and holds up to 500 points of each against what its
-dimensions say it takes: of 1,500, 1,416 were made
-and none was wrong. Of the rest, 79 were spot faces on a face already flat, 4 ended across their own tops, and one, a cone whose edge
-crosses itself in the mesh, is a refusal that shouldn't be. A tube with five of these features matches its formulas to 2e-9 where I worked
+dimensions say it takes: of 3,000, 2,838 were made
+and none was wrong. Of the rest, 148 were spot faces on a face already flat, 12 ended across their own tops or short of their
+bottoms, and two are refusals that shouldn't be, both with an internal error about a cone: one's edge crosses itself in the mesh, and
+at the other's two edges claim the same way on. A tube with five of these features matches its formulas to 2e-9 where I worked
 them out; OpenCASCADE reads it as valid and makes the volume 1.2e-6 more, off the same formulas by 1e-4 of what a hole takes.
 
 **What changed on 2026-11-22, and what's still weak:**
@@ -1058,7 +1059,7 @@ and each format's structure.
 - **The PDF and DXF** are the simplest that work: PDF 1.4 with Helvetica, every reader's, in WinAnsi, so characters
   outside Latin-1 become question marks, and R12 DXF, lines as LINEs, no polylines or blocks, with × written x and other
   characters by their code, `\U+00FC`. Opened on 2026-12-23: the PDF in Poppler, MuPDF and Ghostscript, without a complaint, and
-  Poppler's picture looks the same as the PNG; the DXF in FreeCAD 1.1.4's importer, all 6,109 lines of the example there and their
+  Poppler's picture looks the same as the PNG; the DXF in FreeCAD 1.1.4's importer, all 1,091 lines of `examples/kinds.rs` there and their
   total length the same. FreeCAD's importer wasn't asked for texts and left out the filled arrowheads, so those aren't checked
   in a CAD program.
 
