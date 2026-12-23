@@ -131,5 +131,4 @@ A sheet goes out as `SHELL_BASED_SURFACE_MODEL` holding an `OPEN_SHELL`, in a `M
 ## Not attempted
 
 - **A fillet between two sheets that aren't joined,** as Onshape's face blend does. Trimmed by each other they're one sheet, with an edge to fillet.
-- **A loft between open curves.** Its code matches closed loops around, so it isn't the same code with a piece thrown away, as an extrude and a revolve are.
 - **Non-manifold sheets,** where three faces meet along an edge. A body's edges have at most two faces, and a sew that would make three is refused.

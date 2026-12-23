@@ -1523,10 +1523,11 @@ fn holes_list_says_what_each_hole_is() {
 }
 
 #[test]
-fn a_volume_that_cant_be_measured_closely_says_so() {
+fn a_nozzle_taken_out_a_quarter_is_measured_closely() {
     // The nozzle loft, a rectangle through a circle to an ellipse, taken out a quarter. Its side edges go from sharp at the
-    // rectangle's corners to smooth at the circle, where the moved faces meet nearly tangent and the traced edges between
-    // them can't be integrated along: the summary says how far out the volume can be. A plain box's doesn't.
+    // rectangle's corners to smooth at the circle, where the moved faces meet nearly tangent. Its volume was once 1% high,
+    // with a note saying it was only roughly known. The one it's held to is an integral over level cuts of the moved sides,
+    // which the kernel's m26 test makes.
     let root = folder("uncertain");
     let mut c = Client::start(&root);
     c.ok("feature_add", r#"{"feature":{"type":"sketch","regions":[{"outer":{"type":"rect","x":-30,"y":-22.5,"w":60,"h":45}}]}}"#);
@@ -1535,7 +1536,8 @@ fn a_volume_that_cant_be_measured_closely_says_so() {
     let lofted = c.ok("feature_add", r#"{"feature":{"type":"loft","sections":[1,2,3]}}"#);
     assert!(!lofted.contains("only good to within"), "{lofted}");
     let moved = c.ok("feature_add", r#"{"feature":{"type":"offset","distance":0.25}}"#);
-    assert!(moved.contains("the volume is only good to within"), "{moved}");
+    assert!(!moved.contains("only good to within"), "{moved}");
+    assert!((volume(&moved) - 83201.6473).abs() < 0.01, "{moved}");
     let mut c = Client::start(&folder("certain"));
     c.ok("feature_add", r#"{"feature":{"type":"solid","shape":"box","dx":40,"dy":30,"dz":12}}"#);
     let moved = c.ok("feature_add", r#"{"feature":{"type":"offset","distance":0.25}}"#);

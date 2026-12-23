@@ -865,8 +865,7 @@ impl Session {
                 // A volume that can't be worked out closely says so, with how far out it can be: as where an edge is traced
                 // between faces that come near tangent along it, and what's integrated along it is thrown out.
                 let error: f64 = facts.iter().map(|f| f.props.volume_error).sum();
-                if error > 1e-6 * volume.abs().max(1.0) {
-                    let note = Value::str(format!("the volume is only good to within {:.3}: an edge on the part can't be traced closely enough to measure it, as where faces meet nearly tangent", error));
+                if let Some(note) = loosely_measured(volume, error).map(Value::str) {
                     match items.iter_mut().find(|(k, _)| *k == "notes") {
                         Some((_, Value::Arr(list))) => list.push(note),
                         _ => items.push(("notes", Value::Arr(vec![note]))),
@@ -1312,4 +1311,22 @@ fn read_grab(v: &Value) -> R<sk::Grab> {
     let edge = v.get("edge").and_then(Value::as_f64).ok_or("\"grab\" is a point such as \"7.end\", or {\"edge\": 7, \"at\": [x, y]}")?;
     let at = read_point(v.get("at").ok_or("grabbing an edge needs \"at\", where it was grabbed")?)?;
     Ok(sk::Grab::Edge { entity: sk::EntityId(edge as u32), at })
+}
+
+/// What to say of a volume that's only known to within `error`, if that's worth saying.
+fn loosely_measured(volume: f64, error: f64) -> Option<String> {
+    (error > 1e-6 * volume.abs().max(1.0)).then(|| format!("the volume is only good to within {error:.3}: an edge on the part can't be traced closely enough to measure it, as where faces meet nearly tangent"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_volume_that_cant_be_measured_closely_says_so() {
+        assert!(loosely_measured(84101.7, 5.25).unwrap().contains("only good to within 5.250"));
+        assert!(loosely_measured(83201.5, 0.08).is_none());
+        // A part with next to no volume is held to a millionth, and not to a part of nothing.
+        assert!(loosely_measured(0.0, 1e-7).is_none() && loosely_measured(0.0, 1e-3).is_some());
+    }
 }

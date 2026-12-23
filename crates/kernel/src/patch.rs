@@ -1665,40 +1665,82 @@ impl Patch {
     pub(crate) fn to_chart_at(&self, p: Vec3, foot: &PatchFoot) -> Vec2 {
         let (mut u, mut v) = (foot.u, foot.v);
         if foot.boundary {
-            let (_, du, dv) = self.derivs(u, v);
             let r = p - foot.at;
-            let (e, f, g) = (du.dot(du), du.dot(dv), dv.dot(dv));
-            let (a, b) = (r.dot(du), r.dot(dv));
-            let det = e * g - f * f;
-            u += (a * g - b * f) / det;
-            v += (e * b - f * a) / det;
+            let (wu, wv) = self.carries_on(u, v);
+            let (e, f, g) = (wu.dot(wu), wu.dot(wv), wv.dot(wv));
+            let (a, b) = (r.dot(wu), r.dot(wv));
+            // At a pole a side is all one place, and there's only the other way to go.
+            match self.vanished(e, g) {
+                (false, false) => {
+                    let det = e * g - f * f;
+                    u += (a * g - b * f) / det;
+                    v += (e * b - f * a) / det;
+                }
+                (true, false) => v += b / g,
+                (false, true) => u += a / e,
+                (true, true) => {}
+            }
         }
         v2(u * self.scale.0, v * self.scale.1)
     }
 
+    /// The ways straight out of a side where `u` is held and of one where `v` is, in the tangent plane at a point: what's
+    /// left of each slope square to the other. They're the unmoved surface's, as that's whose nearest point says where on a
+    /// moved one a point is.
+    pub(crate) fn ways_out(&self, u: f64, v: f64) -> (Vec3, Vec3) {
+        let (du, dv) = self.base_derivs(u, v);
+        let (e, f, g) = (du.dot(du), du.dot(dv), dv.dot(dv));
+        let (no_u, no_v) = self.vanished(e, g);
+        (if no_v { du } else { du - dv * (f / g) }, if no_u { dv } else { dv - du * (f / e) })
+    }
+
+    /// The ways the surface carries on past a side where `u` is held and one where `v` is. An unmoved one goes on along its own
+    /// slopes, so that its chart runs smoothly over the side, which an edge traced along that side needs. A moved one goes
+    /// straight out, as its points are found from the unmoved one's nearest.
+    fn carries_on(&self, u: f64, v: f64) -> (Vec3, Vec3) {
+        if self.offset() == 0.0 {
+            let (_, du, dv) = self.derivs(u, v);
+            (du, dv)
+        } else {
+            self.ways_out(u, v)
+        }
+    }
+
+    /// Whether a slope along `u` or `v`, given squared, is nothing next to the other but rounding, as at a pole, where it
+    /// has no direction.
+    fn vanished(&self, along_u: f64, along_v: f64) -> (bool, bool) {
+        let ((u0, u1), (v0, v1)) = self.domain();
+        let (e, g) = (along_u * (u1 - u0) * (u1 - u0), along_v * (v1 - v0) * (v1 - v0));
+        (e <= 1e-20 * g, g <= 1e-20 * e)
+    }
+
     /// The point at a chart position and its derivatives along chart x and y. Past the boundary the surface
-    /// carries on along its tangent plane there.
+    /// carries on along its tangent plane there, the way `carries_on` says. A moved one goes square to the side it's past, so
+    /// that a point's nearest point on the patch is the one it carries on from. Past a corner, that's any mix of the two ways.
     pub fn from_chart(&self, uv: Vec2) -> (Vec3, Vec3, Vec3) {
         let ((u0, u1), (v0, v1)) = self.domain();
         let (u, v) = (uv.x / self.scale.0, uv.y / self.scale.1);
         let (cu, cv) = (u.clamp(u0, u1), v.clamp(v0, v1));
         let (q, du, dv) = self.derivs(cu, cv);
         let (over_u, over_v) = (u - cu, v - cv);
-        // Past one side, the tangent it carries on along turns as you go along that side, which is a real part of the
-        // surface's slope there. Past a corner, the tangent plane is flat.
-        let (mut along_u, mut along_v) = (du, dv);
-        if over_v != 0.0 && over_u == 0.0 {
+        if over_u == 0.0 && over_v == 0.0 {
+            return (q, du / self.scale.0, dv / self.scale.1);
+        }
+        let (wu, wv) = self.carries_on(cu, cv);
+        let at = q + wu * over_u + wv * over_v;
+        // Past one side, the way it carries on turns as you go along that side, which is a real part of the surface's slope
+        // there. Past a corner, the tangent plane is flat.
+        let (mut along_u, mut along_v) = (wu, wv);
+        if over_u == 0.0 {
             let h = 1e-5 * (u1 - u0);
             let (a, b) = ((cu - h).max(u0), (cu + h).min(u1));
-            let turn = (self.derivs(b, cv).2 - self.derivs(a, cv).2) / (b - a);
-            along_u = du + turn * over_v;
-        } else if over_u != 0.0 && over_v == 0.0 {
+            along_u = du + (self.carries_on(b, cv).1 - self.carries_on(a, cv).1) / (b - a) * over_v;
+        } else if over_v == 0.0 {
             let h = 1e-5 * (v1 - v0);
             let (a, b) = ((cv - h).max(v0), (cv + h).min(v1));
-            let turn = (self.derivs(cu, b).1 - self.derivs(cu, a).1) / (b - a);
-            along_v = dv + turn * over_u;
+            along_v = dv + (self.carries_on(cu, b).0 - self.carries_on(cu, a).0) / (b - a) * over_u;
         }
-        (q + du * over_u + dv * over_v, along_u / self.scale.0, along_v / self.scale.1)
+        (at, along_u / self.scale.0, along_v / self.scale.1)
     }
 
     /// The knots strictly inside the range, along `u` and along `v`.

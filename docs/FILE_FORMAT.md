@@ -513,7 +513,7 @@ Besides `sections`, a loft can take:
 |---|---|---|
 | `from` | a point: `[x, y, z]`, `"origin"`, a part's corner `{"faces": [...], "near": [x, y, z]}` as `vertices_list` gives it, or a sketch's point `{"sketch": 4, "point": "7"}` | Starts at that point, before the first section, as a cone starts at its tip. `sections` can then be a single outline |
 | `to` | a point, as `from` | Ends at that point, after the last section |
-| `closed` | `true` | Goes on from the last section back round to the first, as a ring, with no caps. At least three sections, and no points or ends |
+| `closed` | `true` | Goes on from the last section back round to the first, as a ring, with no caps. At least three sections, and no points or ends. Guides for one go all the way round and close, as a circle does, starting anywhere |
 | `guides` | a list of sketch ids | Each open chain of curves in each sketch is a guide the sides follow. A guide has to run through every section's outline, crossing each section's plane on its outline, and to the point if there is one. Where it meets an outline between corners, the outline is cut there. Either way round will do |
 | `start`, `end` | `"normal"`, `{"normal": 1.5}`, `"round"` or `{"round": 1.5}`, or `"free"`, the default | `normal`: leave the first section, or come into the last, square to its plane. `round`: round over a point at that end, as a dome does, level there. The number is how hard it pulls, an expression above 0 and at most 100: at 1, as fast as going straight from end to end |
 
@@ -524,8 +524,16 @@ Besides `sections`, a loft can take:
 ```
 
 The sections are still gone through exactly: guides bend what's between them, and set ends only change how it leaves
-them. A thin loft can be closed or have its ends set, but can't go to a point or follow guides yet. A loft can't yet both
-follow guides and set its ends, or be closed and follow guides: see [KNOWN_LIMITS.md](KNOWN_LIMITS.md#free-form-surfaces-and-lofts).
+them. A loft leaves an end the way its guides do, so with a `normal` end every guide has to leave that section square, and
+with a `round` one come level to the point, or it's refused, saying by how many degrees one is off. A thin loft's guides run
+through the outline or curve that's drawn, and both sides of its wall follow them, as far off as they are at the sections;
+with guides, each section holds one. A thin loft can't go to a point yet: see
+[KNOWN_LIMITS.md](KNOWN_LIMITS.md#free-form-surfaces-and-lofts).
+
+With `"mode": "surface"`, the sections can all be open curves in place of outlines, for a sheet between them: the first
+curve of each sketch, then the second, and so on, the same number in each. Which way each is drawn doesn't matter: the first
+says which way the sheet faces, as an extruded one would, and the others are turned to match it. It takes `start` and `end`,
+`normal` or `free`, and no points, ring or guides.
 
 ### Thin walls
 
@@ -743,7 +751,7 @@ A sheet is an open surface that's a body of its own. It has faces and edges like
 |---|---|
 | `fill` | A flat sheet for each of a sketch's regions |
 | `extrude`, `revolve` with `"mode": "surface"` | The sides of what a region's outline sweeps, with no ends, and a sheet from each open curve in the sketch |
-| `sweep`, `loft`, `helix` with `"mode": "surface"` | The sides of what they'd have made, with no ends |
+| `sweep`, `loft`, `helix` with `"mode": "surface"` | The sides of what they'd have made, with no ends. A `loft` also goes [between open curves](#lofts) |
 | `copy_faces` | A copy of faces from a solid or another sheet |
 | `import_step` | A file holding only surfaces comes in as sheets, in any mode. With `"mode": "surface"` it takes the surfaces from beside a file's solids, and leaves the solids |
 

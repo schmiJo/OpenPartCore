@@ -22,7 +22,7 @@ fn refuse(what: String) -> Error {
 }
 
 /// Checks a finished sheet: valid, and with its mesh torn nowhere but its boundary.
-fn finished(body: Body) -> Result<Body> {
+pub(crate) fn finished(body: Body) -> Result<Body> {
     validate(&body).map_err(|why| Error::NearDegenerate(format!("the sheet didn't come out valid: {}", why.join("; "))))?;
     let mesh = tessellate(&body, &TessParams::draft_for_size(body.aabb().diagonal()))?;
     if !open_only_at_boundary(&body, &mesh) {

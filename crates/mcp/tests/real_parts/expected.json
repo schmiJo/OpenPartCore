@@ -54,7 +54,7 @@
   "p50_v_block": {"state": "whole", "volume": 167279.99999999994, "volume_from": "occt", "trouble": []},
   "p51_gasket": {"state": "whole", "volume": 73557.25039115145, "volume_from": "occt", "trouble": []},
   "p52_finned_tube": {"state": "whole", "volume": 72947.78141635505, "volume_from": "occt", "trouble": []},
-  "p53_duct_adapter": {"state": "refused", "volume": 702111.1145234602, "volume_from": "occt", "trouble": ["f4 shell (Hollow, open at both ends)"]},
+  "p53_duct_adapter": {"state": "refused", "volume": 90314.9053929728, "volume_from": "occt mesh 0.00125, 90315.15, as its integrator is 2.4 off its own mesh on these fitted faces", "trouble": ["f6 extrude (Square flange solid)"]},
   "p54_tangent_rib": {"state": "whole", "volume": 143498.8920646734, "volume_from": "occt", "trouble": []},
   "p55_tangent_ear": {"state": "whole", "volume": 50454.51320177643, "volume_from": "occt", "trouble": []},
   "p56_rabbet": {"state": "whole", "volume": 44517.145867644256, "volume_from": "occt", "trouble": []},

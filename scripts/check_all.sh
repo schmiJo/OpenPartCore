@@ -16,14 +16,20 @@ if [ $T -ne 0 ]; then echo verdict=fail; exit 1; fi
 run cargo build --release -q -p coreshape --example fuzz --example fuzz_features --example fuzz_blends --example fuzz_sheets --example fuzz_sweeps > $OUT/${L}_fuzzbuild.txt 2>&1 || { echo "fuzz build failed"; echo verdict=fail; exit 1; }
 run cargo build --release -q -p coreshape-document --example fuzz_holes --example fuzz_sheet_metal >> $OUT/${L}_fuzzbuild.txt 2>&1 || { echo "fuzz build failed"; echo verdict=fail; exit 1; }
 B=target/release/examples
+# The first three use every core they're given; the rest use one each, so they go three at a time.
 run $B/fuzz 2000 > $OUT/${L}_f_bool.txt 2>&1; e1=$?
 SPLINES=1 run $B/fuzz 500 > $OUT/${L}_f_spl.txt 2>&1; e2=$?
-run $B/fuzz_features 300 > $OUT/${L}_f_feat.txt 2>&1; e3=$?
 run $B/fuzz_blends 200 > $OUT/${L}_f_blend.txt 2>&1; e4=$?
-run $B/fuzz_sheets 500 > $OUT/${L}_f_sheet.txt 2>&1; e5=$?
-run $B/fuzz_sweeps 300 > $OUT/${L}_f_sweep.txt 2>&1; e6=$?
-run $B/fuzz_holes 500 > $OUT/${L}_f_hole.txt 2>&1; e7=$?
-run $B/fuzz_sheet_metal 500 > $OUT/${L}_f_metal.txt 2>&1; e8=$?
+run $B/fuzz_features 300 > $OUT/${L}_f_feat.txt 2>&1 & p3=$!
+run $B/fuzz_sheets 500 > $OUT/${L}_f_sheet.txt 2>&1 & p5=$!
+run $B/fuzz_sweeps 300 > $OUT/${L}_f_sweep.txt 2>&1 & p6=$!
+wait $p5; e5=$?
+wait $p6; e6=$?
+run $B/fuzz_holes 500 > $OUT/${L}_f_hole.txt 2>&1 & p7=$!
+run $B/fuzz_sheet_metal 500 > $OUT/${L}_f_metal.txt 2>&1 & p8=$!
+wait $p7; e7=$?
+wait $p8; e8=$?
+wait $p3; e3=$?
 echo "fuzz exits: $e1 $e2 $e3 $e4 $e5 $e6 $e7 $e8"
 W=0
 for f in bool spl; do

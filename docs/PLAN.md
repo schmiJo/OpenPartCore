@@ -64,6 +64,7 @@ progress happens on the `next` branch in `.worktrees/next`, so the main working 
 
 | Commit | Change | What to do |
 |---|---|---|
+| Offsets and lofts | Nothing breaking. The kernel gained `loft_open`, `loft_walls` and `Walls`. A traced edge's shape can differ slightly where faces meet nearly tangent, and an offset of a loft whose side edges go from sharp to smooth has the right volume, where it was about 1% out | Nothing |
 | Sheet metal finished | `Op` gained `SheetWith`, `Convert`, `Join` and `Rip`, and `FlatBend` gained `name` and `k_factor`. A plate that goes on past a flange's edge is cut back beside the bend, where it was fused to the bend's end, so such a part is slightly lighter; folds that only touch along a face are refused, where they were fused | `op.plain()` sees through `SheetWith`. Code matching on every `Op` needs the new ones |
 | Sheets worked on | `Op` gained `ExtendSheet`, `MutualTrim` and `RemoveFaces`, and `TrimTool` gained `ExtendedBody`. `thicken` takes faces meeting at a sharp edge, where it refused them. A trim by a sheet no longer trims the sheet that cuts, and leaves alone those it doesn't reach | Code matching on every `Op` or `TrimTool` |
 | Drawings and holes | `ViewKind`, `DimKind`, `HoleAt`, `HoleStyle` and `HoleEnd` gained variants, `View` gained `breaks`, and `Page` gained `views`, which says where each one is. `hlr::Circle` has `arcs` and is no longer `Copy`. `hole_sizes()` lists inch and pipe sizes too | Code matching on every one of those, or making a `View` or `Page` by hand |

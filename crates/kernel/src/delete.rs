@@ -10,6 +10,8 @@
 //!   rabbet along an edge, and chains of those, open or closed. The long sides become one new edge, and each short end
 //!   shrinks to a new vertex where the surfaces meet. Corner patches between chains shrink to a vertex as well.
 //! * **A corner,** with three sides: a cut-off corner or a corner notch. All of it shrinks to one vertex.
+//! * **An island on a seam,** with the two halves of one surface around it, as a rod standing across a ball's seam: the
+//!   seam goes on across the gap.
 //! * **A slot,** with one plane on both of its long sides: they join up into one face across the gap.
 //!
 //! Faces only grow here, along surfaces that already exist, so everything new is as exact as they are. What this doesn't
@@ -151,6 +153,29 @@ fn extended(edge: &Edge, s: &Surface, t: &Surface, a: Vec3, b: Vec3) -> Result<(
     curve_between(s, t, a, b, middle, matches!(edge.curve, Curve::Line { .. }), &samples)
 }
 
+/// The seam between two faces of one surface, carried on across a gap in it with one of them along each side, if it's one
+/// curve on both sides of the gap.
+fn seam_across(body: &Body, a: &Run, b: &Run) -> Option<(Curve, f64, f64)> {
+    let (from, to) = (body.vertices[a.from], body.vertices[a.to]);
+    let surface = &body.faces[a.owner].surface;
+    let middle = surface.project((a.point(body, 0.5) + b.point(body, 0.5)) * 0.5);
+    let edges_of = |f: usize| body.faces[f].loops.iter().flatten().map(|c| c.edge).collect::<HashSet<_>>();
+    let (mine, theirs) = (edges_of(a.owner), edges_of(b.owner));
+    let ends_at = |v: usize| mine.intersection(&theirs).copied().filter(|&e| body.edges[e].v0 == v || body.edges[e].v1 == v).min();
+    let (e, g) = (ends_at(a.from)?, ends_at(a.to)?);
+    // Both sides' seams are on it, so it's one curve, and it's across the gap that it goes, not back along the seam there is.
+    let (curve, t0, t1) = fitted(&body.edges[e].curve, from, to, middle)?;
+    let whole = matches!(curve, Curve::Line { .. } | Curve::Circle { .. });
+    let far = body.edges[g].eval_mid();
+    let reach = 4.0 * (1.0 + body.rough_size());
+    let (lo, hi) = if matches!(curve, Curve::Line { .. }) { (-reach + t0, reach + t1) } else { (0.0, TAU) };
+    let goes_on = curve.closest(far, lo, hi).1 < 10.0 * TOL;
+    let between = curve.eval((t0 + t1) / 2.0);
+    let near = from.dist(to).max(a.length(body)).max(b.length(body));
+    let clear = [e, g].iter().all(|&s| body.edges[s].curve.closest(between, body.edges[s].t0, body.edges[s].t1).1 > 10.0 * TOL);
+    (whole && goes_on && clear && between.dist(middle) < near).then_some((curve, t0, t1))
+}
+
 /// Carries out a plan. Gives the new body, and for each of its faces the face it came from.
 fn apply(body: &Body, gone: &[bool], plan: &Plan) -> Result<(Body, Vec<usize>)> {
     let size = body.rough_size();
@@ -188,6 +213,8 @@ fn apply(body: &Body, gone: &[bool], plan: &Plan) -> Result<(Body, Vec<usize>)> 
         t: Surface,
         hints: Vec<Vec3>,
         chord: Vec3,
+        /// The curve itself, where it's a seam going on, which the two surfaces don't say, being one.
+        seam: Option<(Curve, f64, f64)>,
     }
     let mut fresh: Vec<Fresh> = Vec::new();
     let mut forced: Vec<usize> = Vec::new();
@@ -217,8 +244,14 @@ fn apply(body: &Body, gone: &[bool], plan: &Plan) -> Result<(Body, Vec<usize>)> 
         let mut pieces = Vec::with_capacity(others.len());
         for (k, b) in others.iter().enumerate() {
             let (sa, sb) = (&body.faces[a.owner].surface, &body.faces[b.owner].surface);
+            let mut seam = None;
             if a.owner == b.owner || ssi::coincident(sa, sb, size).is_some() {
-                return Err(refuse("both long sides lie on one surface, so nothing would grow to close the gap".into()));
+                if a.owner != b.owner && others.len() == 1 && body.faces[a.owner].flipped == body.faces[b.owner].flipped {
+                    seam = seam_across(body, a, b);
+                }
+                if seam.is_none() {
+                    return Err(refuse("both long sides lie on one surface, so nothing would grow to close the gap".into()));
+                }
             }
             let n = 24;
             let along_a = |t: f64| (done + lengths[k] * t) / total;
@@ -231,7 +264,7 @@ fn apply(body: &Body, gone: &[bool], plan: &Plan) -> Result<(Body, Vec<usize>)> 
             let chord = a.point(body, along_a(1.0)) - a.point(body, along_a(0.0));
             edges.push(Edge { curve: Curve::line_through(body.vertices[a.from], body.vertices[a.from] + Vec3::X), t0: 0.0, t1: 1.0, v0: stops[k], v1: stops[k + 1] });
             let id = edges.len() - 1;
-            fresh.push(Fresh { s: sa.clone(), t: sb.clone(), hints, chord });
+            fresh.push(Fresh { s: sa.clone(), t: sb.clone(), hints, chord, seam });
             pieces.push(Coedge { edge: id, reversed: false });
             replaced.insert((b.owner, b.lp, b.start), vec![Coedge { edge: id, reversed: true }]);
             done += lengths[k];
@@ -248,7 +281,7 @@ fn apply(body: &Body, gone: &[bool], plan: &Plan) -> Result<(Body, Vec<usize>)> 
             edges.push(Edge { curve: Curve::line_through(body.vertices[run.from], body.vertices[run.from] + Vec3::X), t0: 0.0, t1: 1.0, v0, v1 });
             let (from, to) = (body.vertices[run.from], body.vertices[run.to]);
             let hints = (1..24).map(|i| from + (to - from) * (i as f64 / 24.0)).collect();
-            fresh.push(Fresh { s: body.faces[run.owner].surface.clone(), t: onto.clone(), hints, chord: to - from });
+            fresh.push(Fresh { s: body.faces[run.owner].surface.clone(), t: onto.clone(), hints, chord: to - from, seam: None });
             edges.len() - 1
         };
         let plane = body.faces[ra.owner].surface.clone();
@@ -389,7 +422,10 @@ fn apply(body: &Body, gone: &[bool], plan: &Plan) -> Result<(Body, Vec<usize>)> 
         if e >= old_edges {
             let f = &fresh[e - old_edges];
             let middle = f.hints[f.hints.len() / 2];
-            let (curve, t0, t1) = curve_between(&f.s, &f.t, a, b, middle, true, &f.hints)?;
+            let (curve, t0, t1) = match &f.seam {
+                Some(seam) => seam.clone(),
+                None => curve_between(&f.s, &f.t, a, b, middle, true, &f.hints)?,
+            };
             if (curve.eval(t1) - curve.eval(t0)).dot(f.chord) <= 0.0 {
                 return Err(refuse("the faces meet on the wrong side of it, so the part would turn inside out".into()));
             }

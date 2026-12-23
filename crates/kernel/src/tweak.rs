@@ -24,6 +24,7 @@ use crate::curve::Curve;
 use crate::error::{Error, Result};
 use crate::math::*;
 use crate::patch::Patch;
+use crate::rail::{near_tangent, Rail};
 use crate::spline::Spline;
 use crate::surface::{refine_on_two, Surface};
 use crate::topo::{Body, Edge, FaceTag};
@@ -214,11 +215,18 @@ fn walls_clear(base: &Body, moved: &Body, distance: &dyn Fn(usize) -> f64) -> Re
     }
     let index = Index::new(base);
     let boxes: Vec<Aabb> = (0..base.faces.len()).map(|f| base.face_aabb(f)).collect();
+    let uses = base.edge_uses();
+    let beside = |f: usize, g: usize| uses.iter().any(|u| u.iter().any(|x| x.0 == f) && u.iter().any(|x| x.0 == g));
     for (f, list) in points.iter().enumerate() {
         for &q in list {
             for (g, face) in base.faces.iter().enumerate() {
                 // A wall moving in passes a face moving out quite properly, as a shell's do at an open face.
                 let reach = distance(g).abs();
+                // Nor does one moving pass a neighbour that stays put, which only reaches further, as the ball around a hole
+                // does when the hole gets smaller.
+                if distance(f) == 0.0 && beside(f, g) {
+                    continue;
+                }
                 if g == f || reach == 0.0 || distance(g) * distance(f) < 0.0 || !boxes[g].inflated(reach).contains(q) {
                     continue;
                 }
@@ -240,7 +248,7 @@ fn walls_clear(base: &Body, moved: &Body, distance: &dyn Fn(usize) -> f64) -> Re
 
 /// Points across a face, and not just around it: every point of a face's edge is on a neighbour too, which says nothing
 /// about the face itself.
-fn samples_across(body: &Body, index: &Index, f: usize) -> Vec<Vec3> {
+pub(crate) fn samples_across(body: &Body, index: &Index, f: usize) -> Vec<Vec3> {
     let face = &body.faces[f];
     let (lo, hi) = body.face_chart_bounds(f);
     let mut out = boundary_samples(body, f);
@@ -601,7 +609,15 @@ fn seam_plane(edge: &Edge, on: &Surface) -> Surface {
 /// The new curve for an edge between surfaces `s` and `t`, from `a` to `b`.
 fn rebuilt_curve(edge: &Edge, s: &Surface, t: &Surface, same_surface: bool, a: Vec3, b: Vec3) -> Result<(Curve, f64, f64)> {
     let n = 24;
-    let samples: Vec<Vec3> = (1..n).map(|i| edge.curve.eval(edge.t0 + (edge.t1 - edge.t0) * i as f64 / n as f64)).collect();
+    // The points between go along with the ends. A corner can slide further along its edge than the first of them is from
+    // it, and one left behind there would double the curve back on itself.
+    let (from, to) = (a - edge.curve.eval(edge.t0), b - edge.curve.eval(edge.t1));
+    let samples: Vec<Vec3> = (1..n)
+        .map(|i| {
+            let f = i as f64 / n as f64;
+            edge.curve.eval(edge.t0 + (edge.t1 - edge.t0) * f) + from.lerp(to, f)
+        })
+        .collect();
     let cutter = same_surface.then(|| seam_plane(edge, s));
     curve_between(s, cutter.as_ref().unwrap_or(t), a, b, edge.eval_mid(), matches!(edge.curve, Curve::Line { .. }), &samples)
 }
@@ -713,12 +729,14 @@ pub(crate) fn sampled_as_spline(curve: &Curve, t0: f64, t1: f64) -> Option<(Curv
 /// ill-conditioned, and the new edge has to come from where the old one's points go.
 type TangentMap<'a> = &'a dyn Fn(usize, Vec3) -> Result<Vec3>;
 
-/// The body with each face on a new surface and the same topology.
-fn with_surfaces(body: &Body, surfaces: &[Surface], tangent_map: TangentMap<'_>) -> std::result::Result<Body, Stuck> {
+/// The body with each face on a new surface and the same topology. `moves` says how far each face has moved along its
+/// outward normal, for a change that's nothing but that.
+fn with_surfaces(body: &Body, surfaces: &[Surface], tangent_map: TangentMap<'_>, moves: Option<&dyn Fn(usize) -> f64>) -> std::result::Result<Body, Stuck> {
     let uses = body.edge_uses();
     // What each edge is between.
     let mut tangent = vec![false; body.edges.len()];
     let mut same = vec![false; body.edges.len()];
+    let mut rails: Vec<Option<Rail>> = (0..body.edges.len()).map(|_| None).collect();
     let size = body.rough_size();
     for (e, edge) in body.edges.iter().enumerate() {
         if uses[e].len() != 2 {
@@ -730,6 +748,19 @@ fn with_surfaces(body: &Body, surfaces: &[Surface], tangent_map: TangentMap<'_>)
             let p = edge.eval_mid();
             let (a, b) = (body.faces[f].surface.normal(p), body.faces[g].surface.normal(p));
             tangent[e] = a.cross(b).norm() < TANGENT;
+            // Faces can also come near tangent along part of an edge only, and that takes more care.
+            let bent = |s: &Surface| matches!(s, Surface::Free { .. });
+            if let Some(moves) = moves.filter(|_| bent(&surfaces[f]) || bent(&surfaces[g])) {
+                let (near, all) = near_tangent(edge, &body.faces[f].surface, &body.faces[g].surface, TANGENT);
+                if near && !all {
+                    if (moves(f) - moves(g)).abs() > TOL {
+                        return Err(refuse("two faces that come near tangent along an edge can't move by different distances".to_string()).into());
+                    }
+                    tangent[e] = false;
+                    let old = [f, g].map(|h| (&body.faces[h].surface, body.faces[h].flipped));
+                    rails[e] = Some(Rail::new(edge, old, [&surfaces[f], &surfaces[g]], moves(f)));
+                }
+            }
         } else if matches!(surfaces[f], Surface::Free { .. }) && !matches!(body.faces[f].surface, Surface::Plane(_)) {
             // A seam on a moved free-form surface goes where its points go, which is much cheaper to use from then on
             // than a curve found by solving onto that surface at every point.
@@ -783,6 +814,20 @@ fn with_surfaces(body: &Body, surfaces: &[Surface], tangent_map: TangentMap<'_>)
         // surfaces settle. Tangent surfaces alone would pin it only to about the square root of the tolerance.
         let along = edges.iter().find_map(|&e| tangent_curves[e].as_ref().map(|c| (e, c)));
         let start = body.vertices[v];
+        // Faces that come tangent at a corner itself, though not all along, leave it to be found along the edge too.
+        let by_rail = edges.iter().find_map(|&e| {
+            let (rail, edge) = (rails[e].as_ref()?, &body.edges[e]);
+            let t = if edge.v0 == v { edge.t0 } else { edge.t1 };
+            let others: Vec<Surface> = faces.iter().filter(|&&f| f != uses[e][0].0 && f != uses[e][1].0).map(|&f| surfaces[f].clone()).collect();
+            if along.is_some() || others.is_empty() || !rail.tangent_at(t) {
+                return None;
+            }
+            rail.corner(t, &others)
+        });
+        if let Some(p) = by_rail {
+            vertices[v] = p;
+            continue;
+        }
         vertices[v] = match along {
             Some((e, c)) => {
                 let others: Vec<Surface> = {
@@ -823,6 +868,11 @@ fn with_surfaces(body: &Body, surfaces: &[Surface], tangent_map: TangentMap<'_>)
     for (e, edge) in body.edges.iter().enumerate() {
         let (f, g) = (uses[e][0].0, uses[e][1].0);
         let (a, b) = (out.vertices[edge.v0], out.vertices[edge.v1]);
+        if let Some(rail) = &rails[e] {
+            let (curve, t0, t1) = rail.curve(a, b)?;
+            out.edges.push(Edge { curve, t0, t1, v0: edge.v0, v1: edge.v1 });
+            continue;
+        }
         let (curve, t0, t1) = match &tangent_curves[e] {
             Some(c) => fitted(c, a, b, tangent_map(e, edge.eval_mid())?).filter(|f| f.0.eval(f.1).dist(a) <= TOL && f.0.eval(f.2).dist(b) <= TOL).or_else(|| spliced(c, a, b)).ok_or_else(|| refuse("a smooth edge didn't fit its new corners".to_string()))?,
             None => {
@@ -902,14 +952,73 @@ fn offset_within(body: &Body, distances: &[f64], depth: usize) -> Result<Body> {
             }
             // A cut across a neck only helps where walls cross, as at a neck: where the offset fails for another reason,
             // each side would fail the same way, after all that work.
-            let crossing = why.to_string().contains("walls cross");
-            match taken_apart(body, distances, depth) {
+            // A round neck's own wall shrinks away before anything crosses.
+            let crossing = ["walls cross", "shrinks a curved face away"].iter().any(|s| why.to_string().contains(s));
+            if let Ok(done) = taken_apart(body, distances, depth) {
+                return Ok(done);
+            }
+            match by_its_outline(body, distances) {
                 Ok(done) => Ok(done),
                 Err(_) if depth < MOST_NECK_DEPTH && crossing => through_the_neck(body, distances, depth).map_err(|_| why),
                 Err(_) => Err(why),
             }
         }
     }
+}
+
+/// Moves a part turned about one axis by moving its outline, which gets it past where its walls cross at the axis.
+fn by_its_outline(body: &Body, distances: &[f64]) -> Result<Body> {
+    let done = crate::turned::offset(body, distances)?;
+    meshes_closed(&done)?;
+    just_as_far(body, &done, distances)?;
+    Ok(done)
+}
+
+/// That a result made otherwise than by moving faces where they are is the one that moving them would give: nowhere nearer
+/// one of the part's faces than that face moves, and with nothing missing. Each point of a face, moved as far as the face
+/// is, is on the result unless something else of the part is nearer there.
+fn just_as_far(base: &Body, result: &Body, distances: &[f64]) -> Result<()> {
+    let near = 1e-5;
+    let index = Index::new(base);
+    let moves_out = |q: Vec3| (0..base.faces.len()).any(|h| distances[h] > 0.0 && (base.faces[h].surface.sdf(q).abs() - distances[h]).abs() < near);
+    let one_way = !(distances.iter().any(|d| *d > 0.0) && distances.iter().any(|d| *d < 0.0));
+    let too_near = |q: Vec3, but: usize, least: f64| {
+        (0..base.faces.len()).any(|g| {
+            let s = &base.faces[g].surface;
+            g != but && distances[g] != 0.0 && s.sdf(q).abs() < distances[g].abs() - least && index.locate_on_face(g, s.project(q), 1e-6) == FaceLoc::Inside
+        })
+    };
+    let mesh = crate::tess::tessellate(result, &crate::tess::TessParams::draft_for_size(result.aabb().diagonal()))?;
+    let stride = (mesh.positions.len() / 400).max(1);
+    for q in mesh.positions.iter().step_by(stride) {
+        // A wall moving in passes one moving out quite properly.
+        if too_near(*q, usize::MAX, near) && (one_way || !moves_out(*q)) {
+            return Err(refuse(format!("part of the result came out too near ({:.3}, {:.3}, {:.3})", q.x, q.y, q.z)));
+        }
+    }
+    let moved = Index::new(result);
+    for g in 0..base.faces.len() {
+        let d = distances[g];
+        let side = if d < 0.0 { BodyLoc::Inside } else { BodyLoc::Outside };
+        if d == 0.0 {
+            continue;
+        }
+        for p in samples_across(base, &index, g) {
+            if index.locate_on_face(g, p, 1e-6) != FaceLoc::Inside {
+                continue;
+            }
+            let q = p + base.faces[g].outward_normal(p) * d;
+            // Only plain cases: nothing else near it, and no wall moving the other way that might cut it off.
+            let plain = !too_near(q, g, -near)
+                && !base.edges.iter().any(|e| e.curve.closest(q, e.t0, e.t1).1 < d.abs() + near)
+                && (0..base.faces.len()).all(|h| distances[h] * d >= 0.0)
+                && index.locate_in_body(q) == side;
+            if plain && distance_to_surface(result, &moved, q) > near {
+                return Err(refuse(format!("part of the result went missing near ({:.3}, {:.3}, {:.3})", q.x, q.y, q.z)));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Whether two flat walls of a part, both moving in, face each other exactly as far apart as they move together, where
@@ -938,7 +1047,8 @@ const NECK_CUT: u32 = u32::MAX - 41;
 /// as moving the whole in as long as the cut's own faces are gone from both results by then, or the cut would have shaped
 /// them; and every point of the result has to be the distance clear of the part. A neck is two flat walls facing each
 /// other closer than twice the distance, and the cut goes across the middle of where they face each other, one way across
-/// them or the other.
+/// them or the other. Or it's a wall that runs straight along an axis, as a cylinder's does, narrower than that all told,
+/// and the cut goes square to it halfway along.
 fn through_the_neck(body: &Body, distances: &[f64], depth: usize) -> Result<Body> {
     let outward = |f: usize| -> Option<Frame> {
         match body.faces[f].surface {
@@ -990,11 +1100,34 @@ fn through_the_neck(body: &Body, distances: &[f64], depth: usize) -> Result<Body
             necks.push((gap, middle, x, y));
         }
     }
+    for (f, face) in body.faces.iter().enumerate() {
+        let frame = match &face.surface {
+            Surface::Cylinder { frame, .. } | Surface::Extruded { frame, .. } if distances[f] < 0.0 => *frame,
+            _ => continue,
+        };
+        // The faces that go on round from this one, such as its other half.
+        let points: Vec<Vec3> = (0..body.faces.len())
+            .filter(|&g| match &body.faces[g].surface {
+                Surface::Cylinder { frame: o, .. } | Surface::Extruded { frame: o, .. } => o.z.cross(frame.z).norm() < 1e-9 && body.faces[g].tag.feature == face.tag.feature && body.face_aabb(g).inflated(TOL).overlaps(&body.face_aabb(f)),
+                _ => false,
+            })
+            .flat_map(|g| boundary_samples(body, g))
+            .map(|p| frame.to_local(p))
+            .collect();
+        let span = |of: &dyn Fn(&Vec3) -> f64| points.iter().map(of).fold((f64::INFINITY, f64::NEG_INFINITY), |m, x| (m.0.min(x), m.1.max(x)));
+        let wide = (0..16).map(|k| (k as f64 * std::f64::consts::PI / 16.0).sin_cos()).map(|(s, c)| span(&|p| p.x * c + p.y * s)).map(|(lo, hi)| hi - lo).fold(f64::INFINITY, f64::min);
+        let middle = |(lo, hi): (f64, f64)| (lo + hi) / 2.0;
+        // Material has to be inside it, or it's a hole.
+        let centre = frame.to_world(v3(middle(span(&|p| p.x)), middle(span(&|p| p.y)), middle(span(&|p| p.z))));
+        if wide <= -2.0 * distances[f] + 1e-9 && !necks.iter().any(|n| n.1.dist(centre) < 1e-6) && Index::new(body).locate_in_body(centre) == BodyLoc::Inside {
+            necks.push((wide, centre, frame.z, frame.z));
+        }
+    }
     necks.sort_by(|p, q| p.0.total_cmp(&q.0));
     let size = body.rough_size().max(1.0);
     let mut last = refuse("there's no neck here to cut across".to_string());
     for (_, middle, x, y) in necks.into_iter().take(MOST_NECKS) {
-        for across in [x, y] {
+        for across in if x == y { vec![x] } else { vec![x, y] } {
             match apart_at(body, distances, depth, middle, across, size) {
                 Ok(done) => return Ok(done),
                 Err(why) => last = why,
@@ -1062,6 +1195,7 @@ fn apart_at(body: &Body, distances: &[f64], depth: usize, point: Vec3, normal: V
     let d = distances[0];
     if distances.iter().all(|x| *x == d) {
         stays_clear(body, &result, -d)?;
+        just_as_far(body, &result, distances)?;
     }
     Ok(result)
 }
@@ -1222,7 +1356,7 @@ fn offset_directly(body: &Body, distances: &[f64]) -> Result<Body> {
                 }
                 Ok(p + current.faces[f].outward_normal(p) * distance(f))
             };
-            let done = with_surfaces(current, &surfaces, &map)?;
+            let done = with_surfaces(current, &surfaces, &map, Some(&distance))?;
             walls_clear(current, &done, &distance)?;
             meshes_closed(&done)?;
             Ok(done)
@@ -1533,7 +1667,7 @@ fn draft_once(body: &Body, from: &[usize], faces: &[usize], pull: Vec3, neutral:
             _ => Err(Error::Unsupported("a curved smooth edge between drafted faces must be on a free-form, extruded or turned face".into())),
         }
     };
-    let done = with_surfaces(body, &surfaces, &map)?;
+    let done = with_surfaces(body, &surfaces, &map, None)?;
     meshes_closed(&done)?;
     Ok(done)
 }

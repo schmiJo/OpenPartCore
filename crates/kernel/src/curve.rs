@@ -238,6 +238,7 @@ impl Curve {
                     c.hermite_local(i, s)
                 };
                 let mut result = best(result.0);
+                let mut unsettled = 0.0;
                 for _ in 0..6 {
                     let t = result.0;
                     let (a, b) = ((t - 1e-4).max(0.0), (t + 1e-4).min((c.points.len() - 1) as f64));
@@ -250,10 +251,26 @@ impl Curve {
                         break;
                     }
                     let next = best(t + (p - self.eval(t)).dot(along) / speed2);
+                    unsettled = if (next.0 - t).abs() * speed2.sqrt() > 1e-9 { (next.0 - t).abs() } else { 0.0 };
                     if next.1 >= result.1 {
                         break;
                     }
                     result = next;
+                }
+                // Where the curve has a corner, as where one of its surfaces carries on straight past its side, the cubic
+                // goes another way than the curve and those steps close in slowly, or not at all. What's left is settled by
+                // halving, where the point is near enough for it to matter.
+                if unsettled > 0.0 && result.1 > 1e-9 && result.1 < 1e-4 {
+                    let least = unsettled * 1e-6;
+                    let mut h = unsettled;
+                    while h > least {
+                        let nearer = pick(best(result.0 - h), best(result.0 + h));
+                        if nearer.1 < result.1 {
+                            result = nearer;
+                        } else {
+                            h *= 0.5;
+                        }
+                    }
                 }
                 result
             }

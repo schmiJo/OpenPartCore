@@ -76,14 +76,30 @@ impl Chain {
                 let pieces = lifted.bezier_spans();
                 let first = pieces[0].2[0].w;
                 let last = pieces[pieces.len() - 1].2.last().map_or(first, |q| q.w);
-                if (first - last).abs() > 1e-9 * first {
-                    return Err(Error::Unsupported("a loft can't take a rational spline whose two end weights differ yet".into()));
-                }
                 let mut breaks = vec![0.0];
                 let mut spans = Vec::with_capacity(pieces.len());
-                for (_, b, h) in pieces {
-                    breaks.push((b - t0) / (t1 - t0));
-                    spans.push(h.iter().map(|q| Hom { a: q.a / first, w: q.w / first }).collect());
+                if (first - last).abs() > 1e-9 * first {
+                    // Its pieces have to end at a weight of 1 to meet their neighbours' on every section. The same curve does,
+                    // gone along at another pace: with its parameter t as s / (s + r (1 - s)), a point t of the way along is at
+                    // s = r t / (1 - t + r t), and multiplying through leaves each piece's points scaled by the powers of what's
+                    // divided by at its two ends. That's one map for the whole curve, so it's as smooth at its knots as it was.
+                    let p = c.degree();
+                    let r = (last / first).powf(1.0 / p as f64);
+                    let below = |s: f64| s + r * (1.0 - s);
+                    for (_, b, h) in pieces {
+                        let t = (b - t0) / (t1 - t0);
+                        let (sa, sb) = (breaks[breaks.len() - 1], r * t / (1.0 - t + r * t));
+                        breaks.push(sb);
+                        let (da, db) = (below(sa), below(sb));
+                        spans.push(h.iter().enumerate().map(|(i, q)| hs(*q, da.powi((p - i) as i32) * db.powi(i as i32) / last)).collect());
+                    }
+                    let end = breaks.len() - 1;
+                    breaks[end] = 1.0;
+                } else {
+                    for (_, b, h) in pieces {
+                        breaks.push((b - t0) / (t1 - t0));
+                        spans.push(h.iter().map(|q| Hom { a: q.a / first, w: q.w / first }).collect());
+                    }
                 }
                 Ok(Chain { spans, breaks, id })
             }
@@ -320,9 +336,29 @@ pub fn loft(sections: &[(&Profile, Frame)], feature: u32) -> Result<Body> {
 
 /// A guide, as rational Bezier pieces one after another, and where it crosses each section, as a piece's number plus how
 /// far through that piece.
+///
+/// Along a wall, which stands a way off the outline that was drawn, a guide goes that way off too: `shift` is how far at each
+/// section, how fast that changes there, and the sections' parameters along the loft.
+#[derive(Clone)]
 struct Guide {
     spans: Vec<Vec<Hom>>,
     at: Vec<f64>,
+    shift: Option<Shift>,
+}
+
+#[derive(Clone)]
+struct Shift {
+    by: Vec<Vec3>,
+    slope: Vec<Hom>,
+    params: Vec<f64>,
+}
+
+/// The outlines and curves a thin loft's walls follow, as drawn, and how far the walls reach to the left and right of them.
+/// Its guides run through these, and each wall's sides follow the guide from where they are beside it.
+pub struct Walls<'a> {
+    pub drawn: Vec<(&'a Wire, Frame)>,
+    pub left: f64,
+    pub right: f64,
 }
 
 impl Guide {
@@ -331,7 +367,7 @@ impl Guide {
         for seg in &wire.segs {
             spans.extend(Chain::of(seg, frame)?.spans);
         }
-        Ok(Guide { spans, at: Vec::new() })
+        Ok(Guide { spans, at: Vec::new(), shift: None })
     }
 
     fn len(&self) -> f64 {
@@ -352,6 +388,74 @@ impl Guide {
         for a in &mut self.at {
             *a = len - *a;
         }
+    }
+
+    /// Makes one that goes round and closes start where it meets the first section, and run on through the others in order,
+    /// whichever way it was drawn. False if it doesn't meet them in order.
+    fn start_round(&mut self) -> bool {
+        let len = self.len();
+        let around = |g: f64, from: f64| (g - from).rem_euclid(len);
+        let first = self.at[0];
+        let mut order: Vec<f64> = self.at.iter().map(|g| around(*g, first)).collect();
+        if order.windows(2).any(|w| w[1] <= w[0] + 1e-9) {
+            self.reverse();
+            let first = self.at[0];
+            order = self.at.iter().map(|g| around(*g, first)).collect();
+            if order.windows(2).any(|w| w[1] <= w[0] + 1e-9) {
+                return false;
+            }
+        }
+        // Cut where it starts, unless a piece starts there.
+        let first = self.at[0].rem_euclid(len);
+        let (k, x) = (first.floor() as usize % self.spans.len(), first - first.floor());
+        if x < 1e-9 || x > 1.0 - 1e-9 {
+            let k = if x < 0.5 { k } else { (k + 1) % self.spans.len() };
+            self.spans.rotate_left(k);
+            self.at = order;
+            self.at.push(len);
+            return true;
+        }
+        let at: Vec<f64> = self.at.iter().map(|g| (g - k as f64).rem_euclid(len)).collect();
+        let (a, b) = split_span(&self.spans[k], x);
+        self.spans.rotate_left(k);
+        self.spans[0] = b;
+        self.spans.push(a);
+        // What was the start of the cut piece is a piece of its own now, at the end.
+        self.at = at.iter().enumerate().map(|(i, &g)| if i == 0 { 0.0 } else if g >= 1.0 { g } else if g >= x { (g - x) / (1.0 - x) } else { len + g / x }).collect();
+        self.at.push(len + 1.0);
+        true
+    }
+
+    /// Where it meets section `k`'s outline, or its wall's.
+    fn meets(&self, k: usize) -> Vec3 {
+        self.point(self.at[k]) + self.shift.as_ref().map_or(Vec3::ZERO, |s| s.by[k])
+    }
+
+    /// From section `k` to the next, as `portion` gives it, moved as far as its wall is from it.
+    fn between(&self, k: usize) -> Vec<(Vec<Hom>, f64)> {
+        let mut parts = self.portion(self.at[k], self.at[k + 1]);
+        let Some(shift) = &self.shift else { return parts };
+        let n = shift.by.len();
+        let (a, b) = (shift.by[k], shift.by[(k + 1) % n]);
+        let third = (shift.params[k + 1] - shift.params[k]) / 3.0;
+        let ends = |v: Vec3| Hom { a: v, w: 0.0 };
+        let mut rest = vec![ends(a), hp(ends(a), hs(shift.slope[k], third)), hm(ends(b), hs(shift.slope[(k + 1) % n], third)), ends(b)];
+        let mut from = 0.0;
+        for (h, end) in &mut parts {
+            let here = if *end < 1.0 {
+                let (l, r) = split_span(&rest, (*end - from) / (1.0 - from));
+                rest = r;
+                l
+            } else {
+                rest.clone()
+            };
+            from = *end;
+            let weights: Vec<f64> = h.iter().map(|q| q.w).collect();
+            let moved = times(&weights, &here);
+            let degree = moved.len() - 1;
+            *h = raised(h, degree).iter().zip(moved).map(|(x, y)| hp(*x, y)).collect();
+        }
+        parts
     }
 
     /// Where it crosses a plane, or touches it, in order along it.
@@ -626,6 +730,15 @@ fn hermite_derivatives(t: &[f64], values: &[Hom], closed: bool, start: Option<Ho
 /// Lofts through sections in order, as `loft` does, and also to a point, round in a ring, along guide curves, or
 /// leaving its ends square or rounded: see `LoftOptions`.
 pub fn loft_through(sections: &[Section], options: &LoftOptions, feature: u32) -> Result<Body> {
+    loft_with(sections, options, None, feature)
+}
+
+/// Lofts a thin wall through its sections in order, with its guides running through what the wall follows, as drawn.
+pub fn loft_walls(sections: &[Section], walls: &Walls, options: &LoftOptions, feature: u32) -> Result<Body> {
+    loft_with(sections, options, Some(walls), feature)
+}
+
+fn loft_with(sections: &[Section], options: &LoftOptions, walls: Option<&Walls>, feature: u32) -> Result<Body> {
     let bad = |why: String| Err(Error::InvalidProfile(format!("loft: {why}")));
     let n = sections.len();
     if n < 2 {
@@ -654,9 +767,6 @@ pub fn loft_through(sections: &[Section], options: &LoftOptions, feature: u32) -
         if options.start != LoftEnd::Free || options.end != LoftEnd::Free {
             return bad("a closed loft has no ends to make square or round".into());
         }
-        if guided {
-            return bad("a closed loft can't follow guides yet".into());
-        }
     }
     for (end, k, name) in [(options.start, 0, "start"), (options.end, n - 1, "end")] {
         if let LoftEnd::Normal(m) | LoftEnd::Round(m) = end {
@@ -671,8 +781,10 @@ pub fn loft_through(sections: &[Section], options: &LoftOptions, feature: u32) -
             }
         }
     }
-    if guided && (options.start != LoftEnd::Free || options.end != LoftEnd::Free) {
-        return bad("a loft can't both follow guides and set how it leaves its ends yet".into());
+    if let Some(w) = walls {
+        if w.drawn.len() != n || is_point.iter().any(|p| *p) {
+            return bad("a wall needs an outline or curve drawn for each of its sections, none a point".into());
+        }
     }
     let profile_of = |k: usize| match sections[k] {
         Section::Outline(p, _) => Some(p),
@@ -765,14 +877,23 @@ pub fn loft_through(sections: &[Section], options: &LoftOptions, feature: u32) -
         lo.dist(hi).max(1.0)
     };
     let tol = 1e-6 * size;
-    let mut guides: Vec<Guide> = Vec::with_capacity(options.guides.len());
-    // The piece of the outline each guide starts.
-    let mut guide_at: Vec<usize> = Vec::new();
+    // What the guides run through: the outer outline of each section, or for a wall, what was drawn.
+    let drawn: Vec<Vec<Chain>> = match walls {
+        Some(w) => w.drawn.iter().map(|(wire, f)| wire.segs.iter().map(|s| Chain::of(s, f)).collect::<Result<Vec<_>>>()).collect::<Result<_>>()?,
+        None => Vec::new(),
+    };
+    // Each wire's own guides, and the piece of it each starts.
+    let mut guides_of: Vec<Vec<Guide>> = vec![Vec::new(); holes + 1];
+    let mut starts_of: Vec<Vec<usize>> = vec![Vec::new(); holes + 1];
     if guided {
+        let mut guides: Vec<Guide> = Vec::with_capacity(options.guides.len());
         for (gi, (wire, frame)) in options.guides.iter().enumerate() {
             let mut guide = Guide::of(wire, frame)?;
             if guide.spans.is_empty() {
                 return bad(format!("guide {gi} has nothing in it"));
+            }
+            if closed && guide.point(0.0).dist(guide.point(guide.len())) > tol {
+                return bad(format!("guide {gi} has to go all the way round and close, as the loft does"));
             }
             for k in 0..n {
                 let at = match sections[k] {
@@ -789,7 +910,7 @@ pub fn loft_through(sections: &[Section], options: &LoftOptions, feature: u32) -
                         let mut best = (f64::NAN, f64::INFINITY);
                         for g in guide.crossings(f.origin, f.z, tol) {
                             let q = guide.point(g);
-                            let d = wires[k][0].iter().map(|c| c.closest(q).2).fold(f64::INFINITY, f64::min);
+                            let d = drawn.get(k).unwrap_or(&wires[k][0]).iter().map(|c| c.closest(q).2).fold(f64::INFINITY, f64::min);
                             if d < best.1 {
                                 best = (g, d);
                             }
@@ -806,6 +927,13 @@ pub fn loft_through(sections: &[Section], options: &LoftOptions, feature: u32) -
                 };
                 guide.at.push(at);
             }
+            if closed {
+                if !guide.start_round() {
+                    return bad(format!("guide {gi} doesn't run through the sections in order"));
+                }
+                guides.push(guide);
+                continue;
+            }
             let rising = guide.at.windows(2).all(|w| w[1] > w[0] + 1e-9);
             let falling = guide.at.windows(2).all(|w| w[1] < w[0] - 1e-9);
             if falling {
@@ -813,14 +941,114 @@ pub fn loft_through(sections: &[Section], options: &LoftOptions, feature: u32) -
             } else if !rising {
                 return bad(format!("guide {gi} doesn't run through the sections in order"));
             }
+            // An end that's set only stays so if the guides leave it that way too.
+            for (end, k, name) in [(options.start, 0, "start"), (options.end, n - 1, "end")] {
+                let next = if k == 0 { 1 } else { n - 2 };
+                let plane = match (end, sections[k], sections[next]) {
+                    (LoftEnd::Normal(_), Section::Outline(_, f), _) | (LoftEnd::Round(_), _, Section::Outline(_, f)) => f.z,
+                    _ => continue,
+                };
+                // The guide's piece on the loft's side of the end.
+                let len = guide.len();
+                let g = if k == 0 { guide.at[0] + 1e-9 * len } else { guide.at[k] - 1e-9 * len };
+                let way = guide.portion(if k == 0 { g } else { guide.at[k - 1] }, if k == 0 { guide.at[1] } else { g });
+                let h = if k == 0 { &way[0].0 } else { &way[way.len() - 1].0 };
+                let leaving = if k == 0 { h[1].point() - h[0].point() } else { h[h.len() - 1].point() - h[h.len() - 2].point() }.normalized();
+                let off = match end {
+                    LoftEnd::Normal(_) => leaving.cross(plane).norm().atan2(leaving.dot(plane).abs()),
+                    _ => leaving.dot(plane).abs().asin(),
+                };
+                if !(off < 1e-5) {
+                    return bad(format!(
+                        "guide {gi} is {:.4} degrees from {} at the {name}, and a loft that follows it can only leave there as it does",
+                        off.to_degrees(),
+                        if matches!(end, LoftEnd::Normal(_)) { "square to its section" } else { "level" }
+                    ));
+                }
+            }
             guides.push(guide);
+        }
+        match walls {
+            None => guides_of[0] = guides,
+            Some(w) => {
+                // Beside what was drawn, on each side: the same way off it as the wall is, along a corner's own direction.
+                for (gi, guide) in guides.iter().enumerate() {
+                    let mut beside: Vec<[Vec3; 2]> = Vec::with_capacity(n);
+                    for k in 0..n {
+                        let p = guide.point(guide.at[k]);
+                        let z = w.drawn[k].1.z;
+                        let line = &drawn[k];
+                        let (c, (x, _, _)) = line.iter().map(|c| c.closest(p)).enumerate().min_by(|a, b| a.1 .2.total_cmp(&b.1 .2)).unwrap();
+                        let left = |c: &Chain, start: bool| {
+                            let h = if start { &c.spans[0] } else { &c.spans[c.spans.len() - 1] };
+                            let (i, j) = if start { (0, 1) } else { (h.len() - 2, h.len() - 1) };
+                            z.cross((h[j].point() - h[i].point()).normalized())
+                        };
+                        let round = line[line.len() - 1].start().dist(line[0].start()) > 0.0 && line[line.len() - 1].closest(line[0].start()).2 <= tol;
+                        let near_start = x <= 1e-9 || line[c].start().dist(p) <= tol;
+                        let end = line[c].closest(p).0 >= 1.0 - 1e-9;
+                        let (a, b) = if near_start {
+                            let last = if c > 0 { Some(c - 1) } else { round.then(|| line.len() - 1) };
+                            (last.map(|l| left(&line[l], false)), Some(left(&line[c], true)))
+                        } else if end {
+                            let next = if c + 1 < line.len() { Some(c + 1) } else { round.then_some(0) };
+                            (Some(left(&line[c], false)), next.map(|l| left(&line[l], true)))
+                        } else {
+                            let (_, after) = line[c].split_at(x);
+                            (Some(left(&after, true)), None)
+                        };
+                        let m = match (a, b) {
+                            (Some(a), Some(b)) => (a + b) * (1.0 / (1.0 + a.dot(b))),
+                            (Some(a), None) | (None, Some(a)) => a,
+                            (None, None) => unreachable!("one is always there"),
+                        };
+                        beside.push([m * w.left, m * -w.right]);
+                    }
+                    for side in 0..2 {
+                        let by: Vec<Vec3> = beside.iter().map(|b| b[side]).collect();
+                        // The wire of the wall that has it, the same one in every section.
+                        let on = |wi: usize, k: usize| wires[k][wi].iter().map(|c| c.closest(guide.point(guide.at[k]) + by[k]).2).fold(f64::INFINITY, f64::min) <= 2.0 * tol;
+                        let Some(wi) = (0..=holes).find(|&wi| (0..n).all(|k| on(wi, k))) else {
+                            return bad(format!("guide {gi} meets the outlines where the wall's side doesn't run beside it, as at a corner cut away"));
+                        };
+                        let values: Vec<Hom> = by.iter().map(|v| Hom { a: *v, w: 0.0 }).collect();
+                        let still = |end: LoftEnd| (end != LoftEnd::Free).then_some(Hom::ZERO);
+                        let Some(slope) = hermite_derivatives(&params, &values, closed, still(options.start), still(options.end)) else {
+                            return bad("these sections can't be interpolated".into());
+                        };
+                        guides_of[wi].push(Guide { shift: Some(Shift { by, slope, params: params.clone() }), ..guide.clone() });
+                    }
+                }
+            }
+        }
+        // Round each wire in the order it meets them, from the first given.
+        for (wi, list) in guides_of.iter_mut().enumerate() {
+            let k = outlines[0];
+            let wire = &wires[k][wi];
+            let len = wire.len() as f64;
+            let place = |g: &Guide| {
+                let p = g.meets(k);
+                wire.iter().map(|c| c.closest(p)).enumerate().min_by(|a, b| a.1 .2.total_cmp(&b.1 .2)).map_or(0.0, |(c, (x, _, _))| (c as f64 + x).rem_euclid(len))
+            };
+            let first = list.first().map_or(0.0, place);
+            let round = |g: &Guide| {
+                let x = (place(g) - first).rem_euclid(len);
+                if x > len - 1e-9 { 0.0 } else { x }
+            };
+            list.sort_by(|a, b| round(a).total_cmp(&round(b)));
+        }
+    }
+    for w in 0..=holes {
+        let guides = &guides_of[w];
+        if guides.is_empty() {
+            continue;
         }
         // Each outline cut where the guides meet it, unless that's a corner already.
         for &k in &outlines {
-            let wire = &mut wires[k][0];
+            let wire = &mut wires[k][w];
             let mut corners = Vec::with_capacity(guides.len());
-            for g in &guides {
-                let p = g.point(g.at[k]);
+            for g in guides {
+                let p = g.meets(k);
                 let (c, (x, q, _)) = wire.iter().map(|c| c.closest(p)).enumerate().min_by(|a, b| a.1 .2.total_cmp(&b.1 .2)).unwrap();
                 let len = wire.len();
                 if q.dist(wire[c].start()) <= tol || x <= 1e-9 {
@@ -849,15 +1077,15 @@ pub fn loft_through(sections: &[Section], options: &LoftOptions, feature: u32) -
         };
         let mut split: Vec<Option<Vec<Vec<Chain>>>> = vec![None; n];
         for &k in &outlines {
-            let wire = &wires[k][0];
-            let corners: Vec<Vec3> = guides.iter().map(|g| g.point(g.at[k])).collect();
+            let wire = &wires[k][w];
+            let corners: Vec<Vec3> = guides.iter().map(|g| g.meets(k)).collect();
             let at: Vec<usize> = corners
                 .iter()
                 .map(|p| (0..wire.len()).min_by(|&a, &b| wire[a].start().dist(*p).total_cmp(&wire[b].start().dist(*p))).unwrap())
                 .collect();
             split[k] = Some(groups_of(wire, &at));
         }
-        guide_at = Vec::with_capacity(gcount);
+        let mut guide_at = Vec::with_capacity(gcount);
         let mut start = 0;
         for g in 0..gcount {
             let count = outlines.iter().map(|&k| split[k].as_ref().unwrap()[g].len()).max().unwrap_or(1);
@@ -874,8 +1102,9 @@ pub fn loft_through(sections: &[Section], options: &LoftOptions, feature: u32) -
             start += count;
         }
         for &k in &outlines {
-            wires[k][0] = split[k].take().unwrap().into_iter().flatten().collect();
+            wires[k][w] = split[k].take().unwrap().into_iter().flatten().collect();
         }
+        starts_of[w] = guide_at;
     }
 
     let tag = |slot| FaceTag { feature, slot };
@@ -900,12 +1129,15 @@ pub fn loft_through(sections: &[Section], options: &LoftOptions, feature: u32) -
             .sum();
         sum / count as f64
     };
+    let legs = params.len() - 1;
     for w in 0..=holes {
-        if w == 0 && guided {
+        let (guides, guide_at) = (&guides_of[w], &starts_of[w]);
+        let bent = !guides.is_empty();
+        if bent {
             for k in 1..n {
                 if !is_point[k] && !is_point[k - 1] {
                     let axis = (centers[k] - centers[k - 1]).normalized();
-                    twists[k] = twist_of(&wires[k - 1][0], &wires[k][0], axis, 0);
+                    twists[k] = twist_of(&wires[k - 1][w], &wires[k][w], axis, 0);
                 }
             }
         } else {
@@ -987,21 +1219,20 @@ pub fn loft_through(sections: &[Section], options: &LoftOptions, feature: u32) -
         // The rows of control points across the loft, and their knots, when it goes section by section.
         let mut cuts: Vec<Vec<f64>> = vec![Vec::new(); params.len() - 1];
         let mut degree_rows = 3;
-        let bent = guided && w == 0;
         if bent {
             // Every piece of every outline with its end weights at 1, the curve the same: then each side's edge, and
             // each guide where it meets the sections, has a weight of 1 there, as the sums below need.
             for &k in &outlines {
-                for c in wires[k][0].iter_mut() {
+                for c in wires[k][w].iter_mut() {
                     for h in c.spans.iter_mut() {
                         *h = reweighted(h, 1.0, 1.0);
                     }
                 }
             }
             // The guides' own pieces, with breaks between them as shares of the way between two sections.
-            for g in &guides {
-                for k in 0..n - 1 {
-                    for (_, end) in g.portion(g.at[k], g.at[k + 1]) {
+            for g in guides {
+                for k in 0..legs {
+                    for (_, end) in g.between(k) {
                         if end < 1.0 - 1e-9 {
                             cuts[k].push(end);
                         }
@@ -1125,10 +1356,10 @@ pub fn loft_through(sections: &[Section], options: &LoftOptions, feature: u32) -
             let mut guide_parts: Vec<Vec<Vec<Hom>>> = Vec::with_capacity(groups);
             for (g, guide) in guides.iter().enumerate() {
                 let rail = &bent_columns[guide_at[g]][0];
-                let at_section = |k: usize| if k + 1 < n { rail[first_piece[k]][0] } else { *rail[rail.len() - 1].last().unwrap() };
-                let spans: Vec<Vec<(Vec<Hom>, f64, f64)>> = (0..n - 1)
+                let at_section = |k: usize| if k < legs { rail[first_piece[k]][0] } else { *rail[rail.len() - 1].last().unwrap() };
+                let spans: Vec<Vec<(Vec<Hom>, f64, f64)>> = (0..legs)
                     .map(|k| {
-                        let parts = guide.portion(guide.at[k], guide.at[k + 1]);
+                        let parts = guide.between(k);
                         let last = parts.len() - 1;
                         let mut from = 0.0;
                         let mut list: Vec<(Vec<Hom>, f64, f64)> = Vec::with_capacity(parts.len());
@@ -1157,16 +1388,33 @@ pub fn loft_through(sections: &[Section], options: &LoftOptions, feature: u32) -
             }
             let weights = |h: &[Hom]| h.iter().map(|q| q.w).collect::<Vec<f64>>();
             let pieces_count = guide_parts[0].len();
-            // W, and for each guide the product of the others' weights, piece by piece.
+            // W, and for each guide the product of the others' weights, piece by piece. Weights that are all 1 and those that
+            // several guides share, as the same arc at each corner does, count once, or the sides' degree would go up with
+            // every guide for nothing.
             let mut all_w: Vec<Vec<f64>> = Vec::with_capacity(pieces_count);
             let mut others: Vec<Vec<Vec<f64>>> = vec![Vec::with_capacity(pieces_count); groups];
             for q in 0..pieces_count {
-                let ws: Vec<Vec<f64>> = guide_parts.iter().map(|parts| weights(&parts[q])).collect();
+                let mut different: Vec<Vec<f64>> = Vec::new();
+                let which: Vec<Option<usize>> = guide_parts
+                    .iter()
+                    .map(|parts| {
+                        let w = weights(&parts[q]);
+                        let same = |a: &[f64]| a.len() == w.len() && a.iter().zip(&w).all(|(x, y)| (x - y).abs() < 1e-14);
+                        if w.iter().all(|x| (x - 1.0).abs() < 1e-14) {
+                            return None;
+                        }
+                        Some(different.iter().position(|a| same(a)).unwrap_or_else(|| {
+                            different.push(w.clone());
+                            different.len() - 1
+                        }))
+                    })
+                    .collect();
                 let product = |skip: Option<usize>| -> Vec<f64> {
+                    let but = skip.and_then(|g| which[g]);
                     let mut acc = vec![1.0];
-                    for (g, wg) in ws.iter().enumerate() {
-                        if Some(g) != skip {
-                            acc = times_scalar(&acc, wg);
+                    for (i, w) in different.iter().enumerate() {
+                        if Some(i) != but {
+                            acc = times_scalar(&acc, w);
                         }
                     }
                     acc
@@ -1260,7 +1508,7 @@ pub fn loft_through(sections: &[Section], options: &LoftOptions, feature: u32) -
         let mut creases: Vec<Vec<usize>> = vec![Vec::new(); count];
         let mut corners: Vec<Vec<usize>> = vec![Vec::new(); count];
         if bent {
-            let (dv, kv) = band_knots(0, n - 1);
+            let (dv, kv) = band_knots(0, legs);
             for row in (dv..last_row).step_by(dv) {
                 for (i, piece) in pieces.iter().enumerate() {
                     let below = side_patch(piece.degree, &piece.knots, &piece.grid, dv, &kv, row - dv, row)?;
@@ -1299,7 +1547,7 @@ pub fn loft_through(sections: &[Section], options: &LoftOptions, feature: u32) -
             let mut list = Vec::with_capacity(count);
             for i in 0..count {
                 let mut rows = vec![r0];
-                rows.extend(corners[i].iter().copied());
+                rows.extend(corners[i].iter().copied().filter(|r| *r > r0 && *r < r1));
                 rows.push(r1);
                 let mut parts = Vec::with_capacity(rows.len() - 1);
                 for w in rows.windows(2) {
@@ -1348,7 +1596,7 @@ pub fn loft_through(sections: &[Section], options: &LoftOptions, feature: u32) -
                 let whole = Arc::new(side_patch(piece.degree, &piece.knots, &rows, dv, &kv, 0, r1 - r0)?);
                 patches[bi].push(whole.clone());
                 let mut stops = vec![r0];
-                stops.extend(creases[i].iter().copied());
+                stops.extend(creases[i].iter().copied().filter(|r| *r > r0 && *r < r1));
                 stops.push(r1);
                 let mut low = along[sa];
                 for s in stops.windows(2) {
@@ -1385,7 +1633,7 @@ pub fn loft_through(sections: &[Section], options: &LoftOptions, feature: u32) -
         }
     }
     for band in &all_patches {
-        sides_keep_apart(band)?;
+        sides_keep_apart(band, false)?;
     }
 
     // The caps, with their normals along the direction of travel, then the start's flipped to face out.
@@ -1409,6 +1657,145 @@ pub fn loft_through(sections: &[Section], options: &LoftOptions, feature: u32) -
     body.compute_shells();
     validate(&body).map_err(Error::InvalidBody)?;
     Ok(body)
+}
+
+/// A sheet through open curves in order, each on a frame's XY plane: one face for each stretch of them, named from the
+/// first curve's segments, with nothing at either end. It faces to the right of the first curve, seen with the loft coming
+/// toward you, as a sheet extruded from it does. Every other curve is taken from whichever of its ends leaves the sheet
+/// least twisted. `start` and `end` say how it leaves the first and comes into the last.
+pub fn loft_open(sections: &[(&Wire, Frame)], start: LoftEnd, end: LoftEnd, feature: u32) -> Result<Body> {
+    let bad = |why: String| Err(Error::InvalidProfile(format!("loft between open curves: {why}")));
+    let n = sections.len();
+    if n < 2 {
+        return bad(format!("it takes at least two curves, not {n}"));
+    }
+    for (end, name) in [(start, "start"), (end, "end")] {
+        match end {
+            LoftEnd::Round(_) => return bad(format!("only a point can be rounded over, and its {name} is a curve, which can be left square instead")),
+            LoftEnd::Normal(m) if !(m.is_finite() && m > 0.0 && m <= 100.0) => return bad(format!("its {name}'s pull must be above 0 and at most 100, not {m}")),
+            _ => {}
+        }
+    }
+    let mut wires: Vec<Vec<Chain>> = Vec::with_capacity(n);
+    for (k, (wire, frame)) in sections.iter().enumerate() {
+        wire.check_open()?;
+        if wire.is_closed() {
+            return bad(format!("section {k} closes up, so it's an outline: open curves go with open curves, and outlines with outlines"));
+        }
+        wires.push(wire.segs.iter().map(|s| Chain::of(s, frame)).collect::<Result<_>>()?);
+    }
+    let last_point = |wire: &[Chain]| wire[wire.len() - 1].spans.last().and_then(|h| h.last()).map_or(Vec3::ZERO, |q| q.point());
+    for k in 1..n {
+        let (a, b) = (wires[k - 1][0].start(), last_point(&wires[k - 1]));
+        let (c, d) = (wires[k][0].start(), last_point(&wires[k]));
+        // Which way round it runs goes by which way it runs, and only then by which ends are nearer, so that a curve set
+        // off to one side isn't taken backward.
+        let (this, other) = ((b - a).dot(d - c), a.dist(d) + b.dist(c) - a.dist(c) - b.dist(d));
+        let straight = b.dist(a) * d.dist(c);
+        if this < -1e-6 * straight || (this.abs() <= 1e-6 * straight && other < 0.0) {
+            wires[k].reverse();
+            for c in wires[k].iter_mut() {
+                *c = c.reversed();
+            }
+        }
+    }
+    // The same number of pieces in every section, by cutting the longest.
+    let count = wires.iter().map(Vec::len).max().unwrap_or(1);
+    for wire in &mut wires {
+        while wire.len() < count {
+            let longest = (0..wire.len()).max_by(|&a, &b| wire[a].length().total_cmp(&wire[b].length())).unwrap_or(0);
+            let (a, b) = wire[longest].halves();
+            wire[longest] = a;
+            wire.insert(longest + 1, b);
+        }
+    }
+    // How far apart they are, by how far their points move from one to the next.
+    let mut params = vec![0.0];
+    for w in wires.windows(2) {
+        let gap = (0..count).map(|i| w[0][i].start().dist(w[1][i].start())).sum::<f64>() + last_point(&w[0]).dist(last_point(&w[1]));
+        if !(gap > MIN_FEATURE) {
+            return bad("two neighbouring curves are in one place".into());
+        }
+        params.push(params[params.len() - 1] + gap / (count + 1) as f64);
+    }
+    let total = params[n - 1];
+    params.iter_mut().for_each(|p| *p /= total);
+    let hermite = start != LoftEnd::Free || end != LoftEnd::Free;
+    let (degree_v, knots_v) = if hermite { (3, rows_knots(&params, 3, &vec![Vec::new(); n - 1])) } else { interpolation_knots(&params) };
+    let collocation = if hermite { None } else { Collocation::new(&params, degree_v, &knots_v) };
+    let middle = |k: usize| wires[k].iter().fold(last_point(&wires[k]), |m, c| m + c.start()) / (count + 1) as f64;
+    let given = |end: LoftEnd, k: usize, weight: f64| -> Option<Hom> {
+        let LoftEnd::Normal(m) = end else { return None };
+        let z = sections[k].1.z;
+        let way = if k == 0 { middle(1) - middle(0) } else { middle(k) - middle(k - 1) };
+        Some(Hom { a: if z.dot(way) >= 0.0 { z } else { -z } * (m * total * weight), w: 0.0 })
+    };
+    let mut grids: Vec<(usize, Vec<f64>, Vec<Vec<Hom>>)> = Vec::with_capacity(count);
+    for i in 0..count {
+        let degree = wires.iter().map(|w| w[i].degree()).max().unwrap_or(1);
+        let mut breaks: Vec<f64> = wires.iter().flat_map(|w| w[i].breaks.iter().copied()).collect();
+        breaks.sort_by(f64::total_cmp);
+        breaks.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+        let lines: Vec<Vec<Hom>> = wires.iter().map(|w| w[i].control_points(degree, &breaks)).collect();
+        let mut knots = vec![0.0; degree + 1];
+        for b in &breaks[1..breaks.len() - 1] {
+            knots.extend(vec![*b; degree]);
+        }
+        knots.extend(vec![1.0; degree + 1]);
+        let mut grid = Vec::with_capacity(lines[0].len());
+        for j in 0..lines[0].len() {
+            let values: Vec<Hom> = lines.iter().map(|l| l[j]).collect();
+            let column = match &collocation {
+                Some(_) if n == 2 => values,
+                Some(c) => c.solve(&values),
+                None => {
+                    let Some(d) = hermite_derivatives(&params, &values, false, given(start, 0, values[0].w), given(end, n - 1, values[n - 1].w)) else {
+                        return bad("these curves can't be interpolated".into());
+                    };
+                    let mut column = vec![values[0]];
+                    for k in 0..n - 1 {
+                        let h = (params[k + 1] - params[k]) / 3.0;
+                        column.extend([hp(values[k], hs(d[k], h)), hm(values[k + 1], hs(d[k + 1], h)), values[k + 1]]);
+                    }
+                    column
+                }
+            };
+            if column.iter().any(|q| !(q.w > 1e-6)) {
+                return bad("going through these curves would take a weight below zero, so they're too different".into());
+            }
+            grid.push(column);
+        }
+        grids.push((degree, knots, grid));
+    }
+    let rows = grids[0].2[0].len() - 1;
+    let mut body = Body { sheet: true, ..Body::default() };
+    // The edges up the loft, one more than there are faces, and those along its two ends.
+    let mut up = Vec::with_capacity(count + 1);
+    for i in 0..=count {
+        let (_, _, grid) = &grids[i.min(count - 1)];
+        let column = if i < count { &grid[0] } else { &grid[grid.len() - 1] };
+        let (curve, t0, t1) = edge_curve(degree_v, &knots_v, column)?;
+        let (a, b) = (body.add_vertex(column[0].point()), body.add_vertex(column[rows].point()));
+        up.push((a, b, body.add_edge(curve, t0, t1, a, b)));
+    }
+    let mut patches = Vec::with_capacity(count);
+    for (i, (degree, knots, grid)) in grids.iter().enumerate() {
+        let patch = Arc::new(side_patch(*degree, knots, grid, degree_v, &knots_v, 0, rows)?);
+        patches.push(patch.clone());
+        let mut across = |row: usize, a: usize, b: usize| -> Result<Coedge> {
+            let line: Vec<Hom> = grid.iter().map(|c| c[row]).collect();
+            let (curve, t0, t1) = edge_curve(*degree, knots, &line)?;
+            Ok(body.add_edge(curve, t0, t1, a, b))
+        };
+        let bottom = across(0, up[i].0, up[i + 1].0)?;
+        let top = across(rows, up[i].1, up[i + 1].1)?;
+        let surface = flat_frame(&patch).map_or_else(|| Surface::Free { frame: Frame::WORLD, patch }, Surface::Plane);
+        let edges = vec![bottom, up[i + 1].2, top.flipped(), up[i].2.flipped()];
+        body.add_face(surface, false, vec![edges], FaceTag { feature, slot: SLOT_SEG_BASE + wires[0][i].id });
+    }
+    sides_keep_apart(&[patches], true)?;
+    body.compute_shells();
+    crate::sheet::finished(body)
 }
 
 /// Whether two segments in a plane properly cross.
@@ -1486,7 +1873,7 @@ fn sections_keep_apart(wires: &[Vec<Vec<Chain>>], closed: bool) -> Result<()> {
 /// Refuses sides that cross each other, which would be a solid passing through itself. Each stage of the loft
 /// has to be an outline that doesn't cross itself, looking along the direction of travel there. This goes by
 /// sampling, so a crossing smaller than the samples could get through.
-fn sides_keep_apart(wires: &[Vec<Arc<Patch>>]) -> Result<()> {
+fn sides_keep_apart(wires: &[Vec<Arc<Patch>>], open: bool) -> Result<()> {
     const STAGES: usize = 24;
     const ALONG: usize = 12;
     let stage = |v: f64| -> Vec<Vec<Vec3>> {
@@ -1499,6 +1886,11 @@ fn sides_keep_apart(wires: &[Vec<Arc<Patch>>]) -> Result<()> {
                     for i in 0..ALONG {
                         points.push(patch.eval(u0 + (u1 - u0) * i as f64 / ALONG as f64, v0 + (v1 - v0) * v));
                     }
+                }
+                // An open one ends where its last side does, and doesn't come back round.
+                if let Some(patch) = wire.last().filter(|_| open) {
+                    let ((_, u1), (v0, v1)) = patch.domain();
+                    points.push(patch.eval(u1, v0 + (v1 - v0) * v));
                 }
                 points
             })
@@ -1521,7 +1913,7 @@ fn sides_keep_apart(wires: &[Vec<Arc<Patch>>]) -> Result<()> {
             .flat_map(|(w, outline)| {
                 let flat: Vec<Vec2> = outline.iter().map(|p| v2(p.dot(x), p.dot(y))).collect();
                 let n = flat.len();
-                (0..n).map(move |i| (flat[i], flat[(i + 1) % n], w, i)).collect::<Vec<_>>()
+                (0..if open { n - 1 } else { n }).map(move |i| (flat[i], flat[(i + 1) % n], w, i)).collect::<Vec<_>>()
             })
             .collect();
         for (i, a) in segments.iter().enumerate() {

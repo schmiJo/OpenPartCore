@@ -412,3 +412,20 @@ fn a_ray_solved_for_agrees_with_one_traced() {
     assert!(compared > 500, "{compared} compared, {unsure} unsure");
     assert!(unsure * 20 < compared, "{compared} compared, {unsure} unsure");
 }
+
+#[test]
+fn cuts_along_a_lofts_sides_ends_come_through() {
+    // Two of the loft fuzz's cases, refused for an outline crossing itself while an unmoved patch carried on past its side
+    // another way than its own slopes go, which put a kink in its chart right where the loft's ends run along it.
+    for (seed, volumes) in [(152, [120.75691390, 109.68895175, 0.46023481]), (369, [209.22902141, 86.65052953, 31.32452842])] {
+        let (a, b, _) = coreshape::fuzz::make_pair(coreshape::fuzz::Category::Lofts, seed);
+        let (a, b) = (a.unwrap(), b.unwrap());
+        let made = [union(&a, &b), subtract(&a, &b), intersect(&a, &b)].map(|r| mass_properties(&r.unwrap_or_else(|e| panic!("{seed}: {e}"))).volume);
+        for (v, want) in made.iter().zip(volumes) {
+            assert!((v - want).abs() < 1e-7 * want, "{seed}: {made:?}");
+        }
+        // What's in both and what's in one or the other come to the two together.
+        let (va, vb) = (mass_properties(&a).volume, mass_properties(&b).volume);
+        assert!((made[0] + made[2] - va - vb).abs() < 1e-7 * (va + vb) && (made[1] + made[2] - va).abs() < 1e-7 * va, "{seed}: {made:?} of {va} and {vb}");
+    }
+}
