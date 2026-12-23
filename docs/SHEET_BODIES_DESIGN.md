@@ -106,5 +106,4 @@ A sheet goes out as `SHELL_BASED_SURFACE_MODEL` holding an `OPEN_SHELL`, in a `M
 
 - **Cutting a sheet with another sheet,** and Booleans between sheets. A sheet has no inside to classify against, so this takes a different classifier and has to deal with curves that stop in the middle of a face. It's refused, naming what it found.
 - **Offsetting a sheet, and filleting between sheets.** Each needs its own care with the boundary.
-- **A loft between open curves.** Its code matches closed loops around, so it isn't the same code with a piece thrown away, as an extrude and a revolve are.
 - **Non-manifold sheets,** where three faces meet along an edge. A body's edges have at most two faces, and a sew that would make three is refused.

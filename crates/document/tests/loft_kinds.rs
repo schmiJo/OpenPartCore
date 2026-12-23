@@ -169,3 +169,88 @@ fn the_json_reads_and_writes_every_option() {
     assert!(read(r#"{"type": "loft", "sections": [2, 3], "start": "sideways"}"#).is_err());
     assert!(read(r#"{"type": "loft", "sections": [2, 3], "closed": 1}"#).is_err());
 }
+
+/// A document from its features as JSON, as an app or an agent sends them.
+fn from_json(features: &str) -> Document {
+    let mut doc = Document::new();
+    for line in features.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        doc.add(read_op(&json::parse(line).unwrap(), &[]).unwrap()).unwrap();
+    }
+    doc
+}
+
+#[test]
+fn a_surface_loft_goes_between_open_curves() {
+    let half = |z: f64, r: f64| format!(r#"{{"type": "sketch", "plane": {{"origin": [0, 0, {z}], "z": [0, 0, 1], "x": [1, 0, 0]}}, "regions": [{{"outer": {{"type": "open_path", "start": [{r}, 0], "moves": [{{"arc_to": [-{r}, 0], "center": [0, 0], "ccw": true}}]}}}}]}}"#);
+    let mut doc = from_json(&format!("{}\n{}\n{}", half(0.0, 10.0), half(8.0, 6.0), r#"{"type": "loft", "sections": [1, 2], "mode": "surface"}"#));
+    let made = ok(&mut doc);
+    assert_eq!(made.bodies.len(), 1);
+    let sheet = &made.bodies[0].body;
+    assert!(sheet.sheet);
+    // Half a cone.
+    close(mass_properties(sheet).area, PI * 16.0 * 80f64.sqrt() / 2.0, 1e-9, "half a cone");
+    let text = doc.to_json().to_pretty();
+    let mut back = Document::load_text(&text).unwrap();
+    assert_eq!(back.to_json().to_pretty(), text);
+    close(mass_properties(&ok(&mut back).bodies[0].body).area, mass_properties(sheet).area, 1e-12, "loaded back");
+    // As a solid it has nothing to be, and an outline doesn't go with a curve.
+    let mut solid = from_json(&format!("{}\n{}\n{}", half(0.0, 10.0), half(8.0, 6.0), r#"{"type": "loft", "sections": [1, 2]}"#));
+    assert!(failure(&mut solid).contains("needs a closed region"));
+    let mut mixed = from_json(&format!("{}\n{}\n{}", half(0.0, 10.0), r#"{"type": "sketch", "plane": {"origin": [0, 0, 8], "z": [0, 0, 1], "x": [1, 0, 0]}, "regions": [{"outer": {"type": "circle", "r": 5}}]}"#, r#"{"type": "loft", "sections": [1, 2], "mode": "surface"}"#));
+    assert!(failure(&mut mixed).contains("some of each"));
+}
+
+#[test]
+fn a_ring_follows_a_guide_that_goes_round() {
+    // Four squares 6 across, 20 off the z axis, and a circle through the outer edges' middles, corner to corner.
+    let mut doc = Document::new();
+    let mut sections = Vec::new();
+    for (x, y) in [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)] {
+        let at = Placement::new(point3(20.0 * x, 20.0 * y, 0.0), point3(y, -x, 0.0), point3(x, y, 0.0));
+        sections.push(doc.with(Op::sketch(at, vec![rect(6.0, 6.0)])).into());
+    }
+    let guides: Vec<FeatureId> = [(17.0, -3.0), (23.0, -3.0), (23.0, 3.0), (17.0, 3.0)].iter().map(|&(r, z)| doc.with(Op::sketch(Placement::xy(z), vec![Region::new(Shape::Circle { cx: 0.0.into(), cy: 0.0.into(), r: r.into() })]))).collect();
+    doc.with(loft(sections, LoftShape { closed: true, guides, ..Default::default() }));
+    close(volume(&mut doc), 2.0 * PI * 20.0 * 36.0, 1e-9, "a square ring");
+    round_trip(&mut doc);
+}
+
+#[test]
+fn a_thin_loft_follows_guides() {
+    let mut doc = Document::new();
+    let a = doc.with(Op::sketch(Placement::xy(0.0), vec![rect(20.0, 20.0)]));
+    let b = doc.with(Op::sketch(Placement::xy(30.0), vec![rect(20.0, 20.0)]));
+    // One guide up a corner, out to 13 and back: every level moves alike, so the wall keeps its volume.
+    let plane = Placement::new(point3(0.0, 10.0, 0.0), point3(0.0, -1.0, 0.0), point3(1.0, 0.0, 0.0));
+    let bow = Region::new(Shape::OpenPath { start: point(10.0, 0.0), moves: vec![Move::Spline { through: vec![point(13.0, 15.0), point(10.0, 30.0)] }] });
+    let g = doc.with(Op::sketch(plane, vec![bow]));
+    let thin = Some(Thin { thickness: 1.5.into(), side: ThinSide::Inside });
+    doc.with(Op::Loft { sections: vec![a.into(), b.into()], mode: Mode::Add, thin, shape: LoftShape { guides: vec![g], ..Default::default() } });
+    close(volume(&mut doc), (400.0 - 289.0) * 30.0, 1e-9, "a bent duct");
+    let body = ok(&mut doc).body.unwrap();
+    let mesh = tessellate(&body, &TessParams { chord: 1e-3, angle: 0.2 }).unwrap();
+    close(mesh.positions.iter().map(|p| p.x).fold(f64::MIN, f64::max), 13.0, 2e-4, "out to the guide");
+    round_trip(&mut doc);
+}
+
+#[test]
+fn guides_and_set_ends_together() {
+    let mut doc = Document::new();
+    let a = doc.with(Op::sketch(Placement::xy(0.0), vec![rect(20.0, 10.0)]));
+    let b = doc.with(Op::sketch(Placement::xy(40.0), vec![rect(20.0, 10.0)]));
+    let plane = Placement::new(point3(0.0, 5.0, 0.0), point3(0.0, -1.0, 0.0), point3(1.0, 0.0, 0.0));
+    let slant = doc.with(Op::sketch(plane.clone(), vec![Region::new(Shape::OpenPath { start: point(10.0, 0.0), moves: vec![Move::Line { to: point(16.0, 20.0) }, Move::Line { to: point(10.0, 40.0) }] })]));
+    // Straight up, then out and back: square at both ends.
+    let bump = doc.with(Op::sketch(plane, vec![Region::new(Shape::OpenPath {
+        start: point(10.0, 0.0),
+        moves: vec![Move::Line { to: point(10.0, 10.0) }, Move::Line { to: point(15.0, 20.0) }, Move::Line { to: point(10.0, 30.0) }, Move::Line { to: point(10.0, 40.0) }],
+    })]));
+    let set = |guide: FeatureId| loft(vec![a.into(), b.into()], LoftShape { guides: vec![guide], start: LoftEndSpec::Normal(1.0.into()), end: LoftEndSpec::Normal(1.0.into()), ..Default::default() });
+    let mut good = doc.clone();
+    good.with(set(bump));
+    close(volume(&mut good), 8000.0, 1e-9, "guided, with square ends");
+    round_trip(&mut good);
+    doc.with(set(slant));
+    let why = failure(&mut doc);
+    assert!(why.contains("16.6992 degrees from square"), "{why}");
+}

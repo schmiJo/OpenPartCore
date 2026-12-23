@@ -1330,6 +1330,7 @@ impl Op {
             || matches!(self, Op::Extrude { sketch: Some(sketch), regions, thin: Some(_), .. } | Op::Revolve { sketch, regions, thin: Some(_), .. } if *sketch == id && regions.is_empty())
             || matches!(self, Op::Sweep { sketch, thin: Some(_), .. } if *sketch == id)
             || matches!(self, Op::Loft { sections, thin: Some(_), .. } if sections.iter().any(|s| s.sketch == id && s.region.is_none()))
+            || matches!(self, Op::Loft { sections, mode: Mode::Surface, .. } if sections.iter().any(|s| s.sketch == id && s.region.is_none()))
             || matches!(self, Op::Loft { shape, .. } if shape.guides.contains(&id))
             || matches!(self, Op::Sweep { path: SweepPath::Sketch(along), .. } if *along == id)
             || matches!(self, Op::SheetMetal { sketch, .. } | Op::Bend { sketch, .. } | Op::Rib { sketch, .. } if *sketch == id)
@@ -3684,21 +3685,29 @@ impl Document {
                 if *mode == Mode::Surface {
                     return Err(Error::InvalidInput("a thin loft makes a wall with a thickness, and a surface has none".into()));
                 }
-                if shape.from.is_some() || shape.to.is_some() || !shape.guides.is_empty() {
-                    return Err(Error::InvalidInput("a thin loft can't go to a point or follow guides yet".into()));
+                if shape.from.is_some() || shape.to.is_some() {
+                    return Err(Error::InvalidInput("a thin loft can't go to a point yet".into()));
                 }
-                let options = coreshape::LoftOptions { closed: shape.closed, guides: Vec::new(), start: loft_end(&shape.start, env)?, end: loft_end(&shape.end, env)? };
+                let guide_wires = shape.guides.iter().map(|id| Ok((guide_curves(*id, &sketch_output(id)?, shape.closed)?, sketch_output(id)?.frame))).collect::<Result<Vec<_>>>()?;
+                let guides: Vec<(&Wire, Frame)> = guide_wires.iter().flat_map(|(wires, frame)| wires.iter().map(move |w| (w, *frame))).collect();
+                let options = coreshape::LoftOptions { closed: shape.closed, guides, start: loft_end(&shape.start, env)?, end: loft_end(&shape.end, env)? };
                 let (left, right) = t.sides(env)?;
                 // Each section's walls, in its own plane: the rings round its outlines and the strips along its open curves.
                 let mut walls: Vec<(Vec<(Profile, u32)>, Frame)> = Vec::with_capacity(sections.len());
+                // And what each follows, which is what the guides run through.
+                let mut drawn: Vec<Vec<Wire>> = Vec::with_capacity(sections.len());
                 for section in sections {
                     let out = sketch_output(&section.sketch)?;
                     let picked: Vec<RegionPick> = section.region.iter().map(|&region| RegionPick { sketch: section.sketch, region }).collect();
                     walls.push((thin_walls(section.sketch, 0, &out, &picked, left, right, "a thin loft's section")?, out.frame));
+                    drawn.push(thin_follows(section.sketch, &out, &picked)?);
                 }
                 // They go through the sections in order, the first wall of each, then the second, and so on.
                 let shape = |list: &[(Profile, u32)]| list.iter().map(|w| if w.0.holes.is_empty() { "an open curve" } else { "an outline" }).collect::<Vec<_>>();
                 let first = shape(&walls[0].0);
+                if !options.guides.is_empty() && first.len() > 1 {
+                    return Err(Error::InvalidInput(format!("a thin loft that follows guides goes through one outline or curve, and its sections have {}", first.len())));
+                }
                 if let Some((k, _)) = walls.iter().enumerate().find(|(_, w)| shape(&w.0) != first) {
                     return Err(Error::InvalidInput(format!(
                         "a thin loft's sections have to follow the same outlines and curves in the same order, and section {k} (f{}) has {} where the first has {}",
@@ -3710,12 +3719,48 @@ impl Document {
                 let mut tools = Vec::with_capacity(first.len());
                 for i in 0..first.len() {
                     let through: Vec<coreshape::Section> = walls.iter().map(|(list, frame)| coreshape::Section::Outline(&list[i].0, *frame)).collect();
-                    let made = coreshape::loft::loft_through(&through, &options, tag).map_err(|e| thin_refused(e, "loft"))?;
+                    let made = if options.guides.is_empty() {
+                        coreshape::loft::loft_through(&through, &options, tag)
+                    } else {
+                        let along = coreshape::Walls { drawn: drawn.iter().zip(&walls).map(|(d, w)| (&d[i], w.1)).collect(), left, right };
+                        coreshape::loft::loft_walls(&through, &along, &options, tag)
+                    }
+                    .map_err(|e| thin_refused(e, "loft"))?;
                     tools.push(thin_tagged(made, walls[0].0[i].1, tag));
                 }
                 applied(tools, *mode)
             }
             Op::Loft { sections, mode, thin: None, shape } => {
+                // As a surface, it goes between open curves too, if that's what its sections hold.
+                if *mode == Mode::Surface {
+                    let mut curves: Vec<(Arc<Vec<Wire>>, Frame)> = Vec::new();
+                    for section in sections.iter().filter(|s| s.region.is_none()) {
+                        let out = sketch_output(&section.sketch)?;
+                        if !out.open.is_empty() && !out.profiles.is_empty() && out.by_entity {
+                            return Err(Error::InvalidInput(format!("a loft's section f{} holds open curves as well as an outline, and it goes through one or the other", section.sketch.0)));
+                        }
+                        if !out.open.is_empty() && out.profiles.is_empty() {
+                            curves.push((out.open.clone(), out.frame));
+                        }
+                    }
+                    if !curves.is_empty() {
+                        if curves.len() < sections.len() {
+                            return Err(Error::InvalidInput("a loft's sections are all open curves or all outlines, and these are some of each".into()));
+                        }
+                        if shape.from.is_some() || shape.to.is_some() || shape.closed || !shape.guides.is_empty() {
+                            return Err(Error::InvalidInput("a loft between open curves can't go to a point, round in a ring or along guides yet".into()));
+                        }
+                        let count = curves[0].0.len();
+                        if let Some(k) = curves.iter().position(|c| c.0.len() != count) {
+                            return Err(Error::InvalidInput(format!("a loft's section f{} has {} open curves and the first has {count}: each needs the same", sections[k].sketch.0, curves[k].0.len())));
+                        }
+                        let (start, end) = (loft_end(&shape.start, env)?, loft_end(&shape.end, env)?);
+                        let made = (0..count)
+                            .map(|i| coreshape::loft_open(&curves.iter().map(|(wires, frame)| (&wires[i], *frame)).collect::<Vec<_>>(), start, end, tag))
+                            .collect::<Result<Vec<Body>>>()?;
+                        return sheets(named_by_region(Vec::new(), made, sketch_output(&sections[0].sketch)?.by_entity));
+                    }
+                }
                 let mut list: Vec<(Profile, Frame)> = Vec::with_capacity(sections.len());
                 for section in sections {
                     let out = sketch_output(&section.sketch)?;
@@ -3738,13 +3783,10 @@ impl Document {
                 // The points it starts or ends at, and the guides: each open chain of curves in each guide sketch.
                 let from = shape.from.as_ref().map(|p| look.point(p)).transpose()?;
                 let to = shape.to.as_ref().map(|p| look.point(p)).transpose()?;
-                let mut guide_wires: Vec<(Arc<Vec<Wire>>, Frame)> = Vec::with_capacity(shape.guides.len());
+                let mut guide_wires: Vec<(Vec<Wire>, Frame)> = Vec::with_capacity(shape.guides.len());
                 for id in &shape.guides {
                     let out = sketch_output(id)?;
-                    if out.open.is_empty() {
-                        return Err(Error::InvalidInput(format!("a loft's guide is an open curve, and the sketch f{} has none", id.0)));
-                    }
-                    guide_wires.push((out.open.clone(), out.frame));
+                    guide_wires.push((guide_curves(*id, &out, shape.closed)?, out.frame));
                 }
                 let mut through: Vec<coreshape::Section> = Vec::with_capacity(list.len() + 2);
                 through.extend(from.map(coreshape::Section::Point));
@@ -4825,6 +4867,25 @@ fn thin_walls(id: FeatureId, order: usize, out: &SketchOutput, regions: &[Region
         return Err(Error::InvalidInput(format!("{what} can follow at most {MAX_THIN_REGIONS} outlines and curves of one sketch")));
     }
     Ok(walls)
+}
+
+/// The outlines and curves those walls follow, in the same order.
+fn thin_follows(id: FeatureId, out: &SketchOutput, regions: &[RegionPick]) -> Result<Vec<Wire>> {
+    let list: Vec<Profile> = if regions.is_empty() { out.profiles.to_vec() } else { picked_profiles(id, out, regions)? };
+    let open: &[Wire] = if regions.is_empty() { &out.open } else { &[] };
+    Ok(list.into_iter().flat_map(|p| std::iter::once(p.outer).chain(p.holes)).chain(open.iter().cloned()).collect())
+}
+
+/// The curves in a guide's sketch: each open chain, and for a loft that goes round, each closed one too.
+fn guide_curves(id: FeatureId, out: &SketchOutput, closed: bool) -> Result<Vec<Wire>> {
+    let mut list = out.open.to_vec();
+    if closed {
+        list.extend(out.profiles.iter().flat_map(|p| std::iter::once(&p.outer).chain(&p.holes)).cloned());
+    }
+    if list.is_empty() {
+        return Err(Error::InvalidInput(format!("a loft's guide is {}, and the sketch f{} has none", if closed { "a curve" } else { "an open curve" }, id.0)));
+    }
+    Ok(list)
 }
 
 /// A kernel's refusal of a thin wall, saying that it's the wall that was refused, as it isn't what was drawn.
