@@ -12,7 +12,7 @@ It runs natively and in the browser through WebAssembly.
   on all five surface types, including coplanar and touching contacts.
 - **Blends:** constant-radius fillets and chamfers, exact on straight and circular edges, and fitted to a stated tolerance on any other.
 - **Free-form:** lofts through sections and rational B-spline surfaces, in Booleans and in STEP files both ways.
-- **More modelling:** many tools in one Boolean, patterns, mirror, sweeps along lines and arcs,
+- **More modelling:** many tools in one Boolean, patterns, mirror, sweeps along any path,
   offset, shell and draft, all on the same exact surfaces. Springs and threads along a helix, to a stated tolerance.
   Delete face, which closes the gap by letting the neighbours grow, and thicken.
 - **Documents:** parameters and features as plain data, saved as readable JSON. Features can
