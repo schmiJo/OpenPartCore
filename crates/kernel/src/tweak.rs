@@ -690,7 +690,7 @@ fn mapped_tangent_edge(edge: &Edge, map: &mut dyn FnMut(Vec3) -> Vec3) -> Option
 }
 
 /// A traced curve as a spline, within `FIT`.
-fn sampled_as_spline(curve: &Curve, t0: f64, t1: f64) -> Option<(Curve, f64, f64)> {
+pub(crate) fn sampled_as_spline(curve: &Curve, t0: f64, t1: f64) -> Option<(Curve, f64, f64)> {
     if !matches!(curve, Curve::Sampled(_)) {
         return None;
     }

@@ -416,7 +416,8 @@ fn face_integrals_with(body: &Body, face: &Face, reference: Vec3, along_edges: &
             let (lo, hi) = body_chart_range_y(body, face);
             let y_ref = (lo + hi) / 2.0;
             let knots = patch.chart_breaks_y();
-            let rule = gauss_legendre(patch.quadrature_points());
+            // Fewer do for a flux, which is a polynomial on a patch. An area isn't one, and it's all that a sheet has.
+            let rule = gauss_legendre(if body.sheet { patch.quadrature_points().max(24) } else { patch.quadrature_points() });
             let inner = |at: Vec2| -> (f64, f64) {
                 let (from, to) = (y_ref.min(at.y), y_ref.max(at.y));
                 let sense = if at.y >= y_ref { 1.0 } else { -1.0 };
@@ -458,7 +459,7 @@ fn face_integrals_with(body: &Body, face: &Face, reference: Vec3, along_edges: &
             let (lo, hi) = body_chart_range(body, face);
             let x_ref = (lo + hi) / 2.0;
             let knots = patch.chart_breaks_x();
-            let rule = gauss_legendre(patch.quadrature_points());
+            let rule = gauss_legendre(if body.sheet { patch.quadrature_points().max(24) } else { patch.quadrature_points() });
             let inner = |at: Vec2| -> (f64, f64) {
                 let (from, to) = (x_ref.min(at.x), x_ref.max(at.x));
                 let sense = if at.x >= x_ref { 1.0 } else { -1.0 };

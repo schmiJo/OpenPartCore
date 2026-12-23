@@ -212,6 +212,9 @@ fn what_it_refuses() {
     assert!(thicken(&b, &[], 1.0, 5).is_err());
     assert!(thicken(&b, &[99], 1.0, 5).is_err());
     assert!(thicken(&b, &[0], 0.0, 5).is_err());
-    let why = thicken(&b, &[0, 1], 1.0, 5).unwrap_err().to_string();
+    // Two that meet at a sharp edge stay sharp: what's between a corner and the same 1 further out. Not past the end of either.
+    let l = thicken(&b, &[0, 1], 1.0, 5).unwrap();
+    close(volume(&l), (31.0 * 21.0 - 30.0 * 20.0) * 10.0, 1e-9, "two walls");
+    let why = thicken(&b, &[0, 1], -20.5, 5).unwrap_err().to_string();
     assert!(why.contains("sharp"), "{why}");
 }

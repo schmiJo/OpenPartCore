@@ -12,6 +12,8 @@ use crate::error::{Error, Result};
 use crate::math::*;
 use crate::patch::{interpolation_knots, Collocation, Patch};
 use crate::rolling::FIT;
+use crate::sheet::sheet_from_faces;
+use crate::sheet_offset::slab;
 use crate::spline::Hom;
 use crate::surface::Surface;
 use crate::tess::{tessellate, TessParams};
@@ -28,12 +30,12 @@ fn refuse(what: String) -> Error {
 }
 
 /// An edge lifted along its normals: where it ends up, and the surface it sweeps, if that has a form of its own.
-struct Lifted {
-    top: (Curve, f64, f64),
-    wall: Wall,
+pub(crate) struct Lifted {
+    pub(crate) top: (Curve, f64, f64),
+    pub(crate) wall: Wall,
 }
 
-enum Wall {
+pub(crate) enum Wall {
     Exact(Surface),
     Fitted(Arc<Patch>),
 }
@@ -55,9 +57,16 @@ fn around_axis(frame: &Frame, r: f64, rho: f64, up: f64) -> Surface {
 /// A patch ruled along an edge from `from(t)` to `to(t)`, as a cubic through stations, with `t` over `(t0, t1)`.
 /// Stops at `breaks`, where the edge's curve has a knot, as a cubic can't fit across those. Stations double until
 /// it's within `FIT` halfway between them.
-fn ruled(t0: f64, t1: f64, breaks: &[f64], from: &dyn Fn(f64) -> Vec3, to: &dyn Fn(f64) -> Vec3) -> Result<Patch> {
+pub(crate) fn ruled(t0: f64, t1: f64, breaks: &[f64], from: &dyn Fn(f64) -> Vec3, to: &dyn Fn(f64) -> Vec3) -> Result<Patch> {
     let mut stops: Vec<f64> = vec![t0];
-    stops.extend(breaks.iter().copied().filter(|b| *b > t0 + 1e-9 * (t1 - t0) && *b < t1 - 1e-9 * (t1 - t0)));
+    // Stations much closer together than this give a slope that's all rounding, and what bends inside so short a stretch is far
+    // below the tolerance.
+    let hair = 3e-6 * (t1 - t0);
+    for b in breaks {
+        if *b > stops[stops.len() - 1] + hair && *b < t1 - hair {
+            stops.push(*b);
+        }
+    }
     stops.push(t1);
     let mut per = 4usize;
     loop {
@@ -108,7 +117,7 @@ fn ruled(t0: f64, t1: f64, breaks: &[f64], from: &dyn Fn(f64) -> Vec3, to: &dyn 
 }
 
 /// Where an edge goes, moved `d` along the normals `n`.
-fn lift(edge: &Edge, n: &dyn Fn(Vec3) -> Vec3, d: f64, outward: Vec3) -> Result<Lifted> {
+pub(crate) fn lift(edge: &Edge, n: &dyn Fn(Vec3) -> Vec3, d: f64, outward: Vec3) -> Result<Lifted> {
     let same = 1e-9;
     match &edge.curve {
         Curve::Line { origin, dir } => {
@@ -193,7 +202,7 @@ pub fn thicken(body: &Body, faces: &[usize], thickness: f64, feature: u32) -> Re
                 let n = normal_of(face, body.vertices[v]);
                 if let Some(old) = normal_at.get(&v) {
                     if old.dist(n) > 1e-6 {
-                        return Err(refuse("two of them meet at a sharp edge or corner. Thicken them one at a time, or a smooth set".into()));
+                        return folded(body, faces, d, feature);
                     }
                 } else {
                     normal_at.insert(v, n);
@@ -238,7 +247,7 @@ pub fn thicken(body: &Body, faces: &[usize], thickness: f64, feature: u32) -> Re
                     for i in 0..=4 {
                         let p = edge.curve.eval(edge.t0 + (edge.t1 - edge.t0) * i as f64 / 4.0);
                         if normal_of(g, p).dist(normal_of(h, p)) > 1e-6 {
-                            return Err(refuse("two of them meet at a sharp edge. Thicken them one at a time, or a smooth set".into()));
+                            return folded(body, faces, d, feature);
                         }
                     }
                 }
@@ -337,6 +346,30 @@ pub fn thicken(body: &Body, faces: &[usize], thickness: f64, feature: u32) -> Re
     let volume = crate::mass::mass_properties(&out).volume;
     if !(volume > 0.0) {
         return Err(refuse(format!("the result has a volume of {volume}, so it has turned inside out")));
+    }
+    Ok(out)
+}
+
+/// The same for faces that meet at an angle: the far ones meet again where they've moved to, so a fold stays sharp, and the
+/// walls stand on the faces' normals, or in the plane an edge on each side of the fold is in where those wouldn't meet.
+fn folded(body: &Body, faces: &[usize], d: f64, feature: u32) -> Result<Body> {
+    const MADE: u32 = u32::MAX - 12;
+    let sheet = sheet_from_faces(body, faces)?;
+    let mut out = slab(&sheet, d, MADE).map_err(|why| refuse(format!("some of them meet at a sharp edge or corner, and together: {why}")))?;
+    for face in &mut out.faces {
+        let count = sheet.faces.len() as u32;
+        let mut between = std::mem::take(&mut face.origin.between);
+        let slot = if face.tag.feature != MADE {
+            between = vec![face.tag];
+            SLOT_START_CAP
+        } else if face.tag.slot < count {
+            between = vec![sheet.faces[face.tag.slot as usize].tag];
+            SLOT_END_CAP
+        } else {
+            SLOT_SEG_BASE + face.tag.slot - count
+        };
+        face.origin = FaceOrigin { copies: Vec::new(), between };
+        face.tag = FaceTag { feature, slot };
     }
     Ok(out)
 }

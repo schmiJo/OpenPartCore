@@ -19,6 +19,7 @@
 
 pub mod classify;
 pub mod roots;
+mod sheets;
 pub mod simplify;
 pub mod ssi;
 pub mod trace;
@@ -33,6 +34,7 @@ use classify::{BodyLoc, FaceLoc, Index};
 use roots::Contact;
 use ssi::{Ssi, SsiCurve};
 use crate::hash::{HashMap, HashSet};
+pub use sheets::{mutual_trim, overlap_of_sheets, subtract_sheet, unite_sheets};
 use trace::{interior_points, trace_faces, FaceChart};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -284,6 +286,10 @@ enum Plan {
     /// its faces face, if true, or behind it. Each piece's side is found next to the cut, and carried across the edges it
     /// shares with others that aren't the cut.
     SplitSheet(bool),
+    /// Two sheets, each cut along the other, with the part of each in front of the other kept if true, and joined.
+    Mutual([bool; 2]),
+    /// A union, intersection or difference of two sheets, by where they lie on each other.
+    Sheets(BoolOp),
 }
 
 fn run(a: &Body, b: &Body, plan: Plan) -> Result<Body> {
@@ -341,6 +347,10 @@ fn run(a: &Body, b: &Body, plan: Plan) -> Result<Body> {
                 }
             }
         }
+    }
+
+    if a.sheet && b.sheet {
+        sheets::outlines_cross(bodies, &index, &mut arr, &mut splits)?;
     }
 
     // A new vertex on one edge may lie on other edges too, of either body. Only where the bodies' boxes overlap can a
@@ -469,6 +479,11 @@ fn run(a: &Body, b: &Body, plan: Plan) -> Result<Body> {
 
     // Step 6: classify and select.
     let mut selected: Vec<(usize, bool)> = Vec::new(); // (piece, flip)
+    match plan {
+        Plan::Mutual(front) => return sheets::mutual(pieces, bodies, &index, &arr, &extras, front),
+        Plan::Sheets(op) => return sheets::combined(pieces, bodies, &index, &arr, &extras, op),
+        _ => {}
+    }
     if let Plan::SplitSheet(front) = plan {
         let cut: HashSet<usize> = extras[0].iter().flatten().copied().collect();
         // A cut that ends inside a face parts nothing there, and tracing the face's pieces leaves it out.
@@ -517,7 +532,7 @@ fn run(a: &Body, b: &Body, plan: Plan) -> Result<Body> {
                 (Keep::Inside, Class::In) => Some(false),
                 _ => None,
             },
-            Plan::Split | Plan::SplitSheet(_) => unreachable!("chosen above"),
+            Plan::Split | Plan::SplitSheet(_) | Plan::Mutual(_) | Plan::Sheets(_) => unreachable!("chosen above"),
         };
         if let Some(flip) = keep {
             selected.push((i, flip));
@@ -544,7 +559,7 @@ fn run(a: &Body, b: &Body, plan: Plan) -> Result<Body> {
         }
         // The pieces are checked against the solid once they're apart.
         Plan::Split => verify_meshable(&body, bodies)?,
-        Plan::SplitSheet(_) => unreachable!("returned above"),
+        Plan::SplitSheet(_) | Plan::Mutual(_) | Plan::Sheets(_) => unreachable!("returned above"),
     }
     Ok(body)
 }

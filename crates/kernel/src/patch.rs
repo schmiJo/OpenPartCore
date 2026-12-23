@@ -1309,6 +1309,22 @@ impl Patch {
         (p + self.normal_at(u, v) * self.offset, du + nu * self.offset, dv + nv * self.offset)
     }
 
+    /// The parameter ranges of the cell, between knots, that these parameters are in. At a knot, it's the one after it.
+    pub(crate) fn cell_range(&self, u: f64, v: f64) -> ((f64, f64), (f64, f64)) {
+        let (cell, ..) = self.cell_at(u, v);
+        (cell.u, cell.v)
+    }
+
+    /// The first and second derivatives at these parameters: `S_u`, `S_v`, `S_uu`, `S_uv` and `S_vv`, of the surface as it is
+    /// in the cell that `within` is in, going on as it does there if `(u, v)` is outside that cell. Those of the surface this
+    /// was moved from, if it was.
+    pub(crate) fn second_derivs(&self, within: (f64, f64), u: f64, v: f64) -> [Vec3; 5] {
+        let (cell, ..) = self.cell_at(within.0, within.1);
+        let (a, b) = (1.0 / (cell.u.1 - cell.u.0), 1.0 / (cell.v.1 - cell.v.0));
+        let q = cell.local((u - cell.u.0) * a, (v - cell.v.0) * b);
+        [q.ds * a, q.dt * b, q.dss * (a * a), q.dst * (a * b), q.dtt * (b * b)]
+    }
+
     /// The closest point of the patch, found with certainty as the module's notes describe.
     pub fn foot(&self, p: Vec3) -> PatchFoot {
         let key = [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()];
