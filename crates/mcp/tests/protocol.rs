@@ -1462,6 +1462,20 @@ fn holes_list_says_what_each_hole_is() {
     let faces = c.ok("faces_list", "{}");
     assert!(faces.contains("f2:tip.1"), "{faces}");
     assert!(parsed(&c.ok("holes_list", r#"{"upto":0}"#)).as_array().unwrap().is_empty());
+    // A pipe thread round a shaft's side, from the direction its face says degrees are counted from, up to a plane across it.
+    c.ok("document_new", "{}");
+    c.ok("feature_add", r#"{"feature":{"type":"solid","shape":"cylinder","radius":20,"height":50}}"#);
+    let faces = parsed(&c.ok("faces_list", "{}"));
+    let side = faces.as_array().unwrap().iter().find(|f| f.get("surface").and_then(Value::as_str) == Some("cylinder")).unwrap().clone();
+    let axis = side.get("axis").unwrap();
+    let (point, zero, key) = (numbers(axis.get("point").unwrap()), numbers(axis.get("zero").unwrap()), side.get("key").and_then(Value::as_str).unwrap());
+    c.ok("feature_add", &format!(r#"{{"feature":{{"type":"hole","face":"{key}","points":[[25,0]],"size":"1/4 NPT","tapped":true,"end":{{"type":"up_to_vertex","vertex":{{"point":[0,0,0]}}}}}}}}"#));
+    let list = parsed(&c.ok("holes_list", "{}"));
+    let hole = &list.as_array().unwrap()[0];
+    assert_eq!(hole.get("callout").and_then(Value::as_str), Some("1/4-18 NPT tapped 20 deep, drill ⌀11.1125 20 deep, flat bottom"));
+    assert_eq!(hole.get("thread").unwrap().get("tapered"), Some(&Value::Bool(true)));
+    let want: Vec<f64> = (0..3).map(|i| point[i] + 20.0 * zero[i] + if i == 2 { 25.0 } else { 0.0 }).collect();
+    assert!(numbers(hole.get("start").unwrap()).iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-9), "{hole:?} against {want:?}");
 }
 
 #[test]
@@ -1562,6 +1576,41 @@ fn a_drawing_is_made_changed_and_written_through_the_tools() {
     // A diameter where the view sees no circle is refused, saying why, and not kept.
     c.ok("tab_select", &format!(r#"{{"tab":{tab}}}"#));
     assert!(c.refused("drawing_dimension_add", r#"{"view":1,"type":"diameter","near":[20,20,10]}"#).contains("no circle"));
+    // Each answer says where the views are, and a section that misses the part, on either side, is refused and not kept.
+    let placed = |c: &mut Client| parsed(c.call("drawing_edit", "{}").0[0].get("text").and_then(Value::as_str).unwrap()).get("views").and_then(Value::as_array).unwrap().to_vec();
+    let before = placed(&mut c);
+    assert_eq!(before.len(), 5);
+    assert!(before.iter().all(|v| numbers(v.get("at").unwrap()).len() == 2 && numbers(v.get("center").unwrap()).len() == 3 && v.get("scale").and_then(Value::as_f64).is_some()));
+    assert_eq!(numbers(before[0].get("toward").unwrap()), vec![0.0, -1.0, 0.0]);
+    for z in [99, -99] {
+        let why = c.refused("drawing_view_add", &format!(r#"{{"type":"section","point":[0,0,{z}],"normal":[0,0,1]}}"#));
+        assert!(why.contains("section B's plane misses the part"), "{why}");
+    }
+    assert_eq!(placed(&mut c).len(), 5);
+    // A detail with the next free letter, a view moved and broken, and the new dimensions, all through the tools.
+    let (content, failed) = c.call("drawing_view_add", r#"{"type":"detail","of":2,"center":[20,20,0],"radius":6}"#);
+    assert!(!failed, "{content:?}");
+    let detail = parsed(content[0].get("text").and_then(Value::as_str).unwrap()).get("id").and_then(Value::as_f64).unwrap();
+    let (content, failed) = c.call("drawing_edit", r#"{"views":[{"id":1,"at":[90,120],"breaks":[{"along":"horizontal","from":[30,0,0],"to":[60,0,0]}]}]}"#);
+    assert!(!failed, "{content:?}");
+    let after = placed(&mut c);
+    assert_eq!(numbers(after[0].get("at").unwrap()), vec![90.0, 120.0]);
+    assert!(after[0].get("across").and_then(|a| a.get("breaks")).is_some());
+    for dim in [
+        r#"{"view":1,"type":"angle","vertex":[0,0,0],"a":[20,0,0],"b":[0,0,10]}"#,
+        r#"{"view":2,"type":"ordinate","origin":[0,0,0],"points":[[20,20,10],[75,0,0]]}"#,
+        r#"{"view":3,"type":"chamfer","a":[0,0,0],"b":[0,10,10]}"#,
+    ] {
+        let (content, failed) = c.call("drawing_dimension_add", dim);
+        assert!(!failed, "{dim}: {content:?}");
+    }
+    let svg = c.ok("drawing_export", r#"{"format":"svg"}"#);
+    for text in ["DETAIL B (", ">90°<", ">10 × 45°<", ">75 wide<"] {
+        assert!(svg.contains(text), "{text}");
+    }
+    let (content, failed) = c.call("drawing_edit", &format!(r#"{{"remove":[{detail}],"views":[{{"id":1,"at":null,"breaks":null}}]}}"#));
+    assert!(!failed, "{content:?}");
+    assert_eq!(placed(&mut c).len(), 5);
     // Written as files.
     for (format, name) in [("pdf", "plate.pdf"), ("dxf", "plate.dxf"), ("svg", "plate.svg"), ("png", "plate.png")] {
         let said = c.ok("drawing_export", &format!(r#"{{"format":"{format}","path":"{name}"}}"#));

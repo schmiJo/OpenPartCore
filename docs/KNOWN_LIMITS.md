@@ -669,6 +669,42 @@ written exactly, so that's OpenCASCADE's integration.
   countersink made for that head is DIN 74:2003's form F, a little wider, 13.71 for M6, from the same Beuth reproduction, and
   Strobel's rounded figures agree. They're form F's now, M3 to M20 with M14 added, so a head sits just under the face.
 
+**Inch and pipe thread tables, and where each was read** (2026-12-23):
+
+- **Tap drills for UNC, UNF, G and Rp:** ISO 2306:1972's tables 3 to 6, from IS 10952:1984, the Indian standard identical with it
+  ([law.resource.org](https://law.resource.org/pub/in/bis/S01/is.10952.1984.pdf)). Engineering Toolbox's UNF list is the same; its
+  [UNC one](https://www.engineeringtoolbox.com/) gives other drills for the larger sizes, 5.35 for 1/4-20 where the standard has 5.1, and its G list differs by
+  0.25 at 1 1/4 and 1 1/2 and 0.1 at 1 3/4. The standard's are used. Its table 6 is for ISO/R 7's threads without saying which, and its
+  limits are the parallel Rp's.
+- **Major diameters of G and Rp:** Engineering Toolbox and [gewinde-normen.de](https://www.gewinde-normen.de/), which agree. Of the
+  inch screws: [mechanicalc.com](https://mechanicalc.com/reference/fastener-size-tables) and
+  [webmachinist.net](https://webmachinist.net/screwscalculators.html), and #12 from Engineering Toolbox alone.
+- **Inch clearance holes:** mechanicalc.com's table, "adapted from ASME B18.2.8". Only 1/4 was checked against a second source, a
+  forum thread quoting the standard. The standard itself wasn't read.
+- **Inch counterbores:** webmachinist.net's table for B18.3 socket heads; two others, mechcodex.com and openspindle.com, agree for
+  the sizes they list. The head's height is the size in both. I found no standard allowance to add to it, so none is.
+- **Inch countersinks:** B18.3's table 2A, the largest theoretical sharp diameter of the head, from
+  [fasten.it](https://www.fasten.it/en/norms/norm/asme_b18.3_table_2a). openspindle.com agrees from #4 to 1/2. The rest is from one source.
+- **NPT:** threads, pipe diameters and drills from Engineering Toolbox, threadspec.org, baetrocnc and mechcodex.com, which agree on the
+  drills up to 2, but that baetrocnc has 11/32 for 1/8; for 2 1/2 to 4 the first three agree, and mechcodex gives drills for reaming. They
+  are for tapping without a reamer. ASME B1.20.1 itself wasn't read, and threadspec.org gives another column of smaller drills as its own.
+- **Left out, for want of a source or of sources that agree:** clearance holes for #1, #3, #12, 9/16 and above 1 1/2; counterbores for
+  #0, #1, #12, 9/16 and above 1; countersinks for #12, 9/16 and above 1 1/2; NPT 1/16, for which one source says .246 and
+  another 1/4; the taper Rc thread, whose drills no source I could read gives; UNEF, NPTF and 8UN.
+
+**Spot faces, counterdrills, holes up to something and on a cylinder's face** (2026-12-23) are held against formulas, or slices
+added up where they meet a curve. What's weak: a spot face finds how deep to go from the same rays as below, so a dip narrower than
+the space between them isn't cleaned up; and a hole up to a surface that cuts across its counterbore's or countersink's own width,
+though not its bore's, is refused, where a real cutter would do it. The hole's end follows one surface, as an extrude's does.
+
+A countersink on a shaft's side was refused, with an internal error about two edges: its rim touches the shaft along the way the shaft is straight. Its cone now carries on a fiftieth past the rim where there's nothing behind it to cut, which takes nothing more.
+`fuzz_holes` drills holes of every kind into blocks, wedges, shafts and tubes and holds up to 500 points of each against what its
+dimensions say it takes: of 3,000, 2,838 were made
+and none was wrong. Of the rest, 148 were spot faces on a face already flat, 12 ended across their own tops or short of their
+bottoms, and two are refusals that shouldn't be, both with an internal error about a cone: one's edge crosses itself in the mesh, and
+at the other's two edges claim the same way on. A tube with five of these features matches its formulas to 2e-9 where I worked
+them out; OpenCASCADE reads it as valid and makes the volume 1.2e-6 more, off the same formulas by 1e-4 of what a hole takes.
+
 **What changed on 2026-11-22, and what's still weak:**
 
 - **Where a hole starts.** It starts where its axis meets the part. Its top used to carry on back by its top radius, which on a
@@ -697,8 +733,7 @@ written exactly, so that's OpenCASCADE's integration.
 - **A blind hole deeper than the part** goes through it, as asked, and now the feature notes it. One from a sketch inside a
   part that stops short of every face, which would leave a sealed hollow, is refused.
 - **Callouts are as made.** A later feature that moves the part, or fills the hole, doesn't change what `holes` says.
-- **Not built:** inch sizes (ANSI), pipe threads, spot faces, counterdrills, a hole up to a face or a part, holes placed on a
-  cylinder's face by position on it, and drawing a thread.
+- **Not built:** drawing a thread, holes placed by position on a face that's round but not a cylinder, and callouts in inches.
 
 ## Sheet metal
 
@@ -747,13 +782,18 @@ stage 2, all were caught, two of them only once a test moved a bend's line and a
 
 ## Sweeps
 
-A sweep goes along steps, a sketch's curves or a part's edges: see [FILE_FORMAT.md](FILE_FORMAT.md#features). `crates/document/tests/sweep_paths.rs` holds each against Pappus: the profile's area times how far its centroid goes.
+A sweep goes along steps, a sketch's curves or a part's edges, of any kind and with corners: see [FILE_FORMAT.md](FILE_FORMAT.md#features). Volumes are held against Pappus, a profile's area times how far its centroid goes, or an integral worked out in the test: `crates/kernel/tests/sweep_path.rs` and `sweep_turning.rs`, `crates/document/tests/sweep_paths.rs` and `sweep_shapes.rs`.
 
-- **The path is lines and arcs, and smooth.** A spline or ellipse in the path is refused, as is a corner, saying where. Onshape follows splines, and mitres or rounds a corner. Here, a path along a block's sharp edges has to be filleted first. A helix is its own feature: see [above](#helix).
-- **The profile stays square to the path,** which is Onshape's default. Keeping the profile's orientation, twisting it, and following a guide curve or a face aren't built. So the profile has to be drawn in a plane square to the path where it starts, with the path's end on that plane, and a slant or a gap is refused, saying by how much.
-- **A bend tighter than the profile is wide is refused,** since the profile would cross the bend's center.
-- **Each step is built separately and joined by a Boolean,** so a path that runs into itself gives the union of its pieces and isn't refused, and it can hit the Boolean's limits above.
-- **Spline profiles along a path have no test of their own.** Free-form sweeps along a free path aren't built.
+- **What's exact.** A smooth path of lines and arcs square to the profile is made of extrusions and revolutions, as before. Beside anything else, a line's sides are still planes, cylinders and extruded splines and an arc's cylinders, cones, spheres and tori. A profile drawn at a slant, or one that keeps its orientation, gives rational patches that are exact too, along ellipses and splines as well for the second. A flat side is a plane, whatever its edges.
+- **What's fitted.** Along a spline or an ellipse, and with a twist, a guide or a face to keep to, a side is a quintic patch within 1e-7 of the true sweep, measured as it's made at 7 places between each two that match exactly. Faces side by side share their control points, so nothing opens between them. The curve where a corner's sides meet beside a curved piece is a spline within 1e-8 of both.
+- **The profile doesn't spin.** It's carried by a frame that never turns about the path, which has no flips where a path straightens or bends the other way. **Round a closed path that isn't flat** that frame comes back turned by some angle, which is taken out evenly by length, on top of any twist. One with corners that isn't flat can't be, as a twisted profile's sides don't match across a corner, so it's refused, saying by how much it would miss.
+- **An edge where two surfaces meet,** held as samples, is swept along as a quintic through up to 385 points of it, checked to be within 1e-7 of it in between. One that can't be followed that closely is refused.
+- **Turns up to 1e-4 radians beside a spline count as smooth** (1e-6 between lines and arcs), and the profile then leans by that much from there on. Round a ring the last fitted piece takes it out.
+- **Corners.** A mitre beside a curved piece needs the path to stay in the corner's own plane as far as the mitre reaches. Arcs run on round past the corner and splines by their own last piece. A corner can't be rounded off instead, as Onshape also offers, and neither a twist, a guide nor a face to keep to goes round one, except a flat face.
+- **Folds and crossings.** A bend that reaches the profile is refused, going by the outline's points at 8 places in each fitted piece. Whether a sweep runs into itself is found by carrying up to about 50 points of the outline along in steps of a quarter of the profile's width, or a 4000th of the path if that's longer, and seeing whether any passes through the section somewhere else, so a graze between those could get through. **Smooth lines and arcs square to the profile still don't look:** each step is built and joined by a Boolean, so a path that runs into itself gives the union.
+- **A guide** has to be smooth, start on the profile's outline and go forward with the path. There's one at most, and it scales the profile evenly both ways. A profile drawn at a slant can't follow one.
+- **Against OpenCASCADE** (`scripts/check_step_sweeps.sh`): ten sweeps written as STEP are read there as one valid solid each, with the volume they have here. Where its own integral on a fitted or slanted face is off, by up to 2e-3, its fine mesh agrees with ours to 5e-5. Four it also swept itself: a rectangle round corners and one that keeps its orientation along a spline agree to rounding, a circle round corners to 7e-11, and a tube along a spline to 4e-7.
+- **Fuzz** (`--example fuzz_sweeps`), on random paths of every kind with round, square and spline outlines, some with holes, against Pappus, and beside curved corners by two halves of a profile adding up to the whole. Some are then cut by a random box, and the parts have to add up. Of 2,000 seeds, 1,972 were right, 28 refused and 0 wrong. Of the refusals, 24 keep their orientation along a path that turns back through the profile's plane, one runs into itself, and in three the Boolean with the box couldn't close the result.
 
 ## Many tools at once
 
@@ -1014,24 +1054,35 @@ PNG by hand: see [FILE_FORMAT.md](FILE_FORMAT.md#drawings). Checked against wher
 lines exactly at its sides, a cylinder's outline exactly at its radius, a section's hatching over exactly its cut area,
 and each format's structure.
 
-- **What hides what is worked out on a mesh,** a ten-thousandth of the part's size fine or a twentieth of a millimetre on
-  the sheet, whichever is finer, and a point counts as hidden when a triangle is in front of it by more than twice that.
+- **What hides what is worked out on a mesh,** as fine as a twentieth of a millimetre on the sheet but no finer than a
+  ten-thousandth of the part's size, and a point counts as hidden when a triangle is in front of it by more than twice that.
+  A view drawn so large that this would show, as a detail can be, gets a mesh of its own, down to a hundred-thousandth.
   The edges themselves are exact. Where a curved face turns away, its outline is traced on the mesh, where the surface's
   true normal is square to the view, then moved onto the exact line on a cylinder or a sphere; on a cone, torus or
-  free-form face it stays as traced, within the mesh's fineness. A hidden line half under a seen one is drawn where it
+  free-form face it stays as traced, within the mesh's fineness. Such an outline used to be lost in stretches behind
+  its own face's mesh, most of a thick ring's end among them; whether it's seen is now asked from just off the surface. A hidden line half under a seen one is drawn where it
   isn't under it; one wholly under it isn't drawn.
 - **Round faces are cut in two by the kernel.** Where that cut is exactly where the face turns away from a view, as a
   vertical cylinder's is from the front, the cut is drawn as its outline; anywhere else it isn't drawn at all.
-- **Layout** is a grid round the front view, with iso and sections in the columns to its right, 22 mm apart for
-  dimensions. It doesn't move views apart when their dimensions or labels collide, though diameters of circles round one
-  center go out in four directions, and a view can be placed by hand. No detail views, broken views or auxiliary views.
-- **Dimensions** are distances, diameters and radii, not angles, chamfers or ordinate dimensions, and a diameter or radius
-  needs its circle seen face on. Text is the reader's sans serif in SVG, PDF and DXF, so its width is only estimated for
+- **Layout** is a grid round the front view, with iso, sections, details and auxiliary views in the columns to its right. Views
+  are 22 mm apart, or farther where their dimensions, marks and labels need it, by the text's estimated width, and the scale
+  is picked to fit all of that. Within a view, dimensions aren't moved off each other or off the part, apart from an ordinate
+  dimension's own numbers and diameters of circles round one center, which go out in four directions. A view placed by hand
+  is put where it's told, over another if need be. An auxiliary view isn't lined up with the view it's folded off, but marked
+  with an arrow and a letter.
+- **A view that can't be drawn** is left off with a note: a section that misses the part on either side or only touches it, a
+  detail or auxiliary view whose view isn't there. The cutting line of a section isn't drawn on a view whose break leaves its
+  place out, or that it would cross at a slant, and a detail's circle isn't where a break runs into it; each is said.
+- **Dimensions** measure what the view shows, so on a view that isn't square to it a length or an angle is foreshortened,
+  and nothing says so. A diameter or radius needs its circle seen face on, and one that a break cuts is refused, as is an
+  angle across a break. Text is the reader's sans serif in SVG, PDF and DXF, so its width is only estimated for
   centering, from the built-in Noto Sans's; the PNG draws it with Noto Sans itself.
 - **The PDF and DXF** are the simplest that work: PDF 1.4 with Helvetica, every reader's, in WinAnsi, so characters
-  outside Latin-1 become question marks, and R12 DXF, lines as LINEs, no polylines or blocks. Neither has been opened in a
-  CAD or PDF program here, only checked for its structure: each PDF object where its cross-reference table says, and each
-  DXF entity complete.
+  outside Latin-1 become question marks, and R12 DXF, lines as LINEs, no polylines or blocks, with × written x and other
+  characters by their code, `\U+00FC`. Opened on 2026-12-23: the PDF in Poppler, MuPDF and Ghostscript, without a complaint, and
+  Poppler's picture looks the same as the PNG; the DXF in FreeCAD 1.1.4's importer, all 1,091 lines of `examples/kinds.rs` there and their
+  total length the same. FreeCAD's importer wasn't asked for texts and left out the filled arrowheads, so those aren't checked
+  in a CAD program.
 
 ## Not tested
 

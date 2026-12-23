@@ -327,6 +327,7 @@ pub fn as_clicked(doc: &Document) -> Result<(Document, usize)> {
                 }
                 // Shell and draft take plain names, so they're as clicked already.
                 "faces" if kind != "shell" && kind != "draft" => changed += clicked_faces(value, &body, &keys) as usize,
+                "keep_to_face" => changed += clicked_face(value, &body, &keys) as usize,
                 "end" => {
                     if let Value::Obj(f) = value {
                         for (k, e) in f.iter_mut() {

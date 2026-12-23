@@ -37,6 +37,7 @@ under the root, which is the current folder unless given. A path that leaves it,
 | `group_add`, `group_delete`, `relation_add`, `relation_delete` | Instances that move as one, and gears, racks, screws and linear relations |
 | `assembly_solve`, `assembly_drag` | Where every part is, what can still move, each mate's values, and which mates can't be met and why |
 | `interference_check`, `bom`, `assembly_import_step` | What overlaps and by how much, how many of each part, and a STEP assembly as new tabs |
+| `drawing_new`, `drawing_view_add`, `drawing_dimension_add`, `drawing_edit`, `drawing_export` | A drawing of a Part Studio, a part or an assembly: its views, dimensions, sheet and title block, and SVG, PDF, DXF or PNG. Each answer has a picture and says [where each view went](FILE_FORMAT.md#drawings). A view or dimension that can't be drawn is refused and not kept |
 
 Each face in `faces_list` has a `key` as well as a `name`, since a name can cover several faces, and `highlight_faces` and edge selections take either. An edge's `select` uses keys when names alone
 would fit several edges, and where even those fit several places, what's at its ends or its place among them: see
@@ -70,7 +71,7 @@ A body is a part, as in Onshape: one connected solid. A feature acts on all of t
 
 ## Extrude ends
 
-`feature_add` takes an extrude's `regions` from `sketch_arrangement`, its `faces` of parts, its `end` and `opposite`, a revolve's `regions`, a loft's sections as regions, and a sweep's `path` along a sketch's curves or a part's edges: see [FILE_FORMAT.md](FILE_FORMAT.md#extrude-regions-and-ends). `edges_list` names each edge's ends as `start_vertex` and `end_vertex`, ready for `up_to_vertex`, and `faces_list` gives a cylinder, cone or torus its `axis`, with a `point` and a `direction`, and a cone its `half_angle` in degrees.
+`feature_add` takes an extrude's `regions` from `sketch_arrangement`, its `faces` of parts, its `end` and `opposite`, a revolve's `regions`, a loft's sections as regions, and a sweep's `path` along a sketch's curves or a part's edges, with a twist, a guide or a face to keep to: see [FILE_FORMAT.md](FILE_FORMAT.md#extrude-regions-and-ends). `edges_list` names each edge's ends as `start_vertex` and `end_vertex`, ready for `up_to_vertex`, and `faces_list` gives a cylinder, cone or torus its `axis`, with a `point` and a `direction`, and a cone its `half_angle` in degrees.
 
 ## Meshes for an app
 

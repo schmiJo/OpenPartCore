@@ -1,12 +1,16 @@
-//! Holes, as Onshape's hole feature makes them: at points of a sketch or of a plane, simple, counterbored or
-//! countersunk, blind with a drill point, through everything, or through the first wall they meet, and tapped with a
-//! thread that's noted and not modelled. A standard metric size fills in what isn't given.
+//! Holes, as Onshape's hole feature makes them: at points of a sketch, of a plane or round a cylinder's face, simple,
+//! counterbored, countersunk, spot faced or counterdrilled, blind with a drill point, through everything, through the first
+//! wall they meet or up to a face, a part or a vertex, and tapped with a thread that's noted and not modelled. A standard
+//! metric, inch or pipe thread size fills in what isn't given: see `hole_tables`.
 //!
 //! Each hole is a turned profile cut from the parts the feature acts on. It starts where its axis first meets them,
-//! going in, and its top carries on back from there by its top radius, so it opens cleanly on a curved or slanted face.
+//! going in, and its top carries on back from there as far as that face stands proud, so it opens cleanly on a curved or
+//! slanted face.
 //! With `from_sketch` it starts at the sketch's plane instead, and goes no further back.
 
 use super::*;
+use crate::hole_tables;
+use crate::up_to::Stop;
 use coreshape::boolean::classify::Index;
 use coreshape_sketch::{Geometry, Ref};
 
@@ -21,17 +25,17 @@ pub enum HoleFace {
     /// What's left of the hole's top, carried on back past where it starts, which only shows where something stands
     /// over the hole.
     Top,
-    /// A counterbore's wall.
+    /// A counterbore's wall, or a spot face's or a counterdrill's.
     Cbore,
-    /// A counterbore's flat bottom.
+    /// A counterbore's flat bottom, or a spot face's.
     CboreFloor,
-    /// A countersink's cone.
+    /// A countersink's cone, or the one at a counterdrill's bottom.
     Csink,
     /// The hole's wall at its own diameter.
     Bore,
     /// A blind hole's drill point.
     Tip,
-    /// A blind hole's flat bottom, with a tip angle of 180.
+    /// A blind hole's flat bottom, with a tip angle of 180, or the end of one that goes up to something.
     Floor,
 }
 
@@ -77,6 +81,9 @@ pub enum HoleAt {
     /// Points on a plane, in its coordinates. The holes go in against its normal: into the part, for a face's plane.
     /// They're numbered by their place in the list.
     Plane { plane: PlaneRef, points: Vec<Point2> },
+    /// Places on a cylinder's face, each how far along its axis and how many degrees round it: see `on_cylinder`. The
+    /// holes go in square to the face, into the part. They're numbered by their place in the list.
+    Cylinder { face: FaceKey, points: Vec<Point2> },
 }
 
 /// What's at a hole's top.
@@ -85,9 +92,15 @@ pub enum HoleStyle {
     Simple,
     Counterbore,
     Countersink,
+    /// A counterbore only deep enough to leave a flat all round, or as deep as `cbore_depth` says.
+    SpotFace,
+    /// A wider hole drilled first, `cbore_diameter` across and `cbore_depth` deep at its full diameter, whose drill point,
+    /// `csink_angle`, leads into the hole's own.
+    Counterdrill,
 }
 
-/// How much room a clearance hole leaves round its screw: ISO 273's fine, medium and coarse series.
+/// How much room a clearance hole leaves round its screw: ISO 273's fine, medium and coarse series, or ASME B18.2.8's
+/// close, normal and loose.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fit {
     Close,
@@ -98,7 +111,7 @@ pub enum Fit {
 /// A tapped hole's thread, which is noted and not modelled: the hole is drilled at the tap drill's diameter.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tapped {
-    /// The thread's pitch, by default the size's coarse pitch.
+    /// The thread's pitch, by default the size's coarse pitch. An inch or a pipe thread's is in its size.
     pub pitch: Option<Expr>,
     /// How deep the thread goes, by default all the way: the hole's depth, or through.
     pub depth: Option<Expr>,
@@ -113,6 +126,9 @@ pub enum HoleEnd {
     ThroughAll,
     /// Through the first wall they meet, and no further.
     UpToNext,
+    /// Up to a face's surface, a plane, a part or a vertex, as an extrude's ends of those names, with no drill point past
+    /// it. Its other ends aren't for this.
+    UpTo(ExtrudeEnd),
 }
 
 /// What a hole is like. A `size` such as "M6" fills in the dimensions not given, from the tables below; without one,
@@ -120,7 +136,8 @@ pub enum HoleEnd {
 #[derive(Clone, Debug, PartialEq)]
 pub struct HoleSpec {
     pub style: HoleStyle,
-    /// A metric screw size, `M1.6` to `M36`.
+    /// A screw's or a pipe thread's size: `M1.6` to `M36`, `#0` to `2` in inches, with a thread as `1/4-20 UNC` or
+    /// `1/4-28 UNF`, or `1/4 NPT`, `G 1/4` or `Rp 1/4`.
     pub size: Option<String>,
     /// For a clearance hole of a size, how loose.
     pub fit: Fit,
@@ -129,7 +146,7 @@ pub struct HoleSpec {
     pub cbore_diameter: Option<Expr>,
     pub cbore_depth: Option<Expr>,
     pub csink_diameter: Option<Expr>,
-    /// The countersink's included angle, by default 90 degrees.
+    /// The countersink's included angle, by default 90 degrees, or 82 for an inch size. A counterdrill's is 118.
     pub csink_angle: Option<Expr>,
     /// A blind hole's drill point, as its included angle: by default 118 degrees, and 180 for a flat bottom.
     pub tip_angle: Option<Expr>,
@@ -176,79 +193,22 @@ impl HoleSpec {
     }
 }
 
-/// A metric screw size's numbers, in millimetres, each from the standard named, as checked on 2026-11-22: see
-/// docs/KNOWN_LIMITS.md for where each was read.
-struct Size {
-    name: &'static str,
-    major: f64,
-    /// The coarse pitch, ISO 261, as ISO 2306's table 1 lists it.
-    pitch: f64,
-    /// Tap drills, ISO 2306 (table 7): for each pitch it lists for the size, coarse and fine, the drill. The coarse
-    /// one is the major diameter less the pitch; some fine ones are rounded to a drill that's made.
-    drills: &'static [(f64, f64)],
-    /// Clearance holes, ISO 273: fine, medium and coarse.
-    clearance: [f64; 3],
-    /// A counterbore for an ISO 4762 socket head cap screw with no washer, DIN 974-1's series 1.
-    cbore: f64,
-    /// What a counterbore's depth adds to an ISO 4762 head's height, which is the major diameter, so the head sits
-    /// just under the face: the allowance DIN 974-1 recommends. The standard leaves the depth to the designer.
-    allowance: f64,
-    /// A 90 degree countersink for an ISO 10642 countersunk socket head, DIN 74 form F. It's a little wider than the
-    /// head, so the head sits just under the face.
-    csink: Option<f64>,
-}
-
-#[allow(clippy::too_many_arguments)]
-const fn size(name: &'static str, major: f64, pitch: f64, drills: &'static [(f64, f64)], clearance: [f64; 3], cbore: f64, allowance: f64, csink: Option<f64>) -> Size {
-    Size { name, major, pitch, drills, clearance, cbore, allowance, csink }
-}
-
-const SIZES: [Size; 16] = [
-    size("M1.6", 1.6, 0.35, &[(0.35, 1.25)], [1.7, 1.8, 2.0], 3.5, 0.4, None),
-    size("M2", 2.0, 0.4, &[(0.4, 1.6)], [2.2, 2.4, 2.6], 4.4, 0.4, None),
-    size("M2.5", 2.5, 0.45, &[(0.45, 2.05), (0.35, 2.15)], [2.7, 2.9, 3.1], 5.5, 0.4, None),
-    size("M3", 3.0, 0.5, &[(0.5, 2.5), (0.35, 2.65)], [3.2, 3.4, 3.6], 6.5, 0.4, Some(6.94)),
-    size("M4", 4.0, 0.7, &[(0.7, 3.3), (0.5, 3.5)], [4.3, 4.5, 4.8], 8.0, 0.4, Some(9.18)),
-    size("M5", 5.0, 0.8, &[(0.8, 4.2), (0.5, 4.5)], [5.3, 5.5, 5.8], 10.0, 0.4, Some(11.47)),
-    size("M6", 6.0, 1.0, &[(1.0, 5.0), (0.75, 5.2)], [6.4, 6.6, 7.0], 11.0, 0.4, Some(13.71)),
-    size("M8", 8.0, 1.25, &[(1.25, 6.8), (1.0, 7.0), (0.75, 7.2)], [8.4, 9.0, 10.0], 15.0, 0.6, Some(18.25)),
-    size("M10", 10.0, 1.5, &[(1.5, 8.5), (1.25, 8.8), (1.0, 9.0), (0.75, 9.2)], [10.5, 11.0, 12.0], 18.0, 0.6, Some(22.73)),
-    size("M12", 12.0, 1.75, &[(1.75, 10.2), (1.5, 10.5), (1.25, 10.8), (1.0, 11.0)], [13.0, 13.5, 14.5], 20.0, 0.6, Some(27.21)),
-    size("M14", 14.0, 2.0, &[(2.0, 12.0), (1.5, 12.5), (1.25, 12.8), (1.0, 13.0)], [15.0, 15.5, 16.5], 24.0, 0.6, Some(31.19)),
-    size("M16", 16.0, 2.0, &[(2.0, 14.0), (1.5, 14.5), (1.0, 15.0)], [17.0, 17.5, 18.5], 26.0, 0.6, Some(33.99)),
-    size("M20", 20.0, 2.5, &[(2.5, 17.5), (2.0, 18.0), (1.5, 18.5), (1.0, 19.0)], [21.0, 22.0, 24.0], 33.0, 0.6, Some(40.71)),
-    size("M24", 24.0, 3.0, &[(3.0, 21.0), (2.0, 22.0), (1.5, 22.5), (1.0, 23.0)], [25.0, 26.0, 28.0], 40.0, 0.8, None),
-    size("M30", 30.0, 3.5, &[(3.5, 26.5), (3.0, 27.0), (2.0, 28.0), (1.5, 28.5), (1.0, 29.0)], [31.0, 33.0, 35.0], 50.0, 1.0, None),
-    size("M36", 36.0, 4.0, &[(4.0, 32.0), (3.0, 33.0), (2.0, 34.0), (1.5, 34.5)], [37.0, 39.0, 42.0], 58.0, 1.0, None),
-];
-
-impl Size {
-    /// ISO 2306's drill for a pitch of this size, if it lists one.
-    fn drill(&self, pitch: f64) -> Option<f64> {
-        self.drills.iter().find(|(p, _)| (p - pitch).abs() < 1e-9).map(|(_, d)| *d)
-    }
-}
-
-/// The sizes the tables know, smallest first.
-pub fn hole_sizes() -> Vec<&'static str> {
-    SIZES.iter().map(|s| s.name).collect()
-}
-
-fn find_size(name: &str) -> Result<&'static Size> {
-    let wanted = name.trim();
-    SIZES.iter().find(|s| s.name.eq_ignore_ascii_case(wanted)).ok_or_else(|| {
-        Error::InvalidInput(format!("\"{name}\" isn't a size the hole tables know: they're {}", hole_sizes().join(", ")))
-    })
-}
-
 /// A hole's thread, as noted.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ThreadCallout {
+    /// `M6`, or for the others with its pitch: `1/4-20 UNC`, `G 1/4`.
     pub size: String,
     pub major: f64,
     pub pitch: f64,
     /// How deep it goes from where the hole starts, or `None` all the way through.
     pub depth: Option<f64>,
+}
+
+impl ThreadCallout {
+    /// Whether it's a taper thread, 1 in 16 on its diameter: an NPT one. `major` is then the pipe's outside diameter.
+    pub fn tapered(&self) -> bool {
+        self.size.ends_with(" NPT")
+    }
 }
 
 /// One hole as made, for showing its callout and its thread.
@@ -272,6 +232,43 @@ enum Top {
     Cbore { radius: f64, depth: f64 },
     /// `half` is half the included angle.
     Csink { radius: f64, half: f64 },
+    /// A spot face, whose depth is worked out at each hole if it isn't given.
+    Spot { radius: f64, depth: Option<f64> },
+    /// A counterdrill: `depth` at its full diameter, and `half` half its point's included angle.
+    Cdrill { radius: f64, depth: f64, half: f64 },
+}
+
+impl Top {
+    /// How wide it is, for a hole of a radius.
+    fn radius(self, own: f64) -> f64 {
+        match self {
+            Top::Plain => own,
+            Top::Cbore { radius, .. } | Top::Csink { radius, .. } | Top::Spot { radius, .. } | Top::Cdrill { radius, .. } => radius,
+        }
+    }
+
+    /// How deep it goes before the hole's own diameter starts, and what it's called.
+    fn depth(self, own: f64) -> (f64, &'static str) {
+        match self {
+            Top::Plain => (0.0, "top"),
+            Top::Cbore { depth, .. } => (depth, "counterbore"),
+            Top::Csink { radius, half } => ((radius - own) / half.tan(), "countersink"),
+            Top::Spot { depth, .. } => (depth.unwrap_or(0.0), "spot face"),
+            Top::Cdrill { radius, depth, half } => (depth + (radius - own) / half.tan(), "counterdrill"),
+        }
+    }
+}
+
+/// How a hole ends, as its callout says it.
+enum Bottom {
+    /// Through, or as far as makes it so.
+    Through,
+    /// At its depth, with a drill point or flat.
+    Blind,
+    /// Up to something square to it.
+    Flat,
+    /// On a surface that isn't.
+    On(String),
 }
 
 /// A hole spec as numbers.
@@ -280,7 +277,7 @@ struct Dims {
     top: Top,
     /// Half the drill point's included angle, or `None` for a flat bottom.
     tip: Option<f64>,
-    thread: Option<(String, f64, f64, Option<f64>)>,
+    thread: Option<(hole_tables::Thread, f64, Option<f64>)>,
     /// How the callout starts, before the depth.
     words: String,
     /// What the feature's step should say about where a number came from.
@@ -306,12 +303,13 @@ fn angle(e: &Option<Expr>, default: f64, what: &str, top: f64, env: &Env) -> Res
 
 impl HoleSpec {
     fn dims(&self, env: &Env) -> Result<Dims> {
-        let size = self.size.as_deref().filter(|s| !s.trim().is_empty()).map(find_size).transpose()?;
-        if self.style != HoleStyle::Counterbore && (self.cbore_diameter.is_some() || self.cbore_depth.is_some()) {
-            return Err(Error::InvalidInput("cbore_diameter and cbore_depth are for a counterbored hole".into()));
+        let size = self.size.as_deref().filter(|s| !s.trim().is_empty()).map(hole_tables::find).transpose()?;
+        let size = size.as_ref();
+        if !matches!(self.style, HoleStyle::Counterbore | HoleStyle::SpotFace | HoleStyle::Counterdrill) && (self.cbore_diameter.is_some() || self.cbore_depth.is_some()) {
+            return Err(Error::InvalidInput("cbore_diameter and cbore_depth are for a counterbored hole, a spot faced or a counterdrilled one".into()));
         }
-        if self.style != HoleStyle::Countersink && (self.csink_diameter.is_some() || self.csink_angle.is_some()) {
-            return Err(Error::InvalidInput("csink_diameter and csink_angle are for a countersunk hole".into()));
+        if self.style != HoleStyle::Countersink && (self.csink_diameter.is_some() || (self.csink_angle.is_some() && self.style != HoleStyle::Counterdrill)) {
+            return Err(Error::InvalidInput("csink_diameter and csink_angle are for a countersunk hole, and csink_angle for a counterdrilled one".into()));
         }
         let mut thread = None;
         let mut notes = Vec::new();
@@ -319,30 +317,17 @@ impl HoleSpec {
         let mut words = String::new();
         let diameter = match (&self.tapped, size) {
             (Some(tapped), Some(s)) => {
-                let pitch = match &tapped.pitch {
-                    Some(p) => num(p, env)?,
-                    None => s.pitch,
-                };
-                if !(pitch >= 0.1 && pitch < s.major / 2.0) {
-                    return Err(Error::InvalidInput(format!("{}'s thread can't have a pitch of {pitch}", s.name)));
+                let found = s.thread(tapped.pitch.as_ref().map(|p| num(p, env)).transpose()?)?;
+                let drill = given.unwrap_or(found.drill);
+                if given.is_none() {
+                    notes.extend(found.note.clone());
                 }
-                // A fine pitch takes a bigger drill. A pitch ISO 2306 doesn't list for the size is drilled at the
-                // major diameter less the pitch, as the ones it lists nearly all are.
-                let drill = match (given, s.drill(pitch)) {
-                    (Some(d), _) => d,
-                    (None, Some(d)) => d,
-                    (None, None) => {
-                        let d = s.major - pitch;
-                        notes.push(format!("ISO 2306 lists no tap drill for {}×{}: it's drilled at the major diameter less the pitch, {}", s.name, up_to::short(pitch), up_to::short(d)));
-                        d
-                    }
-                };
                 if drill >= s.major {
                     return Err(Error::InvalidInput(format!("a tapped {} hole has to be drilled under {}, and {drill} isn't", s.name, up_to::short(s.major))));
                 }
                 let depth = positive(&tapped.depth, "thread depth", env)?;
-                thread = Some((s.name.to_string(), s.major, pitch, depth));
-                words.push_str(&format!("{}×{} tapped", s.name, up_to::short(pitch)));
+                words.push_str(&format!("{} tapped", found.words));
+                thread = Some((found, s.major, depth));
                 drill
             }
             (Some(_), None) => return Err(Error::InvalidInput("a tapped hole needs a size, like M6".into())),
@@ -352,25 +337,31 @@ impl HoleSpec {
                     Fit::Normal => 1,
                     Fit::Loose => 2,
                 };
-                let d = given.unwrap_or(s.clearance[fit]);
+                if s.pipe {
+                    return Err(Error::InvalidInput(format!("{} is a pipe thread, which is for a tapped hole", s.name)));
+                }
+                let d = given
+                    .or(s.clearance.map(|c| c[fit]))
+                    .ok_or_else(|| Error::InvalidInput(format!("the tables have no clearance hole for {}: give its diameter", s.name)))?;
                 words.push_str(&format!("{} clearance, ", s.name));
                 d
             }
             (None, None) => given.ok_or_else(|| Error::InvalidInput("a hole needs a diameter or a size, like M6".into()))?,
         };
         let radius = diameter / 2.0;
+        let missing = |plain: &str, table: &str| match size {
+            Some(s) => Error::InvalidInput(format!("the tables have no {table} for {}: give its dimensions", s.name)),
+            None => Error::InvalidInput(plain.into()),
+        };
         let top = match self.style {
             HoleStyle::Simple => Top::Plain,
             HoleStyle::Counterbore => {
                 let d = positive(&self.cbore_diameter, "counterbore diameter", env)?
-                    .or(size.map(|s| s.cbore))
-                    .ok_or_else(|| Error::InvalidInput("a counterbore needs cbore_diameter and cbore_depth, or a size".into()))?;
+                    .or(size.and_then(|s| s.cbore).map(|c| c.0))
+                    .ok_or_else(|| missing("a counterbore needs cbore_diameter and cbore_depth, or a size", "counterbore"))?;
                 let depth = positive(&self.cbore_depth, "counterbore depth", env)?
-                    .or(size.map(|s| s.major + s.allowance))
-                    .ok_or_else(|| Error::InvalidInput("a counterbore needs cbore_diameter and cbore_depth, or a size".into()))?;
-                if d / 2.0 <= radius + MIN_FEATURE {
-                    return Err(Error::InvalidInput(format!("a counterbore has to be wider than its hole, and ⌀{} isn't wider than ⌀{}", up_to::short(d), up_to::short(diameter))));
-                }
+                    .or(size.and_then(|s| s.cbore).map(|c| c.1))
+                    .ok_or_else(|| missing("a counterbore needs cbore_diameter and cbore_depth, or a size", "counterbore"))?;
                 Top::Cbore { radius: d / 2.0, depth }
             }
             HoleStyle::Countersink => {
@@ -381,13 +372,29 @@ impl HoleSpec {
                         None => return Err(Error::InvalidInput("a countersink needs csink_diameter, or a size".into())),
                     },
                 };
-                let a = angle(&self.csink_angle, 90.0, "countersink angle", 179.0, env)?;
-                if d / 2.0 <= radius + MIN_FEATURE {
-                    return Err(Error::InvalidInput(format!("a countersink has to be wider than its hole, and ⌀{} isn't wider than ⌀{}", up_to::short(d), up_to::short(diameter))));
-                }
+                let a = angle(&self.csink_angle, size.map_or(90.0, |s| s.csink_angle), "countersink angle", 179.0, env)?;
                 Top::Csink { radius: d / 2.0, half: (a / 2.0).to_radians() }
             }
+            HoleStyle::SpotFace => {
+                let d = positive(&self.cbore_diameter, "spot face diameter", env)?.or(size.and_then(|s| s.cbore).map(|c| c.0));
+                let d = d.ok_or_else(|| missing("a spot face needs cbore_diameter, or a size", "counterbore to take a spot face's diameter from"))?;
+                Top::Spot { radius: d / 2.0, depth: positive(&self.cbore_depth, "spot face depth", env)? }
+            }
+            HoleStyle::Counterdrill => {
+                let d = positive(&self.cbore_diameter, "counterdrill diameter", env)?;
+                let depth = positive(&self.cbore_depth, "counterdrill depth", env)?;
+                let (Some(d), Some(depth)) = (d, depth) else {
+                    return Err(Error::InvalidInput("a counterdrill needs cbore_diameter and cbore_depth, as there are no standard ones".into()));
+                };
+                let a = angle(&self.csink_angle, 118.0, "counterdrill angle", 179.0, env)?;
+                Top::Cdrill { radius: d / 2.0, depth, half: (a / 2.0).to_radians() }
+            }
         };
+        let radius_of_top = top.radius(radius);
+        if !matches!(top, Top::Plain) && radius_of_top <= radius + MIN_FEATURE {
+            let what = top.depth(radius).1;
+            return Err(Error::InvalidInput(format!("a {what} has to be wider than its hole, and ⌀{} isn't wider than ⌀{}", up_to::short(2.0 * radius_of_top), up_to::short(diameter))));
+        }
         let tip = angle(&self.tip_angle, 118.0, "tip angle", 180.0, env)?;
         let tip = (tip < 180.0 - 1e-9).then(|| (tip / 2.0).to_radians());
         Ok(Dims { radius, top, tip, thread, words, notes })
@@ -462,6 +469,7 @@ pub(super) fn drill(
     from_sketch: bool,
     opposite: bool,
     scope: &[(BodyId, Arc<Body>)],
+    all: &[Held],
     env: &Env,
     feature: FeatureId,
 ) -> Result<Drilled> {
@@ -469,7 +477,9 @@ pub(super) fn drill(
         return Err(Error::InvalidInput("a hole needs a part to go in".into()));
     }
     let dims = spec.dims(env)?;
-    let (frame, points): (Frame, Vec<(u32, [f64; 2])>) = match at {
+    // Each hole's number, where it goes, and which way in.
+    let flat = |frame: &Frame, list: Vec<(u32, [f64; 2])>| -> Vec<(u32, Vec3, Vec3)> { list.into_iter().map(|(n, xy)| (n, frame.point(xy[0], xy[1], 0.0), -frame.z)).collect() };
+    let points: Vec<(u32, Vec3, Vec3)> = match at {
         HoleAt::Sketch { sketch, points } => {
             let (frame, solved) = doc.solved_sketch(*sketch)?;
             let list: Vec<(u32, [f64; 2])> = if points.is_empty() {
@@ -497,7 +507,7 @@ pub(super) fn drill(
                     })
                     .collect::<Result<_>>()?
             };
-            (frame, list)
+            flat(&frame, list)
         }
         HoleAt::Plane { plane, points } => {
             if points.is_empty() {
@@ -505,26 +515,56 @@ pub(super) fn drill(
             }
             let frame = look.plane(plane)?;
             let list = points.iter().enumerate().map(|(k, p)| Ok((k as u32, [num(&p[0], env)?, num(&p[1], env)?]))).collect::<Result<_>>()?;
-            (frame, list)
+            flat(&frame, list)
+        }
+        HoleAt::Cylinder { face, points } => {
+            if points.is_empty() {
+                return Err(Error::InvalidInput("holes on a cylinder's face need points to go at".into()));
+            }
+            if from_sketch {
+                return Err(Error::InvalidInput("from_sketch is for holes at a sketch's or a plane's points, and these are on a face".into()));
+            }
+            let body = all.iter().map(|h| &h.body).find(|b| !find_faces(b, face).is_empty()).ok_or_else(|| Error::InvalidInput(format!("the face {} no longer exists in the model", face.text())))?;
+            let round = Round::of(body, face)?;
+            let at = |(k, p): (usize, &Point2)| -> Result<(u32, Vec3, Vec3)> {
+                let (along, degrees) = (num(&p[0], env)?, num(&p[1], env)?);
+                let q = round.point(along, degrees);
+                if !round.reaches(along) {
+                    let (lo, hi) = round.span;
+                    return Err(Error::InvalidInput(format!("hole {k} at {} is off the end of the face {}, which goes from {} to {} along its axis", place(q), face.text(), up_to::short(lo), up_to::short(hi))));
+                }
+                Ok((k as u32, q, round.inward(degrees)))
+            };
+            points.iter().enumerate().map(at).collect::<Result<_>>()?
         }
     };
-    if let Some((n, _)) = points.iter().find(|(n, _)| *n >= MAX_HOLE_NUMBER) {
+    if let Some((n, ..)) = points.iter().find(|(n, ..)| *n >= MAX_HOLE_NUMBER) {
         return Err(Error::InvalidInput(format!("holes are numbered below {MAX_HOLE_NUMBER}, and point {n} isn't")));
     }
-    let d = if opposite { frame.z } else { -frame.z };
+    if let HoleEnd::UpTo(ExtrudeEnd::Blind | ExtrudeEnd::ThroughAll | ExtrudeEnd::UpToNext) = end {
+        return Err(Error::InvalidInput("a hole goes up to a face, a plane, a part or a vertex".into()));
+    }
+    let reach_of = up_to::Reach {
+        all,
+        scope,
+        mode: Mode::Remove,
+        env,
+        tag: feature.0,
+        plane: match end {
+            HoleEnd::UpTo(ExtrudeEnd::UpToPlane(p)) => Some(look.plane(p)?),
+            _ => None,
+        },
+    };
     let indexes: Vec<Index> = scope.iter().map(|(_, b)| Index::new(b)).collect();
     let mut bounds = scope[0].1.aabb();
     for (_, b) in &scope[1..] {
         bounds.union(&b.aabb());
     }
-    let top_radius = match dims.top {
-        Top::Plain => dims.radius,
-        Top::Cbore { radius, .. } | Top::Csink { radius, .. } => radius,
-    };
+    let top_radius = dims.top.radius(dims.radius);
     let mut out = Drilled { tools: Vec::new(), callouts: Vec::new(), notes: dims.notes.clone() };
     let mut done: Vec<(u32, Vec3)> = Vec::new();
-    for (n, xy) in points {
-        let q = frame.point(xy[0], xy[1], 0.0);
+    for (n, q, inward) in points {
+        let d = if opposite { -inward } else { inward };
         if let Some((m, _)) = done.iter().find(|(_, p)| p.dist(q) <= TOL) {
             out.notes.push(format!("holes {m} and {n} are at the same place, {}, so there's one hole there", place(q)));
             continue;
@@ -546,14 +586,26 @@ pub(super) fn drill(
         };
         let s = q + d * start;
         let back = if from_sketch { 0.0 } else { clearance(&indexes, s, d, top_radius, reach + top_radius) };
-        // How deep its full diameter goes from `s`.
-        let (depth, through) = match end {
+        let top = match dims.top {
+            Top::Spot { radius, depth: None } => {
+                let low = lowest(&indexes, s, d, radius, reach + radius);
+                if low <= 10.0 * TOL {
+                    return Err(Error::InvalidInput(format!("hole {n} at {} is on a face already flat and square to it, so its spot face would take nothing: give it a cbore_depth", place(s))));
+                }
+                Top::Spot { radius, depth: Some(low * 1.03) }
+            }
+            top => top,
+        };
+        let (top_depth, top_name) = top.depth(dims.radius);
+        // How deep its full diameter goes from `s`, and how it ends.
+        let mut on = None;
+        let (depth, bottom) = match end {
             HoleEnd::Blind(e) => {
                 let h = num(e, env)?;
                 if !(h >= MIN_FEATURE && h <= MAX_COORD) {
                     return Err(Error::InvalidInput(format!("a hole's depth has to be at least {MIN_FEATURE}, and {h} isn't")));
                 }
-                (h, false)
+                (h, Bottom::Blind)
             }
             HoleEnd::ThroughAll => {
                 let mut far = f64::NEG_INFINITY;
@@ -563,12 +615,32 @@ pub(super) fn drill(
                 if far <= MIN_FEATURE {
                     return Err(Error::InvalidInput(format!("hole {n} at {} has nothing ahead of it to go through: \"opposite\" goes the other way", place(s))));
                 }
-                (far * 1.01 + 1.0, true)
+                (far * 1.01 + 1.0, Bottom::Through)
             }
-            HoleEnd::UpToNext => (through_first_wall(&indexes, s, d, dims.radius, reach, n)?, true),
+            HoleEnd::UpToNext => (through_first_wall(&indexes, s, d, dims.radius, reach, n)?, Bottom::Through),
+            HoleEnd::UpTo(end) => {
+                let across = Frame::from_z(s, d);
+                let stop = up_to::hole_stop(dims.radius, &across, end, &reach_of).map_err(|e| at_hole(n, s, e))?;
+                let (depth, first, bottom) = match stop {
+                    Stop::Square(h) => (h, h, Bottom::Flat),
+                    Stop::On(o) => {
+                        let said = (o.depth, o.first, Bottom::On(o.label.clone()));
+                        on = Some(o);
+                        said
+                    }
+                };
+                if top_depth >= first - MIN_FEATURE {
+                    return Err(Error::InvalidInput(format!("hole {n}'s {top_name} goes {}, and where the hole ends is only {} in", up_to::short(top_depth), up_to::short(first))));
+                }
+                // Where the part ends too, or past it, it's a hole through.
+                let end_at = start + depth;
+                let within = line.iter().any(|(a, b)| *a < end_at - AHEAD && *b > end_at + AHEAD);
+                (depth, if within { bottom } else { Bottom::Through })
+            }
         };
-        let tip_length = match (through, dims.tip) {
-            (false, Some(half)) => dims.radius / half.tan(),
+        let through = matches!(bottom, Bottom::Through);
+        let tip_length = match (&bottom, dims.tip) {
+            (Bottom::Blind, Some(half)) => dims.radius / half.tan(),
             _ => 0.0,
         };
         // A hole starting at the sketch has to reach the part somewhere along its length.
@@ -576,10 +648,10 @@ pub(super) fn drill(
             return Err(Error::InvalidInput(format!("hole {n} at {} doesn't reach the part from the sketch", place(q))));
         }
         // A blind hole whose full diameter ends outside the part, along its axis, goes through, as asked: say so.
-        if !through {
-            let bottom = start + depth;
-            if !line.iter().any(|(a, b)| *a < bottom - AHEAD && *b > bottom + AHEAD) {
-                let out_at = line.iter().filter(|(a, b)| *a < bottom && *b > start + AHEAD).map(|(_, b)| *b).fold(start, f64::max) - start;
+        if matches!(bottom, Bottom::Blind) {
+            let end_at = start + depth;
+            if !line.iter().any(|(a, b)| *a < end_at - AHEAD && *b > end_at + AHEAD) {
+                let out_at = line.iter().filter(|(a, b)| *a < end_at && *b > start + AHEAD).map(|(_, b)| *b).fold(start, f64::max) - start;
                 out.notes.push(format!(
                     "hole {n} at {} is {} deep, and the part ends {} in along its axis, so it goes right through",
                     place(s),
@@ -588,18 +660,11 @@ pub(super) fn drill(
                 ));
             }
         }
-        let pick = match dims.top {
-            Top::Plain => None,
-            Top::Cbore { depth: c, .. } => Some((c, "counterbore")),
-            Top::Csink { radius, half } => Some(((radius - dims.radius) / half.tan(), "countersink")),
-        };
-        if let Some((c, what)) = pick {
-            if c >= depth - MIN_FEATURE {
-                return Err(Error::InvalidInput(format!("hole {n}'s {what} goes {}, as deep as the hole or deeper", up_to::short(c))));
-            }
+        if top_depth >= depth - MIN_FEATURE {
+            return Err(Error::InvalidInput(format!("hole {n}'s {top_name} goes {}, as deep as the hole or deeper", up_to::short(top_depth))));
         }
         let thread = match &dims.thread {
-            Some((size, major, pitch, given)) => {
+            Some((thread, major, given)) => {
                 if let (Some(t), false) = (given, through) {
                     if *t > depth + TOL {
                         return Err(Error::InvalidInput(format!("hole {n}'s thread goes {}, deeper than the hole's {}", up_to::short(*t), up_to::short(depth))));
@@ -610,15 +675,129 @@ pub(super) fn drill(
                     (None, true) => None,
                     (None, false) => Some(depth),
                 };
-                Some(ThreadCallout { size: size.clone(), major: *major, pitch: *pitch, depth })
+                Some(ThreadCallout { size: thread.size.clone(), major: *major, pitch: thread.pitch, depth })
             }
             None => None,
         };
-        let tool = cutter(&dims, s, d, back, depth, tip_length, n, feature.0)?;
+        // How far past its widest a countersink's cone carries on back.
+        let (past, back) = match top {
+            Top::Csink { radius, half } if back > 0.0 => {
+                let past = radius * PAST_RIM;
+                let further = back.max(past / half.tan() + past);
+                if clear_behind(&indexes, s, d, radius + past, further, reach + radius) { (past, further) } else { (0.0, back) }
+            }
+            _ => (0.0, back),
+        };
+        let tool = match &on {
+            None => cutter(&dims, top, past, s, d, back, depth, tip_length, n, feature.0)?,
+            Some(o) => {
+                let slot = |face: HoleFace| SLOT_HOLE_BASE + n * HOLE_PARTS + face.part();
+                let long = cutter(&dims, top, past, s, d, back, o.past * 1.05 + 1.0, 0.0, n, feature.0)?;
+                o.cut(long, slot(HoleFace::Top), slot(HoleFace::Floor), (top_radius + past, -back, top_depth)).map_err(|e| at_hole(n, s, e))?
+            }
+        };
         out.tools.push(tool);
-        out.callouts.push(HoleCallout { feature, number: n, start: s, direction: d, text: callout(&dims, depth, through), thread });
+        out.callouts.push(HoleCallout { feature, number: n, start: s, direction: d, text: callout(&dims, top, depth, &bottom), thread });
     }
     Ok(out)
+}
+
+/// An error about one hole, saying which.
+fn at_hole(n: u32, s: Vec3, e: Error) -> Error {
+    match e {
+        Error::InvalidInput(why) => Error::InvalidInput(format!("hole {n} at {}: {why}", place(s))),
+        Error::Unsupported(why) => Error::Unsupported(format!("hole {n} at {}: {why}", place(s))),
+        other => other,
+    }
+}
+
+/// A cylinder's face to put holes on.
+struct Round {
+    frame: Frame,
+    radius: f64,
+    /// Whether the part is outside the cylinder, as round a bore.
+    bore: bool,
+    /// Where the face starts and ends along its axis.
+    span: (f64, f64),
+}
+
+impl Round {
+    fn of(body: &Body, key: &FaceKey) -> Result<Round> {
+        let found = find_one(body, key)?;
+        let mut out: Option<Round> = None;
+        for f in found {
+            let face = &body.faces[f];
+            let Surface::Cylinder { frame, radius } = face.surface else {
+                return Err(Error::InvalidInput(format!("the face {} isn't a cylinder's: holes on any other go at a plane's or a sketch's points", key.text())));
+            };
+            let round = out.get_or_insert(Round { frame, radius, bore: face.flipped, span: (f64::INFINITY, f64::NEG_INFINITY) });
+            let one = round.frame.x.dist(frame.x) < 1e-9 && round.frame.z.dist(frame.z) < 1e-9 && round.frame.origin.dist(frame.origin) <= TOL && (round.radius - radius).abs() <= TOL;
+            if !one || round.bore != face.flipped {
+                return Err(Error::InvalidInput(format!("the name {} covers faces of more than one cylinder: pick one by its key", key.text())));
+            }
+            for c in face.loops.iter().flatten() {
+                let edge = &body.edges[c.edge];
+                for k in 0..=16 {
+                    let h = (edge.curve.eval(edge.t0 + (edge.t1 - edge.t0) * k as f64 / 16.0) - frame.origin).dot(frame.z);
+                    round.span = (round.span.0.min(h), round.span.1.max(h));
+                }
+            }
+        }
+        out.ok_or_else(|| Error::InvalidInput(format!("the face {} no longer exists in the model", key.text())))
+    }
+
+    fn outward(&self, degrees: f64) -> Vec3 {
+        let (s, c) = degrees.to_radians().sin_cos();
+        self.frame.x * c + self.frame.y * s
+    }
+
+    fn inward(&self, degrees: f64) -> Vec3 {
+        self.outward(degrees) * if self.bore { 1.0 } else { -1.0 }
+    }
+
+    fn point(&self, along: f64, degrees: f64) -> Vec3 {
+        self.frame.origin + self.frame.z * along + self.outward(degrees) * self.radius
+    }
+
+    fn reaches(&self, along: f64) -> bool {
+        along >= self.span.0 - TOL && along <= self.span.1 + TOL
+    }
+}
+
+/// Where a point is on a cylinder's face, as `HoleAt::Cylinder` takes it: how far along its axis, from the point
+/// `faces_list` gives as the axis's, and how many degrees round it, from -180 to 180, counterclockwise looking against the
+/// axis's direction. A point off the face is moved square to the axis onto it.
+pub fn on_cylinder(body: &Body, face: &FaceKey, at: Vec3) -> Result<[f64; 2]> {
+    let round = Round::of(body, face)?;
+    let l = round.frame.to_local(at);
+    if l.x.hypot(l.y) <= TOL {
+        return Err(Error::InvalidInput(format!("{} is on the axis of the face {}, so it isn't on any side of it", place(at), face.text())));
+    }
+    Ok([l.z, l.y.atan2(l.x).to_degrees()])
+}
+
+/// How far ahead of `s` the face a hole goes in through gets, within `top` of its axis, for a spot face to clean it up:
+/// from the same rays as `clearance`. A face falling away steeper than 80 degrees is the edge of what's to be spot faced,
+/// and it and all beyond it on that side are left alone, and so is what stands over the hole.
+fn lowest(indexes: &[Index], s: Vec3, d: Vec3, top: f64, reach: f64) -> f64 {
+    let across = Frame::from_z(s, d);
+    let mut low: f64 = 0.0;
+    for k in 0..DIRECTIONS {
+        let a = TAU * k as f64 / DIRECTIONS as f64;
+        let (mut level, mut from) = (0.0f64, 0.0f64);
+        for j in 1..=RINGS {
+            let rho = top * j as f64 / RINGS as f64;
+            let Some(line) = spans_square(indexes, across.point(rho * a.cos(), rho * a.sin(), 0.0), d, reach) else { continue };
+            let Some(&(enter, _, square)) = line.iter().find(|(_, b, _)| *b > level + AHEAD) else { continue };
+            if (enter - level).abs() > 10.0 * TOL && (square < STEEP_COS || (enter - level).abs() > (rho - from) * STEEP) {
+                break;
+            }
+            low = low.max(enter);
+            level = enter;
+            from = rho;
+        }
+    }
+    low
 }
 
 /// Rays round a hole's axis, in each ring, for finding the face it goes in through and the wall it goes through.
@@ -629,6 +808,20 @@ const RINGS: usize = 6;
 const STEEP: f64 = 5.671_281_819_617_709;
 /// A face steeper than 80 degrees to the plane square to a hole's axis: cos 80 degrees.
 const STEEP_COS: f64 = 0.173_648_177_666_930_4;
+
+/// How much further than its widest a countersink's cone carries on back, by its radius, where there's nothing there to cut.
+const PAST_RIM: f64 = 0.02;
+
+/// Whether there's nothing of the parts from `s` to `back` behind it, within `radius` of the axis. A shaft's face falls away
+/// from a countersink's rim on it, and touches it at the two places along the shaft, which the kernel can't cut along. With
+/// nothing there behind, carrying the cone on past its rim takes nothing more, and goes through the face everywhere.
+fn clear_behind(indexes: &[Index], s: Vec3, d: Vec3, radius: f64, back: f64, reach: f64) -> bool {
+    let across = Frame::from_z(s, d);
+    (0..=DIRECTIONS * RINGS).all(|k| {
+        let (a, rho) = (TAU * (k % DIRECTIONS) as f64 / DIRECTIONS as f64, radius * k.div_ceil(DIRECTIONS) as f64 / RINGS as f64);
+        spans(indexes, across.point(rho * a.cos(), rho * a.sin(), 0.0), d, reach).is_some_and(|line| line.iter().all(|(from, to)| *from >= -10.0 * TOL || *to < -back))
+    })
+}
 
 /// How far behind `s` a hole's top has to carry on to clear the face it goes in through, within `top` of its axis.
 /// Rays along the axis, in rings round it out to `top`, find where that face is. Going out from the axis, a face that
@@ -707,22 +900,33 @@ fn through_first_wall(indexes: &[Index], s: Vec3, d: Vec3, radius: f64, reach: f
 /// The solid a hole cuts: its profile turned round its axis, from `back` behind `s` to `depth` past it, and its drill
 /// point. Its faces are named for hole `n`.
 #[allow(clippy::too_many_arguments)]
-fn cutter(dims: &Dims, s: Vec3, d: Vec3, back: f64, depth: f64, tip_length: f64, n: u32, feature: u32) -> Result<Body> {
+fn cutter(dims: &Dims, top: Top, past: f64, s: Vec3, d: Vec3, back: f64, depth: f64, tip_length: f64, n: u32, feature: u32) -> Result<Body> {
     let r = dims.radius;
     // Corners down one side of the profile, each with the face that starts at it.
     let mut corners: Vec<(Vec2, u32)> = vec![(v2(0.0, -back), HoleFace::Top.part())];
-    match dims.top {
+    match top {
         Top::Plain => corners.push((v2(r, -back), HoleFace::Bore.part())),
         Top::Cbore { radius, depth: c } => {
             corners.push((v2(radius, -back), HoleFace::Cbore.part()));
             corners.push((v2(radius, c), HoleFace::CboreFloor.part()));
             corners.push((v2(r, c), HoleFace::Bore.part()));
         }
+        Top::Spot { radius, depth } => {
+            let c = depth.expect("worked out for each hole");
+            corners.push((v2(radius, -back), HoleFace::Cbore.part()));
+            corners.push((v2(radius, c), HoleFace::CboreFloor.part()));
+            corners.push((v2(r, c), HoleFace::Bore.part()));
+        }
+        Top::Cdrill { radius, depth: c, half } => {
+            corners.push((v2(radius, -back), HoleFace::Cbore.part()));
+            corners.push((v2(radius, c), HoleFace::Csink.part()));
+            corners.push((v2(r, c + (radius - r) / half.tan()), HoleFace::Bore.part()));
+        }
         Top::Csink { radius, half } => {
             // Behind where it starts, it carries on back at its widest, as a counterbore would: a cone carried on back
-            // would cut a slanted face ever wider.
-            corners.push((v2(radius, -back), HoleFace::Csink.part()));
-            corners.push((v2(radius, 0.0), HoleFace::Csink.part()));
+            // would cut a slanted face ever wider. Where there's nothing behind to cut, the cone goes on a little.
+            corners.push((v2(radius + past, -back), HoleFace::Csink.part()));
+            corners.push((v2(radius + past, -past / half.tan()), HoleFace::Csink.part()));
             corners.push((v2(r, (radius - r) / half.tan()), HoleFace::Bore.part()));
         }
     }
@@ -751,31 +955,38 @@ fn cutter(dims: &Dims, s: Vec3, d: Vec3, back: f64, depth: f64, tip_length: f64,
     Ok(body)
 }
 
-fn callout(dims: &Dims, depth: f64, through: bool) -> String {
+fn callout(dims: &Dims, top: Top, depth: f64, bottom: &Bottom) -> String {
     let mm = up_to::short;
     let mut text = dims.words.clone();
-    let deep = |x: f64| if through { "through".to_string() } else { format!("{} deep", mm(x)) };
+    let through = matches!(bottom, Bottom::Through);
+    let deep = match bottom {
+        Bottom::Through => "through".to_string(),
+        Bottom::Blind | Bottom::Flat => format!("{} deep", mm(depth)),
+        Bottom::On(_) => format!("{} deep on its axis", mm(depth)),
+    };
     match &dims.thread {
-        Some((_, _, _, given)) => {
+        Some((_, _, given)) => {
             let thread_depth = match (given, through) {
                 (Some(t), _) => format!("{} deep", mm(*t)),
                 (None, true) => "through".into(),
                 (None, false) => format!("{} deep", mm(depth)),
             };
-            text = format!("{text} {thread_depth}, drill ⌀{} {}", mm(2.0 * dims.radius), deep(depth));
+            text = format!("{text} {thread_depth}, drill ⌀{} {deep}", mm(2.0 * dims.radius));
         }
-        None => text.push_str(&format!("⌀{} {}", mm(2.0 * dims.radius), deep(depth))),
+        None => text.push_str(&format!("⌀{} {deep}", mm(2.0 * dims.radius))),
     }
-    match dims.top {
+    match top {
         Top::Plain => {}
         Top::Cbore { radius, depth: c } => text.push_str(&format!(", counterbore ⌀{} {} deep", mm(2.0 * radius), mm(c))),
         Top::Csink { radius, half } => text.push_str(&format!(", countersink ⌀{} × {}°", mm(2.0 * radius), mm((2.0 * half).to_degrees()))),
+        Top::Spot { radius, depth } => text.push_str(&format!(", spot face ⌀{} {} deep", mm(2.0 * radius), mm(depth.unwrap_or(0.0)))),
+        Top::Cdrill { radius, depth: c, half } => text.push_str(&format!(", counterdrill ⌀{} {} deep × {}°", mm(2.0 * radius), mm(c), mm((2.0 * half).to_degrees()))),
     }
-    if !through {
-        match dims.tip {
-            Some(half) => text.push_str(&format!(", {}° point", mm((2.0 * half).to_degrees()))),
-            None => text.push_str(", flat bottom"),
-        }
+    match (bottom, dims.tip) {
+        (Bottom::Through, _) => {}
+        (Bottom::Blind, Some(half)) => text.push_str(&format!(", {}° point", mm((2.0 * half).to_degrees()))),
+        (Bottom::Blind, None) | (Bottom::Flat, _) => text.push_str(", flat bottom"),
+        (Bottom::On(label), _) => text.push_str(&format!(", ending on {label}")),
     }
     text
 }

@@ -417,7 +417,7 @@ fn wires_for_revolving(profile: &Profile) -> Result<Vec<Wire>> {
 }
 
 /// The surface swept by a profile segment revolving about `f.z`.
-fn surface_of_seg(seg: &Seg, f: &Frame) -> Surface {
+pub(crate) fn surface_of_seg(seg: &Seg, f: &Frame) -> Surface {
     match seg.geom {
         SegGeom::Spline(ref c) => Surface::Revolved { frame: *f, curve: Arc::new(PlaneCurve::new((**c).clone())) },
         SegGeom::Line { a, b } => {

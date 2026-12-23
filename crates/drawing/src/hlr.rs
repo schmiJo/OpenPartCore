@@ -41,13 +41,47 @@ impl ViewFrame {
 }
 
 /// A circle seen face on: where its center is in the view, its radius, and its center in the model.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Circle {
     pub center: Vec2,
     pub radius: f64,
     pub at: Vec3,
-    /// How much of the circle the body's edges go round, in radians.
+    /// How far the body's edges go round the circle, in radians, each edge counted: a hole's two rims are twice round.
     pub sweep: f64,
+    /// Where each of those edges is on it, from and to, in radians anticlockwise from the view's right.
+    pub arcs: Vec<(f64, f64)>,
+}
+
+impl Circle {
+    /// How much of the circle there are edges on, in radians, each place counted once.
+    pub fn covered(&self) -> f64 {
+        // Each arc unrolled from 0, one past the full turn in two.
+        let mut spans: Vec<(f64, f64)> = Vec::new();
+        for &(a, b) in &self.arcs {
+            let from = a.rem_euclid(TAU);
+            let to = from + (b - a).min(TAU);
+            spans.push((from, to.min(TAU)));
+            if to > TAU {
+                spans.push((0.0, to - TAU));
+            }
+        }
+        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let (mut sum, mut end) = (0.0, 0.0f64);
+        for (a, b) in spans {
+            sum += (b - a.max(end)).max(0.0);
+            end = end.max(b);
+        }
+        sum
+    }
+
+    pub fn whole(&self) -> bool {
+        self.covered() > TAU - 1e-6
+    }
+
+    /// Whether there's an edge on it at an angle.
+    pub fn has(&self, angle: f64) -> bool {
+        self.arcs.iter().any(|&(a, b)| (angle - a + 1e-9).rem_euclid(TAU) <= b - a + 2e-9)
+    }
 }
 
 /// What a view shows, in the model's units, in the view's plane.
@@ -197,44 +231,47 @@ fn onto_outline(surface: &Surface, p: Vec3, toward: Vec3) -> Vec3 {
 
 /// Splits a run of points along a curve into what's seen and what's hidden, adding each piece to `seen` or `hidden`.
 /// Between samples whose answers differ, the change is found by halving. Points closer together than `step` in the
-/// view aren't sampled further.
-fn split_by_sight(points: &[Vec3], view: &ViewFrame, screen: &Screen, margin: f64, step: f64, seen: &mut Vec<Vec<Vec2>>, hidden: Option<&mut Vec<Vec<Vec2>>>) {
+/// view aren't sampled further. `off` moves each point to where it's looked at from, if that isn't where it is.
+fn split_by_sight(points: &[Vec3], off: &[Vec3], view: &ViewFrame, screen: &Screen, margin: f64, step: f64, seen: &mut Vec<Vec<Vec2>>, hidden: Option<&mut Vec<Vec<Vec2>>>) {
     if points.len() < 2 {
         return;
     }
-    let hidden_at = |p: Vec3| screen.covered(view.flat(p), view.depth(p), margin);
+    let hidden_at = |(p, o): (Vec3, Vec3)| screen.covered(view.flat(p + o), view.depth(p + o), margin);
+    let off_at = |i: usize| off.get(i).copied().unwrap_or(Vec3::ZERO);
     // Every sample, close enough together in the view.
-    let mut samples: Vec<Vec3> = vec![points[0]];
-    for w in points.windows(2) {
+    let mut samples: Vec<(Vec3, Vec3)> = vec![(points[0], off_at(0))];
+    for (i, w) in points.windows(2).enumerate() {
+        let (from, to) = (off_at(i), off_at(i + 1));
         let n = ((view.flat(w[1]) - view.flat(w[0])).norm() / step).ceil().clamp(1.0, 2000.0) as usize;
         for k in 1..=n {
-            samples.push(w[0] + (w[1] - w[0]) * (k as f64 / n as f64));
+            let t = k as f64 / n as f64;
+            samples.push((w[0] + (w[1] - w[0]) * t, from + (to - from) * t));
         }
     }
     let states: Vec<bool> = samples.iter().map(|p| hidden_at(*p)).collect();
     let mut runs: Vec<(bool, Vec<Vec2>)> = Vec::new();
-    let mut current: Vec<Vec2> = vec![view.flat(samples[0])];
+    let mut current: Vec<Vec2> = vec![view.flat(samples[0].0)];
     let mut state = states[0];
     for i in 1..samples.len() {
         if states[i] == state {
-            current.push(view.flat(samples[i]));
+            current.push(view.flat(samples[i].0));
             continue;
         }
         // Where it changes, between this sample and the last.
         let (mut a, mut b) = (samples[i - 1], samples[i]);
         for _ in 0..24 {
-            let m = (a + b) * 0.5;
+            let m = ((a.0 + b.0) * 0.5, (a.1 + b.1) * 0.5);
             if hidden_at(m) == state {
                 a = m;
             } else {
                 b = m;
             }
         }
-        let at = view.flat((a + b) * 0.5);
+        let at = view.flat((a.0 + b.0) * 0.5);
         current.push(at);
         runs.push((state, std::mem::take(&mut current)));
         current.push(at);
-        current.push(view.flat(samples[i]));
+        current.push(view.flat(samples[i].0));
         state = states[i];
     }
     runs.push((state, current));
@@ -271,8 +308,24 @@ fn lies_on(run: &[Vec2], lines: &[Vec<Vec2>], tol: f64) -> bool {
     run.iter().all(|p| near(*p)) && run.windows(2).all(|w| near((w[0] + w[1]) * 0.5))
 }
 
-/// How fine a body's mesh is for a drawing of it, in the model's units: a size's ten-thousandth, and no coarser than
-/// what's asked.
+/// Leaves out the points of a run that lie straight between their neighbours, as the samples along a straight edge do.
+fn straighten(run: &mut Vec<Vec2>, tol: f64) {
+    let mut kept: Vec<Vec2> = Vec::with_capacity(run.len());
+    for i in 0..run.len() {
+        if let (Some(a), Some(b)) = (kept.last(), run.get(i + 1)) {
+            let (d, r) = (*b - *a, run[i] - *a);
+            let along = r.dot(d);
+            if along >= 0.0 && along <= d.dot(d) && d.cross(r).abs() <= tol * d.norm() {
+                continue;
+            }
+        }
+        kept.push(run[i]);
+    }
+    *run = kept;
+}
+
+/// How fine a body's mesh is for a drawing of it, in the model's units: as fine as asked, but no finer than a
+/// ten-thousandth of its size.
 pub fn mesh_chord(body: &Body, finest: f64) -> f64 {
     (body.aabb().diagonal() * 1e-4).max(finest).max(1e-6)
 }
@@ -324,9 +377,9 @@ pub fn project(body: &Body, view: &ViewFrame, chord: f64, hidden: bool) -> cores
             continue;
         }
         if smooth && !outline {
-            split_by_sight(line, view, &screen, margin, step, &mut out.tangent, None);
+            split_by_sight(line, &[], view, &screen, margin, step, &mut out.tangent, None);
         } else {
-            split_by_sight(line, view, &screen, margin, step, &mut out.visible, hidden.then_some(&mut out.hidden));
+            split_by_sight(line, &[], view, &screen, margin, step, &mut out.visible, hidden.then_some(&mut out.hidden));
         }
         // A circle seen face on.
         if let Curve::Circle { frame, radius } = &body.edges[e].curve {
@@ -334,9 +387,15 @@ pub fn project(body: &Body, view: &ViewFrame, chord: f64, hidden: bool) -> cores
                 let center = view.flat(frame.origin);
                 let edge = &body.edges[e];
                 let sweep = (edge.t1 - edge.t0).abs();
+                let out_to = view.flat(frame.point(edge.t0.min(edge.t1).cos(), edge.t0.min(edge.t1).sin(), 0.0) - frame.origin);
+                let from = out_to.y.atan2(out_to.x);
+                let arc = if frame.z.dot(view.toward) > 0.0 { (from, from + sweep) } else { (from - sweep, from) };
                 match out.circles.iter_mut().find(|c| c.center.dist(center) < 1e-9 * size && (c.radius - radius).abs() < 1e-9 * size) {
-                    Some(c) => c.sweep += sweep,
-                    None => out.circles.push(Circle { center, radius: *radius, at: frame.origin, sweep }),
+                    Some(c) => {
+                        c.sweep += sweep;
+                        c.arcs.push(arc);
+                    }
+                    None => out.circles.push(Circle { center, radius: *radius, at: frame.origin, sweep, arcs: vec![arc] }),
                 }
             }
         }
@@ -400,7 +459,17 @@ pub fn project(body: &Body, view: &ViewFrame, chord: f64, hidden: bool) -> cores
         }
         let surface = &body.faces[face].surface;
         let points: Vec<Vec3> = run.iter().map(|k| onto_outline(surface, point_on[k], view.toward)).collect();
-        split_by_sight(&points, view, &screen, margin, step, &mut out.visible, hidden.then_some(&mut out.hidden));
+        // One traced on the mesh is a little inside the surface, and just beside it, the mesh in front reaches farther out: so it's
+        // looked at from just off the surface, clear of its own face. How far that is, is no more than the mesh is off.
+        let off: Vec<Vec3> = points
+            .iter()
+            .map(|p| {
+                let n = surface.normal(surface.project(*p)) * if body.faces[face].flipped { -1.0 } else { 1.0 };
+                let flat = n - view.toward * n.dot(view.toward);
+                if flat.norm() > 0.5 { flat.normalized() * margin } else { Vec3::ZERO }
+            })
+            .collect();
+        split_by_sight(&points, &off, view, &screen, margin, step, &mut out.visible, hidden.then_some(&mut out.hidden));
     }
     // A line drawn twice, or a hidden one lying under one that's seen, as a back face's edge behind its front's, is drawn
     // once, as seen.
@@ -419,6 +488,11 @@ pub fn project(body: &Body, view: &ViewFrame, chord: f64, hidden: bool) -> cores
         }
     }
     out.hidden = kept_hidden;
+    for runs in [&mut out.visible, &mut out.hidden, &mut out.tangent] {
+        for run in runs.iter_mut() {
+            straighten(run, 1e-10 * size);
+        }
+    }
     // Axes of round faces seen side on, from end to end of the face.
     for (f, face) in body.faces.iter().enumerate() {
         let (Surface::Cylinder { frame, .. } | Surface::Cone { frame, .. }) = &face.surface else { continue };
