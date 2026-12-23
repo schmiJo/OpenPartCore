@@ -1429,6 +1429,20 @@ fn holes_list_says_what_each_hole_is() {
     let faces = c.ok("faces_list", "{}");
     assert!(faces.contains("f2:tip.1"), "{faces}");
     assert!(parsed(&c.ok("holes_list", r#"{"upto":0}"#)).as_array().unwrap().is_empty());
+    // A pipe thread round a shaft's side, from the direction its face says degrees are counted from, up to a plane across it.
+    c.ok("document_new", "{}");
+    c.ok("feature_add", r#"{"feature":{"type":"solid","shape":"cylinder","radius":20,"height":50}}"#);
+    let faces = parsed(&c.ok("faces_list", "{}"));
+    let side = faces.as_array().unwrap().iter().find(|f| f.get("surface").and_then(Value::as_str) == Some("cylinder")).unwrap().clone();
+    let axis = side.get("axis").unwrap();
+    let (point, zero, key) = (numbers(axis.get("point").unwrap()), numbers(axis.get("zero").unwrap()), side.get("key").and_then(Value::as_str).unwrap());
+    c.ok("feature_add", &format!(r#"{{"feature":{{"type":"hole","face":"{key}","points":[[25,0]],"size":"1/4 NPT","tapped":true,"end":{{"type":"up_to_vertex","vertex":{{"point":[0,0,0]}}}}}}}}"#));
+    let list = parsed(&c.ok("holes_list", "{}"));
+    let hole = &list.as_array().unwrap()[0];
+    assert_eq!(hole.get("callout").and_then(Value::as_str), Some("1/4-18 NPT tapped 20 deep, drill ⌀11.1125 20 deep, flat bottom"));
+    assert_eq!(hole.get("thread").unwrap().get("tapered"), Some(&Value::Bool(true)));
+    let want: Vec<f64> = (0..3).map(|i| point[i] + 20.0 * zero[i] + if i == 2 { 25.0 } else { 0.0 }).collect();
+    assert!(numbers(hole.get("start").unwrap()).iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-9), "{hole:?} against {want:?}");
 }
 
 #[test]

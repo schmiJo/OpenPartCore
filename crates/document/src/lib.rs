@@ -41,6 +41,7 @@ use std::sync::Arc;
 pub mod follow;
 mod file_text;
 mod hole;
+mod hole_tables;
 mod keys;
 mod picks;
 mod planes;
@@ -55,9 +56,10 @@ pub use sheet_metal::{Alignment, BendPosition, Corner, FlatBend, FlatEdge, FlatP
 use keys::Keys;
 pub use file_text::FileText;
 pub use rib::RibDirection;
-pub use hole::{hole_sizes, Fit, HoleAt, HoleCallout, HoleEnd, HoleFace, HoleSpec, HoleStyle, Tapped, ThreadCallout};
+pub use hole::{on_cylinder, Fit, HoleAt, HoleCallout, HoleEnd, HoleFace, HoleSpec, HoleStyle, Tapped, ThreadCallout};
 pub use planes::{default_x, line_ref_value, plane_ref_value, point_ref_value, read_line_ref, read_plane_ref, read_point_ref, AlongEdge, LineRef, PlaneDef, PlaneRef, PointRef, TangentAt};
 use planes::{Geo, Looker};
+pub use hole_tables::hole_sizes;
 pub use keys::{face_keys, find_faces, find_one, FaceKey};
 pub use picks::{edge_picks, vertex_picks};
 
@@ -1077,6 +1079,28 @@ pub enum ExtrudeEnd {
     UpToPlane(PlaneRef),
 }
 
+impl ExtrudeEnd {
+    /// The features it names.
+    fn references(&self, out: &mut Vec<FeatureId>) {
+        match self {
+            ExtrudeEnd::UpToFace(key) => key.references(out),
+            ExtrudeEnd::UpToPart(part) => out.push(part.feature),
+            ExtrudeEnd::UpToVertex(VertexRef::Faces { faces, .. }) => {
+                for key in faces {
+                    key.references(out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn exprs<'a>(&'a self, out: &mut Vec<&'a Expr>) {
+        if let ExtrudeEnd::UpToVertex(VertexRef::Point(p)) | ExtrudeEnd::UpToVertex(VertexRef::Faces { near: Some(p), .. }) = self {
+            out.extend(p.iter());
+        }
+    }
+}
+
 /// A vertex, as the end of an extrude.
 #[derive(Clone, Debug, PartialEq)]
 pub enum VertexRef {
@@ -1289,8 +1313,17 @@ impl Op {
             | Op::Draft { neutral: plane, .. }
             | Op::Trim { tool: TrimTool::Plane(plane), .. }
             | Op::Split { tool: SplitTool::Plane(plane), .. }
-            | Op::Extrude { end: ExtrudeEnd::UpToPlane(plane), .. }
-            | Op::Hole { at: HoleAt::Plane { plane, .. }, .. } => vec![Geo::Plane(plane)],
+            | Op::Extrude { end: ExtrudeEnd::UpToPlane(plane), .. } => vec![Geo::Plane(plane)],
+            Op::Hole { at, end, .. } => {
+                let mut out = Vec::new();
+                if let HoleAt::Plane { plane, .. } = at {
+                    out.push(Geo::Plane(plane));
+                }
+                if let HoleEnd::UpTo(ExtrudeEnd::UpToPlane(plane)) = end {
+                    out.push(Geo::Plane(plane));
+                }
+                out
+            }
             Op::Pattern { along: PatternPath::Linear { direction: line, .. } | PatternPath::Circular { axis: line, .. }, .. } => vec![Geo::Line(line)],
             Op::Helix { axis: line, .. } | Op::Transform { motion: Motion::Rotate { axis: line, .. }, .. } | Op::Revolve { axis: Some(RevolveAxis::Line(line)), .. } => vec![Geo::Line(line)],
             Op::Transform { motion: Motion::Scale { point, .. }, .. } => vec![Geo::Point(point)],
@@ -1392,16 +1425,7 @@ impl Op {
                 for key in faces {
                     key.references(&mut out);
                 }
-                match end {
-                    ExtrudeEnd::UpToFace(key) => key.references(&mut out),
-                    ExtrudeEnd::UpToPart(part) => out.push(part.feature),
-                    ExtrudeEnd::UpToVertex(VertexRef::Faces { faces, .. }) => {
-                        for key in faces {
-                            key.references(&mut out);
-                        }
-                    }
-                    _ => {}
-                }
+                end.references(&mut out);
             }
             Op::Revolve { sketch, regions, .. } => {
                 out.push(*sketch);
@@ -1420,7 +1444,16 @@ impl Op {
                 out.extend(sections.iter().map(|s| s.sketch));
                 out.extend(shape.guides.iter().copied());
             }
-            Op::Hole { at: HoleAt::Sketch { sketch, .. }, .. } => out.push(*sketch),
+            Op::Hole { at, end, .. } => {
+                match at {
+                    HoleAt::Sketch { sketch, .. } => out.push(*sketch),
+                    HoleAt::Cylinder { face, .. } => face.references(&mut out),
+                    HoleAt::Plane { .. } => {}
+                }
+                if let HoleEnd::UpTo(end) = end {
+                    end.references(&mut out);
+                }
+            }
             Op::BooleanBodies { tools, .. } => out.extend(tools.iter().map(|b| b.feature)),
             Op::Trim { tool: TrimTool::Body(body), .. } => out.push(body.feature),
             Op::Trim { tool: TrimTool::Sketch(sketch), .. } => out.push(*sketch),
@@ -1492,12 +1525,15 @@ impl Op {
             Op::Trim { .. } | Op::Split { .. } => {}
             Op::Rib { thickness, .. } => out.push(thickness),
             Op::Hole { at, spec, end, .. } => {
-                if let HoleAt::Plane { points, .. } = at {
+                if let HoleAt::Plane { points, .. } | HoleAt::Cylinder { points, .. } = at {
                     out.extend(points.iter().flatten());
                 }
                 spec.exprs(&mut out);
                 if let HoleEnd::Blind(depth) = end {
                     out.push(depth);
+                }
+                if let HoleEnd::UpTo(end) = end {
+                    end.exprs(&mut out);
                 }
             }
             Op::Sketch { plane, regions } => {
@@ -1521,10 +1557,7 @@ impl Op {
             Op::Extrude { start, length, end, thin, .. } => {
                 out.extend([start, length]);
                 out.extend(thin.iter().map(|t| &t.thickness));
-                match end {
-                    ExtrudeEnd::UpToVertex(VertexRef::Point(p)) | ExtrudeEnd::UpToVertex(VertexRef::Faces { near: Some(p), .. }) => out.extend(p.iter()),
-                    _ => {}
-                }
+                end.exprs(&mut out);
             }
             Op::Revolve { degrees, axis, thin, .. } => {
                 out.push(degrees);
@@ -3291,7 +3324,7 @@ impl Document {
             let makes_its_own = |f: &FeatureId| self.feature(*f).is_some_and(|g| matches!(g.op.mode(), Some(Mode::NewBody | Mode::Surface)));
             // So does one made from faces or edges, which can be on any part.
             let looks_around = matches!(&feature.op, Op::Extrude { end, faces, .. } if *end != ExtrudeEnd::Blind || !faces.is_empty())
-                || matches!(&feature.op, Op::Sweep { path: SweepPath::Edges(_), .. })
+                || matches!(&feature.op, Op::Sweep { path: SweepPath::Edges(_), .. } | Op::Hole { end: HoleEnd::UpTo(_), .. } | Op::Hole { at: HoleAt::Cylinder { .. }, .. })
                 || matches!(&feature.op, Op::Split { tool: SplitTool::Face(_), .. });
             let independent = match &feature.op {
                 Op::Thicken { .. } => false,
@@ -4155,7 +4188,7 @@ impl Document {
                 Ok(out.done(None))
             }
             Op::Hole { at, spec, end, from_sketch, opposite } => {
-                let drilled = hole::drill(self, &look, at, spec, end, *from_sketch, *opposite, scope, env, feature.id)?;
+                let drilled = hole::drill(self, &look, at, spec, end, *from_sketch, *opposite, scope, all, env, feature.id)?;
                 let done = combined(scope, drilled.tools.clone(), Mode::Remove, tag)?;
                 if done.changed.is_empty() {
                     return Err(Error::InvalidInput("the holes don't go into any part".into()));
@@ -5124,14 +5157,14 @@ pub fn vertex_ref_value(vertex: &VertexRef) -> Value {
 fn read_extrude_end(v: &Value) -> Result<ExtrudeEnd> {
     let Some(end) = v.get("end") else { return Ok(ExtrudeEnd::Blind) };
     let kind = end.as_str().or_else(|| end.get("type").and_then(Value::as_str)).unwrap_or("");
-    let text = |key: &str| -> Result<&str> { end.get(key).and_then(Value::as_str).ok_or_else(|| Error::InvalidInput(format!("an extrude's {kind} end needs \"{key}\""))) };
+    let text = |key: &str| -> Result<&str> { end.get(key).and_then(Value::as_str).ok_or_else(|| Error::InvalidInput(format!("an extrude's or a hole's {kind} end needs \"{key}\""))) };
     Ok(match kind {
         "blind" => ExtrudeEnd::Blind,
         "through_all" => ExtrudeEnd::ThroughAll,
         "up_to_next" => ExtrudeEnd::UpToNext,
         // A face's name or key, or a plane: Top, Front, Right, a plane feature's id, or one given.
         "up_to_face" => {
-            let face = end.get("face").ok_or_else(|| Error::InvalidInput("an extrude's up_to_face end needs \"face\"".into()))?;
+            let face = end.get("face").ok_or_else(|| Error::InvalidInput("an extrude's or a hole's up_to_face end needs \"face\"".into()))?;
             match face.as_str() {
                 Some(name) if !matches!(name, "top" | "front" | "right") => ExtrudeEnd::UpToFace(FaceKey::parse(name)?),
                 _ => ExtrudeEnd::UpToPlane(read_plane_ref(face)?),
@@ -5139,7 +5172,7 @@ fn read_extrude_end(v: &Value) -> Result<ExtrudeEnd> {
         }
         "up_to_part" => ExtrudeEnd::UpToPart(BodyId::parse(text("part")?)?),
         "up_to_vertex" => {
-            let on = end.get("vertex").ok_or_else(|| Error::InvalidInput("an extrude's up_to_vertex end needs \"vertex\"".into()))?;
+            let on = end.get("vertex").ok_or_else(|| Error::InvalidInput("an extrude's or a hole's up_to_vertex end needs \"vertex\"".into()))?;
             ExtrudeEnd::UpToVertex(read_vertex_ref(on)?)
         }
         other => return Err(Error::InvalidInput(format!("unknown extrude end \"{other}\"; expected blind, through_all, up_to_next, up_to_face, up_to_part or up_to_vertex"))),
@@ -5888,6 +5921,10 @@ pub fn op_value(op: &Op) -> Value {
                     items.push(("plane", plane_ref_value(plane)));
                     items.push(("points", Value::Arr(points.iter().map(point2_value).collect())));
                 }
+                HoleAt::Cylinder { face, points } => {
+                    items.push(("face", Value::str(face.text())));
+                    items.push(("points", Value::Arr(points.iter().map(point2_value).collect())));
+                }
             }
             items.push((
                 "style",
@@ -5895,6 +5932,8 @@ pub fn op_value(op: &Op) -> Value {
                     HoleStyle::Simple => "simple",
                     HoleStyle::Counterbore => "counterbore",
                     HoleStyle::Countersink => "countersink",
+                    HoleStyle::SpotFace => "spot_face",
+                    HoleStyle::Counterdrill => "counterdrill",
                 }),
             ));
             if let Some(size) = &spec.size {
@@ -5932,6 +5971,7 @@ pub fn op_value(op: &Op) -> Value {
                 }
                 HoleEnd::ThroughAll => items.push(("end", Value::str("through_all"))),
                 HoleEnd::UpToNext => items.push(("end", Value::str("up_to_next"))),
+                HoleEnd::UpTo(end) => items.push(("end", extrude_end_value(end))),
             }
             if *from_sketch {
                 items.push(("from_sketch", Value::Bool(true)));
@@ -6417,7 +6457,7 @@ pub fn read_op(v: &Value, extra: &[&str]) -> Result<Op> {
         }
         "hole" => {
             with(&[
-                "type", "sketch", "plane", "points", "style", "size", "fit", "tapped", "diameter", "cbore_diameter", "cbore_depth", "csink_diameter", "csink_angle", "tip_angle",
+                "type", "sketch", "plane", "face", "points", "style", "size", "fit", "tapped", "diameter", "cbore_diameter", "cbore_depth", "csink_diameter", "csink_angle", "tip_angle",
                 "end", "depth", "from_sketch", "opposite",
             ])?;
             let flag = |key: &str| -> Result<bool> {
@@ -6427,8 +6467,8 @@ pub fn read_op(v: &Value, extra: &[&str]) -> Result<Op> {
                 }
             };
             let points = v.get("points").map(|p| p.as_array().ok_or_else(|| Error::InvalidInput("a hole's \"points\" must be a list".into()))).transpose()?.unwrap_or(&[]);
-            let at = match (v.get("sketch"), v.get("plane")) {
-                (Some(_), None) => HoleAt::Sketch {
+            let at = match (v.get("sketch"), v.get("plane"), v.get("face")) {
+                (Some(_), None, None) => HoleAt::Sketch {
                     sketch: read_sketch_id(v)?,
                     points: points
                         .iter()
@@ -6438,14 +6478,20 @@ pub fn read_op(v: &Value, extra: &[&str]) -> Result<Op> {
                         })
                         .collect::<Result<_>>()?,
                 },
-                (None, Some(plane)) => HoleAt::Plane { plane: read_plane_ref(plane)?, points: points.iter().map(read_point2).collect::<Result<_>>()? },
-                _ => return Err(Error::InvalidInput("a hole takes its points from a \"sketch\" or a \"plane\"".into())),
+                (None, Some(plane), None) => HoleAt::Plane { plane: read_plane_ref(plane)?, points: points.iter().map(read_point2).collect::<Result<_>>()? },
+                (None, None, Some(face)) => HoleAt::Cylinder {
+                    face: FaceKey::parse(face.as_str().ok_or_else(|| Error::InvalidInput("a hole's \"face\" is a cylinder face's name or key, like \"f2:side.3\"".into()))?)?,
+                    points: points.iter().map(read_point2).collect::<Result<_>>()?,
+                },
+                _ => return Err(Error::InvalidInput("a hole takes its points from a \"sketch\" or a \"plane\", or from a cylinder's \"face\", and one of them".into())),
             };
             let style = match v.get("style").map(|s| s.as_str().unwrap_or("")) {
                 None | Some("simple") => HoleStyle::Simple,
                 Some("counterbore") => HoleStyle::Counterbore,
                 Some("countersink") => HoleStyle::Countersink,
-                Some(other) => return Err(Error::InvalidInput(format!("unknown hole style \"{other}\"; expected simple, counterbore or countersink"))),
+                Some("spot_face") => HoleStyle::SpotFace,
+                Some("counterdrill") => HoleStyle::Counterdrill,
+                Some(other) => return Err(Error::InvalidInput(format!("unknown hole style \"{other}\"; expected simple, counterbore, countersink, spot_face or counterdrill"))),
             };
             let fit = match v.get("fit").map(|s| s.as_str().unwrap_or("")) {
                 None | Some("normal") => Fit::Normal,
@@ -6465,7 +6511,7 @@ pub fn read_op(v: &Value, extra: &[&str]) -> Result<Op> {
             };
             let size = match v.get("size") {
                 None => None,
-                Some(s) => Some(s.as_str().ok_or_else(|| Error::InvalidInput("a hole's \"size\" is a metric size, like \"M6\"".into()))?.to_string()),
+                Some(s) => Some(s.as_str().ok_or_else(|| Error::InvalidInput("a hole's \"size\" is a name in quotes, like \"M6\", \"1/4-20 UNC\" or \"1/4 NPT\"".into()))?.to_string()),
             };
             let spec = HoleSpec {
                 style,
@@ -6479,11 +6525,13 @@ pub fn read_op(v: &Value, extra: &[&str]) -> Result<Op> {
                 csink_angle: opt("csink_angle")?,
                 tip_angle: opt("tip_angle")?,
             };
-            let end = match v.get("end").map(|s| s.as_str().unwrap_or("")) {
+            let kind = v.get("end").map(|e| e.as_str().or_else(|| e.get("type").and_then(Value::as_str)).unwrap_or(""));
+            let end = match kind {
+                Some("up_to_face" | "up_to_part" | "up_to_vertex") => HoleEnd::UpTo(read_extrude_end(v)?),
                 None | Some("blind") => HoleEnd::Blind(expr_field(v, "depth", "a blind hole")?),
                 Some("through_all") => HoleEnd::ThroughAll,
                 Some("up_to_next") => HoleEnd::UpToNext,
-                Some(other) => return Err(Error::InvalidInput(format!("unknown hole end \"{other}\"; expected blind, through_all or up_to_next"))),
+                Some(other) => return Err(Error::InvalidInput(format!("unknown hole end \"{other}\"; expected blind, through_all, up_to_next, up_to_face, up_to_part or up_to_vertex"))),
             };
             if !matches!(end, HoleEnd::Blind(_)) && v.get("depth").is_some() {
                 return Err(Error::InvalidInput("a hole's \"depth\" is for a blind hole".into()));

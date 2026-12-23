@@ -102,7 +102,7 @@ Common fields: `id`, `name`, `suppressed` (default false), `bodies` (default all
 | `copy_faces` | `faces` (names or keys): a copy of them as a sheet. What they're on stays as it is |
 | `sew` | `tolerance` (default 1e-6), and the `bodies` to join, by default every sheet. See [Sheets](#sheets) |
 | `rib` | `sketch`, holding open curves; `thickness`; `direction`, `parallel` (the default) or `normal`; `flip` (default false); `extend` (default true). A wall along each curve that runs until it meets the parts the rib acts on, and joins them: see [Ribs](#ribs) |
-| `hole` | Where: `sketch`, a constrained sketch, with `points` naming its points as constraints do (`"7"`, `"9.center"`), or without them every point in it; or `plane`, any [plane](#planes), with `points` as `[x, y]` in its coordinates. What: `style` (`simple`, the default, `counterbore` or `countersink`), `size` (a metric size, `"M1.6"` to `"M36"`), `fit` (`close`, `normal` or `loose`), `tapped`, `diameter`, `cbore_diameter`, `cbore_depth`, `csink_diameter`, `csink_angle`, `tip_angle`. How deep: `end` (`blind`, the default, with `depth`, `through_all` or `up_to_next`). And `from_sketch` and `opposite` (both default false). Cuts a hole at each point, from the parts it acts on: see [Holes](#holes) |
+| `hole` | Where: `sketch`, a constrained sketch, with `points` naming its points as constraints do (`"7"`, `"9.center"`), or without them every point in it; or `plane`, any [plane](#planes), with `points` as `[x, y]` in its coordinates; or `face`, a cylinder's, with `points` as `[along, degrees]`. What: `style` (`simple`, the default, `counterbore`, `countersink`, `spot_face` or `counterdrill`), `size` (`"M1.6"` to `"M36"`, `"#0"` to `"2"` in inches, `"1/4-20 UNC"`, `"1/4 NPT"`, `"G 1/4"`, `"Rp 1/4"`), `fit` (`close`, `normal` or `loose`), `tapped`, `diameter`, `cbore_diameter`, `cbore_depth`, `csink_diameter`, `csink_angle`, `tip_angle`. How deep: `end` (`blind`, the default, with `depth`, `through_all`, `up_to_next`, or `{"type": "up_to_face"}`, `up_to_part` or `up_to_vertex` as an extrude's). And `from_sketch` and `opposite` (both default false). Cuts a hole at each point, from the parts it acts on: see [Holes](#holes) |
 | `split` | What cuts: `plane`, any [plane](#planes); `face`, a face's name or key, cutting along the whole surface it's on, as far as that goes: a plane, facing out of its part as the face does, a cylinder, cone, sphere or ring-shaped torus, an extruded or turned curve, carried on along the curve's end tangents and past the part, or a free-form face, as far as the face itself goes; or `tool`, a part's name, a solid or a sheet. And `keep_tool` (default true). Each part it acts on, those it names or any it reaches, sheets too, comes apart into pieces that are parts of their own. The piece in front of the plane or a sheet, the way its faces face (for a face, out of its part), or inside the round surface or the solid, keeps the part's name, and the others are new parts named for the split (`f9`, `f9.1`, ...). The cut faces are named for the split: `start` along a plane, and `side.N` along any other face; by a part, they keep that part's names. A part it names but doesn't cut through is refused, and so is a split that cuts nothing, a sheet that ends inside a part, which would only slit it, one that leaves a part in one piece, and a sheet that only slits another sheet. A sheet split along a sheet goes into the pieces in front of it, the way its faces face, which keep the name, and those behind it |
 | `trim` | What cuts: `tool`, a solid's name like `"f3"`, or `plane`, any [plane](#planes), or `point` and `normal`, a plane as numbers, or `sketch`, whose regions cut straight through along its normal. And `keep`: `outside` (the default), `inside` or `both`. Acts on the `bodies` it names, by default every sheet. See [Sheets](#sheets) |
 | `offset` | `distance`: every face moves out, or in if negative. Sharp edges stay sharp. |
@@ -492,8 +492,14 @@ parts it acts on.
 
 - **Where.** A constrained sketch's points: those `points` names, as constraints name them, so a circle's center or a line's end
   will do, or with no `points` every point entity in it. Or `[x, y]` points on any [plane](#planes): on a face's plane, they move
-  with the face. Each hole goes in against the sketch's or the plane's normal, which for a face's plane is into the part, or along
+  with the face. Or places on a cylinder's `face`, by its name or key: see below. Each hole goes in against the sketch's or the plane's normal, which for a face's plane is into the part, or along
   it with `opposite`.
+- **On a cylinder's face.** `{"type": "hole", "face": "f2:side.3", "points": [[20, 90]], ...}` puts a hole 20 along the axis and 90
+  degrees round it, square to the face, into the part: toward the axis on a shaft, away from it in a bore. Along is measured from the
+  axis's `point` and the way its `direction` goes, and round from its `zero`, all as `faces_list` gives them, counterclockwise looking
+  against the direction. So holes stay where they are along and round when the radius changes. In Rust, `on_cylinder` gives both for a
+  point picked on the face. A place off the face's end is refused; one where something has been cut from the face isn't, and the hole
+  starts at the next material. `from_sketch` isn't for these.
 - **Where it starts.** Where its axis first meets the parts, going in, even if the sketch is above the part or inside it: then
   it's where the axis comes out behind the sketch. On a curved or slanted face, its top, at its widest, carries on back from
   there as far as the face it goes in through stands proud within that width, and a fiftieth more, so it opens cleanly. On a flat
@@ -502,26 +508,40 @@ parts it acts on.
   undercuts if it's wider than the floor at the wall's foot. A countersink carries on back as a cylinder at its
   diameter, not as its cone, which would cut a slanted face ever wider. With `from_sketch` it starts at the sketch's plane
   instead, and goes no further back; one that would then leave a sealed hollow inside a part is refused.
-- **What it's like.** `simple`, `counterbore` (`cbore_diameter`, `cbore_depth`) or `countersink` (`csink_diameter`, and
-  `csink_angle`, default 90). `diameter` is the hole's own. A blind hole has a drill point, `tip_angle` degrees (default 118), or
-  a flat bottom at 180. A `size` fills in whatever isn't given, from the tables below.
+- **What it's like.** `simple`, `counterbore` (`cbore_diameter`, `cbore_depth`), `countersink` (`csink_diameter`, and
+  `csink_angle`, default 90, or 82 for an inch size), `spot_face` or `counterdrill`. A spot face is `cbore_diameter` wide and
+  `cbore_depth` deep, or without that only as deep as it takes to leave a flat all round, and at most a twentieth more: a face
+  falling away steeper than 80 degrees is taken for the edge of what's to be flat. On a face already flat it has to be given.
+  A counterdrill is a wider hole, `cbore_diameter`, to `cbore_depth` at its full width, whose drill point, `csink_angle` (default
+  118), leads into the hole's own; no table gives one. `diameter` is the hole's own. A blind hole has a drill point, `tip_angle` degrees (default 118), or
+  a flat bottom at 180. A `size` fills in whatever isn't given, from the tables below: `M6`; `#10`, `1/4` or `1 1/4`, with a thread
+  as `1/4-20 UNC`, `1/4-28` or `1/4 UNF`, coarse if it's not said; or a pipe thread, `1/4 NPT`, `G 1/4` or `Rp 1/4`, for a tapped hole.
 - **Tapped.** `"tapped": true`, or `{"pitch": p, "depth": d}`, needs a `size`. It's drilled at the tap drill, and the thread
   isn't modelled: it's in the outcome's `holes`, with its size, pitch and depth, as a cosmetic thread. The pitch is the size's
   coarse one by default. A fine one takes ISO 2306's drill for it, and one ISO 2306 doesn't list for the size is drilled at the
-  major diameter less the pitch, with a note saying so. The thread goes as deep as the hole by default, or through.
+  major diameter less the pitch, with a note saying so. An inch or a pipe thread's pitch is in its size, and can't be given apart.
+  A taper thread is drilled straight, for tapping without reaming, and says `tapered`. The thread goes as deep as the hole by default, or through.
 - **How deep.** `"end": "blind"` with `depth`, measured from where the hole starts to the end of its full diameter, the drill
   point going on past it; `through_all`; or `up_to_next`, through the first wall it meets: as deep as rays down its middle and
   in two rings of 24 round it find that wall's far side, and half way on to what's behind. A blind hole deeper than the part
   along its axis goes through, as asked, and the feature notes it. Parts that touch are one wall. If what's behind
   comes within the hole's width before the wall ends all round, as with a hole half over a step, it's refused.
+- **Up to something.** `"end"` can be `{"type": "up_to_face", "face": ...}`, a face's name or key or a plane, `{"type": "up_to_part",
+  "part": "f3"}` or `{"type": "up_to_vertex", "vertex": ...}`, as an extrude's `end` takes them. The hole ends on that surface,
+  extended as far as it needs, with no drill point past it, so `tip_angle` does nothing. Up to a part is up to the first of its
+  faces the hole meets, and another part than the one it starts in. The surface can be a plane, cylinder, cone, sphere or torus, all
+  of the hole's top has to be on one side of it, and it isn't cut from the part it goes up to. If that's where the material ends, the
+  callout says `through`.
 - **Names.** Holes are numbered by their point's entity id when the feature takes every point of a sketch, so that deleting
   one doesn't renumber the others, and otherwise by their place in `points`. Hole 7's faces are `bore.7` (its own diameter),
-  `cbore.7` and `cbore_floor.7`, `csink.7` (its cone, and the cylinder carried back from it), `tip.7` (a drill point),
-  `floor.7` (a flat bottom) and `top.7` (the end of the top carried back, which shows only where something stands over the
+  `cbore.7` and `cbore_floor.7` (a spot face's too, and a counterdrill's wall), `csink.7` (its cone, and the cylinder carried back
+  from it, or a counterdrill's cone), `tip.7` (a drill point),
+  `floor.7` (a flat bottom, or the end of one that goes up to something) and `top.7` (the end of the top carried back, which shows only where something stands over the
   hole, as the ceiling of what the hole takes from under it). Two points at the same place make one hole,
   and the feature notes it.
 - **Callouts.** The outcome's `holes` list each hole: where it starts, which way it goes, and what a drawing would say, such
-  as `M6 clearance, ⌀6.6 through, counterbore ⌀11 6.4 deep` or `M6×1 tapped 12 deep, drill ⌀5 15 deep, 118° point`.
+  as `M6 clearance, ⌀6.6 through, counterbore ⌀11 6.4 deep` or `M6×1 tapped 12 deep, drill ⌀5 15 deep, 118° point`, or `1/4-20 UNC tapped through, drill ⌀5.1 through`, always in
+  millimetres. One that ends on a slant or a curve is `⌀8 30 deep on its axis, ending on the face f2:side.3`.
 
 | Size | Clearance, close / normal / loose | Tap drills (pitch) | Counterbore ⌀ × depth | Countersink ⌀ |
 |---|---|---|---|---|
@@ -551,6 +571,75 @@ at M24 and 1 at M36, as one table of depths gives them, and M5's also a second s
 So a head sits just under the face, and a
 countersunk head too, as form F is a little wider than the head. There's no countersink where form F has none. Where each
 was read, and how sure each is: [KNOWN_LIMITS.md](KNOWN_LIMITS.md#holes).
+
+Inch sizes, in inches but for the tap drills, which ISO 2306 gives in millimetres, each after its threads per inch:
+
+| Size | Clearance, close / normal / loose | UNC: drill | UNF: drill | Counterbore ⌀ | Countersink ⌀, 82° |
+|---|---|---|---|---|---|
+| #0 | 0.067 / 0.076 / 0.094 |  | 80: 1.25 |  | 0.138 |
+| #1 |  | 64: 1.55 | 72: 1.55 |  | 0.168 |
+| #2 | 0.094 / 0.102 / 0.116 | 56: 1.85 | 64: 1.9 | 3/16 | 0.197 |
+| #3 |  | 48: 2.1 | 56: 2.15 | 7/32 | 0.226 |
+| #4 | 0.120 / 0.128 / 0.144 | 40: 2.35 | 48: 2.4 | 7/32 | 0.255 |
+| #5 | 0.141 / 0.156 / 0.172 | 40: 2.65 | 44: 2.7 | 1/4 | 0.281 |
+| #6 | 0.154 / 0.170 / 0.185 | 32: 2.85 | 40: 2.95 | 9/32 | 0.307 |
+| #8 | 0.180 / 0.196 / 0.213 | 32: 3.5 | 36: 3.5 | 5/16 | 0.359 |
+| #10 | 0.206 / 0.221 / 0.238 | 24: 3.9 | 32: 4.1 | 3/8 | 0.411 |
+| #12 |  | 24: 4.5 | 28: 4.7 |  |  |
+| 1/4 | 0.266 / 0.281 / 0.297 | 20: 5.1 | 28: 5.5 | 7/16 | 0.531 |
+| 5/16 | 0.328 / 0.344 / 0.359 | 18: 6.6 | 24: 6.9 | 17/32 | 0.656 |
+| 3/8 | 0.391 / 0.406 / 0.422 | 16: 8 | 24: 8.5 | 5/8 | 0.781 |
+| 7/16 | 0.453 / 0.469 / 0.484 | 14: 9.4 | 20: 9.9 | 23/32 | 0.844 |
+| 1/2 | 0.531 / 0.562 / 0.609 | 13: 10.8 | 20: 11.5 | 13/16 | 0.938 |
+| 9/16 |  | 12: 12.2 | 18: 12.9 |  |  |
+| 5/8 | 0.656 / 0.688 / 0.734 | 11: 13.5 | 18: 14.5 | 1 | 1.188 |
+| 3/4 | 0.781 / 0.812 / 0.906 | 10: 16.5 | 16: 17.5 | 1 3/16 | 1.438 |
+| 7/8 | 0.906 / 0.938 / 1.031 | 9: 19.5 | 14: 20.4 | 1 3/8 | 1.688 |
+| 1 | 1.031 / 1.094 / 1.156 | 8: 22.25 | 12: 23.25 | 1 5/8 | 1.938 |
+| 1 1/8 | 1.156 / 1.219 / 1.312 | 7: 25 | 12: 26.5 |  | 2.188 |
+| 1 1/4 | 1.281 / 1.344 / 1.438 | 7: 28 | 12: 29.5 |  | 2.438 |
+| 1 3/8 | 1.438 / 1.500 / 1.609 | 6: 30.75 | 12: 32.75 |  | 2.688 |
+| 1 1/2 | 1.562 / 1.625 / 1.734 | 6: 34 | 12: 36 |  | 2.938 |
+| 1 3/4 |  | 5: 39.5 |  |  |  |
+| 2 |  | 4.5: 45 |  |  |  |
+
+Clearance holes are ASME B18.2.8's least diameters, and tap drills ISO 2306's tables 3 and 4. A counterbore is for an ASME B18.3
+socket head cap screw, as deep as its head is high, which is the size, so the head is level with the face. A countersink is as wide
+as a B18.3 flat countersunk head is at its sharp corner. Where a cell is empty, no source was found, and the hole's own dimensions
+have to be given.
+
+| NPT | Threads per inch | Drill, in |
+|---|---|---|
+| 1/8 | 27 | R (.339) |
+| 1/4 | 18 | 7/16 |
+| 3/8 | 18 | 37/64 |
+| 1/2 | 14 | 23/32 |
+| 3/4 | 14 | 59/64 |
+| 1 | 11.5 | 1 5/32 |
+| 1 1/4 | 11.5 | 1 1/2 |
+| 1 1/2 | 11.5 | 1 47/64 |
+| 2 | 11.5 | 2 7/32 |
+| 2 1/2 | 8 | 2 5/8 |
+| 3 | 8 | 3 1/4 |
+| 3 1/2 | 8 | 3 3/4 |
+| 4 | 8 | 4 1/4 |
+
+| G, Rp | Threads per inch | G drill, mm | Rp drill, mm |
+|---|---|---|---|
+| 1/8 | 28 | 8.8 | 8.6 |
+| 1/4 | 19 | 11.8 | 11.5 |
+| 3/8 | 19 | 15.25 | 15 |
+| 1/2 | 14 | 19 | 18.5 |
+| 5/8 | 14 | 21 |  |
+| 3/4 | 14 | 24.5 | 24 |
+| 7/8 | 14 | 28.25 |  |
+| 1 | 11 | 30.75 | 30.25 |
+| 1 1/4 | 11 | 39.5 | 39 |
+| 1 1/2 | 11 | 45 | 45 |
+| 1 3/4 | 11 | 51 |  |
+| 2 | 11 | 57 | 56.5 |
+
+NPT's drills are those for tapping without reaming first; G's and Rp's are ISO 2306's tables 5 and 6.
 
 ## Sheets
 

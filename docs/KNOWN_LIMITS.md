@@ -653,6 +653,41 @@ written exactly, so that's OpenCASCADE's integration.
   countersink made for that head is DIN 74:2003's form F, a little wider, 13.71 for M6, from the same Beuth reproduction, and
   Strobel's rounded figures agree. They're form F's now, M3 to M20 with M14 added, so a head sits just under the face.
 
+**Inch and pipe thread tables, and where each was read** (2026-12-23):
+
+- **Tap drills for UNC, UNF, G and Rp:** ISO 2306:1972's tables 3 to 6, from IS 10952:1984, the Indian standard identical with it
+  ([law.resource.org](https://law.resource.org/pub/in/bis/S01/is.10952.1984.pdf)). Engineering Toolbox's UNF list is the same; its
+  [UNC one](https://www.engineeringtoolbox.com/) gives other drills for the larger sizes, 5.35 for 1/4-20 where the standard has 5.1, and its G list differs by
+  0.25 at 1 1/4 and 1 1/2 and 0.1 at 1 3/4. The standard's are used. Its table 6 is for ISO/R 7's threads without saying which, and its
+  limits are the parallel Rp's.
+- **Major diameters of G and Rp:** Engineering Toolbox and [gewinde-normen.de](https://www.gewinde-normen.de/), which agree. Of the
+  inch screws: [mechanicalc.com](https://mechanicalc.com/reference/fastener-size-tables) and
+  [webmachinist.net](https://webmachinist.net/screwscalculators.html), and #12 from Engineering Toolbox alone.
+- **Inch clearance holes:** mechanicalc.com's table, "adapted from ASME B18.2.8". Only 1/4 was checked against a second source, a
+  forum thread quoting the standard. The standard itself wasn't read.
+- **Inch counterbores:** webmachinist.net's table for B18.3 socket heads; two others, mechcodex.com and openspindle.com, agree for
+  the sizes they list. The head's height is the size in both. I found no standard allowance to add to it, so none is.
+- **Inch countersinks:** B18.3's table 2A, the largest theoretical sharp diameter of the head, from
+  [fasten.it](https://www.fasten.it/en/norms/norm/asme_b18.3_table_2a). openspindle.com agrees from #4 to 1/2. The rest is from one source.
+- **NPT:** threads, pipe diameters and drills from Engineering Toolbox, threadspec.org, baetrocnc and mechcodex.com, which agree on the
+  drills up to 2, but that baetrocnc has 11/32 for 1/8; for 2 1/2 to 4 the first three agree, and mechcodex gives drills for reaming. They
+  are for tapping without a reamer. ASME B1.20.1 itself wasn't read, and threadspec.org gives another column of smaller drills as its own.
+- **Left out, for want of a source or of sources that agree:** clearance holes for #1, #3, #12, 9/16 and above 1 1/2; counterbores for
+  #0, #1, #12, 9/16 and above 1; countersinks for #12, 9/16 and above 1 1/2; NPT 1/16, for which one source says .246 and
+  another 1/4; the taper Rc thread, whose drills no source I could read gives; UNEF, NPTF and 8UN.
+
+**Spot faces, counterdrills, holes up to something and on a cylinder's face** (2026-12-23) are held against formulas, or slices
+added up where they meet a curve. What's weak: a spot face finds how deep to go from the same rays as below, so a dip narrower than
+the space between them isn't cleaned up; and a hole up to a surface that cuts across its counterbore's or countersink's own width,
+though not its bore's, is refused, where a real cutter would do it. The hole's end follows one surface, as an extrude's does.
+
+A countersink on a shaft's side was refused, with an internal error about two edges: its rim touches the shaft along the way the shaft is straight. Its cone now carries on a fiftieth past the rim where there's nothing behind it to cut, which takes nothing more.
+`fuzz_holes` drills holes of every kind into blocks, wedges, shafts and tubes and holds up to 500 points of each against what its
+dimensions say it takes: of 1,500, 1,416 were made
+and none was wrong. Of the rest, 79 were spot faces on a face already flat, 4 ended across their own tops, and one, a cone whose edge
+crosses itself in the mesh, is a refusal that shouldn't be. A tube with five of these features matches its formulas to 2e-9 where I worked
+them out; OpenCASCADE reads it as valid and makes the volume 1.2e-6 more, off the same formulas by 1e-4 of what a hole takes.
+
 **What changed on 2026-11-22, and what's still weak:**
 
 - **Where a hole starts.** It starts where its axis meets the part. Its top used to carry on back by its top radius, which on a
@@ -681,8 +716,7 @@ written exactly, so that's OpenCASCADE's integration.
 - **A blind hole deeper than the part** goes through it, as asked, and now the feature notes it. One from a sketch inside a
   part that stops short of every face, which would leave a sealed hollow, is refused.
 - **Callouts are as made.** A later feature that moves the part, or fills the hole, doesn't change what `holes` says.
-- **Not built:** inch sizes (ANSI), pipe threads, spot faces, counterdrills, a hole up to a face or a part, holes placed on a
-  cylinder's face by position on it, and drawing a thread.
+- **Not built:** drawing a thread, holes placed by position on a face that's round but not a cylinder, and callouts in inches.
 
 ## Sheet metal
 
@@ -1003,7 +1037,8 @@ and each format's structure.
   A view drawn so large that this would show, as a detail can be, gets a mesh of its own, down to a hundred-thousandth.
   The edges themselves are exact. Where a curved face turns away, its outline is traced on the mesh, where the surface's
   true normal is square to the view, then moved onto the exact line on a cylinder or a sphere; on a cone, torus or
-  free-form face it stays as traced, within the mesh's fineness. A hidden line half under a seen one is drawn where it
+  free-form face it stays as traced, within the mesh's fineness. Such an outline used to be lost in stretches behind
+  its own face's mesh, most of a thick ring's end among them; whether it's seen is now asked from just off the surface. A hidden line half under a seen one is drawn where it
   isn't under it; one wholly under it isn't drawn.
 - **Round faces are cut in two by the kernel.** Where that cut is exactly where the face turns away from a view, as a
   vertical cylinder's is from the front, the cut is drawn as its outline; anywhere else it isn't drawn at all.
