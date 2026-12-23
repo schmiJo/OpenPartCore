@@ -104,7 +104,9 @@ Merging the fillet work also showed that one part counted whole was wrong all al
 | An assembly's new mate left its part a degree or so off, and turned by however its origin was placed | 2 | Fixed: a part turns about where it's held, and a new mate comes to rest at zero if it's that part's only one |
 | A pattern of a pattern, as for a grid of countersinks | 1 | Fixed |
 | A tangential inlet: a cylinder just touching another's wall from inside, as in a cyclone | 1 | Fixed: the curve is two loops crossing where they touch, and it's worked out directly |
-| Shelling a square-to-round duct | 1 | Fixed. The loft's corner edges are sharp at the square end and smooth at the round one, which the shell now follows. The part's two flanges, whose holes are as wide as the hollow, are still refused: beside a corner the hollow's wall is 2e-7 from the square one's hole, too near to tell apart, and at the top it runs along the round one's. With a wall of 4 the square one joins |
+| Shelling a square-to-round duct | 1 | The shell is fixed, since 2026-12-23. Its two flanges are still refused, see below |
+
+**The duct adapter's flanges.** The wall is 3 thick measured square to it, and the sides lean and twist, so the opening isn't a rectangle 3 in all round: it touches that rectangle at a corner of each side, running along it as it does, and is 0.06 to 0.22 off at the other end. 13 mm from where they touch, they're still only 1e-4 apart. The square flange's hole is drawn as that rectangle, and the two are refused as too close together to tell apart, at (56.5344, -37, 0). With the hole 2, 2.9, 3.03, 3.2 or 3.5 in, the flange goes on, and the volume is the duct's and the ring's together. The round flange, with its hole at the wall's thickness too, is refused at the other end, with an internal error about two edges that doesn't name the cause. Carrying the duct's own rim on through the flange would give a flush bore, and is refused as well: the rim's inner edges are traced curves, which an extrude of a face can't take.
 
 **Fillet and chamfer failures the real parts found:**
 
