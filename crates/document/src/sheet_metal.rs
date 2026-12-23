@@ -339,7 +339,7 @@ impl Fold {
     /// comes straight after the bend's outside.
     ///
     /// Folded shut, with a radius of 0, it has no inside round its bend, and what comes back over the wall lies on it.
-    fn profile(&self) -> Profile {
+    pub(crate) fn profile(&self) -> Profile {
         let c = v2(self.start, self.radius);
         let (outside, inside, far_out, far_in) = self.ends();
         let mut path = PathBuilder::new(v2(self.start, -self.thickness)).arc_to(outside, c, true);
@@ -856,7 +856,20 @@ fn meet(a: (&Seat, &Fold), b: (&Seat, &Fold), v: usize, rule: &CornerRule, tag: 
             reach
         }
     };
-    let mut ends = [End { stop: stop_for(b.1), ..End::default() }, End { stop: stop_for(a.1), ..End::default() }];
+    // At a corner sharper than square, it stops where the lines the two reach back to cross, and at a wider one, where one
+    // that reaches past its bend's start does so at the edge.
+    let (cos, sin) = (inward(a.0).dot(inward(b.0)), inward(a.0).cross(inward(b.0)).norm());
+    let stop_at = |own: &Fold, other: &Fold| {
+        let stop = stop_for(other);
+        if cos > 1e-9 && sin > 1e-9 {
+            (stop + -own.least_x() * cos) / sin
+        } else if cos < -1e-9 && sin > 1e-9 && -other.least_x() > -other.start + 1e-9 {
+            stop / sin
+        } else {
+            stop
+        }
+    };
+    let mut ends = [End { stop: stop_at(a.1, b.1), ..End::default() }, End { stop: stop_at(b.1, a.1), ..End::default() }];
     let mut relief = None;
     let half = match rule.relief {
         ReliefShape::Simple => 0.0,
@@ -870,8 +883,7 @@ fn meet(a: (&Seat, &Fold), b: (&Seat, &Fold), v: usize, rule: &CornerRule, tag: 
     };
     if half > 0.0 {
         // Where the two bends would start to meet: how far along each edge from the corner, and as a point on the wall.
-        let (ia, ib) = (inward(a.0), inward(b.0));
-        let (cos, sin) = (ia.dot(ib), ia.cross(ib).norm());
+        let ia = inward(a.0);
         if sin < 1e-9 {
             return Err(Error::InvalidInput(format!("the edges at {where_} run on into each other, so there's no corner to cut a relief at")));
         }
@@ -1042,21 +1054,9 @@ pub(crate) fn folds(
             }
             if let Some(reach) = give.reach {
                 let mut piece = wall_piece(&met.seat, &met.fold, reach, give.stop, tag)?;
-                // What carries on a face of the earlier fold's wall has its name, and so does its end. Its underside, over the
-                // hole the bends leave, is this feature's.
-                for face in &mut piece.faces {
-                    let Surface::Plane(plane) = face.surface else { continue };
-                    let n = face.outward_normal(plane.origin);
-                    let old = body.faces.iter().find(|g| {
-                        g.tag.feature == met.end.feature
-                            && matches!(g.surface, Surface::Plane(q) if g.outward_normal(q.origin).dot(n) > 1.0 - 1e-9 && (q.origin - plane.origin).dot(n).abs() <= 1e-7 * size_of)
-                    });
-                    if let Some(old) = old {
-                        face.tag = old.tag;
-                    } else if face.tag.slot < SLOT_SEG_BASE {
-                        face.tag = met.end;
-                    }
-                }
+                // Its sides go on from the earlier fold's, whose names win where they meet, and its end is that one's too. Its
+                // underside, over the hole the bends leave, is this feature's.
+                piece.faces.iter_mut().filter(|f| f.tag.slot < SLOT_SEG_BASE).for_each(|f| f.tag = met.end);
                 out.others.push(Piece { body: piece, contact: t * met.fold.wall });
             }
         }
@@ -1082,6 +1082,31 @@ pub(crate) fn folds(
         let shut = if fold.radius == 0.0 { fold.wall } else { 0.0 };
         out.folds.push(Piece { body: piece, contact: (t + shut) * (to - from) });
         out.cuts.extend(room_for(s, asked[i], [from, s.len - to], ends, tag)?);
+        // At an end of the edge where nothing else is folded, the wall may go on past it, and would stand against the end of
+        // the bend.
+        for end in 0..2 {
+            if ends[end].stop > 0.0 || ends[end].beside {
+                continue;
+            }
+            let wall = uses[list[i]].iter().map(|u| u.0).find(|&f| f != s.side).expect("an edge is between two faces");
+            let lp = body.faces[wall].loops.iter().find(|l| l.iter().any(|c| c.edge == list[i])).expect("the edge is on it");
+            let at = lp.iter().position(|c| c.edge == list[i]).expect("found in it");
+            let last = body.end_vertex(lp[at]) == s.v[end];
+            let next = lp[(at + if last { 1 } else { lp.len() - 1 }) % lp.len()];
+            let (corner, fwd) = if end == 0 { (s.inner, -s.along) } else { (s.inner + s.along * s.len, s.along) };
+            let Some(past) = Past::of(body, &next, body.vertices[s.v[end]], fwd, -s.out) else { continue };
+            let deep = -fold.start;
+            if past.into >= 0.0 && deep <= 1e-9 {
+                continue;
+            }
+            // Laid flat, the fold lies beside whatever goes out past the edge, as far as it's long.
+            let long = fold.angle * (fold.radius + t) + fold.wall;
+            let far = (deep + past.out()).min(long.max(deep));
+            let left = past.left(deep);
+            let Relief { kind, width, depth } = asked[i].relief;
+            let size = if left <= width { (left, 0.0, false) } else { (width, depth, kind == ReliefKind::Obround) };
+            out.cuts.push(relief_beside((corner - s.out * deep, fwd, s.out), -s.up, t, far, size, tag)?);
+        }
     }
     Ok(out)
 }
@@ -1155,6 +1180,73 @@ fn room_for(s: &Seat, asked: EdgeFold, stops: [f64; 2], ends: [End; 2], tag: u32
     Ok(Some(extrude(&profile, &Frame { origin, x: s.out, y, z }, t + 2.0 * margin, tag)?))
 }
 
+/// How a wall's outline goes on past the end of one of its straight edges.
+pub(crate) struct Past {
+    /// The way it goes and how far, or for a curve only the way: along the edge past its end, and into the wall.
+    pub on: f64,
+    pub into: f64,
+    pub straight: bool,
+}
+
+impl Past {
+    /// Past the end `from` of edge `i` of an outline, where the next edge is `next`, with `fwd` the way past the end and
+    /// `inward` into the wall. None if none of the wall is past the end, beside the edge's own strip.
+    pub(crate) fn of(body: &Body, next: &Coedge, from: Vec3, fwd: Vec3, inward: Vec3) -> Option<Past> {
+        let edge = &body.edges[next.edge];
+        let straight = matches!(edge.curve, Curve::Line { .. });
+        let (a, b) = (body.vertices[edge.v0], body.vertices[edge.v1]);
+        let at_first = a.dist(from) <= b.dist(from);
+        let v = if straight {
+            if at_first { b - from } else { a - from }
+        } else {
+            let step = 1e-4 * (edge.t1 - edge.t0);
+            edge.curve.eval(if at_first { edge.t0 + step } else { edge.t1 - step }) - from
+        };
+        let small = if straight { 1e-9 } else { 1e-3 } * v.norm();
+        let snap = |x: f64| if x.abs() <= small { 0.0 } else { x };
+        let (on, into) = (snap(v.dot(fwd)), snap(v.dot(inward)));
+        (into < 0.0 || on > 0.0).then_some(Past { on, into, straight })
+    }
+
+    /// How far past the end the wall goes, within `deep` of the edge's line.
+    pub(crate) fn left(&self, deep: f64) -> f64 {
+        if self.straight && self.into > 0.0 {
+            self.on * (deep / self.into).min(1.0)
+        } else {
+            f64::MAX
+        }
+    }
+
+    /// How far out from the edge's line it goes, where the corner turns in.
+    pub(crate) fn out(&self) -> f64 {
+        if self.straight { (-self.into).max(0.0) } else { 0.0 }
+    }
+}
+
+/// What a relief beside a bend's end takes out of a sheet, through it and a little over. `at` is where the bend starts, at
+/// its end on one of the sheet's faces, the way along the bend past that, and the way out of the wall; `into` is the way
+/// into the sheet from that face. It reaches `far` out of the wall, and is `size` wide, deep into the wall, and round or not.
+pub(crate) fn relief_beside(at: (Vec3, Vec3, Vec3), into: Vec3, t: f64, far: f64, size: (f64, f64, bool), tag: u32) -> Result<Body> {
+    let ((end, along, out), (width, depth, round)) = (at, size);
+    let margin = 0.1 * t;
+    let path = PathBuilder::new(v2(far + margin, width)).line_to(v2(-depth + if round { width / 2.0 } else { 0.0 }, width));
+    let path = if round {
+        path.arc_to(v2(width / 2.0 - depth, 0.0), v2(width / 2.0 - depth, width / 2.0), true)
+    } else {
+        path.line_to(v2(-depth, 0.0))
+    };
+    let wire = path.line_to(v2(far + margin, 0.0)).close();
+    let z = out.cross(along);
+    let origin = if z.dot(into) > 0.0 { end - into * margin } else { end + into * (t + margin) };
+    extrude(&Profile::new(wire), &Frame { origin, x: out, y: along, z }, t + 2.0 * margin, tag)
+}
+
+/// The end of a wall at edge `e`, between one of its faces and its side: the way out of the wall, and the way out of that
+/// face.
+pub(crate) fn wall_end(body: &Body, e: usize, t: f64, what: &str) -> Result<(Vec3, Vec3)> {
+    seat(body, &body.edge_uses(), e, t, false, what).map(|s| (s.out, s.up))
+}
+
 /// Puts folds on a part: takes away what each needs taken away, then adds them, and makes sure none runs into the part or
 /// into another.
 pub(crate) fn add_folds(body: &Body, made: &Folded, what: &str) -> Result<Body> {
@@ -1202,7 +1294,7 @@ pub(crate) fn add_new(body: &Body, piece: &Piece, what: &str) -> Result<Body> {
 
 /// Which way into the sheet a part's walls on the plane z = 0 of `frame` go: +1 along its z, -1 against it, or None if
 /// no wall of the part is on that plane.
-fn wall_on(body: &Body, frame: &Frame, what: &str) -> Result<Option<f64>> {
+pub(crate) fn wall_on(body: &Body, frame: &Frame, what: &str) -> Result<Option<f64>> {
     let tol = 1e-7 * body.aabb().diagonal().max(1.0);
     let mut way = None;
     for f in &body.faces {
@@ -1274,20 +1366,7 @@ pub(crate) fn tab(body: &Body, profile: &Profile, frame: &Frame, t: f64, relief:
         if far <= 1e-9 {
             continue;
         }
-        let beside = |width: f64, depth: f64, round: bool| -> Result<Body> {
-            let margin = 0.1 * t;
-            let path = PathBuilder::new(v2(far + margin, width)).line_to(v2(-depth + if round { width / 2.0 } else { 0.0 }, width));
-            let path = if round {
-                path.arc_to(v2(width / 2.0 - depth, 0.0), v2(width / 2.0 - depth, width / 2.0), true)
-            } else {
-                path.line_to(v2(-depth, 0.0))
-            };
-            let wire = path.line_to(v2(far + margin, 0.0)).close();
-            let z = out.cross(along);
-            let into = frame.z * way;
-            let origin = if z.dot(into) > 0.0 { end - into * margin } else { end + into * (t + margin) };
-            extrude(&Profile::new(wire), &Frame { origin, x: out, y: along, z }, t + 2.0 * margin, tag)
-        };
+        let beside = |width: f64, depth: f64, round: bool| relief_beside((end, along, out), frame.z * way, t, far, (width, depth, round), tag);
         let touches = |tool: &Body| -> Result<bool> { Ok(mass_properties(&intersect(&slab, tool)?).volume > 1e-9 * t * t * t) };
         match relief {
             Some(relief) => {
@@ -1307,20 +1386,11 @@ pub(crate) fn tab(body: &Body, profile: &Profile, frame: &Frame, t: f64, relief:
         }
     }
     let overlap = intersect(body, &slab)?;
-    for f in &overlap.faces {
-        let square = match &f.surface {
-            Surface::Plane(pl) => pl.z.cross(frame.z).norm() < 1e-9 || pl.z.dot(frame.z).abs() < 1e-9,
-            Surface::Cylinder { frame: axis, .. } => axis.z.cross(frame.z).norm() < 1e-9,
-            _ => false,
-        };
-        if !square {
-            let corners: Vec<Vec3> = f.loops.iter().flatten().map(|c| overlap.vertices[overlap.start_vertex(*c)]).collect();
-            let middle = corners.iter().fold(v3(0.0, 0.0, 0.0), |s, p| s + *p) * (1.0 / corners.len().max(1) as f64);
-            return Err(Error::InvalidInput(format!(
-                "the tab runs into something around {} that isn't flat wall square through the sheet, such as a bend: a tab only joins walls in its own plane",
-                at3(middle)
-            )));
-        }
+    if let Some(middle) = not_square(&overlap, frame) {
+        return Err(Error::InvalidInput(format!(
+            "the tab runs into something around {} that isn't flat wall square through the sheet, such as a bend: a tab only joins walls in its own plane",
+            at3(middle)
+        )));
     }
     let mut joined = union(body, &slab)?;
     for tool in &reliefs {
@@ -1334,6 +1404,18 @@ pub(crate) fn tab(body: &Body, profile: &Profile, frame: &Frame, t: f64, relief:
         return Err(Error::InvalidInput("the tab is all where the part already is, so it adds nothing".into()));
     }
     Ok(Some(joined))
+}
+
+/// About where a piece of sheet has a face that's neither level with the plane z = 0 of `frame` nor square to it, if it
+/// has one.
+pub(crate) fn not_square(piece: &Body, frame: &Frame) -> Option<Vec3> {
+    let f = piece.faces.iter().find(|f| match &f.surface {
+        Surface::Plane(pl) => pl.z.cross(frame.z).norm() >= 1e-9 && pl.z.dot(frame.z).abs() >= 1e-9,
+        Surface::Cylinder { frame: axis, .. } => axis.z.cross(frame.z).norm() >= 1e-9,
+        _ => true,
+    })?;
+    let corners: Vec<Vec3> = f.loops.iter().flatten().map(|c| piece.vertices[piece.start_vertex(*c)]).collect();
+    Some(corners.iter().fold(v3(0.0, 0.0, 0.0), |s, p| s + *p) * (1.0 / corners.len().max(1) as f64))
 }
 
 /// Where a bend along a line goes, against the line.

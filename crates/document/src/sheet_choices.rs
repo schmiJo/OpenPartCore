@@ -130,7 +130,8 @@ pub(crate) fn fields_of(kind: &str) -> &'static [&'static str] {
         "sheet_metal" => &["relief", "corner_relief", "bends"],
         "flange" | "hem" => &["span", "relief", "corner_relief", "corners", "bends"],
         "tab" => &["relief"],
-        "bend" | "join" | "convert" => &["bends"],
+        "bend" | "join" => &["bends"],
+        "convert" => &["relief", "corner_relief", "bends"],
         _ => &[],
     }
 }

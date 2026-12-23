@@ -1413,6 +1413,21 @@ fn flat_pattern_lays_a_sheet_metal_part_out() {
 }
 
 #[test]
+fn a_block_becomes_sheet_metal() {
+    let root = folder("convert");
+    let mut c = Client::start(&root);
+    c.ok("feature_add", r#"{"feature":{"type":"sketch","regions":[{"outer":{"type":"rect","x":0,"y":0,"w":100,"h":60}}]}}"#);
+    c.ok("feature_add", r#"{"feature":{"type":"extrude","sketch":1,"length":30}}"#);
+    c.ok("feature_add", r#"{"feature":{"type":"convert","faces":["f2:start","f2:side.0","f2:side.1"],"bend_edges":{"any":[{"between":["f2:start","f2:side.0"]},{"between":["f2:start","f2:side.1"]}]},"thickness":2}}"#);
+    let rows = parsed(&c.ok("bends_list", "{}"));
+    let names: Vec<&str> = rows.as_array().unwrap().iter().map(|r| r.get("bend").and_then(Value::as_str).unwrap()).collect();
+    assert_eq!(names, ["f3:bend.0", "f3:bend.1"]);
+    c.ok("bend_edit", r#"{"bend":"f3:bend.1","bend_radius":4}"#);
+    let flat = parsed(&c.ok("flat_pattern", "{}"));
+    assert_eq!(flat.get("bends").and_then(Value::as_array).unwrap().len(), 2);
+}
+
+#[test]
 fn a_bend_is_listed_and_edited_by_its_name() {
     let root = folder("bends");
     let mut c = Client::start(&root);

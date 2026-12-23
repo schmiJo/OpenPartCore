@@ -80,6 +80,9 @@ Common fields: `id`, `name`, `suppressed` (default false), `bodies` (default all
 | `hem` | `edges`, `kind` (`straight`, `rounded`, `teardrop` or `rolled`), `length` (not for `rolled`), `gap` (`straight` only, default the part's minimal gap, 0 to fold it shut), `bend_radius` (not for `straight`, default the part's), `degrees` (`teardrop`, default 225, and `rolled`, default 270), `alignment`, `flip`, `span`, `relief`, `corner_relief`, `corners` and [`bends`](#sheet-metal). See [Sheet metal](#sheet-metal) |
 | `tab` | `sketch`, whose regions are drawn on the plane of a sheet metal wall, and `relief` beside bends. See [Sheet metal](#sheet-metal) |
 | `bend` | `sketch`, holding one line on the plane of a sheet metal wall, `degrees` (default 90), `bend_radius` (default the part's), `position` (`center`, the default, or `start`), `moves` (`left`, the default, or `right`), `flip`, and [`bends`](#sheet-metal). See [Sheet metal](#sheet-metal) |
+| `convert` | `faces` of a part to keep, by name or [key](#face-keys), `bend_edges` between them as an [edge selection](#edge-selections), `thickness`, and `bend_radius`, `k_factor`, `minimal_gap`, `corner`, `flip`, `relief`, `corner_relief` and `bends`. Turns the part into sheet metal. See [Sheet metal](#sheet-metal) |
+| `join` | `edges`, one at the end of each of two sheet metal walls, `bend_radius` (default the part's) and `bends`. See [Sheet metal](#sheet-metal) |
+| `rip` | `sketch`, holding lines on the plane of a sheet metal wall, and `gap` (default the part's minimal gap). See [Sheet metal](#sheet-metal) |
 | `extrude` | `sketch`, `length`, `start` (default 0), `mode` (default `add`), and optionally `regions`, `faces`, `end`, `opposite` and `thin`: see [below](#extrude-regions-and-ends) and [Thin walls](#thin-walls) |
 | `loft` | `sections`, in order, each a sketch id, for a sketch holding one outline, or a region `{"sketch": 2, "region": "r..."}`, so that one sketch with several outlines can feed it, and `mode`. Straight between two, and a smooth cubic through three or more. A region that has gone fails the feature, saying what's there. Optionally `thin`: see [Thin walls](#thin-walls), and the options in [Lofts](#lofts) below: to a point, round in a ring, along guides, and square or rounded ends |
 | `revolve` | `sketch`, `degrees` (default 360), `mode`, and `axis`: `{"point": [x, y], "direction": [dx, dy]}`, a line in the sketch's plane, in its coordinates, to turn around as drawn, right-handed around its direction, or any [line](#planes) lying in the sketch's plane, which the revolve then follows: `{"sketch": 3, "line": 7}` for a line of its sketch, or a straight edge. One out of the plane is refused, saying how far off it is. Without an `axis`, profile x is the distance from the sketch's Z axis, and profile y the height along it. Optionally `regions`, as an extrude has them: see [below](#extrude-regions-and-ends), and `thin`: see [Thin walls](#thin-walls) |
@@ -234,6 +237,11 @@ beside each end that stops short a `relief` is cut out of the wall, so that the 
 - `tear`: a slit as wide as the part's minimal gap and only as deep as the bend's start, so nothing at all for a flange
   with its bend at the edge.
 
+Where the plate goes on past an edge's own end, at an angle, round a corner or out past a corner turning in, it's cut back
+there in the same way, whether or not a `relief` is asked for: a rectangle, unless it says otherwise, or only what's in the
+bend's way if that's no wider. At a corner turning in, the relief goes on out beside the flange, as far as that reaches
+laid flat.
+
 A relief is its name, or `{"type": "obround", "width": 3, "depth": 4}`. An end that stops short of the edge's end but too
 close to a flange round the corner is refused, saying how far clear it has to be.
 
@@ -295,6 +303,30 @@ on its right with `"moves": "right"`, and it bends toward the side the sketch's 
 pattern stays just as it was. With `"position": "center"` that strip is centred on the line, and with `start` it starts
 at the line, on the side that moves. Everything on the side that moves goes with it, flanges included. The strip has to
 be plain flat wall right across, and the side that moves mustn't run into the rest of the part.
+
+**`convert`** turns a part, thin, shelled or solid, into sheet metal by its faces:
+`{"type": "convert", "faces": ["f2:start", "f2:side.0", "f2:side.1"], "bend_edges": {"on_face": "f2:start"}, "thickness": 2}`.
+Each flat face in `faces` becomes a wall, the face with the thickness put behind it, or outside it with `flip`, so its
+holes and notches come with it. The rest of the part goes, and the part keeps its body's name. Two faces in the list that
+share an edge get a bend there if `bend_edges` picks it, with both cut back to where the bend starts. If not, it's a rip:
+the one listed first keeps its edge, and the other stops `minimal_gap` clear of it. A round face in the list, going smoothly
+into the ones beside it, is a bend at the radius it has. Where a wall goes on past the end of a bend, `relief` is cut out
+beside it, as for a flange. A list that doesn't hang together by its bends is refused.
+
+The bends are numbered by where their two faces are in the list, and after them the round faces, by theirs:
+`f3:bend.0`. A wall's kept side is `f3:start` and its other side `f3:end`, and its edges are `f3:wall.1` for the second face
+listed, each with the part's own face in its key: `f3:start[f2:side.0]`, `f3:wall.1[f2:end]`. It's laid flat from the first flat
+face listed that's still there. `bend_radius`, `k_factor`, `minimal_gap`, `corner` and the reliefs are what later features go by, as in
+`sheet_metal`.
+
+**`join`** puts a bend between two walls, of one part or of two, which then are one and keep the first edge's name:
+`{"type": "join", "edges": {"any": [{"near": [50, 15, 2]}, {"near": [60, 15, 10]}]}}`. Each edge is where a wall's face meets its
+end, on either face, and the two have to be parallel. Each wall is carried on, over the stretch where both run, to where
+the bend starts, or cut back to it. Walls in line with each other are joined flat.
+
+**`rip`** cuts a slit through the wall whose plane its `sketch` is on, `gap` wide with the line down its middle, such as to
+open a tube so that it can be laid flat. A rip that would cut the part in two is refused, and so is one that runs into a
+bend.
 
 ```json
 {"id": 3, "name": "Sides", "type": "flange", "edges": {"any": [{"near": [50, 0, 2]}, {"near": [100, 30, 2]}]}, "length": 20, "corner": "closed"}

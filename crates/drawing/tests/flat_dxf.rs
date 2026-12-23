@@ -3,7 +3,7 @@
 
 use coreshape::*;
 use coreshape_document::*;
-use coreshape_drawing::flat_dxf::{flat_dxf, LAYERS};
+use coreshape_drawing::flat_dxf::flat_dxf;
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
 
@@ -91,9 +91,9 @@ fn the_outline_holes_and_bends_are_on_their_layers() {
     let dxf = flat_dxf(&flat);
     let list = entities(&dxf);
     let area = mass_properties(&flat.body).volume / 2.0;
-    let holes = area_on(&list, LAYERS[1]);
+    let holes = area_on(&list, "HOLES");
     assert!((holes - (49.0 * PI + 12.0 * 8.0 + 16.0 * PI)).abs() < 1e-4, "{holes}");
-    let got = area_on(&list, LAYERS[0]) - holes;
+    let got = area_on(&list, "OUTLINE") - holes;
     assert!((got - area).abs() < 1e-3, "{got} {area}");
     // The round hole is one circle.
     assert_eq!(list.iter().filter(|e| e.0 == "CIRCLE").count(), 1);
@@ -102,9 +102,9 @@ fn the_outline_holes_and_bends_are_on_their_layers() {
         l.sort_by(f64::total_cmp);
         l
     };
-    let up = length(LAYERS[2]);
+    let up = length("BEND_UP");
     assert!(up.len() == 2 && (up[0] - 53.0).abs() < 1e-5 && (up[1] - 93.0).abs() < 1e-5, "{up:?}");
-    let down = length(LAYERS[3]);
+    let down = length("BEND_DOWN");
     assert!(down.len() == 1 && (down[0] - 30.0).abs() < 1e-5, "{down:?}");
     // The extents it says are the outline's.
     assert!(dxf.contains("$EXTMIN") && dxf.contains("$EXTMAX"));

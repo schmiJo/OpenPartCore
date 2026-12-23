@@ -384,6 +384,26 @@ fn a_corner_with_an_earlier_bend_can_be_its_own() {
         assert!(after.contains(name), "{name} went: {after:?}");
     }
     assert_eq!(doc.bend_table(&o, None).unwrap().iter().map(|r| r.name.clone()).collect::<Vec<_>>(), ["f3:bend.0", "f4:bend.0"]);
+    // What's cut off and carried on is still the earlier one's: its sides, and its end, which alone runs into the plate's
+    // side and closed over the corner is in two. The new one has the undersides of both
+    // over the hole.
+    let of = |o: &Outcome, id: u32| -> Vec<String> {
+        let mut names: Vec<String> = o.body.as_ref().unwrap().faces.iter().filter(|f| f.tag.feature == id).map(|f| FaceRef::from_tag(f.tag).name()).collect();
+        names.sort();
+        names
+    };
+    let fold = |id: u32, ends: &[&str], more: &[&str]| -> Vec<String> {
+        let sides = (0..5).map(|n| format!("side.{n}"));
+        ends.iter().map(|e| e.to_string()).chain(sides).chain(more.iter().map(|m| m.to_string())).map(|n| format!("f{id}:{n}")).collect()
+    };
+    assert_eq!(of(&o, 3), fold(3, &["end", "end"], &[]));
+    assert_eq!(of(&o, 4), fold(4, &[], &["side.5", "side.5", "start", "start"]));
+    let mut open = Document::new();
+    plate(&mut open);
+    add(&mut open, r#"{"type": "flange", "edges": {"between": ["f2:end", "f2:side.2"]}, "length": 20}"#);
+    add(&mut open, r#"{"type": "flange", "edges": {"between": ["f2:end", "f2:side.1"]}, "length": 20}"#);
+    let o2 = built(&mut open);
+    assert_eq!((of(&o2, 3), of(&o2, 4)), (fold(3, &["end"], &[]), fold(4, &[], &["start"])), "at an open corner");
     // Naming a feature's bend needs that feature to come first.
     assert!(doc.delete(FeatureId(3)).is_err());
     // Along the side of the flange, whose bend was made on the plate, there's no corner to make: a span stays clear.
@@ -573,18 +593,14 @@ fn what_the_choices_refuse_says_why() {
     refused(&format!(r#"{{{one}, "span": {{"width": 120}}}}"#), "doesn't fit on it");
     refused(&format!(r#"{{{one}, "span": {{"left": 1}}, "relief": "obround"}}"#), "leaves no room for an obround relief");
     refused(&format!(r#"{{{one}, "span": {{"left": 9}}, "relief": {{"type": "obround", "width": 4, "depth": 1}}}}"#), "at least that deep");
+    // An arc that leaves off at a corner.
+    let mut doc = Document::new();
+    add(&mut doc, r#"{"type": "sketch", "regions": [{"outer": {"type": "open_path", "start": [0, 0], "moves": [{"line_to": [30, 0]}, {"arc_to": [40, 10], "center": [30, 10], "ccw": true}, {"line_to": [70, 10]}]}}]}"#);
+    add(&mut doc, r#"{"type": "sheet_metal", "sketch": 1, "thickness": 2, "depth": 20}"#);
+    assert!(failure(&mut doc).contains("leaves an arc at an angle of 90.0000"));
     // Close to a corner another flange is on, but not at it.
     let two = r#""type": "flange", "edges": {"any": [{"near": [50, 60, 2]}, {"near": [100, 30, 2]}]}, "length": 20"#;
     refused(&format!(r#"{{{two}, "span": {{"left": 5, "right": 5}}}}"#), "short of a corner it shares");
-    // Up against a wall, on an edge that ends in an inside corner of the plate.
-    let mut doc = Document::new();
-    add(&mut doc, r#"{"type": "sketch", "regions": [{"outer": {"type": "polygon", "points": [[0, 0], [100, 0], [100, 30], [40, 30], [40, 60], [0, 60]]}}]}"#);
-    add(&mut doc, r#"{"type": "sheet_metal", "sketch": 1, "thickness": 2}"#);
-    let id = add(&mut doc, r#"{"type": "flange", "edges": {"near": [70, 30, 2]}, "length": 20}"#);
-    assert!(failure(&mut doc).contains("lies against the part"));
-    doc.edit(id, op(r#"{"type": "flange", "edges": {"near": [70, 30, 2]}, "length": 20, "span": {"right": 3}}"#)).unwrap();
-    let o = built(&mut doc);
-    doc.flat_pattern(&o, None).unwrap();
     let read = |text: &str| read_op(&json::parse(text).unwrap(), &[]).map(|_| ()).unwrap_err().to_string();
     assert!(read(&format!(r#"{{{one}, "span": {{"left": 1, "right": 1, "width": 5}}}}"#)).contains("not all three"));
     assert!(read(&format!(r#"{{{one}, "relief": "slot"}}"#)).contains("\"rectangle\", \"obround\" or \"tear\""));
@@ -592,4 +608,109 @@ fn what_the_choices_refuse_says_why() {
     assert!(read(&format!(r#"{{{one}, "corners": [{{"between": [0, 1], "over": 2}}]}}"#)).contains("one of the two"));
     assert!(read(&format!(r#"{{{one}, "bends": [{{"bend": 0}}, {{"bend": 0}}]}}"#)).contains("twice"));
     assert!(read(r#"{"type": "tab", "sketch": 1, "span": {"left": 1}}"#).contains("unknown field"));
+}
+
+/// Where a plate goes on past the end of an edge, at an angle, round a corner or out past a corner turning in, it's cut
+/// back beside the bend: all that's in the way, or as wide as a relief.
+#[test]
+fn a_plate_that_goes_on_past_its_flange_is_cut_back() {
+    let fold = |outline: &str, near: &str, more: &str| {
+        let mut doc = Document::new();
+        add(&mut doc, &format!(r#"{{"type": "sketch", "regions": [{{"outer": {outline}}}]}}"#));
+        add(&mut doc, r#"{"type": "sheet_metal", "sketch": 1, "thickness": 2}"#);
+        let plate = volume(&doc.rebuild(None));
+        add(&mut doc, &format!(r#"{{"type": "flange", "edges": {{"near": {near}}}, "length": 20{more}}}"#));
+        let o = built(&mut doc);
+        (volume(&o) - plate, flat_volume(&doc.flat_pattern(&o, None).unwrap()) - plate)
+    };
+    // One side of a hexagon with sides of 40, whose others go off at 60 degrees. Within 4 of the edge the plate goes on for
+    // 2.3 either side, more than a relief 2 wide and 2 deeper, and within 3 for 1.7, which all goes.
+    let h = 20.0 * 3f64.sqrt();
+    let hexagon = format!(r#"{{"type": "polygon", "points": [[-20, {}], [20, {}], [40, 0], [20, {h}], [-20, {h}], [-40, 0]]}}"#, -h, -h);
+    for (r, gone) in [(2.0, 12.0 - 2.0 * 3f64.sqrt()), (1.0, 4.5 / 3f64.sqrt())] {
+        let (v, flat) = fold(&hexagon, &format!("[0, {h}, 2]"), &format!(r#", "bend_radius": {r}"#));
+        let cut = (40.0 * (r + 2.0) + 2.0 * gone) * 2.0;
+        close(v, 40.0 * section(Q, r, 2.0, 18.0 - r) - cut, "on a hexagon");
+        close(flat, 40.0 * laid(Q, r, 2.0, 18.0 - r, 0.45) - cut, "on a hexagon, laid flat");
+    }
+    // Between two rounded corners.
+    let round = r#"{"type": "rounded_rect", "cx": 0, "cy": 0, "w": 100, "h": 60, "r": 10}"#;
+    let past = |x: f64| 10.0 * x - (x * (100.0 - x * x).sqrt() + 100.0 * (x / 10.0).asin()) / 2.0;
+    let (v, _) = fold(round, "[0, 30, 2]", "");
+    close(v, 80.0 * section(Q, 2.0, 2.0, 16.0) - (320.0 + 2.0 * (12.0 - past(2.0))) * 2.0, "between rounded corners");
+    // At a corner turning in, the relief goes on beside the flange as far as that reaches laid flat, and just past it.
+    let ell = r#"{"type": "polygon", "points": [[0, 0], [100, 0], [100, 30], [40, 30], [40, 60], [0, 60]]}"#;
+    let long = Q * 4.0 + 16.0 + 0.2;
+    let (v, flat) = fold(ell, "[70, 30, 2]", "");
+    let cut = (240.0 + 2.0 * (2.0 + long)) * 2.0;
+    close(v, 60.0 * section(Q, 2.0, 2.0, 16.0) - cut, "at an inside corner");
+    close(flat, 60.0 * laid(Q, 2.0, 2.0, 16.0, 0.45) - cut, "at an inside corner, laid flat");
+    // With the bend outside the edge nothing is cut back from it, but beside it still is.
+    let (v, _) = fold(ell, "[70, 30, 2]", r#", "alignment": "bend""#);
+    close(v, 60.0 * section(Q, 2.0, 2.0, 16.0) - 2.0 * (2.0 + long) * 2.0, "with the bend outside the edge");
+}
+
+/// Two flanges at a corner of 60 degrees each stop where the lines their bends start on cross, which is 4 times the
+/// square root of 3 along for bends 4 back, and at 120 degrees 4 along. Hems at 120 stop clear of each other's ends.
+#[test]
+fn flanges_meet_at_corners_that_are_not_square() {
+    let h = 40.0 * 3f64.sqrt();
+    let two = |points: &str, near: [&str; 2], fold: &str| {
+        let mut doc = Document::new();
+        add(&mut doc, &format!(r#"{{"type": "sketch", "regions": [{{"outer": {{"type": "polygon", "points": {points}}}}}]}}"#));
+        add(&mut doc, r#"{"type": "sheet_metal", "sketch": 1, "thickness": 2}"#);
+        let plate = volume(&doc.rebuild(None));
+        add(&mut doc, &format!(r#"{{{fold}, "edges": {{"any": [{{"near": {}}}, {{"near": {}}}]}}}}"#, near[0], near[1]));
+        let o = built(&mut doc);
+        doc.flat_pattern(&o, None).unwrap();
+        volume(&o) - plate
+    };
+    let s3 = 3f64.sqrt();
+    let flange = r#""type": "flange", "length": 20"#;
+    // A triangle with sides of 80, folded on two. The strips cut back overlap at the corner in a rhombus 4 across.
+    let v = two(&format!("[[0, 0], [80, 0], [40, {h}]]"), ["[40, 0, 2]", &format!("[60, {}, 2]", h / 2.0)], flange);
+    let cut = 2.0 * (320.0 - 16.0 / s3) - 32.0 / s3;
+    close(v, 2.0 * (80.0 - 4.0 * s3) * section(Q, 2.0, 2.0, 16.0) - cut * 2.0, "at 60 degrees");
+    // A hexagon with sides of 40, on two beside each other, with the plate cut back past their far ends as well.
+    let g = h / 2.0;
+    let hexagon = format!("[[-20, {}], [20, {}], [40, 0], [20, {g}], [-20, {g}], [-40, 0]]", -g, -g);
+    let near = [format!("[0, {g}, 2]"), format!("[30, {}, 2]", g / 2.0)];
+    let v = two(&hexagon, [&near[0], &near[1]], flange);
+    let cut = 320.0 - 16.0 / s3 + 2.0 * (12.0 - 2.0 * s3);
+    close(v, 2.0 * 36.0 * section(Q, 2.0, 2.0, 16.0) - cut * 2.0, "at 120 degrees");
+    // Hems that reach 10 back, and keep 0.2 between them.
+    let v = two(&hexagon, [&near[0], &near[1]], r#""type": "hem", "kind": "straight", "length": 10, "gap": 1"#);
+    let cut = 200.0 - 6.25 / s3 + 2.0 * (6.25 / s3 / 2.0);
+    close(v, 2.0 * (40.0 - 10.2 * 2.0 / s3) * section(PI, 0.5, 2.0, 7.5) - cut * 2.0, "hems at 120 degrees");
+}
+
+/// Walls that only touch would come out as one solid, so a fold that ends right against another is refused, and so is a
+/// flat whose parts meet with nothing between them.
+#[test]
+fn sheets_that_only_touch_are_refused() {
+    // A lid from the top of one side, as long as from there to the inside of the other, 40 high.
+    let lid = |length: f64| {
+        let mut doc = Document::new();
+        plate(&mut doc);
+        add(&mut doc, r#"{"type": "flange", "edges": {"near": [0, 30, 2]}, "length": 30}"#);
+        add(&mut doc, r#"{"type": "flange", "edges": {"near": [100, 30, 2]}, "length": 40}"#);
+        add(&mut doc, &format!(r#"{{"type": "flange", "edges": {{"near": [2, 30, 30]}}, "length": {length}}}"#));
+        doc
+    };
+    built(&mut lid(97.9));
+    assert!(failure(&mut lid(98.0)).contains("lies against the part"));
+    assert!(failure(&mut lid(98.5)).contains("runs into the part"));
+    // Flanges on both sides of a slot. Laid flat each reaches a quarter turn at 2.9 and 16 on from 4 inside its edge.
+    let slot = |width: f64| {
+        let mut doc = Document::new();
+        add(&mut doc, &format!(r#"{{"type": "sketch", "regions": [{{"outer": {{"type": "rect", "x": 0, "y": 0, "w": 100, "h": 60}}, "holes": [{{"type": "rect", "x": 30, "y": 15, "w": {width}, "h": 30}}]}}]}}"#));
+        add(&mut doc, r#"{"type": "sheet_metal", "sketch": 1, "thickness": 2}"#);
+        add(&mut doc, &format!(r#"{{"type": "flange", "edges": {{"any": [{{"near": [30, 30, 2]}}, {{"near": [{}, 30, 2]}}]}}, "length": 20}}"#, 30.0 + width));
+        let o = built(&mut doc);
+        doc.flat_pattern(&o, None).map(|f| flat_volume(&f)).map_err(|e| e.to_string())
+    };
+    let both = 2.0 * (Q * 2.9 + 12.0);
+    assert!(slot(both + 0.1).is_ok());
+    assert!(slot(both).unwrap_err().contains("lie against each other"));
+    assert!(slot(both - 0.1).unwrap_err().contains("lie over each other"));
 }

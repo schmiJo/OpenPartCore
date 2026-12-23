@@ -42,7 +42,7 @@ impl Bends {
     fn index(&self, slot: u32) -> Option<u32> {
         let side = slot.checked_sub(SLOT_SEG_BASE)?;
         match self {
-            Bends::Regions => Some(side / REGION_SLOTS),
+            Bends::Regions => (slot < SLOT_WALL_BASE).then_some(side / REGION_SLOTS),
             Bends::One => Some(0),
             Bends::Chain(chain) => chain.bend_of(side),
         }
@@ -71,21 +71,30 @@ impl Document {
         }
     }
 
-    /// The face a part made by sheet metal feature `id` is laid flat from.
-    pub(crate) fn flat_start(&self, id: FeatureId, env: &Env) -> Result<FaceRef> {
+    /// The face a part made by sheet metal feature `id` is laid flat from: a plate's on its sketch, a chain's first wall's
+    /// on the lines' side, and on a part turned into sheet metal, the first flat face in its list
+    /// that's still there.
+    pub(crate) fn flat_start(&self, body: &Body, id: FeatureId, env: &Env) -> Result<usize> {
         let feature = self.feature(id).ok_or_else(|| Error::InvalidInput(format!("there's no feature f{}", id.0)))?;
-        Ok(match self.made_as_chain(feature, env)? {
-            Some(chain) => FaceRef { feature: id, slot: SLOT_SEG_BASE + chain.first_wall() },
-            None => FaceRef { feature: id, slot: SLOT_START_CAP },
-        })
+        let gone = |name: String| Error::InvalidInput(format!("the face this part is laid flat from, {name}, has been cut away"));
+        let slot = match (feature.op.plain(), self.made_as_chain(feature, env)?) {
+            (Op::Convert { faces, .. }, _) => {
+                let on = |f: &Face, key: &FaceKey| f.tag == (coreshape::topo::FaceTag { feature: id.0, slot: SLOT_START_CAP }) && f.origin.between == [key.face.tag()] && f.origin.copies.is_empty();
+                return faces.iter().find_map(|key| body.faces.iter().position(|f| on(f, key))).ok_or_else(|| gone(format!("f{}:start", id.0)));
+            }
+            (_, Some(chain)) => SLOT_SEG_BASE + chain.first_wall(),
+            _ => SLOT_START_CAP,
+        };
+        let start = FaceRef { feature: id, slot };
+        body.faces.iter().position(|f| f.tag == start.tag()).ok_or_else(|| gone(start.name()))
     }
 
     /// How the faces of a feature say which bend they're on, or None if it makes no bends.
     fn bends_from(&self, id: FeatureId, env: &Env) -> Result<Option<Bends>> {
         let Some(feature) = self.feature(id) else { return Ok(None) };
         Ok(match feature.op.plain() {
-            Op::Flange { .. } | Op::Hem { .. } => Some(Bends::Regions),
-            Op::Bend { .. } => Some(Bends::One),
+            Op::Flange { .. } | Op::Hem { .. } | Op::Convert { .. } => Some(Bends::Regions),
+            Op::Bend { .. } | Op::Join { .. } => Some(Bends::One),
             Op::SheetMetal { .. } => self.made_as_chain(feature, env)?.map(Bends::Chain),
             _ => None,
         })
@@ -160,7 +169,7 @@ impl Document {
             Op::Hem { kind: HemKind::Straight, .. } if radius.as_ref().is_some_and(Option::is_some) => {
                 return Err(Error::InvalidInput(format!("{name} is a straight hem's, and its radius is half its gap: change that")));
             }
-            Op::Flange { .. } | Op::Hem { .. } | Op::Bend { .. } | Op::SheetMetal { .. } => {}
+            Op::Flange { .. } | Op::Hem { .. } | Op::Bend { .. } | Op::SheetMetal { .. } | Op::Convert { .. } | Op::Join { .. } => {}
             other => return Err(Error::InvalidInput(format!("f{} is a {}, and has no bends", id.0, other.kind()))),
         }
         let mut with = feature.op.choices().clone();
