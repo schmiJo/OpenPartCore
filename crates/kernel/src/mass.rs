@@ -9,7 +9,7 @@
 
 use crate::curve::Curve;
 use crate::math::*;
-use crate::surface::Surface;
+use crate::surface::{Chart, Surface};
 use crate::topo::{Body, Coedge, Face};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -64,7 +64,13 @@ fn quadrature_breaks(curve: &Curve, t0: f64, t1: f64) -> Vec<f64> {
 /// Calls `f(point, tangent-with-weight)` at quadrature nodes along a coedge, in
 /// the direction of the loop. The tangent is `dp/dt * weight` with the sign of
 /// travel, so summing `g(p) * tangent` integrates `g dp`.
-fn for_each_boundary_node(body: &Body, c: Coedge, rule: &[(f64, f64)], mut f: impl FnMut(Vec3, Vec3)) {
+fn for_each_boundary_node(body: &Body, c: Coedge, rule: &[(f64, f64)], f: impl FnMut(Vec3, Vec3)) {
+    for_each_boundary_node_on(body, c, rule, None, f)
+}
+
+/// The same, stopping too where the edge crosses a knot line or a side of a free-form surface it's on, where what's
+/// integrated there isn't smooth.
+fn for_each_boundary_node_on(body: &Body, c: Coedge, rule: &[(f64, f64)], on: Option<(&Surface, &Chart)>, mut f: impl FnMut(Vec3, Vec3)) {
     let e = &body.edges[c.edge];
     let sign = if c.reversed { -1.0 } else { 1.0 };
     // Both faces beside an edge use the same nodes. On a traced curve each one costs many surface distances,
@@ -76,13 +82,61 @@ fn for_each_boundary_node(body: &Body, c: Coedge, rule: &[(f64, f64)], mut f: im
         }
         return;
     }
-    for w in quadrature_breaks(&e.curve, e.t0, e.t1).windows(2) {
+    let mut breaks = quadrature_breaks(&e.curve, e.t0, e.t1);
+    if let Some((surface, chart)) = on {
+        breaks_on(&e.curve, surface, chart, &mut breaks);
+    }
+    for w in breaks.windows(2) {
         let (mid, half) = ((w[0] + w[1]) / 2.0, (w[1] - w[0]) / 2.0);
         for &(x, weight) in rule {
             let t = mid + half * x;
             f(e.curve.eval(t), e.curve.derivative(t) * (weight * half * sign));
         }
     }
+}
+
+/// Adds where a curve crosses the knot lines and sides of a free-form surface it's on. A side that it runs along, as a
+/// face's own edge does its patch's, isn't crossed.
+fn breaks_on(curve: &Curve, surface: &Surface, chart: &Chart, breaks: &mut Vec<f64>) {
+    let Surface::Free { patch, .. } = surface else { return };
+    let (xs, ys) = (patch.chart_breaks_x(), patch.chart_breaks_y());
+    if xs.len() + ys.len() <= 4 && patch.offset() == 0.0 {
+        return;
+    }
+    let times: Vec<f64> = breaks.windows(2).flat_map(|w| [w[0], (w[0] + w[1]) / 2.0]).chain(breaks.last().copied()).collect();
+    let mut near = None;
+    let places: Vec<Vec2> = times.iter().map(|t| surface.to_chart_near(chart, curve.eval(*t), &mut near)).collect();
+    let mut found = Vec::new();
+    for (lines, upright) in [(&xs, true), (&ys, false)] {
+        let of = |p: Vec2| if upright { p.x } else { p.y };
+        let least = 1e-9 * (lines[lines.len() - 1] - lines[0]);
+        for &line in lines.iter() {
+            for (t, p) in times.windows(2).zip(places.windows(2)) {
+                let (a, b) = (of(p[0]) - line, of(p[1]) - line);
+                if a * b >= 0.0 || a.abs().min(b.abs()) < least {
+                    continue;
+                }
+                let ((mut lo, mut below), (mut hi, mut above)) = ((t[0], a), (t[1], b));
+                while hi - lo > 1e-10 * (t[1] - t[0]) {
+                    let m = (lo + hi) / 2.0;
+                    let off = of(surface.to_chart_near(chart, curve.eval(m), &mut near)) - line;
+                    if off * a > 0.0 {
+                        (lo, below) = (m, off);
+                    } else {
+                        (hi, above) = (m, off);
+                    }
+                }
+                // At a pole, a side of the chart that's all one point, the place on it jumps past the line and never
+                // crosses it. Stopping there would put nodes so near the pole that the surface has no slope to go by.
+                if (above - below).abs() < 1e3 * least {
+                    found.push((lo + hi) / 2.0);
+                }
+            }
+        }
+    }
+    breaks.extend(found);
+    breaks.sort_by(f64::total_cmp);
+    breaks.dedup();
 }
 
 type TracedNodes = std::sync::Arc<Vec<(Vec3, Vec3)>>;
@@ -196,16 +250,26 @@ fn traced_breaks(e: &crate::topo::Edge) -> Vec<f64> {
             }
             let foot = patch.foot(p);
             *near = Some((foot.u, foot.v));
-            [foot.u, foot.v]
+            if patch.offset() == 0.0 {
+                return [foot.u, foot.v];
+            }
+            // Past a side, by how far past it is, as the sides are lines to stop at too.
+            let (u, v) = patch.parameters_at(patch.to_chart_at(p, &foot));
+            [u, v]
         };
-        let knots = patch.interior_knots();
+        // A moved surface's faces reach past its sides, where it carries on straight.
+        let ((u0, u1), (v0, v1)) = patch.domain();
+        let sides = if patch.offset() != 0.0 { [vec![u0, u1], vec![v0, v1]] } else { [Vec::new(), Vec::new()] };
+        let least = [1e-9 * (u1 - u0), 1e-9 * (v1 - v0)];
+        let inner = patch.interior_knots();
+        let knots = [0, 1].map(|k| inner[k].iter().chain(&sides[k]).copied().collect::<Vec<f64>>());
         let mut crossings = Vec::new();
         let mut near = None;
         for w in breaks.windows(2) {
             let (a, b) = (at(w[0], &mut near), at(w[1], &mut near));
             for (direction, list) in knots.iter().enumerate() {
                 for &k in list.iter() {
-                    if (a[direction] - k) * (b[direction] - k) >= 0.0 {
+                    if (a[direction] - k) * (b[direction] - k) >= 0.0 || (a[direction] - k).abs().min((b[direction] - k).abs()) < least[direction] {
                         continue;
                     }
                     // False position, halving the end that stays put (the Illinois rule), which closes in on a crossing
@@ -439,7 +503,7 @@ fn face_integrals_with(body: &Body, face: &Face, reference: Vec3, along_edges: &
             for lp in &face.loops {
                 for &c in lp {
                     let mut near = None;
-                    for_each_boundary_node(body, c, along_edges, |p, dp| {
+                    for_each_boundary_node_on(body, c, along_edges, Some((surface, chart)), |p, dp| {
                         let (uv, duv) = chart_velocity(surface, chart, p, dp, &mut near);
                         if duv.x == 0.0 {
                             return;
@@ -481,7 +545,7 @@ fn face_integrals_with(body: &Body, face: &Face, reference: Vec3, along_edges: &
             for lp in &face.loops {
                 for &c in lp {
                     let mut near = None;
-                    for_each_boundary_node(body, c, along_edges, |p, dp| {
+                    for_each_boundary_node_on(body, c, along_edges, Some((surface, chart)), |p, dp| {
                         let (uv, duv) = chart_velocity(surface, chart, p, dp, &mut near);
                         if duv.y == 0.0 {
                             return;

@@ -1038,7 +1038,8 @@ fn sampled_pieces(
             clean.push(*p);
         }
         if clean.len() < 2 {
-            return Err(Error::NearDegenerate("two points along an intersection are too close together to tell apart".into()));
+            let p = arr.vertices[vb];
+            return Err(Error::NearDegenerate(format!("two points along an intersection are too close together to tell apart near ({:.4}, {:.4}, {:.4})", p.x, p.y, p.z)));
         }
         if clean.len() == 2 {
             let m = crate::surface::refine_on_two(&fa.surface, &fb.surface, clean[0].lerp(clean[1], 0.5))

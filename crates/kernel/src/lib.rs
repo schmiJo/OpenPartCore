@@ -30,6 +30,7 @@ pub mod patch;
 pub mod profile;
 pub mod progress;
 pub mod radii;
+mod rail;
 pub mod rolling;
 pub mod sheet;
 pub mod spline;
@@ -38,6 +39,7 @@ pub mod surface;
 pub mod tess;
 pub mod thicken;
 pub mod topo;
+mod turned;
 pub mod tweak;
 pub mod validate;
 
