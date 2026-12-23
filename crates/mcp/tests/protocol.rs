@@ -1242,11 +1242,16 @@ fn sheets_can_be_made_cut_thickened_and_sewn_through_the_tools() {
     assert!(answer.contains("\"id\": 3"), "{answer}");
     assert_eq!(bodies(&mut c)[0].get("area").and_then(Value::as_f64), Some(1200.0));
 
-    // What needs a solid says so.
+    // A flat one has no edge between two faces to round, and that's said.
     let (content, _) = c.call("feature_add", r#"{"feature":{"type":"fillet","edges":"all","radius":1}}"#);
     let said = content.iter().filter_map(|x| x.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join(" ");
-    assert!(said.contains("needs a solid"), "{said}");
+    assert!(said.contains("sheet's boundary"), "{said}");
     c.ok("feature_delete", r#"{"id":4}"#);
+    // Nor has it an inside to hollow.
+    let (content, _) = c.call("feature_add", r#"{"feature":{"type":"shell","bodies":["f2"],"thickness":1}}"#);
+    let said = content.iter().filter_map(|x| x.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join(" ");
+    assert!(said.contains("thicken it"), "{said}");
+    c.ok("feature_delete", r#"{"id":5}"#);
 
     // Into a solid, by name, with no faces picked.
     c.ok("feature_add", r#"{"feature":{"type":"thicken","bodies":["f2"],"faces":[],"thickness":2,"mode":"new_body"}}"#);
@@ -1260,6 +1265,34 @@ fn sheets_can_be_made_cut_thickened_and_sewn_through_the_tools() {
     c.ok("document_new", "{}");
     c.ok("document_open", r#"{"path":"sheets.coreshape"}"#);
     assert_eq!(bodies(&mut c).len(), 2);
+}
+
+#[test]
+fn sheets_are_extended_trimmed_by_each_other_and_rounded_through_the_tools() {
+    let dir = folder("sheet_edits");
+    let mut c = Client::start(&dir);
+    let area = |c: &mut Client, name: &str| -> f64 {
+        let list = bodies(c);
+        let body = list.iter().find(|b| b.get("body").and_then(Value::as_str) == Some(name)).unwrap_or_else(|| panic!("no {name}: {list:?}"));
+        body.get("area").and_then(Value::as_f64).unwrap()
+    };
+    // The example in docs/MCP.md.
+    c.ok("feature_add", r#"{"feature":{"type":"sketch","regions":[{"outer":{"type":"open_path","start":[0,0],"moves":[{"line_to":[10,0]},{"line_to":[10,7]}]}}]}}"#);
+    c.ok("feature_add", r#"{"feature":{"type":"extrude","sketch":1,"length":5,"mode":"surface"}}"#);
+    c.ok("feature_add", r#"{"feature":{"type":"trim","point":[0,0,2],"normal":[0,0,1]}}"#);
+    c.ok("feature_add", r#"{"feature":{"type":"extend","edges":{"near":[5,0,5]},"distance":3}}"#);
+    assert!((area(&mut c, "f2") - (51.0 + 30.0)).abs() < 1e-9);
+    // A plate across it, and the two trimmed by each other.
+    c.ok("feature_add", r#"{"feature":{"type":"sketch","plane":{"origin":[0,0,4]},"regions":[{"outer":{"type":"rect","x":-5,"y":-5,"w":15,"h":12}}]}}"#);
+    c.ok("feature_add", r#"{"feature":{"type":"fill","sketch":5}}"#);
+    c.ok("feature_add", r#"{"feature":{"type":"extend","edges":{"on_face":"f6:end"},"distance":1,"bodies":["f6"]}}"#);
+    assert!((area(&mut c, "f6") - 17.0 * 14.0).abs() < 1e-9);
+    // It has to reach across, and says so when it doesn't.
+    let (content, _) = c.call("feature_add", r#"{"feature":{"type":"mutual_trim","tool":"f6","bodies":["f2"]}}"#);
+    let said = content.iter().filter_map(|x| x.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join(" ");
+    assert!(said.contains("partway"), "{said}");
+    c.ok("feature_delete", r#"{"id":8}"#);
+    assert!(c.ok("format_guide", "{}").contains("mutual_trim"));
 }
 
 #[test]
@@ -1404,6 +1437,50 @@ fn flat_pattern_lays_a_sheet_metal_part_out() {
     let plate = parsed(&c.ok("flat_pattern", r#"{"upto":1}"#));
     assert_eq!(plate.get("bends").and_then(Value::as_array).map(|l| l.len()), Some(0));
     assert!((plate.get("area").and_then(Value::as_f64).unwrap() - 6000.0).abs() < 1e-6);
+    // Written as a DXF.
+    let wrote = c.ok("flat_pattern", r#"{"path":"flat.dxf"}"#);
+    assert!(wrote.contains("Wrote"), "{wrote}");
+    let dxf = std::fs::read_to_string(root.join("flat.dxf")).unwrap();
+    assert!(dxf.contains("BEND_UP") && dxf.ends_with("EOF\n"));
+    assert!(c.refused("flat_pattern", r#"{"path":"flat.txt"}"#).contains("dxf"));
+}
+
+#[test]
+fn a_block_becomes_sheet_metal() {
+    let root = folder("convert");
+    let mut c = Client::start(&root);
+    c.ok("feature_add", r#"{"feature":{"type":"sketch","regions":[{"outer":{"type":"rect","x":0,"y":0,"w":100,"h":60}}]}}"#);
+    c.ok("feature_add", r#"{"feature":{"type":"extrude","sketch":1,"length":30}}"#);
+    c.ok("feature_add", r#"{"feature":{"type":"convert","faces":["f2:start","f2:side.0","f2:side.1"],"bend_edges":{"any":[{"between":["f2:start","f2:side.0"]},{"between":["f2:start","f2:side.1"]}]},"thickness":2}}"#);
+    let rows = parsed(&c.ok("bends_list", "{}"));
+    let names: Vec<&str> = rows.as_array().unwrap().iter().map(|r| r.get("bend").and_then(Value::as_str).unwrap()).collect();
+    assert_eq!(names, ["f3:bend.0", "f3:bend.1"]);
+    c.ok("bend_edit", r#"{"bend":"f3:bend.1","bend_radius":4}"#);
+    let flat = parsed(&c.ok("flat_pattern", "{}"));
+    assert_eq!(flat.get("bends").and_then(Value::as_array).unwrap().len(), 2);
+}
+
+#[test]
+fn a_bend_is_listed_and_edited_by_its_name() {
+    let root = folder("bends");
+    let mut c = Client::start(&root);
+    c.ok("feature_add", r#"{"feature":{"type":"sketch","regions":[{"outer":{"type":"rect","x":0,"y":0,"w":100,"h":60}}]}}"#);
+    c.ok("feature_add", r#"{"feature":{"type":"sheet_metal","sketch":1,"thickness":2}}"#);
+    c.ok("feature_add", r#"{"feature":{"type":"flange","edges":{"near":[50,60,2]},"length":20}}"#);
+    let row = |c: &mut Client| parsed(&c.ok("bends_list", "{}")).as_array().unwrap()[0].clone();
+    let get = |r: &Value, k: &str| r.get(k).and_then(Value::as_f64).unwrap();
+    let r = row(&mut c);
+    assert_eq!(r.get("bend").and_then(Value::as_str), Some("f3:bend.0"));
+    assert_eq!((get(&r, "radius"), get(&r, "k_factor"), get(&r, "degrees")), (2.0, 0.45, 90.0));
+    assert!((get(&r, "length") - 100.0).abs() < 1e-9 && r.get("own").is_none());
+    c.ok("bend_edit", r#"{"bend":"f3:bend.0","bend_radius":3,"k_factor":0.4}"#);
+    let r = row(&mut c);
+    assert_eq!((get(&r, "radius"), get(&r, "k_factor")), (3.0, 0.4));
+    c.ok("bend_edit", r#"{"bend":"f3:bend.0","bend_radius":null}"#);
+    let r = row(&mut c);
+    assert_eq!((get(&r, "radius"), get(&r, "k_factor")), (2.0, 0.4));
+    assert!(c.refused("bend_edit", r#"{"bend":"f3:bend.0"}"#).contains("to change"));
+    assert!(c.refused("bend_edit", r#"{"bend":"f2:end","k_factor":0.4}"#).contains("isn't a bend's name"));
 }
 
 #[test]
@@ -1429,6 +1506,20 @@ fn holes_list_says_what_each_hole_is() {
     let faces = c.ok("faces_list", "{}");
     assert!(faces.contains("f2:tip.1"), "{faces}");
     assert!(parsed(&c.ok("holes_list", r#"{"upto":0}"#)).as_array().unwrap().is_empty());
+    // A pipe thread round a shaft's side, from the direction its face says degrees are counted from, up to a plane across it.
+    c.ok("document_new", "{}");
+    c.ok("feature_add", r#"{"feature":{"type":"solid","shape":"cylinder","radius":20,"height":50}}"#);
+    let faces = parsed(&c.ok("faces_list", "{}"));
+    let side = faces.as_array().unwrap().iter().find(|f| f.get("surface").and_then(Value::as_str) == Some("cylinder")).unwrap().clone();
+    let axis = side.get("axis").unwrap();
+    let (point, zero, key) = (numbers(axis.get("point").unwrap()), numbers(axis.get("zero").unwrap()), side.get("key").and_then(Value::as_str).unwrap());
+    c.ok("feature_add", &format!(r#"{{"feature":{{"type":"hole","face":"{key}","points":[[25,0]],"size":"1/4 NPT","tapped":true,"end":{{"type":"up_to_vertex","vertex":{{"point":[0,0,0]}}}}}}}}"#));
+    let list = parsed(&c.ok("holes_list", "{}"));
+    let hole = &list.as_array().unwrap()[0];
+    assert_eq!(hole.get("callout").and_then(Value::as_str), Some("1/4-18 NPT tapped 20 deep, drill ⌀11.1125 20 deep, flat bottom"));
+    assert_eq!(hole.get("thread").unwrap().get("tapered"), Some(&Value::Bool(true)));
+    let want: Vec<f64> = (0..3).map(|i| point[i] + 20.0 * zero[i] + if i == 2 { 25.0 } else { 0.0 }).collect();
+    assert!(numbers(hole.get("start").unwrap()).iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-9), "{hole:?} against {want:?}");
 }
 
 #[test]
@@ -1529,6 +1620,41 @@ fn a_drawing_is_made_changed_and_written_through_the_tools() {
     // A diameter where the view sees no circle is refused, saying why, and not kept.
     c.ok("tab_select", &format!(r#"{{"tab":{tab}}}"#));
     assert!(c.refused("drawing_dimension_add", r#"{"view":1,"type":"diameter","near":[20,20,10]}"#).contains("no circle"));
+    // Each answer says where the views are, and a section that misses the part, on either side, is refused and not kept.
+    let placed = |c: &mut Client| parsed(c.call("drawing_edit", "{}").0[0].get("text").and_then(Value::as_str).unwrap()).get("views").and_then(Value::as_array).unwrap().to_vec();
+    let before = placed(&mut c);
+    assert_eq!(before.len(), 5);
+    assert!(before.iter().all(|v| numbers(v.get("at").unwrap()).len() == 2 && numbers(v.get("center").unwrap()).len() == 3 && v.get("scale").and_then(Value::as_f64).is_some()));
+    assert_eq!(numbers(before[0].get("toward").unwrap()), vec![0.0, -1.0, 0.0]);
+    for z in [99, -99] {
+        let why = c.refused("drawing_view_add", &format!(r#"{{"type":"section","point":[0,0,{z}],"normal":[0,0,1]}}"#));
+        assert!(why.contains("section B's plane misses the part"), "{why}");
+    }
+    assert_eq!(placed(&mut c).len(), 5);
+    // A detail with the next free letter, a view moved and broken, and the new dimensions, all through the tools.
+    let (content, failed) = c.call("drawing_view_add", r#"{"type":"detail","of":2,"center":[20,20,0],"radius":6}"#);
+    assert!(!failed, "{content:?}");
+    let detail = parsed(content[0].get("text").and_then(Value::as_str).unwrap()).get("id").and_then(Value::as_f64).unwrap();
+    let (content, failed) = c.call("drawing_edit", r#"{"views":[{"id":1,"at":[90,120],"breaks":[{"along":"horizontal","from":[30,0,0],"to":[60,0,0]}]}]}"#);
+    assert!(!failed, "{content:?}");
+    let after = placed(&mut c);
+    assert_eq!(numbers(after[0].get("at").unwrap()), vec![90.0, 120.0]);
+    assert!(after[0].get("across").and_then(|a| a.get("breaks")).is_some());
+    for dim in [
+        r#"{"view":1,"type":"angle","vertex":[0,0,0],"a":[20,0,0],"b":[0,0,10]}"#,
+        r#"{"view":2,"type":"ordinate","origin":[0,0,0],"points":[[20,20,10],[75,0,0]]}"#,
+        r#"{"view":3,"type":"chamfer","a":[0,0,0],"b":[0,10,10]}"#,
+    ] {
+        let (content, failed) = c.call("drawing_dimension_add", dim);
+        assert!(!failed, "{dim}: {content:?}");
+    }
+    let svg = c.ok("drawing_export", r#"{"format":"svg"}"#);
+    for text in ["DETAIL B (", ">90°<", ">10 × 45°<", ">75 wide<"] {
+        assert!(svg.contains(text), "{text}");
+    }
+    let (content, failed) = c.call("drawing_edit", &format!(r#"{{"remove":[{detail}],"views":[{{"id":1,"at":null,"breaks":null}}]}}"#));
+    assert!(!failed, "{content:?}");
+    assert_eq!(placed(&mut c).len(), 5);
     // Written as files.
     for (format, name) in [("pdf", "plate.pdf"), ("dxf", "plate.dxf"), ("svg", "plate.svg"), ("png", "plate.png")] {
         let said = c.ok("drawing_export", &format!(r#"{{"format":"{format}","path":"{name}"}}"#));

@@ -34,19 +34,7 @@ pub(super) fn tools_to(profile: &Profile, frame: &Frame, opposite: bool, end: &E
             let h = (at - frame.origin).dot(way.dir);
             way.flat(profile, h, "that vertex")
         }
-        ExtrudeEnd::UpToFace(key) => {
-            let mut surface = None;
-            for h in reach.all {
-                let found = find_faces(&h.body, key);
-                if let Some(f) = found.first() {
-                    crate::keys::Keys::default().one_piece(&h.body, key, &found)?;
-                    surface = Some(h.body.faces[*f].surface.clone());
-                    break;
-                }
-            }
-            let surface = surface.ok_or_else(|| Error::InvalidInput(format!("the face {} no longer exists in the model", key.text())))?;
-            way.to_surface(profile, &surface, &format!("the face {}", key.text()))
-        }
+        ExtrudeEnd::UpToFace(key) => way.to_surface(profile, &surface_of(key, reach.all)?, &format!("the face {}", key.text())),
         ExtrudeEnd::UpToPlane(plane) => {
             let at = reach.plane.ok_or_else(|| Error::InvalidInput(format!("{} wasn't worked out", plane.describe())))?;
             way.to_surface(profile, &Surface::Plane(at), &plane.describe())
@@ -62,6 +50,132 @@ pub(super) fn tools_to(profile: &Profile, frame: &Frame, opposite: bool, end: &E
             way.to_nearest(profile, &bodies, leaving, "the next face")
         }
     }
+}
+
+/// The surface a face is on.
+fn surface_of(key: &FaceKey, all: &[Held]) -> Result<Surface> {
+    for h in all {
+        let found = find_faces(&h.body, key);
+        if let Some(f) = found.first() {
+            crate::keys::Keys::default().one_piece(&h.body, key, &found)?;
+            return Ok(h.body.faces[*f].surface.clone());
+        }
+    }
+    Err(Error::InvalidInput(format!("the face {} no longer exists in the model", key.text())))
+}
+
+/// Where a hole ends, up to something.
+pub(super) enum Stop {
+    /// Square to its axis, this far in.
+    Square(f64),
+    /// On a surface.
+    On(OnSurface),
+}
+
+/// A hole's end on a surface that isn't flat and square to it.
+pub(super) struct OnSurface {
+    way: Way,
+    surface: Surface,
+    /// What it's on.
+    pub label: String,
+    /// Whether the surface's inside is the hole's side of it.
+    before: bool,
+    /// How far in along its axis, where its rim first meets it, and past where it last does.
+    pub depth: f64,
+    pub first: f64,
+    pub past: f64,
+    /// The part it goes up to, which it mustn't run into.
+    part: Option<(String, Arc<Body>)>,
+}
+
+/// Where a hole `radius` across from its axis, going in along `frame`'s z, ends.
+pub(super) fn hole_stop(radius: f64, frame: &Frame, end: &ExtrudeEnd, reach: &Reach) -> Result<Stop> {
+    let way = Way { frame: *frame, dir: frame.z, sign: 1.0, tag: reach.tag };
+    let round = Profile::new(coreshape::Wire::circle(v2(0.0, 0.0), radius));
+    let mut part = None;
+    let (surface, label) = match end {
+        ExtrudeEnd::UpToFace(key) => (surface_of(key, reach.all)?, format!("the face {}", key.text())),
+        ExtrudeEnd::UpToPlane(plane) => {
+            let at = reach.plane.ok_or_else(|| Error::InvalidInput(format!("{} wasn't worked out", plane.describe())))?;
+            (Surface::Plane(at), plane.describe())
+        }
+        ExtrudeEnd::UpToVertex(vertex) => (Surface::Plane(Frame::from_z(vertex_of(vertex, reach)?, frame.z)), "that vertex".to_string()),
+        ExtrudeEnd::UpToPart(id) => {
+            let held = reach.all.iter().find(|h| h.id == *id).ok_or_else(|| Error::InvalidInput(format!("it goes up to part {}, which isn't there at this point", id.text())))?;
+            let what = format!("part {}", id.text());
+            let bodies = [held.body.clone()];
+            let near = way.nearest(&round, &bodies, false, &what)?;
+            if near.started_within {
+                return Err(Error::InvalidInput(format!("it starts inside {what}, the part it goes up to: up to a part is for another one, and up_to_next goes through the first wall")));
+            }
+            part = Some((what, held.body.clone()));
+            (held.body.faces[near.face].surface.clone(), format!("the face {}", face_keys(&held.body)[near.face].text()))
+        }
+        ExtrudeEnd::Blind | ExtrudeEnd::ThroughAll | ExtrudeEnd::UpToNext => return Err(Error::InvalidInput("that isn't something for a hole to go up to".into())),
+    };
+    let behind = |h: f64| {
+        let where_ = if h.abs() <= MIN_FEATURE { "right where it starts".to_string() } else { format!("{} behind where it starts", short(-h)) };
+        Error::InvalidInput(format!("{label} isn't ahead of it, it's {where_}: \"opposite\" goes the other way"))
+    };
+    if let Surface::Plane(plane) = &surface {
+        let along = plane.z.dot(way.dir);
+        if along.abs() > 1.0 - 1e-12 {
+            let h = (plane.origin - frame.origin).dot(way.dir);
+            return if h <= MIN_FEATURE { Err(behind(h)) } else { Ok(Stop::Square(h)) };
+        }
+    }
+    let (inside, outline) = samples_of(&round, &way)?;
+    let (before, past) = way.crossings(&surface, &label, &inside, &outline)?;
+    let ahead = |p: Vec3| ray_surface(&surface, p, way.dir, MAX_COORD).into_iter().filter(|t| *t > ALREADY_THERE).fold(f64::INFINITY, f64::min);
+    let depth = ahead(frame.origin);
+    let first = inside.iter().chain(&outline).map(|p| ahead(*p)).fold(depth, f64::min);
+    if !depth.is_finite() {
+        return Err(Error::InvalidInput(format!("its axis never meets {label}, even extended")));
+    }
+    Ok(Stop::On(OnSurface { way, surface, label, before, depth, first, past, part }))
+}
+
+impl OnSurface {
+    /// Cuts a hole's tool, made to go well past the surface, off at it. `near_slot` is the end it starts from and
+    /// `far_slot` the end that goes, whose name the new end takes. `top` is how wide its top is, and from where to where
+    /// along the axis, all of which has to be on its own side of the surface.
+    pub fn cut(&self, mut tool: Body, near_slot: u32, far_slot: u32, top: (f64, f64, f64)) -> Result<Body> {
+        let (radius, from, to) = top;
+        for k in 0..48 {
+            let a = TAU * k as f64 / 48.0;
+            for h in [from, (from + to) / 2.0, to] {
+                let s = self.surface.sdf(self.way.frame.point(radius * a.cos(), radius * a.sin(), h));
+                if (s < -TOL) != self.before || s.abs() <= TOL {
+                    return Err(Error::InvalidInput(format!("{} cuts across the hole's top, so it can't end there", self.label)));
+                }
+            }
+        }
+        for f in &mut tool.faces {
+            if f.tag.slot == far_slot {
+                f.tag.slot = FAR_END;
+            }
+        }
+        let mut pieces = self.way.end_on(&tool, near_slot, far_slot, &self.surface, &self.label, self.before)?;
+        let (Some(out), true) = (pieces.pop(), pieces.is_empty()) else {
+            return Err(Error::InvalidInput(format!("{} cuts the hole into several pieces", self.label)));
+        };
+        if let Some((what, body)) = &self.part {
+            if boxes_meet(&out, body) {
+                let common = intersect(&out, body).map_err(|e| Error::InvalidInput(format!("it can't be told whether it runs into {what}: {e}")))?;
+                if !common.faces.is_empty() && coreshape::mass_properties(&common).volume > 1e-6 {
+                    return Err(Error::InvalidInput(format!("ending on {} would run into {what} beyond it: a hole's end follows one surface, and this needs several", self.label)));
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// The first crossing of some bodies seen from a profile.
+struct Nearest {
+    body: usize,
+    face: usize,
+    started_within: bool,
 }
 
 struct Way {
@@ -193,8 +307,8 @@ impl Way {
         Ok(vec![extrude(profile, &self.frame, self.sign * h, self.tag)?])
     }
 
-    /// Up to the nearest crossing of these bodies seen from anywhere on the profile, ending on that one surface.
-    fn to_nearest(&self, profile: &Profile, bodies: &[Arc<Body>], leaving: bool, what: &str) -> Result<Vec<Body>> {
+    /// The nearest crossing of these bodies seen from anywhere on the profile.
+    fn nearest(&self, profile: &Profile, bodies: &[Arc<Body>], leaving: bool, what: &str) -> Result<Nearest> {
         let (inside, _) = samples_of(profile, self)?;
         let mut best: Option<(f64, usize, usize)> = None;
         let mut started_within = false;
@@ -214,9 +328,15 @@ impl Way {
                 }
             }
         }
-        let Some((_, b, f)) = best else {
+        let Some((_, body, face)) = best else {
             return Err(Error::InvalidInput(format!("it never meets {what} in that direction: \"opposite\" goes the other way")));
         };
+        Ok(Nearest { body, face, started_within })
+    }
+
+    /// Up to the nearest crossing of these bodies seen from anywhere on the profile, ending on that one surface.
+    fn to_nearest(&self, profile: &Profile, bodies: &[Arc<Body>], leaving: bool, what: &str) -> Result<Vec<Body>> {
+        let Nearest { body: b, face: f, started_within } = self.nearest(profile, bodies, leaving, what)?;
         let surface = &bodies[b].faces[f].surface;
         let label = format!("the face {}", face_keys(&bodies[b])[f].text());
         let tools = self.to_surface(profile, surface, &label)?;
@@ -238,30 +358,27 @@ impl Way {
         Ok(tools)
     }
 
-    /// Up to a surface, extended as far as it needs to go.
-    fn to_surface(&self, profile: &Profile, surface: &Surface, label: &str) -> Result<Vec<Body>> {
+    /// Which side of a surface everything from here on starts, which has to be one side of it, and how far off the last of
+    /// it gets there.
+    fn crossings(&self, surface: &Surface, label: &str, inside: &[Vec3], outline: &[Vec3]) -> Result<(bool, f64)> {
         if let Surface::Plane(plane) = surface {
             let along = plane.z.dot(self.dir);
-            if along.abs() > 1.0 - 1e-12 {
-                return self.flat(profile, (plane.origin - self.frame.origin).dot(self.dir), label);
-            }
             if along.abs() < 1e-9 {
-                return Err(Error::InvalidInput(format!("{label} runs along the direction of the extrude, so it would never get there")));
+                return Err(Error::InvalidInput(format!("{label} runs along the direction it goes in, so it would never get there")));
             }
         }
         if !matches!(surface, Surface::Plane(_) | Surface::Cylinder { .. } | Surface::Cone { .. } | Surface::Sphere { .. } | Surface::Torus { .. }) {
-            return Err(Error::Unsupported(format!("{label} is on a spline or free-form surface, and an extrude can only end on a plane, cylinder, cone, sphere or torus")));
+            return Err(Error::Unsupported(format!("{label} is on a spline or free-form surface, and an extrude or a hole can only end on a plane, cylinder, cone, sphere or torus")));
         }
-        let (inside, outline) = samples_of(profile, self)?;
         // Which side of it the sketch is on.
         let sides: Vec<f64> = inside.iter().map(|p| surface.sdf(*p)).collect();
         let before = sides.iter().all(|s| *s < -TOL);
         if !before && !sides.iter().all(|s| *s > TOL) {
-            return Err(Error::InvalidInput(format!("the sketch crosses {label}, which has to be all to one side of it")));
+            return Err(Error::InvalidInput(format!("the outline it starts from crosses {label}, which has to be all to one side of it")));
         }
         // Long enough to get past it from anywhere on the profile. If it doesn't, what's left of the far end says so.
         let mut far: f64 = 0.0;
-        for p in inside.iter().chain(&outline) {
+        for p in inside.iter().chain(outline) {
             for t in ray_surface(surface, *p, self.dir, MAX_COORD) {
                 far = far.max(t);
             }
@@ -269,6 +386,18 @@ impl Way {
         if far <= MIN_FEATURE {
             return Err(Error::InvalidInput(format!("it never meets {label} in that direction: \"opposite\" goes the other way")));
         }
+        Ok((before, far))
+    }
+
+    /// Up to a surface, extended as far as it needs to go.
+    fn to_surface(&self, profile: &Profile, surface: &Surface, label: &str) -> Result<Vec<Body>> {
+        if let Surface::Plane(plane) = surface {
+            if plane.z.dot(self.dir).abs() > 1.0 - 1e-12 {
+                return self.flat(profile, (plane.origin - self.frame.origin).dot(self.dir), label);
+            }
+        }
+        let (inside, outline) = samples_of(profile, self)?;
+        let (before, far) = self.crossings(surface, label, &inside, &outline)?;
         let (near_slot, far_slot) = self.slots();
         let mut tool = extrude(profile, &self.frame, self.sign * (far * 1.05 + 1.0), self.tag)?;
         for f in &mut tool.faces {
@@ -276,13 +405,19 @@ impl Way {
                 f.tag.slot = FAR_END;
             }
         }
-        let mut limit = self.solid_of(surface, &tool, label, before)?;
+        self.end_on(&tool, near_slot, far_slot, surface, label, before)
+    }
+
+    /// Cuts a tool that goes past a surface off at it: the pieces that start at `near_slot`, their new end tagged `far_slot`.
+    /// Its own far end is tagged `FAR_END`, and has to go.
+    fn end_on(&self, tool: &Body, near_slot: u32, far_slot: u32, surface: &Surface, label: &str, before: bool) -> Result<Vec<Body>> {
+        let mut limit = self.solid_of(surface, tool, label, before)?;
         for f in &mut limit.faces {
             f.tag = FaceTag { feature: self.tag, slot: far_slot };
         }
         // A plane's solid is what's on the sketch's side of it, and a curved one's is what's inside it.
         let keep_within = before || matches!(surface, Surface::Plane(_));
-        let cut = if keep_within { intersect(&tool, &limit) } else { subtract(&tool, &limit) };
+        let cut = if keep_within { intersect(tool, &limit) } else { subtract(tool, &limit) };
         let cut = cut.map_err(|e| Error::InvalidInput(format!("it couldn't end on {label}: {e}")))?;
         let mut out = Vec::new();
         for piece in cut.solids() {

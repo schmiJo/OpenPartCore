@@ -176,7 +176,10 @@ fn dxf_string(s: &str) -> String {
             '\u{D8}' | '\u{2300}' => "%%c".to_string(),
             '\u{B0}' => "%%d".to_string(),
             '\u{B1}' => "%%p".to_string(),
+            '\u{D7}' => "x".to_string(),
             c if c.is_ascii() => c.to_string(),
+            // Any other by its code, as CAD programs read it.
+            c if (c as u32) < 0x10000 => format!("\\U+{:04X}", c as u32),
             _ => "?".to_string(),
         })
         .collect()

@@ -514,11 +514,12 @@ fn a_sheet_thickens_into_a_solid() {
     near(mass_properties(&t).volume, 4.0 / 3.0 * PI * (216.0 - 125.0), "a hollow ball");
     assert_eq!(t.shells.len(), 2);
 
-    // Panels at a corner can't be thickened as one, and it says so.
+    // Panels at a corner keep it sharp. One way it's on the inside of the corner, and the other on the outside.
     let path = Wire { segs: vec![line(v2(0.0, 0.0), v2(10.0, 0.0), 0), line(v2(10.0, 0.0), v2(10.0, 7.0), 1)] };
     let s = extrude_open(&path, &Frame::WORLD, 5.0, 3).unwrap();
     let all: Vec<usize> = (0..s.faces.len()).collect();
-    assert!(thicken(&s, &all, 1.0, 9).unwrap_err().to_string().contains("sharp"));
+    let both: f64 = [1.0, -1.0].iter().map(|t| mass_properties(&thicken(&s, &all, *t, 9).unwrap()).volume).sum();
+    near(both, 2.0 * 17.0 * 5.0, "one inside the corner and one outside");
 }
 
 // ----- From sheets to a solid: sewing -----

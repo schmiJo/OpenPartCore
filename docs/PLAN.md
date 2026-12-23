@@ -64,6 +64,9 @@ progress happens on the `next` branch in `.worktrees/next`, so the main working 
 
 | Commit | Change | What to do |
 |---|---|---|
+| Sheet metal finished | `Op` gained `SheetWith`, `Convert`, `Join` and `Rip`, and `FlatBend` gained `name` and `k_factor`. A plate that goes on past a flange's edge is cut back beside the bend, where it was fused to the bend's end, so such a part is slightly lighter; folds that only touch along a face are refused, where they were fused | `op.plain()` sees through `SheetWith`. Code matching on every `Op` needs the new ones |
+| Sheets worked on | `Op` gained `ExtendSheet`, `MutualTrim` and `RemoveFaces`, and `TrimTool` gained `ExtendedBody`. `thicken` takes faces meeting at a sharp edge, where it refused them. A trim by a sheet no longer trims the sheet that cuts, and leaves alone those it doesn't reach | Code matching on every `Op` or `TrimTool` |
+| Drawings and holes | `ViewKind`, `DimKind`, `HoleAt`, `HoleStyle` and `HoleEnd` gained variants, `View` gained `breaks`, and `Page` gained `views`, which says where each one is. `hlr::Circle` has `arcs` and is no longer `Copy`. `hole_sizes()` lists inch and pipe sizes too | Code matching on every one of those, or making a `View` or `Page` by hand |
 | Sweeps along any path | `SweepPath` gained `Turning`, which holds a path and how the profile turns along it. The kernel gained `sweep_path`, `SweepOptions` and `PathPiece` | Code matching on every `SweepPath` |
 | Large imports kept | `Op::ImportStep` and `Op::ImportStepParts` hold their text as a `FileText`, where it was a `String`: a copy of the feature shares it, its `Debug` is its size and hash, and the hash and its SHA-256 are each worked out once. A rebuild's key used to copy and hash a 110 MB file each time. `Document` gained `insert_as`, which puts a feature back under a given id, `keep_built_from`, `to_json_omitting` and `file_texts`, and keeps what its last eight deleted features built. A rebuild with the same bodies gives the same `Outcome::body`, not a new one put together. `coreshape_document::sha256` is the SHA-256 the MCP crate had, and `Project::from_json` reads a project from its JSON. The kernel gained `reach_points`, and the MCP summary's bounds come from it, where they came from a whole mesh: never smaller along a part's own axes, and exact where circles, balls and tori set them, so a box can grow by up to the old mesh's chord. A new body's cached solids share their bodies with what it added, where each was kept twice. MCP: `feature_add` takes an `id`, and `document_open` keeps what's built for features the new document has unchanged | Code building these ops gives `text: text.into()`, and code reading the text takes `&str` from it, as `&text` or `text.as_str()` |
 | Corners no ball fits, and speed | A loft along a guide with a sharp corner has a face on each side of the crease, where it had one, both with the same `FaceTag`, and an edge between them. A blend at a corner that was refused may now build. `Patch::normal_at_chart` gives the pole's own normal at a pole. New: `Surface::side_near` and `Surface::to_chart_near`, for points one after another along a free-form surface | Code that takes a loft's faces by their number, or expects one face per tag there, should look them up by tag and take all that match |
@@ -114,7 +117,7 @@ progress happens on the `next` branch in `.worktrees/next`, so the main working 
 
 ## Not planned yet
 
-Variable-radius fillets, general vertex blends, cutting a sheet with a sheet, and engineering drawings: all being built now, from 2026-11-23, in the order of item 11 below.
+Forming tools in sheet metal, and modelled threads for tapped holes.
 
 ## Next, in order
 

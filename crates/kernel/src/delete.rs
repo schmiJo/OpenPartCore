@@ -21,7 +21,7 @@ use crate::curve::Curve;
 use crate::error::{Error, Result};
 use crate::math::*;
 use crate::surface::Surface;
-use crate::tess::{tessellate, TessParams};
+use crate::tess::{open_only_at_boundary, tessellate, TessParams};
 use crate::topo::{Body, Coedge, Edge};
 use crate::tweak::{curve_between, fitted, point_along, point_on_surfaces};
 use crate::validate::validate;
@@ -313,13 +313,16 @@ fn apply(body: &Body, gone: &[bool], plan: &Plan) -> Result<(Body, Vec<usize>)> 
         members.entry(find(&mut parent, v)).or_default().push(v);
     }
     let mut vertices = body.vertices.clone();
+    // A sheet's boundary has one face to an edge, and keeps it.
+    let boundary: HashSet<usize> = if body.sheet { body.boundary_edges().into_iter().collect() } else { HashSet::new() };
+    let on_boundary = |e: usize| boundary.contains(&e);
     let mut edge_faces: HashMap<usize, Vec<usize>> = HashMap::new();
     for (f, loops) in &loops_of {
         for c in loops.iter().flatten() {
             edge_faces.entry(c.edge).or_default().push(*f);
         }
     }
-    if let Some((e, _)) = edge_faces.iter().find(|(_, list)| list.len() != 2) {
+    if let Some((e, _)) = edge_faces.iter().find(|(e, list)| list.len() != 2 && !(list.len() == 1 && on_boundary(**e))) {
         return Err(refuse(format!("edge {e} wouldn't have two faces after this")));
     }
     let mut at_vertex: HashMap<usize, Vec<usize>> = HashMap::new();
@@ -346,6 +349,10 @@ fn apply(body: &Body, gone: &[bool], plan: &Plan) -> Result<(Body, Vec<usize>)> 
             continue;
         }
         moved[v] = true;
+        // Its faces alone don't say where a corner of the boundary goes.
+        if at_vertex[&v].iter().any(|e| on_boundary(*e)) {
+            return Err(refuse("a corner of the sheet's boundary would have to move".into()));
+        }
         let start = list.iter().fold(Vec3::ZERO, |sum, m| sum + body.vertices[*m]) * (1.0 / list.len() as f64);
         let mut faces: Vec<usize> = at_vertex[&v].iter().flat_map(|e| edge_faces[e].iter().copied()).collect();
         faces.sort_unstable();
@@ -402,7 +409,7 @@ fn apply(body: &Body, gone: &[bool], plan: &Plan) -> Result<(Body, Vec<usize>)> 
     // Only what's still used.
     let mut new_vertex: HashMap<usize, usize> = HashMap::new();
     let mut new_edge: HashMap<usize, usize> = HashMap::new();
-    let mut out = Body { tolerance: body.tolerance, ..Body::default() };
+    let mut out = Body { tolerance: body.tolerance, sheet: body.sheet, ..Body::default() };
     for &e in &live {
         let edge = &edges[e];
         let mut map = |v: usize| *new_vertex.entry(v).or_insert_with(|| {
@@ -424,7 +431,7 @@ fn apply(body: &Body, gone: &[bool], plan: &Plan) -> Result<(Body, Vec<usize>)> 
     out.compute_shells();
     validate(&out).map_err(|why| refuse(format!("the result wouldn't be a valid solid: {}", why.join("; "))))?;
     let mesh = tessellate(&out, &TessParams::draft_for_size(out.aabb().diagonal()))?;
-    if mesh.open_edge_count() > 0 {
+    if if body.sheet { !open_only_at_boundary(&out, &mesh) } else { mesh.open_edge_count() > 0 } {
         return Err(refuse("the result wouldn't mesh into a closed surface".into()));
     }
     Ok((out, kept))
@@ -678,7 +685,7 @@ pub(crate) fn delete_faces_mapped(body: &Body, faces: &[usize]) -> Result<(Body,
     let mut from: Vec<usize> = (0..body.faces.len()).collect();
     loop {
         let uses = current.edge_uses();
-        if uses.iter().any(|u| !u.is_empty() && u.len() != 2) {
+        if uses.iter().any(|u| !u.is_empty() && u.len() != 2 && !(current.sheet && u.len() == 1)) {
             return Err(refuse("an edge used by other than two faces can't be healed".into()));
         }
         let Some(start) = gone.iter().position(|g| *g) else { break };

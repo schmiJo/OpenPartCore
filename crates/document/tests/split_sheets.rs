@@ -309,3 +309,42 @@ fn a_sheet_splits_along_another_sheet() {
     let why = failure(&mut doc);
     assert!(why.contains("slit"), "{why}");
 }
+
+#[test]
+fn a_free_form_face_that_stops_short_cuts_once_its_copied_and_extended() {
+    // A loft's side, free-form, stops at 30, and the slab across it goes on to 38. The face alone would only slit it, which is
+    // refused. A copy of it as a sheet, extended, reaches past, and what's inside is the strip of each circle it comes to there.
+    let mut doc = Document::new();
+    let a = doc.with(Op::sketch(Placement::xy(0.0), vec![Region::new(Shape::circle(0.0, 0.0, 10.0))]));
+    let b = doc.with(Op::sketch(Placement::xy(30.0), vec![Region::new(Shape::circle(0.0, 0.0, 6.0))]));
+    let l = doc.add(Op::Loft { sections: vec![a.into(), b.into()], mode: Mode::Add, thin: None, shape: LoftShape::default() }).unwrap();
+    let s = doc.with(Op::sketch(Placement::xy(5.0), vec![Region::new(Shape::rect(-3.0, -15.0, 6.0, 30.0))]));
+    let slab = doc.with(Op::extrude(s, 0.0, 33.0, Mode::NewBody));
+    let name = BodyId::parse(&format!("f{}", slab.0)).unwrap();
+    assert!(ok(&mut doc).bodies[0].body.faces.iter().any(|f| matches!(f.surface, Surface::Free { .. })));
+
+    let split = feature(&mut doc, &format!(r#"{{"type": "split", "face": "f{}:side.0"}}"#, l.0));
+    doc.set_scope(split, vec![name]).unwrap();
+    let why = failure(&mut doc);
+    assert!(why.contains("partway") || why.contains("slit") || why.contains("reach"), "{why}");
+    doc.delete(split).unwrap();
+
+    let copy = feature(&mut doc, &format!(r#"{{"type": "copy_faces", "faces": ["f{}:side.0"]}}"#, l.0));
+    let longer = feature(&mut doc, r#"{"type": "extend", "edges": "all", "distance": 10}"#);
+    doc.set_scope(longer, vec![BodyId::parse(&format!("f{}", copy.0)).unwrap()]).unwrap();
+    let split = feature(&mut doc, &format!(r#"{{"type": "split", "tool": "f{}"}}"#, copy.0));
+    doc.set_scope(split, vec![name]).unwrap();
+    let o = ok(&mut doc);
+
+    // The strip of a circle of radius r within 3 of its middle, added up from 5 to 38 by Simpson.
+    let strip = |z: f64| {
+        let r = 10.0 - 4.0 * z / 30.0;
+        2.0 * (3.0 * (r * r - 9.0).sqrt() + r * r * (3.0 / r).asin())
+    };
+    let (n, h) = (2000, 33.0 / 2000.0);
+    let inside = (0..=n).map(|i| strip(5.0 + h * i as f64) * if i == 0 || i == n { 1.0 } else if i % 2 == 1 { 4.0 } else { 2.0 }).sum::<f64>() * h / 3.0;
+    let pieces: Vec<f64> = sizes(&o).into_iter().filter(|(n, _)| *n == name.text() || n.starts_with(&format!("f{}", split.0))).map(|x| x.1).collect();
+    assert_eq!(pieces.len(), 3, "{:?}", sizes(&o));
+    near(pieces.iter().sum(), 6.0 * 30.0 * 33.0, "the slab's pieces");
+    assert!(pieces.iter().any(|x| (x - inside).abs() < 1e-7 * inside), "{pieces:?} with {inside} inside");
+}

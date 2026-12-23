@@ -26,7 +26,41 @@ fn write(dir: &str) {
     let cut_hole = trim_sheet(&wide, &post, Keep::Outside).unwrap();
     let slanted = trim_sheet_by_plane(&tube, v3(0.0, 0.0, 4.0), v3(0.0, 0.5, 1.0), Keep::Outside).unwrap();
     let block = box_solid(&Frame::translation(v3(100.0, 0.0, 0.0)), 2.0, 3.0, 4.0, 2).unwrap();
+    // What's done to a sheet: extended, trimmed by each other, joined, moved off itself, rounded and cut off, and healed.
+    let tube_up = extend_sheet(&tube, &tube.boundary_edges(), 2.0).unwrap();
+    let dome_down = extend_sheet(&dome, &dome.boundary_edges(), 1.0).unwrap();
+    let wavy_out = extend_sheet(&wavy, &wavy.boundary_edges(), 1.5).unwrap();
+    let flange = {
+        let plate = fill(&Profile::new(Wire::rect(-10.0, -10.0, 20.0, 20.0)), &Frame::translation(v3(0.0, 0.0, 3.0)), 2).unwrap();
+        mutual_trim(&plate, &tube, [true, true]).unwrap()
+    };
+    let flange_up = mass_properties(&flange).area > 400.0 - 25.0 * PI + 10.0 * PI * 4.0;
+    let union = unite_sheets(&panel, &fill(&Profile::new(Wire::rect(5.0, 5.0, 10.0, 20.0)), &Frame::WORLD, 2).unwrap()).unwrap();
+    let fold: Vec<usize> = (0..panels.edges.len()).filter(|e| !panels.boundary_edges().contains(e)).collect();
+    let rounded = fillet_sheet(&panels, &fold, 2.0, BlendOptions { propagate: true }, 9).unwrap();
+    let cut_off = chamfer_sheet(&panels, &fold, 2.0, BlendOptions { propagate: true }, 9).unwrap();
+    let blend = rounded.faces.iter().position(|f| f.tag.feature == 9).unwrap();
+    let healed = delete_sheet_faces(&rounded, &[blend]).unwrap();
+    let parallel = |d: f64| offset_sheet(&wavy, d).unwrap();
+    let (over, under) = (parallel(0.4), parallel(-0.4));
+    // A parallel is longer or shorter by its turning, one way on one side and the other way on the other.
+    let bent = {
+        let c = Spline::through(&[v3(0.0, 0.0, 0.0), v3(5.0, 3.0, 0.0), v3(10.0, 0.0, 0.0), v3(15.0, 3.0, 0.0)]).unwrap();
+        let turn = |t: f64| c.derivative(t).y.atan2(c.derivative(t).x);
+        (turn(c.domain().1) - turn(c.domain().0)) * 0.4 * 4.0
+    };
+    let longer = mass_properties(&over).area > mass_properties(&under).area;
     let list: Vec<(&str, &Body, f64)> = vec![
+        ("tube_extended", &tube_up, TAU * 5.0 * 12.0),
+        ("dome_extended", &dome_down, TAU * 25.0 * (1.0 - (PI / 6.0 - 0.2).sin())),
+        ("wavy_extended", &wavy_out, (length + 3.0) * 7.0),
+        ("flange", &flange, 400.0 - 25.0 * PI + 10.0 * PI * if flange_up { 5.0 } else { 3.0 }),
+        ("union", &union, 200.0 + 200.0 - 75.0),
+        ("rounded", &rounded, (17.0 - 4.0 + PI) * 5.0),
+        ("cut_off", &cut_off, (17.0 - 4.0 + 8.0f64.sqrt()) * 5.0),
+        ("healed", &healed, 85.0),
+        ("wavy_over", &over, length * 4.0 + if longer { bent.abs() } else { -bent.abs() }),
+        ("wavy_under", &under, length * 4.0 - if longer { bent.abs() } else { -bent.abs() }),
         ("panel", &panel, 200.0),
         ("holed", &holed, PI * 91.0),
         ("tube", &tube, TAU * 5.0 * 8.0),

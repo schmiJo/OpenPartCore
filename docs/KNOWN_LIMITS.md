@@ -15,10 +15,12 @@ These are missing, not failing. [PLAN.md](PLAN.md) has the order.
 
 - **Offset and shell where curved walls cross and nothing can be taken apart,** such as a round neck between two balls. Crossing around pockets, bosses, holes and slots works, and so does a neck between flat walls, such as a dumbbell's in outline: see [below](#offset-shell-and-draft).
 - **A draft that changes the topology,** other than taking a fillet off and putting it back, and a draft of a face that meets one that isn't drafted smoothly along a curve. Draft on spline, turned and free-form faces is built: see [below](#offset-shell-and-draft).
-- **Most of what could be done between sheets.** Sheets exist and can be made, cut, thickened and sewn: see [below](#sheet-bodies). What's not built is listed there.
+- **Sheets:** a fillet between sheets that aren't joined, a free-form patch carried on with its curvature (it goes straight on along its tangents), a union of a sheet with a solid, and three faces on an edge. Extending, trimming by each other, Booleans, offset, delete face, fillet, chamfer and draft are built since 2026-12-23: see [below](#sheet-bodies).
+- **Sheet metal:** forming tools; and refused, each saying why: a round hole drilled through a bend laid flat, closed corners other than between flanges of 90 degrees on edges meeting square, rips along curves, and turning a round face with something cut into it into sheet metal. See [below](#sheet-metal).
+- **Holes and drawings:** Rc, NPTF and UNEF threads and the sizes no source was found for, and moving dimensions off each other within one view. See [Holes](#holes) and [Drawings](#drawings).
 - **More kinds of blend.** There's no vertex blend, only mitres, where a blend passes a vertex where an edge it doesn't blend turns sharp: see [below](#fillets-and-chamfers). Corners for fitted blends are built since 2026-11-30: three chains meeting in a ball, two in a mitre, three chamfers at a point, ends that narrow to nothing, and ends at a reflex corner. Since 2026-12-02: a chain passing a vertex where an edge it doesn't blend is sharp, or turns sharp a little way along, as at the start of a loft's rail, is split there and its halves meet in a mitre; four or more fillets at a corner; a second fillet of a smaller radius running on between the first ones; a convex fillet and a concave one at a corner with the third edge sharp; and a radius varying along a chain meets ball corners, passes creases and runs into edges with radii of their own. Since 2026-12-04: corners of any number of edges, some left sharp, convex mixed with concave, chamfered, or come to with different radii.
 - **Sweeps:** rounding a corner in place of mitring it, more than one guide, and a twist or guide round a corner. Spline paths, corners, keeping the orientation, twist, a guide and keeping to a face are built since 2026-12-23: see [below](#sweeps).
-- **A free-form face carried on past its edges for a split,** and a Boolean between sheets. Splitting a sheet along another sheet is built: see [Sheet bodies](#sheet-bodies).
+- **A split of a solid by a free-form face that doesn't reach across it.** The face can be extended as a sheet first, and the solid split by that.
 
 ## Fuzz results
 
@@ -208,15 +210,32 @@ Open surfaces that are bodies of their own: [the design](SHEET_BODIES_DESIGN.md)
 **Checked** by formula, by an identity, and against OpenCASCADE:
 
 - **Formulas:** the area of each kind of sheet, cut or not, a tube, cone, ring, sphere, cap and torus's part among them, and the volume of what they thicken to.
-- **`fuzz_sheets`:** random sheets cut by random solids and planes. The part outside and the part inside have to add up to the whole, each valid and torn nowhere but its boundary, and sewn back they have to come to the whole again. Of 2,000 seeds in general position, all 2,000 were right, 0 wrong, with 653 of them not reached by the cutter, and all 1,347 of the others sewn back right. With `ALIGNED=1`, on a grid and along the axes, where surfaces lie on each other and touch: 1,996 of 2,000 right, 0 wrong, and 4 refused for surfaces tangent at a point, as a Boolean refuses them. Of those sewn back, 1,192 were right, 0 wrong, and 7 refused as an edge came out shorter than the sewing tolerance. The identity found one real mistake: this used to keep what lay on a solid's face on both sides, so it counted twice.
-- **`scripts/check_step_sheets.sh`:** ten kinds of sheet written here, flat, holed, tube, dome, closed ball, panels at a corner, spline, cut by a solid, cut by a plane, and beside a solid, all read back valid in OpenCASCADE with the area a formula says to 1 part in a million, and its count of free edges the same as this kernel's count of boundary edges. Seven written by OpenCASCADE, a plane, a cylinder's side, a whole sphere, five sides of a box, two apart, a spline's extrusion and a free-form patch, all read here with its area to the same.
+- **`fuzz_sheets`:** random sheets cut by random solids and planes. The part outside and the part inside have to add up to the whole, each valid and torn nowhere but its boundary, and sewn back they have to come to the whole again. Of 2,000 seeds in general position, all 2,000 were right, 0 wrong, with 653 of them not reached by the cutter, and all 1,347 of the others sewn back right. With `ALIGNED=1`, on a grid and along the axes, where surfaces lie on each other and touch: 1,997 of 2,000 right, 0 wrong, and 3 refused for surfaces tangent at a point, as a Boolean refuses them. Of those sewn back, 1,194 were right, 0 wrong, and 7 refused as an edge came out shorter than the sewing tolerance. The identity found one real mistake: this used to keep what lay on a solid's face on both sides, so it counted twice.
+- **`fuzz_sheets`, what's done to one,** 2,000 seeds of each, and as many with `ALIGNED=1`, 0 wrong in all of them:
+  - *Extended* round its boundary's length times the distance bigger, and a square at each corner, then pulled back to what it was: 1,701 and 1,723 right. The refused were cones and holes whose rim would shrink away to nothing, but for 4 domes taken too far round.
+  - *Offset* and back: 1,850 and 1,816 right. The refused were rims and curves with no room to move in, but for one, whose edge couldn't be fitted closely enough on the way back.
+  - *Two trimmed by each other,* tubes, domes, plates and wavy bands, in all four ways, which come to twice the two: all right.
+  - *Two that lie on each other:* shared and not shared are the first, and together they're both less what's shared. All right.
+  - *A fold rounded or cut off,* against its formula, and the blend deleted again: all right.
+- **`scripts/check_step_sheets.sh`:** ten kinds of sheet written here, flat, holed, tube, dome, closed ball, panels at a corner, spline, cut by a solid, cut by a plane, and beside a solid, all read back valid in OpenCASCADE with the area a formula says to 1 part in a million, and its count of free edges the same as this kernel's count of boundary edges. Another ten, extended, joined, trimmed by each other, offset, rounded, cut off and healed, do the same, but for the area OpenCASCADE integrates for two of them, an extended curve's 4e-4 out and an extended dome's 1.4e-5. Its meshes go past those toward the formula, and the lengths it reads off their edges give the formula to 1 part in a million. Seven written by OpenCASCADE, a plane, a cylinder's side, a whole sphere, five sides of a box, two apart, a spline's extrusion and a free-form patch, all read here with its area to the same.
 - **Real files:** 12 of the sample files have surfaces beside their solids, which `read_step` leaves out as it always did. Asked for with `read_step_sheets`, 11 read, every sheet valid and untorn, and all within 1e-7 of OpenCASCADE's area for those surfaces. **The failing one:** STEP Tools' `st203-bapl`, of 43 open shells and 712 faces, is refused: "a cone couldn't be cut into pieces of half a turn", and its solid was already refused for a folded surface. NIST's `ftc_08` `-tg` file was refused for having no solids, and still is: it's tessellated, with no surfaces in it to read.
+
+**What can be done to one, since 2026-12-23** (`tests/m26` to `m29`, `document/tests/sheet_edits.rs`):
+
+- **Extending and pulling back** boundary edges by a distance along the surface, or up to a face, plane, solid or sheet. Exact on planes, cylinders, cones, spheres and tori, and on extruded and turned curves, which carry on straight from their ends. **A free-form patch carries on straight along its tangents** across the side: a ruled strip, exact in itself, with one tangent plane where it meets the patch and not one curvature. An edge that comes out neither a line nor a circle is fitted within 1.5e-7. Held to formulas: strips on flat, folded, cylindrical, conical, spherical, toroidal and swept faces.
+- **Splitting one along another, since 2026-11-23:** the first is cut where the second crosses it, and each piece goes to the side of the second it's on, found by which side of the cutting face a point just into the piece is on, next to each stretch of the cut, and carried across the piece's other edges to its neighbours. A cutting sheet that ends partway across, which would only slit it, is refused, and so is a piece found on both sides. Checked: a plate cut by a wall into 120 and 80 of its 200, a tube cut by a floor into rings of the heights they must be, a quarter tube cut by a slanted plane into two parts that add up to it and lie each on its side, two walls in an X cutting each other in half, and slits refused.
+- **Trimming with a sheet that stops short,** which is carried on until it cuts right across, and **trimming two by each other.**
+- **Union, intersection and difference of two sheets that lie on each other,** curved or flat.
+- **Offsetting** with sharp folds, **fillets, chamfers and drafts** on edges and faces between a sheet's own, which end at its boundary, and **deleting faces,** healed or left open. A solid with a face left open becomes a sheet.
+- **How far they go is checked by looking for the sheet running into itself,** to the size of the mesh, so two faces that only graze can get by.
+- **Offsetting a sheet out and back can leave fewer faces than it had,** as seams a surface doesn't need are merged away. The names stay.
 
 **Not built, and refused saying so:**
 
-- **A Boolean between sheets,** as a sheet has no inside to tell the sides apart by. **Splitting a sheet along another sheet is built, since 2026-11-23:** the first is cut where the second crosses it, and each piece goes to the side of the second it's on, found by which side of the cutting face a point just into the piece is on, next to each stretch of the cut, and carried across the piece's other edges to its neighbours. A cutting sheet that ends partway across, which would only slit it, is refused, and so is a piece found on both sides. Checked: a plate cut by a wall into 120 and 80 of its 200, a tube cut by a floor into rings of the heights they must be, a quarter tube cut by a slanted plane into two parts that add up to it and lie each on its side, two walls in an X cutting each other in half, and slits refused.
-- **Fillet, chamfer, offset, shell, draft and delete face on a sheet.** A sheet's boundary isn't something any of these know about.
-- **Extending a sheet,** or trimming one up to another that doesn't reach across it.
+- **A union that would put three or four faces on an edge,** as where two sheets cross or one ends partway across the other, an intersection or difference of two that only have a curve in common, and a union of a sheet and a solid. A mutual trim joins crossing sheets. [What each Boolean means](FILE_FORMAT.md#sheets).
+- **Shell on a sheet.** It has no inside. The refusal points to `thicken`.
+- **A fillet between two sheets that aren't joined,** and a blend too big for the faces beside it, which would run off a side of the sheet.
+- **A free-form patch carried on with its curvature.** It goes on straight along its tangents.
 - **A loft between open curves.** A loft's sections are closed outlines, which it matches up around their loops. With the mode `surface` it makes the sides of those, and a section of open curves is refused for having no outline.
 - **A sheet sewn at an edge shorter than the sewing tolerance.** It's refused as such. On a grid, 7 of 1,199 cuts sewn back came to this, where a cut ran within a tolerance of a corner.
 - **A non-manifold joint.** A sew that would put three faces on an edge is refused, and a sketch's chain stops where three curves meet. Each stays a body of its own.
@@ -229,7 +248,6 @@ Open surfaces that are bodies of their own: [the design](SHEET_BODIES_DESIGN.md)
 - **Copied faces keep their names,** and a plain name covers the original and its copies, so a feature picking `f2:end` after a copy picks both unless it says which by `bodies` or a key: `f2:end@f5.1`.
 - **`read_step` reads a file's solids and not the surfaces beside them,** as it always did, so its numbers against OpenCASCADE don't move. `read_step_all` and `read_step_sheets` read those, and construction geometry is left out, as OpenCASCADE leaves it out. An assembly's surfaces are the same: with solids in a file, its parts are its solids.
 - **STL of a sheet** is an open mesh, as it must be.
-- **Thickening panels that meet at a sharp edge** is refused, as it is for a solid's faces: it takes a smooth set.
 
 ## Assemblies
 
@@ -532,7 +550,7 @@ A profile carried by a screw motion: a spring, a thread, or with the section acr
 
 A solid between faces of a body and a copy of them moved along their normals, with walls along those normals.
 
-- **Faces of a solid or a sheet.** Several faces have to meet smoothly. Faces meeting at a sharp edge are refused, and can be thickened one at a time.
+- **Faces of a solid or a sheet.** Faces meeting at a sharp edge stay sharp on the far side, since 2026-12-23, if the walls either side of the fold meet along one line there: they stand along the normals, or in the plane both boundary edges are in. Where neither does, it's refused.
 - **Far faces are exact on every surface type,** including free-form ones, as those are a surface moved by a distance.
 - **Walls are exact where they have a form of their own:** a plane from a straight edge whose normal doesn't change, and a plane, cylinder or cone from a round edge whose normal keeps its angle to the axis. Elsewhere they're ruled patches through the true normals, fitted to within 1.5e-7, with up to 1024 stations.
 - **Oracles, all met to 1e-9 or better:** a flat face's area times the thickness, tube walls, spherical and toroidal shells, and a free-form cylinder against a true one. A thin layer on a free-form vase settles to its area. Steiner's formula checks a cone, and a 1D integral gives 623.19315 for the vase at 0.5, which is what comes out.
@@ -654,6 +672,42 @@ written exactly, so that's OpenCASCADE's integration.
   countersink made for that head is DIN 74:2003's form F, a little wider, 13.71 for M6, from the same Beuth reproduction, and
   Strobel's rounded figures agree. They're form F's now, M3 to M20 with M14 added, so a head sits just under the face.
 
+**Inch and pipe thread tables, and where each was read** (2026-12-23):
+
+- **Tap drills for UNC, UNF, G and Rp:** ISO 2306:1972's tables 3 to 6, from IS 10952:1984, the Indian standard identical with it
+  ([law.resource.org](https://law.resource.org/pub/in/bis/S01/is.10952.1984.pdf)). Engineering Toolbox's UNF list is the same; its
+  [UNC one](https://www.engineeringtoolbox.com/) gives other drills for the larger sizes, 5.35 for 1/4-20 where the standard has 5.1, and its G list differs by
+  0.25 at 1 1/4 and 1 1/2 and 0.1 at 1 3/4. The standard's are used. Its table 6 is for ISO/R 7's threads without saying which, and its
+  limits are the parallel Rp's.
+- **Major diameters of G and Rp:** Engineering Toolbox and [gewinde-normen.de](https://www.gewinde-normen.de/), which agree. Of the
+  inch screws: [mechanicalc.com](https://mechanicalc.com/reference/fastener-size-tables) and
+  [webmachinist.net](https://webmachinist.net/screwscalculators.html), and #12 from Engineering Toolbox alone.
+- **Inch clearance holes:** mechanicalc.com's table, "adapted from ASME B18.2.8". Only 1/4 was checked against a second source, a
+  forum thread quoting the standard. The standard itself wasn't read.
+- **Inch counterbores:** webmachinist.net's table for B18.3 socket heads; two others, mechcodex.com and openspindle.com, agree for
+  the sizes they list. The head's height is the size in both. I found no standard allowance to add to it, so none is.
+- **Inch countersinks:** B18.3's table 2A, the largest theoretical sharp diameter of the head, from
+  [fasten.it](https://www.fasten.it/en/norms/norm/asme_b18.3_table_2a). openspindle.com agrees from #4 to 1/2. The rest is from one source.
+- **NPT:** threads, pipe diameters and drills from Engineering Toolbox, threadspec.org, baetrocnc and mechcodex.com, which agree on the
+  drills up to 2, but that baetrocnc has 11/32 for 1/8; for 2 1/2 to 4 the first three agree, and mechcodex gives drills for reaming. They
+  are for tapping without a reamer. ASME B1.20.1 itself wasn't read, and threadspec.org gives another column of smaller drills as its own.
+- **Left out, for want of a source or of sources that agree:** clearance holes for #1, #3, #12, 9/16 and above 1 1/2; counterbores for
+  #0, #1, #12, 9/16 and above 1; countersinks for #12, 9/16 and above 1 1/2; NPT 1/16, for which one source says .246 and
+  another 1/4; the taper Rc thread, whose drills no source I could read gives; UNEF, NPTF and 8UN.
+
+**Spot faces, counterdrills, holes up to something and on a cylinder's face** (2026-12-23) are held against formulas, or slices
+added up where they meet a curve. What's weak: a spot face finds how deep to go from the same rays as below, so a dip narrower than
+the space between them isn't cleaned up; and a hole up to a surface that cuts across its counterbore's or countersink's own width,
+though not its bore's, is refused, where a real cutter would do it. The hole's end follows one surface, as an extrude's does.
+
+A countersink on a shaft's side was refused, with an internal error about two edges: its rim touches the shaft along the way the shaft is straight. Its cone now carries on a fiftieth past the rim where there's nothing behind it to cut, which takes nothing more.
+`fuzz_holes` drills holes of every kind into blocks, wedges, shafts and tubes and holds up to 500 points of each against what its
+dimensions say it takes: of 3,000, 2,838 were made
+and none was wrong. Of the rest, 148 were spot faces on a face already flat, 12 ended across their own tops or short of their
+bottoms, and two are refusals that shouldn't be, both with an internal error about a cone: one's edge crosses itself in the mesh, and
+at the other's two edges claim the same way on. A tube with five of these features matches its formulas to 2e-9 where I worked
+them out; OpenCASCADE reads it as valid and makes the volume 1.2e-6 more, off the same formulas by 1e-4 of what a hole takes.
+
 **What changed on 2026-11-22, and what's still weak:**
 
 - **Where a hole starts.** It starts where its axis meets the part. Its top used to carry on back by its top radius, which on a
@@ -682,14 +736,13 @@ written exactly, so that's OpenCASCADE's integration.
 - **A blind hole deeper than the part** goes through it, as asked, and now the feature notes it. One from a sketch inside a
   part that stops short of every face, which would leave a sealed hollow, is refused.
 - **Callouts are as made.** A later feature that moves the part, or fills the hole, doesn't change what `holes` says.
-- **Not built:** inch sizes (ANSI), pipe threads, spot faces, counterdrills, a hole up to a face or a part, holes placed on a
-  cylinder's face by position on it, and drawing a thread.
+- **Not built:** drawing a thread, holes placed by position on a face that's round but not a cylinder, and callouts in inches.
 
 ## Sheet metal
 
-Stages 1 and 2 of Onshape's sheet metal: a part from a sketch's one region (a plate) or one chain of lines (walls with a
-bend at each corner), flanges on edges, hems of four kinds, tabs, bends along a line, open and closed corners, defaults
-the part sets for what comes after, and flat patterns. Each part is made by extruding outlines, so its Booleans only put
+Onshape's sheet metal, but for forming tools: a part from a sketch's one region (a plate) or one chain of lines and arcs
+(walls with a bend at each corner), flanges on edges, hems of four kinds, tabs, bends along a line, open and closed corners, defaults the part
+sets for what comes after, rips, joins, parts turned into sheet metal by their faces, and flat patterns. Each part is made by extruding outlines, so its Booleans only put
 pieces together face to face.
 
 Checked against hand formulas, and each laid flat. Stage 1: an L both ways round, a flange with each alignment both
@@ -700,33 +753,69 @@ flange with it, whose flat has to be the one it started from; and a bend and a t
 put in on purpose in stage 1, 13 were caught, and the one missed showed code that did nothing, which is gone. Of 20 in
 stage 2, all were caught, two of them only once a test moved a bend's line and a tab's sketch on their own.
 
+Since then: every choice, corners at 60 and 120 degrees, flats' DXF read back, blocks and shelled boxes turned into sheet
+metal with walls at any angle, rips and joins, by hand formulas. Of 56 bugs put in on purpose, 52
+are caught, 13 of them only once a test was added or sharpened for them. Of the other four, one showed code that did
+nothing, which is gone, and three take out guards that nothing tested gets as far as: a second check for a sheet closing on
+itself behind the first, one on which faces are a bend's, and one on which wall a flat starts from.
+
+`cargo run --release -p coreshape-document --example fuzz_sheet_metal` makes random plates of any shape with flanges, hems,
+spans, reliefs, corners and later features, and blocks turned into sheet metal. Each has to be sound, the same volume
+however it's turned, and laid flat its own volume and what its bends add, or be refused with a reason. OpenCASCADE reads five
+of the parts, and their flats, as sound solids of the same volume and area.
+
 - **Every flange and hem is checked for running into the part,** by volume: what it adds has to all be new. So is the
-  side that moves in a bend along a line. One that does is refused, saying where.
+  side that moves in a bend along a line. One that does is refused, saying where. Since 2026-12-23 one that only lies
+  against the part is refused too, by area: one with its end against the side of an earlier bend used to be run together
+  with it without a word. A `span` keeps it clear.
+- **Where a plate goes on past the end of a flange's edge,** as on one side of a hexagon, between rounded corners, or at a
+  corner turning in, it used to be left standing against the end of the bend, as one solid with it. Since 2026-12-23 it's
+  cut back there by a relief, so such a part comes out a little lighter than it did.
 - **Every flat pattern is checked by volume:** laid flat, a part has to come to its own volume plus what the bends'
   neutral lines add, width times thickness squared times angle times (k - 1/2). Anything not square through the sheet,
-  or not reached across bends from the face it starts from, fails that and is refused.
-- **Corners.** Folds of one feature that meet at a corner leave it open: each stops short by as far as it reaches back
-  over the wall, which for a flange of 90 degrees or less is as far as the wall is cut back, leaving a square cut out
-  of the corner, and for a hem or a flange leaning back over the wall is that and the minimal gap, so that they don't
-  touch. A closed corner is built for flanges of 90 degrees on edges meeting square at an outside corner, with a gap
-  more than 0 and less than the bend radius; others are refused, saying which. Its bends still leave a square hole.
-  Which flange runs over the other follows one rule, going round anticlockwise; choosing per corner, and corner reliefs
-  of other shapes, round or sized, aren't built.
-- **A fold from a later feature beside an earlier one's corner is refused,** as the wall's side there now runs on into
-  the first one's end: flanges and hems that meet at a corner go in one feature, and the message says so.
+  or not reached across bends from the face it starts from, fails that and is refused. And by the area of its sides: two
+  parts of the sheet that would lie against each other in the flat are refused, rather than run into one outline.
+- **Corners.** Folds that meet at a corner leave it open: each stops short by as far as the other reaches back over the
+  wall, which for a flange of 90 degrees or less is as far as the wall is cut back for it, leaving a square cut out of the
+  corner, and for a hem or a flange leaning back over the wall is that and the minimal gap, so that they don't touch. At a
+  corner sharper than square they stop where those lines cross: flanges there used to run into each other, and were refused.
+  A closed corner is built for flanges of 90 degrees on edges meeting square at an outside corner, with a gap more than 0
+  and less than the bend radius; others are refused, saying which. Its bends still leave a square hole. Which flange runs
+  over the other follows one rule, going round anticlockwise, unless the corner says.
+- **Corner reliefs** are holes centred where the bends would start to meet, and the bends stop short by as far as the hole
+  reaches, straight across: Onshape's round one is also cut into the bends' ends, which here would be a cut that isn't
+  square through the sheet. A square one needs a square corner. Reliefs scaled by a factor aren't built, only sized ones.
+- **A fold beside an earlier feature's** makes the corner the two would have made in one feature, which is how it's tested,
+  corner by corner, over ten kinds of fold. The earlier one has to be plain where it gives way: a bend and a flat wall with
+  nothing on it or cut into it there. Along the side of a flange that ends flush with its plate, there's no corner to
+  make without cutting the plate, so it's refused, and needs a `span`.
+- **A tear** is a slit as wide as the minimal gap, not one of no width: two walls touching along a face can't be one solid.
 - **Hems never touch their wall:** a straight hem keeps its gap, and a teardrop or a roll that would come back down onto
-  the wall is refused. A closed hem, folded flat with no gap, isn't built. The kernel makes an arc of more than half a
-  turn as two faces, which the flat pattern takes together as one bend.
-- **A tab is drawn in a wall's plane** and joins flat wall only: one over a bend is refused. Bend reliefs for a tab
-  aren't made.
+  the wall is refused. A straight hem with a gap of 0 is folded shut, and lies on its wall as one solid with it. A flat
+  pattern can't see the wall under one, so it's laid out from the wall's other side, and a wall with one on each side is
+  refused. The kernel makes an arc of more than half a turn as two faces, which the flat pattern takes together as one
+  bend.
+- **A tab is drawn in a wall's plane** and joins flat wall only: one over a bend is refused. Its relief beside a bend's end
+  goes all the way out along the tab, as in the flat the flange lies beside it.
+- **An arc in a chain** has to go smoothly into the lines or arcs beside it. A corner between a line and an arc is refused.
 - **A bend along a line** takes one straight line, right across a flat wall, with nothing cut into or standing on the
   strip that becomes the bend. A line crossing a hole or a flange's bend is refused, as is one that stops short, and
   one of 180 degrees.
-- **Not built yet:** arcs in a chain (only lines, with their bends made from `bend_radius`), flanges along part of an
-  edge and the reliefs they need, rips and joins, turning a part into sheet metal, forming tools, a table of bends to
-  edit, and DXF of the flat. Each is refused in plain words where it could be asked for.
-- **A flat pattern refuses** a bend with anything cut across or into it, a rounded edge where a bend would be, a sheet
-  that closes on itself (it would need a rip), and a face going on smoothly from a wall that's neither flat nor a bend.
+- **Turning a part into sheet metal** keeps flat faces, and round ones that go smoothly into them. A round one has to be a
+  whole strip, with nothing cut into it, and edges between kept faces have to be straight. Walls are square through the
+  sheet, so at a corner sharper than 90 degrees the one that runs over sticks out past the other's face, by the thickness
+  over the tangent of the angle. A bend rounds its edge off inside the part, where the part had a sharp one. Walls either
+  side of a corner that turns in lie over each other laid flat, which the flat pattern refuses.
+- **A join** needs parallel edges, one from each wall, and a wall that has to be cut back can't be wider than the one it's
+  joined to. Walls that end the same way, side by side, aren't joined. The part's sizes are those of whichever part's feature
+  comes first.
+- **A rip** is along straight lines in one flat wall. Edges are ripped by turning a part into sheet metal: a bend that's
+  there already isn't turned into a rip.
+- **Not built yet:** forming tools.
+- **A cut across a bend, or into it,** is laid flat exactly if it's square through the sheet: its sides square to the
+  bend's axis, or on planes through it, such as a slot across it cut from the side. Any other, such as a round hole drilled
+  through a bend, is a different shape on the sheet's two sides, so no one outline is right, and it's refused.
+- **A flat pattern refuses** a rounded edge where a bend would be, a sheet that closes on itself, which needs a rip, and a face going on smoothly from a wall that's neither flat nor a bend.
 - **Up and down** in a flat are seen from the side it's unfolded from: a bend is up when what's beyond it rises toward the
   sheet's other side.
 
@@ -1004,24 +1093,35 @@ PNG by hand: see [FILE_FORMAT.md](FILE_FORMAT.md#drawings). Checked against wher
 lines exactly at its sides, a cylinder's outline exactly at its radius, a section's hatching over exactly its cut area,
 and each format's structure.
 
-- **What hides what is worked out on a mesh,** a ten-thousandth of the part's size fine or a twentieth of a millimetre on
-  the sheet, whichever is finer, and a point counts as hidden when a triangle is in front of it by more than twice that.
+- **What hides what is worked out on a mesh,** as fine as a twentieth of a millimetre on the sheet but no finer than a
+  ten-thousandth of the part's size, and a point counts as hidden when a triangle is in front of it by more than twice that.
+  A view drawn so large that this would show, as a detail can be, gets a mesh of its own, down to a hundred-thousandth.
   The edges themselves are exact. Where a curved face turns away, its outline is traced on the mesh, where the surface's
   true normal is square to the view, then moved onto the exact line on a cylinder or a sphere; on a cone, torus or
-  free-form face it stays as traced, within the mesh's fineness. A hidden line half under a seen one is drawn where it
+  free-form face it stays as traced, within the mesh's fineness. Such an outline used to be lost in stretches behind
+  its own face's mesh, most of a thick ring's end among them; whether it's seen is now asked from just off the surface. A hidden line half under a seen one is drawn where it
   isn't under it; one wholly under it isn't drawn.
 - **Round faces are cut in two by the kernel.** Where that cut is exactly where the face turns away from a view, as a
   vertical cylinder's is from the front, the cut is drawn as its outline; anywhere else it isn't drawn at all.
-- **Layout** is a grid round the front view, with iso and sections in the columns to its right, 22 mm apart for
-  dimensions. It doesn't move views apart when their dimensions or labels collide, though diameters of circles round one
-  center go out in four directions, and a view can be placed by hand. No detail views, broken views or auxiliary views.
-- **Dimensions** are distances, diameters and radii, not angles, chamfers or ordinate dimensions, and a diameter or radius
-  needs its circle seen face on. Text is the reader's sans serif in SVG, PDF and DXF, so its width is only estimated for
+- **Layout** is a grid round the front view, with iso, sections, details and auxiliary views in the columns to its right. Views
+  are 22 mm apart, or farther where their dimensions, marks and labels need it, by the text's estimated width, and the scale
+  is picked to fit all of that. Within a view, dimensions aren't moved off each other or off the part, apart from an ordinate
+  dimension's own numbers and diameters of circles round one center, which go out in four directions. A view placed by hand
+  is put where it's told, over another if need be. An auxiliary view isn't lined up with the view it's folded off, but marked
+  with an arrow and a letter.
+- **A view that can't be drawn** is left off with a note: a section that misses the part on either side or only touches it, a
+  detail or auxiliary view whose view isn't there. The cutting line of a section isn't drawn on a view whose break leaves its
+  place out, or that it would cross at a slant, and a detail's circle isn't where a break runs into it; each is said.
+- **Dimensions** measure what the view shows, so on a view that isn't square to it a length or an angle is foreshortened,
+  and nothing says so. A diameter or radius needs its circle seen face on, and one that a break cuts is refused, as is an
+  angle across a break. Text is the reader's sans serif in SVG, PDF and DXF, so its width is only estimated for
   centering, from the built-in Noto Sans's; the PNG draws it with Noto Sans itself.
 - **The PDF and DXF** are the simplest that work: PDF 1.4 with Helvetica, every reader's, in WinAnsi, so characters
-  outside Latin-1 become question marks, and R12 DXF, lines as LINEs, no polylines or blocks. Neither has been opened in a
-  CAD or PDF program here, only checked for its structure: each PDF object where its cross-reference table says, and each
-  DXF entity complete.
+  outside Latin-1 become question marks, and R12 DXF, lines as LINEs, no polylines or blocks, with × written x and other
+  characters by their code, `\U+00FC`. Opened on 2026-12-23: the PDF in Poppler, MuPDF and Ghostscript, without a complaint, and
+  Poppler's picture looks the same as the PNG; the DXF in FreeCAD 1.1.4's importer, all 1,091 lines of `examples/kinds.rs` there and their
+  total length the same. FreeCAD's importer wasn't asked for texts and left out the filled arrowheads, so those aren't checked
+  in a CAD program.
 
 ## Not tested
 

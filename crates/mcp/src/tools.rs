@@ -3,6 +3,7 @@
 mod assembly;
 mod drawing;
 mod mesh;
+mod sheet;
 
 pub use mesh::{FlatMesh, InstanceMesh};
 
@@ -87,7 +88,7 @@ const TOOLS: &[(&str, &str, &str, &str)] = &[
     ("document_show", "The whole document as JSON, in the file format. With omit_texts_over, a feature's text longer than that many bytes, such as an imported STEP file's, is given as {\"bytes\": n, \"sha256\": \"...\"}, for document_open to take back through blobs.", r#"{"omit_texts_over": {"type": "integer", "description": "Bytes."}}"#, "[]"),
     ("parameter_set", "Creates or changes a named parameter, then rebuilds. The value is a number or an expression over other parameters.", r#"{"name": {"type": "string"}, "value": {"type": ["number", "string"]}}"#, r#"["name", "value"]"#),
     ("parameter_remove", "Removes a parameter nothing uses.", r#"{"name": {"type": "string"}}"#, r#"["name"]"#),
-    ("feature_add", "Adds a feature, then rebuilds. Gives its permanent id and what the rebuild did. See format_guide for the fields. With several bodies it acts on all of them unless the feature lists \"bodies\", like [\"f3.2\"], and it leaves alone any it doesn't reach. The mode new_body makes bodies of their own, so that parts can touch or overlap.", r#"{"feature": {"type": "object", "description": "A feature, without id: {\"type\": \"extrude\", \"sketch\": 1, \"length\": 10}."}, "name": {"type": "string"}, "position": {"type": "integer", "description": "Where in the history. The end, if left out."}, "id": {"type": "integer", "description": "Puts a deleted feature back under the id it had, as an undo does, so that what names it still does. Refused if a feature has it. What the feature built comes back with it, if nothing it depends on has changed. A new id, if left out."}}"#, r#"["feature"]"#),
+    ("feature_add", "Adds a feature, then rebuilds. Gives its permanent id and what the rebuild did. See format_guide for the fields. With several bodies it acts on all of them unless the feature lists \"bodies\", like [\"f3.2\"], and it leaves alone any it doesn't reach. The mode new_body makes bodies of their own, so that parts can touch or overlap. On sheets, open surfaces, extend moves boundary edges by a distance or up to a face or part, mutual_trim cuts two by each other and joins them, and delete_face takes leave_open.", r#"{"feature": {"type": "object", "description": "A feature, without id: {\"type\": \"extrude\", \"sketch\": 1, \"length\": 10}."}, "name": {"type": "string"}, "position": {"type": "integer", "description": "Where in the history. The end, if left out."}, "id": {"type": "integer", "description": "Puts a deleted feature back under the id it had, as an undo does, so that what names it still does. Refused if a feature has it. What the feature built comes back with it, if nothing it depends on has changed. A new id, if left out."}}"#, r#"["feature"]"#),
     ("feature_edit", "Replaces what a feature does, keeping its id, name and position, then rebuilds. It keeps the bodies it acts on unless the feature lists \"bodies\", and an empty list means all of them.", r#"{"id": {"type": "integer"}, "feature": {"type": "object"}}"#, r#"["id", "feature"]"#),
     ("feature_rename", "Renames a feature.", r#"{"id": {"type": "integer"}, "name": {"type": "string"}}"#, r#"["id", "name"]"#),
     ("feature_suppress", "Turns a feature off or on, then rebuilds.", r#"{"id": {"type": "integer"}, "suppressed": {"type": "boolean"}}"#, r#"["id", "suppressed"]"#),
@@ -97,7 +98,7 @@ const TOOLS: &[(&str, &str, &str, &str)] = &[
     ("rebuild", "Rebuilds, reusing whatever didn't change. Gives each feature's state and the solid's volume, area, size and validity.", r#"{"upto": {"type": "integer", "description": "Stop after the feature at this position, to see an earlier state."}}"#, "[]"),
     ("bodies_list", "The document's bodies: each one's name, the feature that made it, volume, area, faces and size, and whether it's a sheet, an open surface with no volume. Separate bodies can touch or overlap, as an assembly's parts do.", "{}", "[]"),
     ("app_set", "Keeps data for an app with a feature, or with the document if no id is given. It's stored as it is and changes nothing in the model, so it's for things like where a dimension's label sits.", r#"{"id": {"type": "integer"}, "app": {"description": "Anything. Leave it out to clear what's there."}}"#, "[]"),
-    ("faces_list", "The solid's faces with their stable names, surface type, area, center and outward normal, and the axis of a round one. One name can cover several faces, such as a pattern's copies. Each face's key is its own, and an edge selection takes a key wherever it takes a face name.", r#"{"body": {"type": "string", "description": "One body, like f3 or f3.2. bodies_list gives the names. Leave it out for all of them."}}"#, "[]"),
+    ("faces_list", "The solid's faces with their stable names, surface type, area, center and outward normal, and the axis of a round one, a cylinder's with the direction holes on it count degrees from, zero. One name can cover several faces, such as a pattern's copies. Each face's key is its own, and an edge selection takes a key wherever it takes a face name.", r#"{"body": {"type": "string", "description": "One body, like f3 or f3.2. bodies_list gives the names. Leave it out for all of them."}}"#, "[]"),
     ("edges_list", "The solid's edges with their stable names, curve type, length and ends, a selection for each, ready to use in a fillet or chamfer, and each end named as an extrude's up_to_vertex takes it.", r#"{"body": {"type": "string", "description": "One body, like f3 or f3.2. bodies_list gives the names. Leave it out for all of them."}}"#, "[]"),
     ("export", "Exports the solid. STEP and the native format can come back as text; STL needs a path. Paths are under the server's root folder.", r#"{"body": {"type": "string", "description": "One body, like f3 or f3.2. bodies_list gives the names. Leave it out for all of them."}, "format": {"type": "string", "enum": ["step", "stl", "coreshape"]}, "path": {"type": "string"}}"#, r#"["format"]"#),
     ("render", "Draws the solid and returns a PNG. Views: iso, front, back, left, right, top, bottom or four (top, iso, front and right together), or an azimuth and elevation in degrees.", r#"{"explode": {"type": "object", "description": "With an assembly selected: an exploded view, {\"id\": n, \"amount\": 0 to 1}."}, "body": {"type": "string", "description": "One body, like f3 or f3.2. bodies_list gives the names. Leave it out for all of them."}, "view": {"type": "string"}, "azimuth": {"type": "number"}, "elevation": {"type": "number"}, "width": {"type": "integer"}, "height": {"type": "integer"}, "labels": {"type": "boolean", "description": "Write each visible face's name on it."}, "colors": {"type": "string", "enum": ["plain", "faces"], "description": "faces gives each face its own tint."}, "highlight_faces": {"type": "array", "items": {"type": "string"}, "description": "Face names to pick out."}, "highlight_edges": {"description": "An edge selection to pick out, as in a fillet."}, "path": {"type": "string", "description": "Also save the PNG here, under the server's root folder."}}"#, "[]"),
@@ -106,13 +107,13 @@ const TOOLS: &[(&str, &str, &str, &str)] = &[
     ("sketch_regions", "The closed regions a sketch would use: those picked, or by default every other level of nesting, so a loop in a loop is a hole. Says which entity leaves a gap if there aren't any.", r#"{"sketch": {"type": "object"}, "context": {"type": "object", "description": "Where the sketch is, for projected entities: {\"plane\": placement, \"position\": n}, n being where the sketch is or will go in the history. Their geometry is worked out from the parts the features before n make. plane defaults to XY and position to the end."}}"#, r#"["sketch"]"#),
     ("sketch_arrangement", "Every closed region a sketch's curves make, split at crossings and T-junctions, each with a stable id, plus the curves that make none and why.", r#"{"sketch": {"type": "object"}, "context": {"type": "object", "description": "Where the sketch is, for projected entities: {\"plane\": placement, \"position\": n}, n being where the sketch is or will go in the history. Their geometry is worked out from the parts the features before n make. plane defaults to XY and position to the end."}}"#, r#"["sketch"]"#),
     ("planes_list", "Where each plane is: Top, Front and Right, then each plane feature and each sketch, in history order, with its position, origin, normal, and x and y directions, or why it didn't build. With upto, as the history stood after that position, for rolling back past them.", r#"{"upto": {"type": "integer", "description": "As after the feature at this position."}}"#, "[]"),
-    ("holes_list", "Each hole that hole features made, in history order: its feature and number, where it starts on its axis, the way it goes in, what a drawing would say (\"M6 clearance, ⌀6.6 through, counterbore ⌀11 6 deep\"), its bore face's name, and for a tapped hole its thread, which isn't modelled: size, major diameter, pitch, and depth from the start, or through. With upto, as the history stood after that position.", r#"{"upto": {"type": "integer", "description": "As after the feature at this position."}}"#, "[]"),
-    ("flat_pattern", "A sheet metal part laid out flat, unfolded from its first wall's face on its sketch's side, which stays where it is: the frame it lies in (z into the sheet), its outline and holes as lines and arcs in that frame's x and y, each bend's middle line there with its angle, inner radius, whether what's beyond it goes up (toward +z) and how wide its strip is, its size, thickness and k-factor. With body, that part, and without, the only sheet metal part. With upto, as the history stood after that position.", r#"{"body": {"type": "string", "description": "One body, like f3 or f3.2. bodies_list gives the names."}, "upto": {"type": "integer", "description": "As after the feature at this position."}}"#, "[]"),
+    ("holes_list", "Each hole that hole features made, in history order: its feature and number, where it starts on its axis, the way it goes in, what a drawing would say (\"M6 clearance, ⌀6.6 through, counterbore ⌀11 6 deep\"), its bore face's name, and for a tapped hole its thread, which isn't modelled: size, major diameter, pitch, whether it's tapered, and depth from the start, or through. With upto, as the history stood after that position.", r#"{"upto": {"type": "integer", "description": "As after the feature at this position."}}"#, "[]"),
+    ("flat_pattern", "A sheet metal part laid out flat, unfolded from its first wall's face on its sketch's side, which stays where it is: the frame it lies in (z into the sheet), its outline and holes as lines and arcs in that frame's x and y, each bend's middle line there with its name, angle, inner radius, whether what's beyond it goes up (toward +z), how wide its strip is and its k-factor, its size, thickness and k-factor. With path, it's also written as a DXF in millimetres, with the outline, the holes, and the lines of bends that go up and down on layers of their own: OUTLINE, HOLES, BEND_UP and BEND_DOWN. With body, that part, and without, the only sheet metal part. With upto, as the history stood after that position.", r#"{"body": {"type": "string", "description": "One body, like f3 or f3.2. bodies_list gives the names."}, "upto": {"type": "integer", "description": "As after the feature at this position."}, "path": {"type": "string", "description": "A .dxf file to write it to, under the server's root folder."}}"#, "[]"),
     ("vertices_list", "The solid's corners: where each is, the edges that meet there, and the vertex that picks it, {\"faces\": [...], \"near\": [x, y, z]}, as an extrude's up_to_vertex and a sketch's projected vertex take it.", r#"{"body": {"type": "string", "description": "One body, like f3 or f3.2. bodies_list gives the names. Leave it out for all of them."}}"#, "[]"),
 ];
 
 pub fn exists(name: &str) -> bool {
-    TOOLS.iter().chain(assembly::TOOLS).chain(drawing::TOOLS).any(|t| t.0 == name)
+    TOOLS.iter().chain(assembly::TOOLS).chain(drawing::TOOLS).chain(sheet::TOOLS).any(|t| t.0 == name)
 }
 
 pub fn list() -> Value {
@@ -121,6 +122,7 @@ pub fn list() -> Value {
             .iter()
             .chain(assembly::TOOLS)
             .chain(drawing::TOOLS)
+            .chain(sheet::TOOLS)
             .map(|(name, description, properties, required)| {
                 Value::obj(vec![
                     ("name", Value::str(*name)),
@@ -187,6 +189,7 @@ fn holes_value(o: &Outcome) -> Value {
                             ("size", Value::str(&t.size)),
                             ("major", Value::Num(t.major)),
                             ("pitch", Value::Num(t.pitch)),
+                            ("tapered", Value::Bool(t.tapered())),
                             ("depth", t.depth.map_or(Value::str("through"), Value::Num)),
                         ]),
                     ));
@@ -218,11 +221,13 @@ fn flat_value(flat: &FlatPattern) -> Value {
         .iter()
         .map(|b| {
             Value::obj(vec![
+                ("bend", Value::str(b.name.as_str())),
                 ("line", Value::Arr(vec![point2(b.a), point2(b.b)])),
                 ("degrees", Value::Num(b.degrees)),
                 ("radius", Value::Num(b.radius)),
                 ("direction", Value::str(if b.up { "up" } else { "down" })),
                 ("width", Value::Num(b.width)),
+                ("k_factor", Value::Num(b.k_factor)),
             ])
         })
         .collect();
@@ -513,6 +518,12 @@ impl Session {
                 };
                 let o = self.doc.rebuild(upto);
                 let flat = self.doc.flat_pattern(&o, body).map_err(|e| e.to_string())?;
+                if let Some(path) = args.get("path").and_then(Value::as_str) {
+                    let target = self.writable(path, &["dxf"])?;
+                    let dxf = coreshape_drawing::flat_dxf::flat_dxf(&flat);
+                    std::fs::write(&target, &dxf).map_err(|why| format!("can't write {}: {why}", target.display()))?;
+                    return Ok(vec![text(format!("Wrote {} bytes to {}.", dxf.len(), target.display())), text(flat_value(&flat).to_pretty())]);
+                }
                 Ok(vec![text(flat_value(&flat).to_pretty())])
             }
             "vertices_list" => {
@@ -551,7 +562,7 @@ impl Session {
                 Err(why) => Err(why.to_json().to_text()),
             },
             "sketch_arrangement" => Ok(vec![text(self.sketch_arg(args)?.arrangement().to_json().to_text())]),
-            other => self.call_assembly(other, args).or_else(|| self.call_drawing(other, args)).unwrap_or_else(|| Err(format!("there is no tool named \"{other}\""))),
+            other => self.call_assembly(other, args).or_else(|| self.call_drawing(other, args)).or_else(|| self.call_sheet(other, args)).unwrap_or_else(|| Err(format!("there is no tool named \"{other}\""))),
         }
     }
 
@@ -812,7 +823,7 @@ impl Session {
                     let built = matches!(s.state, StepState::Rebuilt | StepState::Reused);
                     // Copies keep the names of what they copied, so these have no faces of their own, and sketches and planes
                     // make none by design. A split by a part leaves that part's faces.
-                    let names_none = matches!(s.kind, "transform" | "delete_bodies" | "boolean" | "sketch" | "constrained_sketch" | "plane" | "pattern" | "mirror" | "offset" | "draft" | "delete_face" | "split");
+                    let names_none = matches!(s.kind, "transform" | "delete_bodies" | "boolean" | "sketch" | "constrained_sketch" | "plane" | "pattern" | "mirror" | "offset" | "draft" | "delete_face" | "split" | "extend" | "mutual_trim");
                     if built && !names_none && !body.faces.iter().any(|f| f.tag.feature == s.id.0) {
                         notes.push(Value::str(format!("f{} ({}) left no faces on the solid, so it may not have touched it", s.id.0, s.name)));
                     }
@@ -1192,7 +1203,8 @@ fn faces_value(body: &Body, of_face: &[String]) -> R<Value> {
         match face.surface {
             Surface::Cylinder { radius, frame } => {
                 items.push(("radius", num(radius)));
-                items.push(("axis", axis_value(&frame)));
+                // Its zero is where a hole placed on it counts degrees from.
+                items.push(("axis", Value::obj(vec![("point", vec3(frame.origin)), ("direction", vec3(frame.z)), ("zero", vec3(frame.x))])));
             }
             Surface::Sphere { radius, .. } => items.push(("radius", num(radius))),
             Surface::Cone { radius, frame, half_angle } => {

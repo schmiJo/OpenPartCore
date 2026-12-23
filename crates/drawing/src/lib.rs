@@ -6,14 +6,20 @@
 //! A drawing is plain data, `Drawing`, which reads and writes as JSON. `page` turns it and a body into a `Page` of lines,
 //! filled shapes and text, in millimetres on the sheet, and `out` writes a page.
 
+mod dims;
+pub mod flat_dxf;
 pub mod hlr;
 pub mod out;
+mod place;
 
 use coreshape::error::{Error, Result};
 use coreshape::math::*;
 use coreshape::Body;
 use coreshape_document::json::Value;
 use hlr::{ViewFrame, ViewLines};
+use place::{Overhang, Placed};
+pub use place::{Axis, PlacedView, BREAK_GAP};
+use std::rc::Rc;
 
 /// Standard sheets, landscape, in millimetres.
 pub const SHEETS: &[(&str, f64, f64)] = &[
@@ -53,9 +59,18 @@ pub enum ViewKind {
     /// The part cut by a plane through `point` square to `normal`, with the half `normal` points to taken away, seen
     /// from that side. Its cut faces are hatched, and it's labelled with its letter.
     Section { point: Vec3, normal: Vec3, letter: String },
+    /// What's within a circle on another view, `of`, about a model point, `radius` in the model's units, drawn larger:
+    /// twice that view's scale unless the view has a scale.
+    Detail { of: u32, center: Vec3, radius: f64, letter: String },
+    /// The part seen from `normal`, a direction another view, `of`, sees across the sheet, such as a slanted face's: so
+    /// that face shows its true shape. It's turned as if folded off that view.
+    Auxiliary { of: u32, normal: Vec3, letter: String },
 }
 
 impl ViewKind {
+    /// Which way it looks. A detail looks the way of the view it's of, and an auxiliary view is turned by the view it's
+    /// of, so those two need the drawing: see `PlacedView::frame`. Here, a detail's is the front view's, and an auxiliary
+    /// view has up as near z as it can be.
     pub fn frame(&self) -> ViewFrame {
         match self {
             ViewKind::Front => ViewFrame::looking(-Vec3::Y, Vec3::Z),
@@ -65,7 +80,8 @@ impl ViewKind {
             ViewKind::Right => ViewFrame::looking(Vec3::X, Vec3::Z),
             ViewKind::Left => ViewFrame::looking(-Vec3::X, Vec3::Z),
             ViewKind::Iso => ViewFrame::looking(v3(1.0, -1.0, 1.0), Vec3::Z),
-            ViewKind::Section { normal, .. } => ViewFrame::looking(*normal, if normal.cross(Vec3::Z).norm() > 1e-9 { Vec3::Z } else { Vec3::Y }),
+            ViewKind::Detail { .. } => ViewKind::Front.frame(),
+            ViewKind::Section { normal, .. } | ViewKind::Auxiliary { normal, .. } => ViewFrame::looking(*normal, if normal.cross(Vec3::Z).norm() > 1e-9 { Vec3::Z } else { Vec3::Y }),
         }
     }
 
@@ -79,6 +95,24 @@ impl ViewKind {
             ViewKind::Right => "right",
             ViewKind::Iso => "iso",
             ViewKind::Section { .. } => "section",
+            ViewKind::Detail { .. } => "detail",
+            ViewKind::Auxiliary { .. } => "auxiliary",
+        }
+    }
+
+    /// The letter it's labelled with, if it has one.
+    pub fn letter(&self) -> Option<&str> {
+        match self {
+            ViewKind::Section { letter, .. } | ViewKind::Detail { letter, .. } | ViewKind::Auxiliary { letter, .. } => Some(letter),
+            _ => None,
+        }
+    }
+
+    /// The view it's taken from, which has to be there for it to be drawn.
+    pub fn of(&self) -> Option<u32> {
+        match self {
+            ViewKind::Detail { of, .. } | ViewKind::Auxiliary { of, .. } => Some(*of),
+            _ => None,
         }
     }
 
@@ -97,6 +131,16 @@ impl ViewKind {
     }
 }
 
+/// A stretch of a view left out, between two model points as the view shows them, with what's either side moved
+/// together. Dimensions across it still say the true length.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Break {
+    /// Across the view, or up it. Never aligned.
+    pub along: Along,
+    pub from: Vec3,
+    pub to: Vec3,
+}
+
 /// A view on the sheet.
 #[derive(Clone, Debug, PartialEq)]
 pub struct View {
@@ -106,13 +150,16 @@ pub struct View {
     pub at: Option<[f64; 2]>,
     /// Its own scale, or the sheet's.
     pub scale: Option<f64>,
-    /// Hidden lines, dashed: by default for the six views, not for iso and sections.
+    /// Hidden lines, dashed: by default for the six views, not for iso, sections and auxiliary views. A detail has them
+    /// as the view it's of does.
     pub hidden: Option<bool>,
+    /// Stretches left out of it. A detail has none.
+    pub breaks: Vec<Break>,
 }
 
 impl View {
     fn shows_hidden(&self) -> bool {
-        self.hidden.unwrap_or(!matches!(self.kind, ViewKind::Iso | ViewKind::Section { .. }))
+        self.hidden.unwrap_or(!matches!(self.kind, ViewKind::Iso | ViewKind::Section { .. } | ViewKind::Auxiliary { .. }))
     }
 }
 
@@ -139,6 +186,14 @@ pub enum DimKind {
     /// A circle seen face on in the view, the one whose rim or center is nearest the point.
     Diameter { near: Spot },
     Radius { near: Spot },
+    /// Between two lines, each through two points, on the side of where they cross that they reach farther. The offset
+    /// is how far past their near ends its arc is.
+    Angle { a: [Spot; 2], b: [Spot; 2] },
+    /// A chamfer seen side on, from `a` to `b`: how far it goes along the edge that ran into `a`, and its angle to it.
+    /// `edge` is another point on that edge; without one, it's the longer way across or up the view.
+    Chamfer { a: Spot, b: Spot, edge: Option<Spot> },
+    /// How far each point is from the origin, horizontally or vertically, in one row, with the origin's zero.
+    Ordinate { origin: Spot, points: Vec<Spot>, along: Along },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -205,7 +260,7 @@ impl Drawing {
 
     pub fn add_view(&mut self, kind: ViewKind, at: Option<[f64; 2]>) -> u32 {
         let id = self.fresh();
-        self.views.push(View { id, kind, at, scale: None, hidden: None });
+        self.views.push(View { id, kind, at, scale: None, hidden: None, breaks: Vec::new() });
         id
     }
 
@@ -216,6 +271,27 @@ impl Drawing {
         let id = self.fresh();
         self.dimensions.push(Dimension { id, view, kind, offset, text });
         Ok(id)
+    }
+
+    /// The first letter no view is labelled with, leaving out I, O and Q, which look like digits.
+    pub fn next_letter(&self) -> String {
+        let taken = |l: &str| self.views.iter().any(|v| v.kind.letter() == Some(l));
+        let one: Vec<String> = "ABCDEFGHJKLMNPRSTUVWXYZ".chars().map(String::from).collect();
+        let two = one.iter().flat_map(|a| one.iter().map(move |b| format!("{a}{b}")));
+        one.iter().cloned().chain(two).find(|l| !taken(l)).unwrap_or_else(|| "A".into())
+    }
+
+    /// Takes a view or dimension out, with every dimension on that view and every view taken from it. Whether there was
+    /// one.
+    pub fn remove(&mut self, id: u32) -> bool {
+        let before = self.views.len() + self.dimensions.len();
+        self.dimensions.retain(|x| x.id != id && x.view != id);
+        self.views.retain(|v| v.id != id);
+        let after = self.views.len() + self.dimensions.len();
+        for of in self.views.iter().filter(|v| v.kind.of() == Some(id)).map(|v| v.id).collect::<Vec<_>>() {
+            self.remove(of);
+        }
+        after < before
     }
 
     /// The sheet's size, in millimetres.
@@ -303,6 +379,8 @@ pub struct Page {
     pub notes: Vec<String>,
     /// The scale the sheet is at.
     pub scale: f64,
+    /// Where each view went, for the ones that could be drawn.
+    pub views: Vec<PlacedView>,
 }
 
 impl Page {
@@ -322,32 +400,6 @@ impl Page {
         let side = v2(-d.y, d.x);
         let back = tip - d * 3.0;
         self.fills.push(vec![tip, back + side * 0.5, back - side * 0.5]);
-    }
-}
-
-/// A view placed on the sheet: how its model coordinates map onto it.
-struct Placed<'a> {
-    view: &'a View,
-    frame: ViewFrame,
-    lines: ViewLines,
-    /// The model point, in the view's plane, at the view's middle, and where that goes on the sheet.
-    middle: Vec2,
-    at: Vec2,
-    scale: f64,
-}
-
-impl Placed<'_> {
-    fn sheet(&self, q: Vec2) -> Vec2 {
-        self.at + (q - self.middle) * self.scale
-    }
-
-    fn of(&self, p: Vec3) -> Vec2 {
-        self.sheet(self.frame.flat(p))
-    }
-
-    /// Its extent on the sheet.
-    fn bounds(&self) -> (Vec2, Vec2) {
-        (self.sheet(self.lines.lo), self.sheet(self.lines.hi))
     }
 }
 
@@ -377,98 +429,246 @@ const LEFT: f64 = 20.0;
 const EDGE: f64 = 10.0;
 const BLOCK_W: f64 = 180.0;
 const BLOCK_H: f64 = 40.0;
-/// Room between views, and around each for its dimensions.
-const GAP: f64 = 22.0;
+/// What a view shows before it's placed: the lines of the body it's of, or for a detail, of the view it's taken from.
+#[derive(Clone)]
+struct Seen<'a> {
+    /// The body, or what a section's cut left of it.
+    body: std::borrow::Cow<'a, Body>,
+    frame: ViewFrame,
+    lines: Rc<ViewLines>,
+    /// How fine the mesh for `lines` was, and whether hidden lines were asked for.
+    chord: f64,
+    hidden: bool,
+    /// How deep the model point at the view's middle is, along the frame's `toward`.
+    depth: f64,
+    /// A detail's circle in the view's plane.
+    circle: Option<(Vec2, f64)>,
+    /// Its scale, times the sheet's.
+    ratio: f64,
+}
+
+impl Seen<'_> {
+    fn again(&mut self, chord: f64, hidden: bool) -> Result<()> {
+        self.lines = Rc::new(hlr::project(&self.body, &self.frame, chord, hidden)?);
+        (self.chord, self.hidden) = (chord, hidden);
+        Ok(())
+    }
+}
+
+/// What a view shows, or why it can't be drawn. A view taken from another needs that one to be in `done`.
+fn see<'a>(v: &View, body: &'a Body, chord: f64, done: &[(u32, Seen<'a>)]) -> Result<Seen<'a>> {
+    let parent = |of: u32| done.iter().find(|d| d.0 == of).map(|d| &d.1).ok_or_else(|| Error::InvalidInput(format!("the view it's taken from, {of}, isn't drawn")));
+    if let Some(s) = v.scale {
+        if !(s.is_finite() && s > 0.0) {
+            return Err(Error::InvalidInput(format!("its scale must be above 0, not {s}")));
+        }
+    }
+    let hidden = v.shows_hidden();
+    let make = |body: std::borrow::Cow<'a, Body>, frame: ViewFrame, depth: Option<f64>| -> Result<Seen<'a>> {
+        let lines = Rc::new(hlr::project(&body, &frame, chord, hidden)?);
+        let depth = depth.unwrap_or_else(|| body.aabb().center().dot(frame.toward));
+        Ok(Seen { body, frame, lines, chord, hidden, depth, circle: None, ratio: v.scale.unwrap_or(1.0) })
+    };
+    let whole = std::borrow::Cow::Borrowed(body);
+    match &v.kind {
+        ViewKind::Section { point, normal, letter } => {
+            let cut = hlr::section(body, *point, *normal).map_err(|e| Error::InvalidInput(format!("section {letter}: {e}")))?;
+            // A plane past the part, on either side, or just touching it, takes everything or nothing, and cuts no face.
+            if !cut.faces.iter().any(|f| f.tag.feature == hlr::CUT_FEATURE) {
+                return Err(Error::InvalidInput(format!("section {letter}'s plane misses the part")));
+            }
+            let frame = v.kind.frame();
+            make(std::borrow::Cow::Owned(cut), frame, Some(point.dot(frame.toward)))
+        }
+        ViewKind::Detail { of, center, radius, .. } => {
+            let mut seen = parent(*of)?.clone();
+            seen.ratio = v.scale.unwrap_or(2.0 * seen.ratio);
+            let o = seen.frame.flat(*center);
+            seen.circle = Some((o, *radius));
+            if (seen.lines.lo.x - o.x).max(o.x - seen.lines.hi.x).max(seen.lines.lo.y - o.y).max(o.y - seen.lines.hi.y) > *radius {
+                return Err(Error::InvalidInput("its circle misses the part".into()));
+            }
+            if v.hidden.is_some_and(|h| h != seen.hidden) {
+                seen.again(chord, hidden)?;
+            }
+            Ok(seen)
+        }
+        ViewKind::Auxiliary { of, normal, .. } => {
+            let from = parent(*of)?.frame;
+            if normal.dot(from.toward).abs() > 1e-6 {
+                return Err(Error::InvalidInput(format!("its normal isn't across view {of}: take it from a view that sees the face edge on")));
+            }
+            make(whole, auxiliary_frame(&from, *normal), None)
+        }
+        kind => make(whole, kind.frame(), None),
+    }
+}
+
+/// A view looking along `-normal`, turned as if folded off the view `from`, which sees `normal` across the sheet: what
+/// they share, the direction square to both ways of looking, points the same way on the sheet in both.
+fn auxiliary_frame(from: &ViewFrame, normal: Vec3) -> ViewFrame {
+    let toward = (normal - from.toward * normal.dot(from.toward)).normalized();
+    let shared = from.toward.cross(toward);
+    let (n, c) = (from.flat(toward), from.flat(shared));
+    ViewFrame { right: shared * c.x - from.toward * n.x, up: shared * c.y - from.toward * n.y, toward }
+}
+
+/// The stretches a view's breaks leave out, across it and up it, and a note for each that can't be.
+fn read_out(v: &View, seen: &Seen, notes: &mut Vec<String>) -> (Axis, Axis) {
+    let (lo, hi) = match seen.circle {
+        Some((o, r)) => (o - v2(r, r), o + v2(r, r)),
+        None => (seen.lines.lo, seen.lines.hi),
+    };
+    let mut axes = [Axis { lo: lo.x, hi: hi.x, breaks: Vec::new() }, Axis { lo: lo.y, hi: hi.y, breaks: Vec::new() }];
+    for b in &v.breaks {
+        let mut no = |why: String| notes.push(format!("view {}: its break {why}", v.id));
+        if seen.circle.is_some() {
+            no("is left out: a detail can't be broken".into());
+            continue;
+        }
+        let k = usize::from(b.along == Along::Vertical);
+        let on = |p: Vec3| if k == 0 { seen.frame.flat(p).x } else { seen.frame.flat(p).y };
+        let (x, y) = (on(b.from).min(on(b.to)), on(b.from).max(on(b.to)));
+        let axis = &mut axes[k];
+        if b.along == Along::Aligned {
+            no("must be horizontal or vertical".into());
+        } else if !(x > axis.lo && y < axis.hi && y > x) {
+            no(format!("isn't between two places inside the view, which goes from {} to {} that way", format_length(axis.lo), format_length(axis.hi)));
+        } else if axis.breaks.iter().any(|o| x <= o.1 && y >= o.0) {
+            no("runs into another".into());
+        } else {
+            axis.breaks.push((x, y));
+            axis.breaks.sort_by(|a, b| a.0.total_cmp(&b.0));
+        }
+    }
+    let [across, upward] = axes;
+    (across, upward)
+}
 
 /// Lays a drawing out on its sheet, from the body it shows. `locate` looks up a dimension's points given as references.
+/// A view that can't be drawn, such as a section that misses the part, is left off with a note, and so is a dimension.
 pub fn page(drawing: &Drawing, body: &Body, locate: &dyn Fn(&Value) -> Result<Vec3>) -> Result<Page> {
     let (w, h) = drawing.size()?;
     let mut page = Page { width: w, height: h, ..Page::default() };
     if drawing.views.is_empty() {
         return Err(Error::InvalidInput("a drawing needs a view".into()));
     }
+    if let Some(s) = drawing.scale.filter(|s| !(s.is_finite() && *s > 0.0)) {
+        return Err(Error::InvalidInput(format!("a drawing's scale must be above 0, not {s}")));
+    }
     // Each view's lines, in the model's units.
     let size = body.aabb().diagonal().max(1e-9);
     // Fine enough for the largest scale it might be drawn at: a twentieth of a millimetre on the sheet.
     let largest = drawing.scale.unwrap_or(SCALES[0]).max(drawing.views.iter().filter_map(|v| v.scale).fold(0.0, f64::max));
     let chord = hlr::mesh_chord(body, 0.05 / largest.max(1e-9)).min(size * 2e-3);
-    let mut views: Vec<(&View, ViewFrame, ViewLines)> = Vec::with_capacity(drawing.views.len());
-    for v in &drawing.views {
-        let frame = v.kind.frame();
-        let lines = match &v.kind {
-            ViewKind::Section { point, normal, letter } => {
-                let cut = hlr::section(body, *point, *normal).map_err(|e| Error::InvalidInput(format!("section {letter}: {e}")))?;
-                if cut.faces.is_empty() {
-                    return Err(Error::InvalidInput(format!("section {letter}'s plane misses the part")));
-                }
-                hlr::project(&cut, &frame, chord, v.shows_hidden())?
+    // Views taken from others come after them, whichever order they're listed in.
+    let mut seen: Vec<(u32, Seen)> = Vec::with_capacity(drawing.views.len());
+    let mut waiting: Vec<&View> = drawing.views.iter().collect();
+    loop {
+        let before = waiting.len();
+        let still: Vec<u32> = waiting.iter().map(|v| v.id).collect();
+        waiting.retain(|v| {
+            if v.kind.of().is_some_and(|of| still.contains(&of)) {
+                return true;
             }
-            _ => hlr::project(body, &frame, chord, v.shows_hidden())?,
-        };
-        views.push((v, frame, lines));
+            match see(v, body, chord, &seen) {
+                Ok(s) => seen.push((v.id, s)),
+                Err(why) => page.notes.push(format!("view {}: {why}", v.id)),
+            }
+            false
+        });
+        if waiting.len() == before {
+            page.notes.extend(waiting.iter().map(|v| format!("view {}: it's taken from itself", v.id)));
+            break;
+        }
     }
+    // Before they're placed, each view is about the sheet's corner, at the sheet's scale of 1.
+    let mut placed: Vec<Placed> = Vec::with_capacity(seen.len());
+    for v in &drawing.views {
+        if let Some((_, s)) = seen.iter().find(|s| s.0 == v.id) {
+            let (across, upward) = read_out(v, s, &mut page.notes);
+            let middle = v2(across.lo + across.hi, upward.lo + upward.hi) * 0.5;
+            let center = s.frame.right * middle.x + s.frame.up * middle.y + s.frame.toward * s.depth;
+            placed.push(Placed { view: v, frame: s.frame, lines: s.lines.clone(), center, across, upward, circle: s.circle, at: v2(0.0, 0.0), scale: s.ratio });
+        }
+    }
+    // A dimension's points are looked up once.
+    let looked: std::cell::RefCell<Vec<(Value, Result<Vec3>)>> = Default::default();
+    let locate = |v: &Value| -> Result<Vec3> {
+        if let Some((_, r)) = looked.borrow().iter().find(|x| x.0 == *v) {
+            return r.clone();
+        }
+        let r = locate(v);
+        looked.borrow_mut().push((v.clone(), r.clone()));
+        r
+    };
     // The scale: the largest standard one at which the layout fits the space above the title block, or as given.
     let area = (v2(LEFT, EDGE + BLOCK_H), v2(w - EDGE, h - EDGE));
-    let cells = layout_cells(&views, drawing.projection);
-    let fits = |s: f64| -> bool {
-        let (cw, ch) = grid_size(&views, &cells, s);
-        cw <= area.1.x - area.0.x && ch <= area.1.y - area.0.y
+    let cells = layout_cells(&placed, drawing.projection);
+    let ratios: Vec<f64> = placed.iter().map(|p| p.scale).collect();
+    // Each view at a scale about the sheet's corner, with what hangs over it, and the grid they make.
+    let mut lay = |s: f64| {
+        for (p, r) in placed.iter_mut().zip(&ratios) {
+            p.scale = s * r;
+        }
+        let over: Vec<Overhang> = (0..placed.len()).map(|i| overhang(&marks(drawing, &placed, i, &locate), &placed[i])).collect();
+        place::grid(&placed.iter().map(Placed::half).collect::<Vec<_>>(), &over, &cells)
     };
-    let scale = match drawing.scale {
-        Some(s) if s.is_finite() && s > 0.0 => s,
-        Some(s) => return Err(Error::InvalidInput(format!("a drawing's scale must be above 0, not {s}"))),
-        None => SCALES.iter().copied().find(|s| fits(*s)).unwrap_or(SCALES[SCALES.len() - 1]),
+    let fits = |size: Vec2| size.x <= area.1.x - area.0.x && size.y <= area.1.y - area.0.y;
+    let (scale, (grid, middles)) = match drawing.scale {
+        Some(s) => (s, lay(s)),
+        None => {
+            let mut last = None;
+            for &s in SCALES {
+                let made = lay(s);
+                let done = fits(made.0);
+                last = Some((s, made));
+                if done {
+                    break;
+                }
+            }
+            last.expect("there are standard scales")
+        }
     };
     page.scale = scale;
     // Where each view goes: on the grid, centered in the space, or where it's told.
-    let positions = grid_positions(&views, &cells, scale, area);
-    let placed: Vec<Placed> = views
-        .into_iter()
-        .zip(positions)
-        .map(|((view, frame, lines), at)| {
-            let s = scale * view.scale.unwrap_or(1.0);
-            let middle = (lines.lo + lines.hi) * 0.5;
-            let at = view.at.map_or(at, |p| v2(p[0], p[1]));
-            Placed { view, frame, lines, middle, at, scale: s }
-        })
-        .collect();
-    for p in &placed {
-        draw_view(&mut page, p);
+    let corner = v2((area.0.x + area.1.x - grid.x) / 2.0, (area.0.y + area.1.y + grid.y) / 2.0);
+    for (p, m) in placed.iter_mut().zip(middles) {
+        p.at = p.view.at.map_or(corner + m, |a| v2(a[0], a[1]));
     }
-    // Where each section is cut, on the first of the six views that sees the plane edge on.
-    for p in &placed {
-        if let ViewKind::Section { point, normal, letter } = &p.view.kind {
-            if let Some(on) = placed.iter().find(|q| q.view.kind.cell(drawing.projection).is_some() && q.frame.toward.dot(*normal).abs() < 1e-9) {
-                cutting_line(&mut page, on, *point, *normal, letter);
+    // A view drawn much larger than its mesh was made for is made again: a detail, mostly.
+    for p in placed.iter_mut() {
+        let need = (0.05 / p.scale).max(size * 1e-5).max(1e-6);
+        if need < 0.5 * chord {
+            if let Some((_, s)) = seen.iter_mut().find(|s| s.0 == p.view.id) {
+                let hidden = s.hidden;
+                s.again(need, hidden)?;
+                p.lines = s.lines.clone();
             }
         }
     }
-    // Dimensions. A circle given one here isn't given another automatically.
-    let mut circles_done: Vec<(u32, Vec2, f64)> = Vec::new();
+    for i in 0..placed.len() {
+        draw_view(&mut page, &placed[i]);
+        let on = marks(drawing, &placed, i, &locate);
+        page.lines.extend(on.lines);
+        page.fills.extend(on.fills);
+        page.texts.extend(on.texts);
+        page.notes.extend(on.notes);
+    }
     for d in &drawing.dimensions {
-        let Some(p) = placed.iter().find(|p| p.view.id == d.view) else {
-            page.notes.push(format!("dimension {}: there's no view {}", d.id, d.view));
-            continue;
-        };
-        match dimension(&mut page, p, d, locate) {
-            Ok(Some((center, radius))) => circles_done.push((p.view.id, center, radius)),
-            Ok(None) => {}
-            Err(why) => page.notes.push(format!("dimension {}: {why}", d.id)),
+        if !placed.iter().any(|p| p.view.id == d.view) {
+            let there = drawing.views.iter().any(|v| v.id == d.view);
+            page.notes.push(format!("dimension {}: {}", d.id, if there { format!("its view, {}, isn't drawn", d.view) } else { format!("there's no view {}", d.view) }));
         }
     }
-    if drawing.auto_dimensions {
-        for p in placed.iter().filter(|p| p.view.kind.cell(drawing.projection).is_some()) {
-            let done: Vec<(Vec2, f64)> = circles_done.iter().filter(|c| c.0 == p.view.id).map(|c| (c.1, c.2)).collect();
-            auto_dimensions(&mut page, p, done);
-        }
-    }
+    page.views = placed.iter().map(Placed::told).collect();
     border_and_title(&mut page, drawing, scale);
     Ok(page)
 }
 
-/// Each view's cell: the six by projection, then iso and sections in the cells to the right, top first.
-fn layout_cells(views: &[(&View, ViewFrame, ViewLines)], projection: Projection) -> Vec<(i32, i32)> {
-    let wanted: Vec<Option<(i32, i32)>> = views.iter().map(|(v, ..)| v.kind.cell(projection)).collect();
+/// Each view's cell: the six by projection, then the others in the cells to the right, top first.
+fn layout_cells(views: &[Placed], projection: Projection) -> Vec<(i32, i32)> {
+    let wanted: Vec<Option<(i32, i32)>> = views.iter().map(|p| p.view.kind.cell(projection)).collect();
     let right = wanted.iter().flatten().map(|c| c.0).max().unwrap_or(0);
     let mut out: Vec<(i32, i32)> = Vec::with_capacity(views.len());
     let mut spare = (0..).flat_map(|k: i32| [(right + 1 + k, -1), (right + 1 + k, 0), (right + 1 + k, 1)]);
@@ -489,96 +689,198 @@ fn layout_cells(views: &[(&View, ViewFrame, ViewLines)], projection: Projection)
     out
 }
 
-/// The widths of the grid's columns and the heights of its rows at a scale, with the gaps.
-fn grid_extents(views: &[(&View, ViewFrame, ViewLines)], cells: &[(i32, i32)], scale: f64) -> (Vec<(i32, f64)>, Vec<(i32, f64)>) {
-    let (mut cols, mut rows): (Vec<(i32, f64)>, Vec<(i32, f64)>) = (Vec::new(), Vec::new());
-    for ((v, _, lines), &(c, r)) in views.iter().zip(cells) {
-        let s = scale * v.scale.unwrap_or(1.0);
-        let (wide, tall) = ((lines.hi.x - lines.lo.x) * s + GAP, (lines.hi.y - lines.lo.y) * s + GAP);
-        match cols.iter_mut().find(|x| x.0 == c) {
-            Some(x) => x.1 = x.1.max(wide),
-            None => cols.push((c, wide)),
-        }
-        match rows.iter_mut().find(|x| x.0 == r) {
-            Some(x) => x.1 = x.1.max(tall),
-            None => rows.push((r, tall)),
+/// How far what's drawn round a view goes past it.
+fn overhang(on: &Page, p: &Placed) -> Overhang {
+    let (lo, hi) = p.bounds();
+    match extent(on) {
+        Some((a, b)) => [(lo.x - a.x).max(0.0), (b.x - hi.x).max(0.0), (lo.y - a.y).max(0.0), (b.y - hi.y).max(0.0)],
+        None => [0.0; 4],
+    }
+}
+
+/// The corners of everything on a page: lines, arrowheads and texts, by their estimated widths.
+fn extent(page: &Page) -> Option<(Vec2, Vec2)> {
+    let mut all: Vec<Vec2> = page.lines.iter().flat_map(|l| l.1.iter().copied()).chain(page.fills.iter().flatten().copied()).collect();
+    for t in &page.texts {
+        let (c, s) = (t.angle.to_radians().cos(), t.angle.to_radians().sin());
+        let w = out::text_width(&t.text, t.height);
+        let from = match t.align {
+            Align::Left => 0.0,
+            Align::Center => -w / 2.0,
+            Align::Right => -w,
+        };
+        for (x, y) in [(from, 0.0), (from + w, 0.0), (from, t.height), (from + w, t.height)] {
+            all.push(t.at + v2(x * c - y * s, x * s + y * c));
         }
     }
-    cols.sort_by_key(|x| x.0);
-    rows.sort_by_key(|x| x.0);
-    (cols, rows)
-}
-
-fn grid_size(views: &[(&View, ViewFrame, ViewLines)], cells: &[(i32, i32)], scale: f64) -> (f64, f64) {
-    let (cols, rows) = grid_extents(views, cells, scale);
-    (cols.iter().map(|c| c.1).sum(), rows.iter().map(|r| r.1).sum())
-}
-
-/// The middle of each view's cell, with the grid centered in the area.
-fn grid_positions(views: &[(&View, ViewFrame, ViewLines)], cells: &[(i32, i32)], scale: f64, area: (Vec2, Vec2)) -> Vec<Vec2> {
-    let (cols, rows) = grid_extents(views, cells, scale);
-    let (total_w, total_h) = (cols.iter().map(|c| c.1).sum::<f64>(), rows.iter().map(|r| r.1).sum::<f64>());
-    let left = (area.0.x + area.1.x - total_w) / 2.0;
-    let top = (area.0.y + area.1.y + total_h) / 2.0;
-    cells
-        .iter()
-        .map(|&(c, r)| {
-            let mut x = left;
-            for col in &cols {
-                if col.0 == c {
-                    x += col.1 / 2.0;
-                    break;
-                }
-                x += col.1;
-            }
-            let mut y = top;
-            for row in &rows {
-                if row.0 == r {
-                    y -= row.1 / 2.0;
-                    break;
-                }
-                y -= row.1;
-            }
-            v2(x, y)
-        })
-        .collect()
+    let first = *all.first()?;
+    Some(all.iter().fold((first, first), |(a, b), p| (v2(a.x.min(p.x), a.y.min(p.y)), v2(b.x.max(p.x), b.y.max(p.y)))))
 }
 
 fn draw_view(page: &mut Page, p: &Placed) {
-    let map = |run: &Vec<Vec2>| run.iter().map(|q| p.sheet(*q)).collect::<Vec<_>>();
-    for run in &p.lines.hidden {
-        page.line(Pen::Hidden, map(run));
-    }
-    for run in &p.lines.tangent {
-        page.line(Pen::Thin, map(run));
-    }
-    for run in &p.lines.visible {
-        page.line(Pen::Thick, map(run));
+    for (pen, runs) in [(Pen::Hidden, &p.lines.hidden), (Pen::Thin, &p.lines.tangent), (Pen::Thick, &p.lines.visible)] {
+        for run in runs {
+            for piece in p.run(run) {
+                page.line(pen, piece);
+            }
+        }
     }
     // Center marks on circles seen face on, at least half round, and center lines along axes seen side on, each 3 past.
     for c in &p.lines.circles {
-        if c.sweep < PI - 1e-6 {
+        if c.covered() < PI - 1e-6 || !p.shows_circle(c) {
             continue;
         }
         let (o, r) = (p.sheet(c.center), c.radius * p.scale + 3.0);
-        page.line(Pen::Center, vec![o - v2(r, 0.0), o + v2(r, 0.0)]);
-        page.line(Pen::Center, vec![o - v2(0.0, r), o + v2(0.0, r)]);
+        for d in [v2(r, 0.0), v2(0.0, r)] {
+            for piece in p.keep(vec![o - d, o + d]) {
+                page.line(Pen::Center, piece);
+            }
+        }
     }
     for (a, b) in &p.lines.axes {
-        let (a, b) = (p.sheet(*a), p.sheet(*b));
-        let d = (b - a).normalized();
-        page.line(Pen::Center, vec![a - d * 3.0, b + d * 3.0]);
+        if a.dist(*b) * p.scale < 1e-9 {
+            continue;
+        }
+        // Its two ends go on past it; ends that a break makes don't.
+        let past = (*b - *a).normalized() * (3.0 / p.scale);
+        let ends = [p.sheet(*a), p.sheet(*b)];
+        let d = (ends[1] - ends[0]).normalized() * 3.0;
+        let runs = if p.broken() {
+            let mut runs = p.run(&[*a, *b]);
+            for q in runs.iter_mut().flatten() {
+                if q.dist(ends[0]) < 1e-9 {
+                    *q = *q - d;
+                } else if q.dist(ends[1]) < 1e-9 {
+                    *q = *q + d;
+                }
+            }
+            runs
+        } else {
+            p.run(&[*a - past, *b + past])
+        };
+        for piece in runs {
+            page.line(Pen::Center, piece);
+        }
     }
     // Hatching on cut faces: thin lines at 45 degrees, 3 apart.
-    if !p.lines.cut.is_empty() {
-        let tris: Vec<[Vec2; 3]> = p.lines.cut.iter().map(|t| [p.sheet(t[0]), p.sheet(t[1]), p.sheet(t[2])]).collect();
-        hatch(page, &tris, 3.0);
+    let tris = p.cut();
+    if !tris.is_empty() {
+        let mut lines = Page::default();
+        hatch(&mut lines, &tris, 3.0);
+        for (pen, line) in lines.lines {
+            for piece in p.keep(line) {
+                page.line(pen, piece);
+            }
+        }
     }
-    if let ViewKind::Section { letter, .. } = &p.view.kind {
-        let (lo, _) = p.bounds();
-        let middle = p.sheet((p.lines.lo + p.lines.hi) * 0.5);
-        page.text(v2(middle.x, lo.y - 10.0), 5.0, format!("SECTION {letter}-{letter}"), Align::Center, 0.0);
+    if let Some((_, r)) = p.circle {
+        page.line(Pen::Thin, ring(p.at, r * p.scale));
     }
+    break_lines(page, p);
+}
+
+fn ring(o: Vec2, r: f64) -> Vec<Vec2> {
+    (0..=96).map(|k| k as f64 / 96.0 * TAU).map(|t| o + v2(t.cos(), t.sin()) * r).collect()
+}
+
+/// The lines either side of what a break leaves out: thin, across what's drawn there, with a zigzag in the middle.
+fn break_lines(page: &mut Page, p: &Placed) {
+    for (upright, axis) in [(true, &p.across), (false, &p.upward)] {
+        let turn = |x: f64, y: f64| if upright { v2(x, y) } else { v2(y, x) };
+        for &(from, to) in &axis.breaks {
+            // How far across the view's own lines reach at the two sides.
+            let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+            for w in p.lines.visible.iter().chain(&p.lines.hidden).flat_map(|l| l.windows(2)) {
+                let (a, b) = (turn(w[0].x, w[0].y), turn(w[1].x, w[1].y));
+                for x in [from, to] {
+                    if (a.x <= x) != (b.x <= x) {
+                        let y = a.y + (x - a.x) / (b.x - a.x) * (b.y - a.y);
+                        (lo, hi) = (lo.min(y), hi.max(y));
+                    }
+                }
+            }
+            if !(hi >= lo) {
+                continue;
+            }
+            for x in [from, to] {
+                let (a, b) = (p.sheet(turn(x, lo)), p.sheet(turn(x, hi)));
+                let (a, b) = (turn(a.x, a.y), turn(b.x, b.y));
+                let (y0, y1, m) = (a.y - 2.0, b.y + 2.0, (a.y + b.y) / 2.0);
+                let mut line = vec![(a.x, y0)];
+                if y1 - y0 > 6.0 {
+                    line.extend([(a.x, m - 1.5), (a.x + 1.0, m - 0.5), (a.x - 1.0, m + 0.5), (a.x, m + 1.5)]);
+                }
+                line.push((a.x, y1));
+                page.line(Pen::Thin, line.into_iter().map(|(x, y)| turn(x, y)).collect());
+            }
+        }
+    }
+}
+
+/// Everything drawn round a view: its dimensions, the marks on it of the views taken from it, and its label. By itself,
+/// so that the layout can tell how much room it takes. Notes say what couldn't be drawn.
+fn marks(drawing: &Drawing, placed: &[Placed], i: usize, locate: &dyn Fn(&Value) -> Result<Vec3>) -> Page {
+    let (mut page, p) = (Page::default(), &placed[i]);
+    for q in placed {
+        match &q.view.kind {
+            // Where a section is cut: on the first of the six views that sees its plane edge on.
+            ViewKind::Section { point, normal, letter } => {
+                let on = placed.iter().find(|o| o.view.kind.cell(drawing.projection).is_some() && o.frame.toward.dot(*normal).abs() < 1e-9);
+                if on.is_some_and(|o| o.view.id == p.view.id) {
+                    if let Err(why) = cutting_line(&mut page, p, *point, *normal, letter) {
+                        page.notes.push(format!("view {}: its cutting line isn't drawn on view {}: {why}", q.view.id, p.view.id));
+                    }
+                }
+            }
+            ViewKind::Detail { of, center, radius, letter } if *of == p.view.id => {
+                let o = p.frame.flat(*center);
+                let r = v2(*radius, *radius);
+                if p.piece(o).is_none() || p.piece(o - r) != p.piece(o) || p.piece(o + r) != p.piece(o) {
+                    page.notes.push(format!("view {}: its circle isn't drawn on view {of}, whose break it runs into", q.view.id));
+                    continue;
+                }
+                let (o, r) = (p.sheet(o), radius * p.scale);
+                page.line(Pen::Thin, ring(o, r));
+                let d = v2(-0.5, 0.75f64.sqrt());
+                page.text(o + d * (r + 1.5), 5.0, letter, Align::Right, 0.0);
+            }
+            // Which way an auxiliary view looks: an arrow at the edge of the view it's taken from.
+            ViewKind::Auxiliary { of, normal, letter } if *of == p.view.id => {
+                let n = p.frame.flat(*normal).normalized();
+                let half = p.half();
+                let edge = (half.x / n.x.abs().max(1e-12)).min(half.y / n.y.abs().max(1e-12));
+                let tip = p.at + n * (edge + 4.0);
+                page.line(Pen::Thin, vec![tip, tip + n * 10.0]);
+                page.arrow(tip, -n);
+                page.text(tip + n * 14.0 - v2(0.0, 2.5), 5.0, letter, Align::Center, 0.0);
+            }
+            _ => {}
+        }
+    }
+    // Dimensions. A circle given one here isn't given another automatically.
+    let mut circles_done: Vec<(Vec2, f64)> = Vec::new();
+    for d in drawing.dimensions.iter().filter(|d| d.view == p.view.id) {
+        match dims::dimension(&mut page, p, d, locate) {
+            Ok(on) => circles_done.extend(on),
+            Err(why) => page.notes.push(format!("dimension {}: {why}", d.id)),
+        }
+    }
+    if drawing.auto_dimensions && p.view.kind.cell(drawing.projection).is_some() {
+        dims::automatic(&mut page, p, circles_done);
+    }
+    // Its label, under all that.
+    let label = match &p.view.kind {
+        ViewKind::Section { letter, .. } if p.view.scale.is_some_and(|s| s != 1.0) => format!("SECTION {letter}-{letter} ({})", format_scale(p.scale)),
+        ViewKind::Section { letter, .. } => format!("SECTION {letter}-{letter}"),
+        ViewKind::Detail { letter, .. } => format!("DETAIL {letter} ({})", format_scale(p.scale)),
+        ViewKind::Auxiliary { letter, .. } if p.view.scale.is_some_and(|s| s != 1.0) => format!("VIEW {letter} ({})", format_scale(p.scale)),
+        ViewKind::Auxiliary { letter, .. } => format!("VIEW {letter}"),
+        _ => return page,
+    };
+    let under = p.bounds().0.y - 10.0;
+    let y = extent(&page).map_or(under, |(lo, _)| under.min(lo.y - 8.0));
+    page.text(v2(p.at.x, y), 5.0, label, Align::Center, 0.0);
+    page
 }
 
 /// Hatches the area the triangles cover, with lines at 45 degrees `spacing` apart.
@@ -630,160 +932,44 @@ fn hatch(page: &mut Page, tris: &[[Vec2; 3]], spacing: f64) {
 
 /// The line a section is cut along, on a view that sees its plane edge on: long and short dashes, thick at the ends, with
 /// arrows showing which way the section looks, and its letter.
-fn cutting_line(page: &mut Page, on: &Placed, point: Vec3, normal: Vec3, letter: &str) {
-    let along = on.frame.toward.cross(normal).normalized();
-    let reach = (on.lines.hi - on.lines.lo).norm();
-    let (a, b) = (on.of(point - along * reach), on.of(point + along * reach));
-    let (lo, hi) = on.bounds();
-    // Clipped to a little past the view.
-    let clip = |p: Vec2| v2(p.x.clamp(lo.x - 5.0, hi.x + 5.0), p.y.clamp(lo.y - 5.0, hi.y + 5.0));
-    let (a, b) = (clip(a), clip(b));
-    page.line(Pen::Center, vec![a, b]);
+fn cutting_line(page: &mut Page, on: &Placed, point: Vec3, normal: Vec3, letter: &str) -> Result<()> {
+    let along = on.frame.flat(on.frame.toward.cross(normal)).normalized();
+    let through = on.frame.flat(point);
+    // From one side of the view to the other, by where the line crosses its sides.
+    let (lo, hi) = (on.lines.lo, on.lines.hi);
+    let (mut t0, mut t1) = (f64::NEG_INFINITY, f64::INFINITY);
+    for (d, at, l, h) in [(along.x, through.x, lo.x, hi.x), (along.y, through.y, lo.y, hi.y)] {
+        if d.abs() > 1e-9 {
+            let (u, v) = ((l - at) / d, (h - at) / d);
+            (t0, t1) = (t0.max(u.min(v)), t1.min(u.max(v)));
+        }
+    }
+    let (a, b) = (through + along * t0, through + along * t1);
+    if on.broken() {
+        let square = along.x.abs() < 1e-9 || along.y.abs() < 1e-9;
+        if !square && on.piece(a) != on.piece(b) {
+            return Err(Error::InvalidInput("it would cross that view's break at a slant".into()));
+        }
+        // Lying in what's left out, both of its ends are.
+        if (along.x.abs() < 1e-9 && on.across.piece(through.x).is_none()) || (along.y.abs() < 1e-9 && on.upward.piece(through.y).is_none()) {
+            return Err(Error::InvalidInput("it's in what that view's break leaves out".into()));
+        }
+    }
+    // A little past the view.
+    let (a, b) = (on.sheet(a), on.sheet(b));
     let d = (b - a).normalized();
+    let (a, b) = (a - d * 5.0, b + d * 5.0);
+    page.line(Pen::Center, vec![a, b]);
     page.line(Pen::Frame, vec![a, a + d * 5.0]);
     page.line(Pen::Frame, vec![b - d * 5.0, b]);
     // The arrows point the way the section looks, against its normal.
     let look = on.frame.flat(-normal).normalized();
-    for end in [a, b] {
-        let foot = end + d * if end == a { 2.5 } else { -2.5 };
+    for foot in [a, b] {
         page.line(Pen::Thin, vec![foot, foot + look * 8.0]);
         page.arrow(foot + look * 8.0, look);
         page.text(foot + look * 12.0 - v2(0.0, 2.5), 5.0, letter, Align::Center, 0.0);
     }
-}
-
-fn spot(s: &Spot, locate: &dyn Fn(&Value) -> Result<Vec3>) -> Result<Vec3> {
-    match s {
-        Spot::At(p) => Ok(*p),
-        Spot::Ref(v) => locate(v),
-    }
-}
-
-fn shown(text: &Option<String>, value: String) -> String {
-    match text {
-        Some(t) => t.replace("<>", &value),
-        None => value,
-    }
-}
-
-/// Draws a dimension, giving the circle it's on, if it's a diameter or radius.
-fn dimension(page: &mut Page, p: &Placed, d: &Dimension, locate: &dyn Fn(&Value) -> Result<Vec3>) -> Result<Option<(Vec2, f64)>> {
-    match &d.kind {
-        DimKind::Distance { a, b, along } => {
-            let (pa, pb) = (spot(a, locate)?, spot(b, locate)?);
-            let (fa, fb) = (p.frame.flat(pa), p.frame.flat(pb));
-            let dir = match along {
-                Along::Horizontal => v2(1.0, 0.0),
-                Along::Vertical => v2(0.0, 1.0),
-                Along::Aligned => {
-                    if fa.dist(fb) < 1e-12 {
-                        return Err(Error::InvalidInput("its two points are at one place in this view".into()));
-                    }
-                    (fb - fa).normalized()
-                }
-            };
-            let value = (fb - fa).dot(dir).abs();
-            linear(page, p.sheet(fa), p.sheet(fb), dir, d.offset, &shown(&d.text, format_length(value)));
-            Ok(None)
-        }
-        DimKind::Diameter { near } | DimKind::Radius { near } => {
-            let at = p.frame.flat(spot(near, locate)?);
-            let circle = p
-                .lines
-                .circles
-                .iter()
-                .min_by(|x, y| (x.center.dist(at) - x.radius).abs().min(x.center.dist(at)).total_cmp(&(y.center.dist(at) - y.radius).abs().min(y.center.dist(at))))
-                .ok_or_else(|| Error::InvalidInput("this view sees no circle face on".into()))?;
-            let diameter = matches!(d.kind, DimKind::Diameter { .. });
-            let value = if diameter { format!("\u{D8}{}", format_length(2.0 * circle.radius)) } else { format!("R{}", format_length(circle.radius)) };
-            leader(page, p.sheet(circle.center), circle.radius * p.scale, d.offset.max(4.0), diameter, &shown(&d.text, value), 45.0);
-            Ok(Some((circle.center, circle.radius)))
-        }
-    }
-}
-
-/// A linear dimension between two points on the sheet, measured along `dir`. Its line is `offset` past the farther point
-/// to the left of `dir`, or with a negative offset, past the nearer one to the right.
-fn linear(page: &mut Page, a: Vec2, b: Vec2, dir: Vec2, offset: f64, text: &str) {
-    let normal = v2(-dir.y, dir.x);
-    let line_at = if offset >= 0.0 { a.dot(normal).max(b.dot(normal)) + offset } else { a.dot(normal).min(b.dot(normal)) + offset };
-    let foot = |p: Vec2| p + normal * (line_at - p.dot(normal));
-    let (fa, fb) = (foot(a), foot(b));
-    // Extension lines, from a millimetre off what's measured to two past the dimension line.
-    for (p, f) in [(a, fa), (b, fb)] {
-        let reach = f - p;
-        if reach.norm() > 1.0 {
-            let d = reach.normalized();
-            page.line(Pen::Thin, vec![p + d, f + d * 2.0]);
-        }
-    }
-    page.line(Pen::Thin, vec![fa, fb]);
-    if fa.dist(fb) > 1e-9 {
-        let d = (fb - fa).normalized();
-        page.arrow(fa, -d);
-        page.arrow(fb, d);
-    }
-    let middle = (fa + fb) * 0.5;
-    let mut angle = dir.y.atan2(dir.x).to_degrees();
-    // Read from the bottom or the right, as ISO 129 has it.
-    if angle > 90.0 + 1e-9 {
-        angle -= 180.0;
-    } else if angle <= -90.0 + 1e-9 {
-        angle += 180.0;
-    }
-    let up = v2(-(angle.to_radians().sin()), angle.to_radians().cos());
-    page.text(middle + up * 1.2, 3.5, text, Align::Center, angle);
-}
-
-/// A diameter or radius on a circle seen face on: a leader through the center or from it, at `degrees` from the right,
-/// with an arrow on the rim and the text out past it, on a short line going the leader's way.
-fn leader(page: &mut Page, center: Vec2, radius: f64, out: f64, diameter: bool, text: &str, degrees: f64) {
-    let d = v2(degrees.to_radians().cos(), degrees.to_radians().sin());
-    let rim = center + d * radius;
-    let end = rim + d * out;
-    let start = if diameter { center - d * radius } else { center };
-    let width = out::text_width(text, 3.5) + 2.0;
-    let leftward = d.x < 0.0;
-    let shelf = end + v2(if leftward { -width } else { width }, 0.0);
-    page.line(Pen::Thin, vec![start, end, shelf]);
-    page.arrow(rim, d);
-    if diameter {
-        page.arrow(center - d * radius, -d);
-    }
-    if leftward {
-        page.text(end + v2(-1.0, 1.2), 3.5, text, Align::Right, 0.0);
-    } else {
-        page.text(end + v2(1.0, 1.2), 3.5, text, Align::Left, 0.0);
-    }
-}
-
-/// A view's overall width below it and height to its right, and each circle's diameter once.
-fn auto_dimensions(page: &mut Page, p: &Placed, mut done: Vec<(Vec2, f64)>) {
-    let (lo, hi) = (p.lines.lo, p.lines.hi);
-    let (a, b) = (v2(lo.x, lo.y), v2(hi.x, lo.y));
-    let width = hi.x - lo.x;
-    let height = hi.y - lo.y;
-    if width * p.scale > 2.0 {
-        linear(page, p.sheet(a), p.sheet(b), v2(1.0, 0.0), -8.0, &format_length(width));
-    }
-    if height * p.scale > 2.0 {
-        // To the right, measured along y, with the line off to the right: left of a downward direction. Out past where
-        // a section's cutting line ends.
-        linear(page, p.sheet(v2(hi.x, hi.y)), p.sheet(v2(hi.x, lo.y)), v2(0.0, -1.0), 12.0, &format_length(height));
-    }
-    // Circles round one center each get a leader going a different way: up right, up left, down left, down right.
-    let ways = [45.0, 135.0, 225.0, 315.0];
-    let tol = 1e-9 * (hi - lo).norm().max(1.0);
-    for c in &p.lines.circles {
-        if c.sweep < 2.0 * PI - 1e-6 || done.iter().any(|(o, r)| o.dist(c.center) < tol && (r - c.radius).abs() < tol) {
-            continue;
-        }
-        let around = done.iter().filter(|(o, _)| o.dist(c.center) < tol).count();
-        done.push((c.center, c.radius));
-        if c.radius * p.scale >= 1.5 {
-            leader(page, p.sheet(c.center), c.radius * p.scale, 5.0, true, &format!("\u{D8}{}", format_length(2.0 * c.radius)), ways[around % 4]);
-        }
-    }
+    Ok(())
 }
 
 /// The border, and the title block in the bottom right corner with the projection's symbol.
@@ -871,8 +1057,49 @@ pub fn read_spot(v: &Value) -> Result<Spot> {
     }
 }
 
+/// A view's breaks, `[{"along": "horizontal", "from": [x, y, z], "to": [x, y, z]}]`.
+pub fn read_breaks(v: &Value) -> Result<Vec<Break>> {
+    let list = v.as_array().ok_or_else(|| Error::InvalidInput("\"breaks\" must be a list".into()))?;
+    list.iter()
+        .map(|b| {
+            let end = |key: &str| read_vec3(b.get(key).ok_or_else(|| Error::InvalidInput(format!("a break needs \"{key}\", a point")))?);
+            Ok(Break { along: read_along(b, "horizontal", false)?, from: end("from")?, to: end("to")? })
+        })
+        .collect()
+}
+
+fn read_along(v: &Value, default: &str, aligned: bool) -> Result<Along> {
+    Ok(match v.get("along").and_then(Value::as_str).unwrap_or(default) {
+        "horizontal" => Along::Horizontal,
+        "vertical" => Along::Vertical,
+        "aligned" if aligned => Along::Aligned,
+        other => return Err(Error::InvalidInput(format!("unknown \"along\" \"{other}\"; expected horizontal{}", if aligned { ", vertical or aligned" } else { " or vertical" }))),
+    })
+}
+
+fn along_value(along: Along) -> Value {
+    Value::str(match along {
+        Along::Horizontal => "horizontal",
+        Along::Vertical => "vertical",
+        Along::Aligned => "aligned",
+    })
+}
+
+fn read_id(v: &Value, key: &str) -> Option<u32> {
+    v.get(key).and_then(Value::as_f64).filter(|n| n.fract() == 0.0 && *n >= 1.0 && *n < 4e9).map(|n| n as u32)
+}
+
 pub fn read_view_kind(v: &Value) -> Result<ViewKind> {
     let name = v.get("type").and_then(Value::as_str).ok_or_else(|| bad("view type"))?;
+    let letter = || v.get("letter").and_then(Value::as_str).unwrap_or("A").to_string();
+    let normal = || -> Result<Vec3> {
+        let n = read_vec3(v.get("normal").ok_or_else(|| Error::InvalidInput(format!("{} {name} view needs a \"normal\"", if name == "auxiliary" { "an" } else { "a" })))?)?;
+        if !(n.norm() > 1e-12) {
+            return Err(Error::InvalidInput(format!("{} {name}'s normal can't be nothing", if name == "auxiliary" { "an" } else { "a" })));
+        }
+        Ok(n.normalized())
+    };
+    let of = || read_id(v, "of").ok_or_else(|| Error::InvalidInput(format!("\"of\" must be the id of the view the {name} is taken from")));
     Ok(match name {
         "front" => ViewKind::Front,
         "back" => ViewKind::Back,
@@ -883,21 +1110,27 @@ pub fn read_view_kind(v: &Value) -> Result<ViewKind> {
         "iso" => ViewKind::Iso,
         "section" => {
             let point = v.get("point").map_or(Ok(Vec3::ZERO), read_vec3)?;
-            let normal = read_vec3(v.get("normal").ok_or_else(|| Error::InvalidInput("a section needs a \"normal\"".into()))?)?;
-            if !(normal.norm() > 1e-12) {
-                return Err(Error::InvalidInput("a section's normal can't be nothing".into()));
-            }
-            ViewKind::Section { point, normal: normal.normalized(), letter: v.get("letter").and_then(Value::as_str).unwrap_or("A").to_string() }
+            ViewKind::Section { point, normal: normal()?, letter: letter() }
         }
-        other => return Err(Error::InvalidInput(format!("unknown view \"{other}\"; expected front, back, top, bottom, left, right, iso or section"))),
+        "detail" => {
+            let center = read_vec3(v.get("center").ok_or_else(|| Error::InvalidInput("a detail needs a \"center\"".into()))?)?;
+            let radius = v.get("radius").and_then(Value::as_f64).filter(|r| r.is_finite() && *r > 0.0).ok_or_else(|| Error::InvalidInput("a detail needs a \"radius\" above 0".into()))?;
+            ViewKind::Detail { of: of()?, center, radius, letter: letter() }
+        }
+        "auxiliary" => ViewKind::Auxiliary { of: of()?, normal: normal()?, letter: letter() },
+        other => return Err(Error::InvalidInput(format!("unknown view \"{other}\"; expected front, back, top, bottom, left, right, iso, section, detail or auxiliary"))),
     })
 }
 
 fn view_kind_items(kind: &ViewKind) -> Vec<(&'static str, Value)> {
     let mut items = vec![("type", Value::str(kind.name()))];
-    if let ViewKind::Section { point, normal, letter } = kind {
-        items.push(("point", vec3_value(*point)));
-        items.push(("normal", vec3_value(*normal)));
+    match kind {
+        ViewKind::Section { point, normal, .. } => items.extend([("point", vec3_value(*point)), ("normal", vec3_value(*normal))]),
+        ViewKind::Detail { of, center, radius, .. } => items.extend([("of", num(*of as f64)), ("center", vec3_value(*center)), ("radius", num(*radius))]),
+        ViewKind::Auxiliary { of, normal, .. } => items.extend([("of", num(*of as f64)), ("normal", vec3_value(*normal))]),
+        _ => {}
+    }
+    if let Some(letter) = kind.letter() {
         items.push(("letter", Value::str(letter)));
     }
     items
@@ -905,21 +1138,60 @@ fn view_kind_items(kind: &ViewKind) -> Vec<(&'static str, Value)> {
 
 pub fn read_dim_kind(v: &Value) -> Result<DimKind> {
     let name = v.get("type").and_then(Value::as_str).unwrap_or("distance");
-    let need = |key: &str| v.get(key).ok_or_else(|| Error::InvalidInput(format!("a {name} dimension needs \"{key}\"")));
+    let need = |key: &str| v.get(key).ok_or_else(|| Error::InvalidInput(format!("the {name} dimension needs \"{key}\"")));
     Ok(match name {
         "distance" => {
-            let along = match v.get("along").and_then(Value::as_str).unwrap_or("aligned") {
-                "horizontal" => Along::Horizontal,
-                "vertical" => Along::Vertical,
-                "aligned" => Along::Aligned,
-                other => return Err(Error::InvalidInput(format!("unknown \"along\" \"{other}\"; expected horizontal, vertical or aligned"))),
-            };
+            let along = read_along(v, "aligned", true)?;
             DimKind::Distance { a: read_spot(need("a")?)?, b: read_spot(need("b")?)?, along }
         }
         "diameter" => DimKind::Diameter { near: read_spot(need("near")?)? },
         "radius" => DimKind::Radius { near: read_spot(need("near")?)? },
-        other => return Err(Error::InvalidInput(format!("unknown dimension \"{other}\"; expected distance, diameter or radius"))),
+        "angle" => match v.get("vertex") {
+            Some(o) => DimKind::Angle { a: [read_spot(o)?, read_spot(need("a")?)?], b: [read_spot(o)?, read_spot(need("b")?)?] },
+            None => DimKind::Angle { a: [read_spot(need("a")?)?, read_spot(need("a2")?)?], b: [read_spot(need("b")?)?, read_spot(need("b2")?)?] },
+        },
+        "chamfer" => DimKind::Chamfer { a: read_spot(need("a")?)?, b: read_spot(need("b")?)?, edge: v.get("edge").map(read_spot).transpose()? },
+        "ordinate" => {
+            let points = need("points")?.as_array().ok_or_else(|| Error::InvalidInput("an ordinate dimension's \"points\" must be a list".into()))?;
+            if points.is_empty() {
+                return Err(Error::InvalidInput("an ordinate dimension needs a point".into()));
+            }
+            DimKind::Ordinate { origin: read_spot(need("origin")?)?, points: points.iter().map(read_spot).collect::<Result<_>>()?, along: read_along(v, "horizontal", false)? }
+        }
+        other => return Err(Error::InvalidInput(format!("unknown dimension \"{other}\"; expected distance, diameter, radius, angle, chamfer or ordinate"))),
     })
+}
+
+impl Page {
+    /// Where each view went, for an app: see docs/FILE_FORMAT.md, under Drawings.
+    pub fn views_json(&self) -> Value {
+        let place = |p: Vec2| Value::Arr(vec![num(p.x), num(p.y)]);
+        let axis = |a: &Axis| {
+            let breaks = a.breaks.iter().map(|b| Value::Arr(vec![num(b.0), num(b.1)])).collect();
+            Value::obj(vec![("from", num(a.lo)), ("to", num(a.hi)), ("breaks", Value::Arr(breaks))])
+        };
+        let one = |v: &PlacedView| {
+            let mut items = vec![
+                ("id", num(v.id as f64)),
+                ("type", Value::str(v.kind)),
+                ("at", place(v.at)),
+                ("scale", num(v.scale)),
+                ("center", vec3_value(v.center)),
+                ("right", vec3_value(v.frame.right)),
+                ("up", vec3_value(v.frame.up)),
+                ("toward", vec3_value(v.frame.toward)),
+                ("box", Value::Arr(vec![place(v.lo), place(v.hi)])),
+            ];
+            if !v.across.breaks.is_empty() || !v.upward.breaks.is_empty() {
+                items.extend([("across", axis(&v.across)), ("upward", axis(&v.upward)), ("break_gap", num(BREAK_GAP))]);
+            }
+            if let Some(r) = v.circle {
+                items.push(("circle", num(r)));
+            }
+            Value::obj(items)
+        };
+        Value::Arr(self.views.iter().map(one).collect())
+    }
 }
 
 impl Drawing {
@@ -936,21 +1208,34 @@ impl Drawing {
             if let Some(hidden) = v.hidden {
                 items.push(("hidden", Value::Bool(hidden)));
             }
+            if !v.breaks.is_empty() {
+                let list = v.breaks.iter().map(|b| Value::obj(vec![("along", along_value(b.along)), ("from", vec3_value(b.from)), ("to", vec3_value(b.to))]));
+                items.push(("breaks", Value::Arr(list.collect())));
+            }
             Value::obj(items)
         });
         let dims = self.dimensions.iter().map(|d| {
             let mut items = vec![("id", num(d.id as f64)), ("view", num(d.view as f64))];
             match &d.kind {
                 DimKind::Distance { a, b, along } => {
-                    let along = match along {
-                        Along::Horizontal => "horizontal",
-                        Along::Vertical => "vertical",
-                        Along::Aligned => "aligned",
-                    };
-                    items.extend([("type", Value::str("distance")), ("a", spot_value(a)), ("b", spot_value(b)), ("along", Value::str(along))]);
+                    items.extend([("type", Value::str("distance")), ("a", spot_value(a)), ("b", spot_value(b)), ("along", along_value(*along))]);
                 }
                 DimKind::Diameter { near } => items.extend([("type", Value::str("diameter")), ("near", spot_value(near))]),
                 DimKind::Radius { near } => items.extend([("type", Value::str("radius")), ("near", spot_value(near))]),
+                DimKind::Angle { a, b } if a[0] == b[0] => {
+                    items.extend([("type", Value::str("angle")), ("vertex", spot_value(&a[0])), ("a", spot_value(&a[1])), ("b", spot_value(&b[1]))]);
+                }
+                DimKind::Angle { a, b } => {
+                    items.extend([("type", Value::str("angle")), ("a", spot_value(&a[0])), ("a2", spot_value(&a[1])), ("b", spot_value(&b[0])), ("b2", spot_value(&b[1]))]);
+                }
+                DimKind::Chamfer { a, b, edge } => {
+                    items.extend([("type", Value::str("chamfer")), ("a", spot_value(a)), ("b", spot_value(b))]);
+                    items.extend(edge.iter().map(|e| ("edge", spot_value(e))));
+                }
+                DimKind::Ordinate { origin, points, along } => {
+                    let list = Value::Arr(points.iter().map(spot_value).collect());
+                    items.extend([("type", Value::str("ordinate")), ("origin", spot_value(origin)), ("points", list), ("along", along_value(*along))]);
+                }
             }
             items.push(("offset", num(d.offset)));
             if let Some(t) = &d.text {
@@ -998,7 +1283,7 @@ impl Drawing {
                 Some(_) => return Err(bad("view place")),
                 None => None,
             };
-            d.views.push(View { id: id_of(x, "view id")?, kind: read_view_kind(x)?, at, scale: x.get("scale").and_then(Value::as_f64), hidden: x.get("hidden").and_then(Value::as_bool) });
+            d.views.push(View { id: id_of(x, "view id")?, kind: read_view_kind(x)?, at, scale: x.get("scale").and_then(Value::as_f64), hidden: x.get("hidden").and_then(Value::as_bool), breaks: x.get("breaks").map_or(Ok(Vec::new()), read_breaks)? });
         }
         for x in v.get("dimensions").and_then(Value::as_array).unwrap_or(&[]) {
             let view = x.get("view").and_then(Value::as_f64).filter(|n| n.fract() == 0.0 && *n >= 1.0).ok_or_else(|| bad("dimension's view"))? as u32;

@@ -216,11 +216,11 @@ fn a_hole_through_a_wall_comes_out_in_the_flat() {
 
 #[test]
 fn what_sheet_metal_refuses_says_why() {
-    // A chain with an arc in it.
+    // A chain with an arc in it that a line doesn't go smoothly into.
     let mut doc = Document::new();
-    add(&mut doc, r#"{"type": "sketch", "regions": [{"outer": {"type": "open_path", "start": [0, 0], "moves": [{"line_to": [50, 0]}, {"arc_to": [60, 10], "center": [50, 10], "ccw": true}]}}]}"#);
+    add(&mut doc, r#"{"type": "sketch", "regions": [{"outer": {"type": "open_path", "start": [0, 0], "moves": [{"line_to": [50, 0]}, {"arc_to": [70, 0], "center": [60, 0], "ccw": true}]}}]}"#);
     add(&mut doc, r#"{"type": "sheet_metal", "sketch": 1, "thickness": 2, "depth": 20}"#);
-    assert!(failure(&mut doc).contains("lines only"));
+    assert!(failure(&mut doc).contains("at an angle of 90.0000 degrees"));
     // A chain without a depth.
     let mut doc = Document::new();
     add(&mut doc, r#"{"type": "sketch", "regions": [{"outer": {"type": "open_path", "start": [0, 0], "moves": [{"line_to": [50, 0]}, {"line_to": [50, 40]}]}}]}"#);
@@ -231,12 +231,6 @@ fn what_sheet_metal_refuses_says_why() {
     add(&mut doc, r#"{"type": "sketch", "regions": [{"outer": {"type": "open_path", "start": [0, 0], "moves": [{"line_to": [3, 0]}, {"line_to": [3, 40]}]}}]}"#);
     add(&mut doc, r#"{"type": "sheet_metal", "sketch": 1, "thickness": 2, "depth": 20}"#);
     assert!(failure(&mut doc).contains("too short for its bends"));
-    // A flange beside another's corner, from a second feature: the side face now runs on into the first flange's end.
-    let mut doc = Document::new();
-    plate(&mut doc);
-    add(&mut doc, r#"{"type": "flange", "edges": {"near": [50, 60, 2]}, "length": 20}"#);
-    add(&mut doc, r#"{"type": "flange", "edges": {"near": [0, 28, 2]}, "length": 20}"#);
-    assert!(failure(&mut doc).contains("flanges that meet at a corner go in one feature"));
     // A flange shorter than its bend.
     let mut doc = Document::new();
     plate(&mut doc);

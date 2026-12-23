@@ -26,7 +26,9 @@ under the root, which is the current folder unless given. A path that leaves it,
 | `export` | STEP, STL or the native format. Every body, or the one `body` names |
 | `render` | A PNG: iso, front, back, left, right, top, bottom, four views at once, or any angle. Optional face labels, one tint per face, and highlighted faces and edges |
 | `sketch_solve`, `sketch_drag`, `sketch_regions`, `sketch_arrangement` | The sketch solver, without changing the document. `sketch_arrangement` lists every closed region with its id, and the curves that make none. A sketch with [projected](FILE_FORMAT.md#projected-geometry) entities takes `"context": {"plane": placement, "position": n}`, `n` being where the sketch is or will go in the history, and they're put where the parts made by the features before `n` put them. `plane` defaults to XY and `position` to the end, and `plane` can be `{"on_plane": 4}`, a plane as a sketch's can |
-| `flat_pattern` | A sheet metal part laid out flat: the `frame` it lies in, with z into the sheet, its `outline` and holes as lines and arcs in that frame's x and y, each of its `bends` with its middle `line`, `degrees`, inner `radius`, `direction` (`up` or `down`) and the `width` of its strip, and its `size`, `area`, `thickness` and `k_factor`. `body` picks a part, and without it there has to be only one. `upto` gives it as the history stood after that position. See [Sheet metal](FILE_FORMAT.md#sheet-metal) |
+| `flat_pattern` | A sheet metal part laid out flat: the `frame` it lies in, with z into the sheet, its `outline` and holes as lines and arcs in that frame's x and y, each of its `bends` with its name, middle `line`, `degrees`, inner `radius`, `direction` (`up` or `down`), the `width` of its strip and its `k_factor`, and its `size`, `area`, `thickness` and `k_factor`. `body` picks a part, and without it there has to be only one. `path` also writes it as a DXF, on the layers `OUTLINE`, `HOLES`, `BEND_UP` and `BEND_DOWN`. `upto` gives it as the history stood after that position. See [Sheet metal](FILE_FORMAT.md#sheet-metal) |
+| `bends_list` | The table of a sheet metal part's bends: each one's name (`bend`, such as `f3:bend.0`), `degrees`, `radius`, `k_factor`, `direction`, `length`, the `width` of its strip, `pieces` if something is cut right across it, and in `own` which sizes it's been given for itself. `body` and `upto` as for `flat_pattern` |
+| `bend_edit` | Gives one bend, by its name, a `bend_radius` or `k_factor` of its own, then rebuilds. Left out, one stays as it is, and `null` puts it back to its feature's or part's |
 | `planes_list` | Top, Front and Right, then each plane feature and each sketch, in history order: its id, name, type, `plane_type`, position and state, and where it is, `origin`, `normal`, `x` and `y`, or why it didn't build. `upto` gives them as the history stood after that position, for rolling back past them. See [Planes](FILE_FORMAT.md#planes) |
 | `vertices_list` | Each corner: where it is, the edges that meet there, and the `vertex` that picks it, `{"faces": [...], "near": [x, y, z]}`, ready for a projected entity or `up_to_vertex`. `body` keeps to one |
 
@@ -37,6 +39,7 @@ under the root, which is the current folder unless given. A path that leaves it,
 | `group_add`, `group_delete`, `relation_add`, `relation_delete` | Instances that move as one, and gears, racks, screws and linear relations |
 | `assembly_solve`, `assembly_drag` | Where every part is, what can still move, each mate's values, and which mates can't be met and why |
 | `interference_check`, `bom`, `assembly_import_step` | What overlaps and by how much, how many of each part, and a STEP assembly as new tabs |
+| `drawing_new`, `drawing_view_add`, `drawing_dimension_add`, `drawing_edit`, `drawing_export` | A drawing of a Part Studio, a part or an assembly: its views, dimensions, sheet and title block, and SVG, PDF, DXF or PNG. Each answer has a picture and says [where each view went](FILE_FORMAT.md#drawings). A view or dimension that can't be drawn is refused and not kept |
 
 Each face in `faces_list` has a `key` as well as a `name`, since a name can cover several faces, and `highlight_faces` and edge selections take either. An edge's `select` uses keys when names alone
 would fit several edges, and where even those fit several places, what's at its ends or its place among them: see
@@ -84,12 +87,13 @@ Every instance of a part shares one mesh, and a mesh is only worked out again wh
 
 ## Sheets
 
-A sheet is an open surface that's a body of its own: `bodies_list` marks it `"sheet": true`, with how many `boundary_edges` it has, and its volume is 0. It's made by features: `fill`, `copy_faces`, or `extrude`, `revolve`, `sweep`, `loft` and `helix` with `"mode": "surface"`. `thicken`, `sew` and `trim` take it on from there. In `edges_list` an edge with a face on one side only says `"boundary": true`, and its `select` goes by where it is. [FILE_FORMAT.md](FILE_FORMAT.md#sheets) has the fields.
+A sheet is an open surface that's a body of its own: `bodies_list` marks it `"sheet": true`, with how many `boundary_edges` it has, and its volume is 0. It's made by features: `fill`, `copy_faces`, or `extrude`, `revolve`, `sweep`, `loft` and `helix` with `"mode": "surface"`. `extend`, `trim`, `mutual_trim`, `sew`, `boolean`, `offset`, `fillet`, `chamfer`, `draft`, `delete_face` and `thicken` take it on from there. In `edges_list` an edge with a face on one side only says `"boundary": true`, and its `select` goes by where it is. [FILE_FORMAT.md](FILE_FORMAT.md#sheets) has the fields.
 
 ```
 feature_add { "feature": { "type": "sketch", "regions": [{ "outer": { "type": "open_path", "start": [0, 0], "moves": [{ "line_to": [10, 0] }, { "line_to": [10, 7] }] } }] } }
 feature_add { "feature": { "type": "extrude", "sketch": 1, "length": 5, "mode": "surface" } }
 feature_add { "feature": { "type": "trim", "point": [0, 0, 2], "normal": [0, 0, 1] } }
+feature_add { "feature": { "type": "extend", "edges": { "near": [5, 0, 5] }, "distance": 3 } }
 ```
 
 ## Assemblies

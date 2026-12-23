@@ -75,11 +75,14 @@ Common fields: `id`, `name`, `suppressed` (default false), `bodies` (default all
 |---|---|
 | `sketch` | `plane` (default XY; `{"on_plane": "top"}` or `{"on_plane": 7}` puts it on a [plane](#planes) and it follows it, and with `"on_face": "f2:end"` it follows that flat face, keeping its own origin), `regions` |
 | `plane` | A plane, not a part: `plane_type` and its fields, and `flip`. See [Planes](#planes) |
-| `sheet_metal` | `sketch`, `thickness`, `bend_radius` (default the thickness), `k_factor` (default 0.45), `depth` for a chain of lines, `flip`, and the part's defaults for what comes after: `minimal_gap` (default a tenth of the thickness) and `corner` (`open`, the default, or `closed`). A new sheet metal part. See [Sheet metal](#sheet-metal) |
-| `flange` | `edges` (a [selection](#edge-selections)), `length`, `degrees` (default 90), `alignment` (`outer`, the default, `inner` or `bend`), `bend_radius` (default the part's), `flip`, `corner` (default the part's) and `gap` (default the part's minimal gap) where its edges meet. See [Sheet metal](#sheet-metal) |
-| `hem` | `edges`, `kind` (`straight`, `rounded`, `teardrop` or `rolled`), `length` (not for `rolled`), `gap` (`straight` only, default the part's minimal gap), `bend_radius` (not for `straight`, default the part's), `degrees` (`teardrop`, default 225, and `rolled`, default 270), `alignment`, `flip`. See [Sheet metal](#sheet-metal) |
-| `tab` | `sketch`, whose regions are drawn on the plane of a sheet metal wall. See [Sheet metal](#sheet-metal) |
-| `bend` | `sketch`, holding one line on the plane of a sheet metal wall, `degrees` (default 90), `bend_radius` (default the part's), `position` (`center`, the default, or `start`), `moves` (`left`, the default, or `right`), `flip`. See [Sheet metal](#sheet-metal) |
+| `sheet_metal` | `sketch`, `thickness`, `bend_radius` (default the thickness), `k_factor` (default 0.45), `depth` for a chain of lines, `flip`, and the part's defaults for what comes after: `minimal_gap` (default a tenth of the thickness) and `corner` (`open`, the default, or `closed`), `relief` and `corner_relief`, and [`bends`](#sheet-metal) for a chain's. A new sheet metal part. See [Sheet metal](#sheet-metal) |
+| `flange` | `edges` (a [selection](#edge-selections)), `length`, `degrees` (default 90), `alignment` (`outer`, the default, `inner` or `bend`), `bend_radius` (default the part's), `flip`, `corner` (default the part's) and `gap` (default the part's minimal gap) where its edges meet, `span`, `relief`, `corner_relief`, `corners` and [`bends`](#sheet-metal). See [Sheet metal](#sheet-metal) |
+| `hem` | `edges`, `kind` (`straight`, `rounded`, `teardrop` or `rolled`), `length` (not for `rolled`), `gap` (`straight` only, default the part's minimal gap, 0 to fold it shut), `bend_radius` (not for `straight`, default the part's), `degrees` (`teardrop`, default 225, and `rolled`, default 270), `alignment`, `flip`, `span`, `relief`, `corner_relief`, `corners` and [`bends`](#sheet-metal). See [Sheet metal](#sheet-metal) |
+| `tab` | `sketch`, whose regions are drawn on the plane of a sheet metal wall, and `relief` beside bends. See [Sheet metal](#sheet-metal) |
+| `bend` | `sketch`, holding one line on the plane of a sheet metal wall, `degrees` (default 90), `bend_radius` (default the part's), `position` (`center`, the default, or `start`), `moves` (`left`, the default, or `right`), `flip`, and [`bends`](#sheet-metal). See [Sheet metal](#sheet-metal) |
+| `convert` | `faces` of a part to keep, by name or [key](#face-keys), `bend_edges` between them as an [edge selection](#edge-selections), `thickness`, and `bend_radius`, `k_factor`, `minimal_gap`, `corner`, `flip`, `relief`, `corner_relief` and `bends`. Turns the part into sheet metal. See [Sheet metal](#sheet-metal) |
+| `join` | `edges`, one at the end of each of two sheet metal walls, `bend_radius` (default the part's) and `bends`. See [Sheet metal](#sheet-metal) |
+| `rip` | `sketch`, holding lines on the plane of a sheet metal wall, and `gap` (default the part's minimal gap). See [Sheet metal](#sheet-metal) |
 | `extrude` | `sketch`, `length`, `start` (default 0), `mode` (default `add`), and optionally `regions`, `faces`, `end`, `opposite` and `thin`: see [below](#extrude-regions-and-ends) and [Thin walls](#thin-walls) |
 | `loft` | `sections`, in order, each a sketch id, for a sketch holding one outline, or a region `{"sketch": 2, "region": "r..."}`, so that one sketch with several outlines can feed it, and `mode`. Straight between two, and a smooth cubic through three or more. A region that has gone fails the feature, saying what's there. Optionally `thin`: see [Thin walls](#thin-walls), and the options in [Lofts](#lofts) below: to a point, round in a ring, along guides, and square or rounded ends |
 | `revolve` | `sketch`, `degrees` (default 360), `mode`, and `axis`: `{"point": [x, y], "direction": [dx, dy]}`, a line in the sketch's plane, in its coordinates, to turn around as drawn, right-handed around its direction, or any [line](#planes) lying in the sketch's plane, which the revolve then follows: `{"sketch": 3, "line": 7}` for a line of its sketch, or a straight edge. One out of the plane is refused, saying how far off it is. Without an `axis`, profile x is the distance from the sketch's Z axis, and profile y the height along it. Optionally `regions`, as an extrude has them: see [below](#extrude-regions-and-ends), and `thin`: see [Thin walls](#thin-walls) |
@@ -95,16 +98,18 @@ Common fields: `id`, `name`, `suppressed` (default false), `bodies` (default all
 | `import_step_parts` | `text`: a whole STEP file, kept in the document. Each distinct solid in it comes in once as a new body, in its own coordinates, for an assembly to use, however many times the file uses it. Its faces are named as for `import_step`, and one that can't come in is left out with a note in the same way |
 | `transform` | `motion`, the `bodies` to move, and `copy` (default false), which leaves them and adds moved copies as new parts. `motion` is `{"type": "translate", "by": [x, y, z]}`, `{"type": "rotate", "point": [x, y, z], "axis": [x, y, z], "degrees": d}`, or with `axis` naming any [line](#planes) and no `point`: `{"type": "rotate", "axis": {"axis_of": "f4:side.0"}, "degrees": 90}`; `{"type": "frames", "from": placement, "to": placement}`; or `{"type": "scale", "factor": k, "point": p}`, the same in every direction about any [point](#planes) (default the origin), so 25.4 brings a part drawn in inches to millimetres. A scaled face keeps its name and its kind of surface. A factor from 1e-6 to 1e6 is allowed, and one that would take the part beyond 10 km or shrink an edge below 1e-6 mm is refused. Or `{"type": "stretch", "axis": [x, y, z], "point": p, "factor": k}`, or with `axis` naming any [line](#planes) and no `point`: stretched along that direction only, about the plane through the point square to it, which stays put, everything else going `k` times as far from it. Three stretches make any x, y and z scale. Every face keeps its name. A round face whose axis isn't along the stretch is no longer round, and becomes the free-form surface it exactly is; a face moved by an offset or a shell is refused, as stretched it's no longer a surface moved by a distance |
 | `delete_bodies` | The `bodies` to delete, which it has to name |
-| `boolean` | `operation`: `union`, `subtract` or `intersect`, `tools`: a list of bodies, and `keep_tools` (default false). `subtract` cuts the tools from the `bodies`, its targets, which it has to name. The others take the `bodies` and `tools` together, and what's left has the first one's name. Bodies that don't meet are refused |
-| `delete_face` | `faces` (names or keys): those faces go, and their neighbours grow to close the gap. It takes holes, pockets, bosses, fillets, chamfers, rabbets, slots and corner notches, and refuses by name what it can't close |
+| `boolean` | `operation`: `union`, `subtract` or `intersect`, `tools`: a list of bodies, solids or [sheets](#sheets), and `keep_tools` (default false). `subtract` cuts the tools from the `bodies`, its targets, which it has to name. The others take the `bodies` and `tools` together, and what's left has the first one's name. Bodies that don't meet are refused |
+| `delete_face` | `faces` (names or keys): those faces go, and their neighbours grow to close the gap. It takes holes, pockets, bosses, fillets, chamfers, rabbets, slots and corner notches, and refuses by name what it can't close. With `"leave_open": true` they just go, and what's left is a [sheet](#sheets) |
 | `thicken` | `faces` (names or keys), `thickness` (outward, or inward if negative), `mode` (default `add`). A solid between the faces and a copy moved along their normals. Near faces are this feature's `start`, far ones its `end`, and walls its `side.N`. Each keeps the face it came from in its key |
 | `fill` | `sketch`: a flat [sheet](#sheets) filling each of its regions, facing along the sketch's normal, named as this feature's end cap: `f3:end` |
 | `copy_faces` | `faces` (names or keys): a copy of them as a sheet. What they're on stays as it is |
 | `sew` | `tolerance` (default 1e-6), and the `bodies` to join, by default every sheet. See [Sheets](#sheets) |
 | `rib` | `sketch`, holding open curves; `thickness`; `direction`, `parallel` (the default) or `normal`; `flip` (default false); `extend` (default true). A wall along each curve that runs until it meets the parts the rib acts on, and joins them: see [Ribs](#ribs) |
-| `hole` | Where: `sketch`, a constrained sketch, with `points` naming its points as constraints do (`"7"`, `"9.center"`), or without them every point in it; or `plane`, any [plane](#planes), with `points` as `[x, y]` in its coordinates. What: `style` (`simple`, the default, `counterbore` or `countersink`), `size` (a metric size, `"M1.6"` to `"M36"`), `fit` (`close`, `normal` or `loose`), `tapped`, `diameter`, `cbore_diameter`, `cbore_depth`, `csink_diameter`, `csink_angle`, `tip_angle`. How deep: `end` (`blind`, the default, with `depth`, `through_all` or `up_to_next`). And `from_sketch` and `opposite` (both default false). Cuts a hole at each point, from the parts it acts on: see [Holes](#holes) |
+| `hole` | Where: `sketch`, a constrained sketch, with `points` naming its points as constraints do (`"7"`, `"9.center"`), or without them every point in it; or `plane`, any [plane](#planes), with `points` as `[x, y]` in its coordinates; or `face`, a cylinder's, with `points` as `[along, degrees]`. What: `style` (`simple`, the default, `counterbore`, `countersink`, `spot_face` or `counterdrill`), `size` (`"M1.6"` to `"M36"`, `"#0"` to `"2"` in inches, `"1/4-20 UNC"`, `"1/4 NPT"`, `"G 1/4"`, `"Rp 1/4"`), `fit` (`close`, `normal` or `loose`), `tapped`, `diameter`, `cbore_diameter`, `cbore_depth`, `csink_diameter`, `csink_angle`, `tip_angle`. How deep: `end` (`blind`, the default, with `depth`, `through_all`, `up_to_next`, or `{"type": "up_to_face"}`, `up_to_part` or `up_to_vertex` as an extrude's). And `from_sketch` and `opposite` (both default false). Cuts a hole at each point, from the parts it acts on: see [Holes](#holes) |
 | `split` | What cuts: `plane`, any [plane](#planes); `face`, a face's name or key, cutting along the whole surface it's on, as far as that goes: a plane, facing out of its part as the face does, a cylinder, cone, sphere or ring-shaped torus, an extruded or turned curve, carried on along the curve's end tangents and past the part, or a free-form face, as far as the face itself goes; or `tool`, a part's name, a solid or a sheet. And `keep_tool` (default true). Each part it acts on, those it names or any it reaches, sheets too, comes apart into pieces that are parts of their own. The piece in front of the plane or a sheet, the way its faces face (for a face, out of its part), or inside the round surface or the solid, keeps the part's name, and the others are new parts named for the split (`f9`, `f9.1`, ...). The cut faces are named for the split: `start` along a plane, and `side.N` along any other face; by a part, they keep that part's names. A part it names but doesn't cut through is refused, and so is a split that cuts nothing, a sheet that ends inside a part, which would only slit it, one that leaves a part in one piece, and a sheet that only slits another sheet. A sheet split along a sheet goes into the pieces in front of it, the way its faces face, which keep the name, and those behind it |
-| `trim` | What cuts: `tool`, a solid's name like `"f3"`, or `plane`, any [plane](#planes), or `point` and `normal`, a plane as numbers, or `sketch`, whose regions cut straight through along its normal. And `keep`: `outside` (the default), `inside` or `both`. Acts on the `bodies` it names, by default every sheet. See [Sheets](#sheets) |
+| `trim` | What cuts: `tool`, the name of a solid or a sheet, like `"f3"`, and for a sheet that stops short, `extend` (default false), which carries it on past its boundary as far as it takes to cut right across, leaving the tool itself as it is; or `plane`, any [plane](#planes), or `point` and `normal`, a plane as numbers, or `sketch`, whose regions cut straight through along its normal. And `keep`: `outside` (the default), `inside` or `both`. Acts on the `bodies` it names, by default every sheet. See [Sheets](#sheets) |
+| `extend` | `edges` of a sheet's boundary, as a fillet picks them, and one of `distance`, `up_to_face` (a face's name or key, or any [plane](#planes)) or `up_to_part` (a part's name, a solid or a sheet). Moves them along the sheet's surface: out, or in if the distance is negative. Edges between two faces don't count, so a whole face can be picked. See [Sheets](#sheets) |
+| `mutual_trim` | `tool`, a sheet's name; `keep` and `keep_tool`, each `outside` (the default) or `inside`. Trims the sheet it acts on and the tool by each other and joins what's kept into one, under the first one's name. See [Sheets](#sheets) |
 | `offset` | `distance`: every face moves out, or in if negative. Sharp edges stay sharp. |
 | `shell` | `thickness`, `open` (face names, default none). An inner wall is named for this feature, with the slot of the face it follows: `f9:side.3` lies behind `f2:side.3`. |
 | `draft` | `faces` (names), `degrees`, and `neutral`: the plane where faces stay put, any [plane](#planes), whose normal is the pull, or a point on it, `[x, y, z]` (default the origin), with `pull` (default +z). A positive angle narrows the part along the pull, and widens a hole, so a negative one drafts the other way. Planes along the pull, cylinders on it, faces extruded from a curve along it, faces turned about it and free-form faces can be drafted; the last three become the ruled surface through their curve on the neutral plane, which they have to cross |
@@ -212,9 +217,11 @@ flat. `sheet_metal` makes one from a sketch, as a new part:
 
 - **From one region,** a plate: the region `thickness` thick, on the side of the sketch its normal points to, or the
   other with `flip`. Its holes are holes in the plate.
-- **From one chain of lines,** an `open_path` or a constrained sketch's open curves: walls `depth` deep along the sketch's
+- **From one chain of lines and arcs,** an `open_path` or a constrained sketch's open curves: walls `depth` deep along the sketch's
   normal, on the chain's left as it runs, or its right with `flip`, with a bend at each corner. The lines are one face of
   the sheet: where the chain turns toward the sheet, they're the bend's outside, and its inside radius is `bend_radius`.
+  An arc is a bend at the radius it's drawn, and has to go smoothly into what's either side of it, a line or another arc.
+  A chain needs a line somewhere, as the first is the wall it's laid flat from.
 
 A `flange` adds a bend and a wall along each edge it's given, where a wall's face meets its side, the face that's the
 sheet's thickness across. It bends toward the face the edge is on, by `degrees`, or away from it with `flip`. `length` is
@@ -236,6 +243,25 @@ flange's two ends. The flange for the second edge a feature is given is `region.
 the lines first, a wall and then a bend at each corner, then across the far end, back along the other side, and across
 the near end, so `side.0` is the first wall's face on the lines' side.
 
+**Part of an edge.** `span` says how much of each edge a flange or hem takes: `left` and `right`, how far it stays from
+the edge's ends, or `width` with either of those, or with neither, centred. Left and right are as seen from outside the
+part, looking at the edge with the side it bends toward up. The wall is cut back only as far as the flange goes, and
+beside each end that stops short a `relief` is cut out of the wall, so that the bend can be made:
+
+- `rectangle`, the default: a slot `width` along the edge, and `depth` into the wall past where the bend starts. Both
+  default to the thickness.
+- `obround`: the same with a round end, so its depth is at least half its width.
+- `tear`: a slit as wide as the part's minimal gap and only as deep as the bend's start, so nothing at all for a flange
+  with its bend at the edge.
+
+Where the plate goes on past an edge's own end, at an angle, round a corner or out past a corner turning in, it's cut back
+there in the same way, whether or not a `relief` is asked for: a rectangle, unless it says otherwise, or only what's in the
+bend's way if that's no wider. At a corner turning in, the relief goes on out beside the flange, as far as that reaches
+laid flat.
+
+A relief is its name, or `{"type": "obround", "width": 3, "depth": 4}`. An end that stops short of the edge's end but too
+close to a flange round the corner is refused, saying how far clear it has to be.
+
 **Corners.** With `"corner": "closed"`, two flanges of one feature that meet at a corner close it instead. Each one's
 bend still stops short, but its wall runs on into the corner: going round anticlockwise, seen from the side they bend
 toward, each flange's wall runs over the end of the next one's, out to that one's outside, and the next one's runs up to
@@ -243,10 +269,32 @@ within `gap` of the first one's inside. That leaves a square hole where the bend
 90 degrees on edges that meet square at an outside corner of the wall, and `gap` has to be more than 0 and less than the
 bend radius. Each piece that runs on is named as its flange's wall, and its underside, over the hole, is `side.5`.
 
+`corner_relief` cuts a hole at each corner, centred where the two bends would start to meet: `square` or `round`, or
+`{"type": "round", "size": 6}`, where the size is the square's side or the hole's diameter, by default one and a half
+times the bend's outside radius. The bends stop as far short as the hole reaches. `simple`, the default, is only what the
+bends leave. A square one needs edges that meet square.
+
+`corners` makes some corners differently from the rest, each `between` two bends of the feature by their numbers:
+`{"between": [0, 1], "corner": "closed", "gap": 0.5, "over": 1, "relief": "round"}`. `over` is the one whose wall runs
+over the other's end at a closed corner.
+
+A flange or hem can also meet one from an earlier feature at a corner. The earlier one gives way just as if both had
+been made in one feature, and the corner is made as the later feature says. In `corners`, the earlier bend goes by its
+name: `{"between": [0, "f3:bend.1"], "corner": "closed", "over": "f3:bend.1"}`. The faces the corner leaves on the earlier
+one keep its names, and the underside of a wall it runs on over the corner is the later feature's `side.5`.
+
+**Each bend's own sizes.** A bend has a name that stays the same when dimensions change:
+`f3:bend.0` is on the first edge flange or hem `f3` is given, by its region's number, a chain's are numbered along it,
+and a bend along a line is `bend.0`. `bends` gives some of a feature's bends sizes of their own:
+`"bends": [{"bend": 1, "bend_radius": 3, "k_factor": 0.4}]`, and for a flange or hem a `span` and a `relief` too. An arc's
+radius is the one it's drawn at, and a straight hem's is half its gap. The MCP's `bends_list` gives a part's bends as a
+table, and `bend_edit` changes one by its name.
+
 **Hems** fold an edge back over its wall, toward the face the edge is on, or the other way with `flip`:
 
 - `straight`: half a turn with `gap` between the wall and what comes back over it, so the fold's inner radius is half
-  the gap, then straight to `length`, from the outside of the fold.
+  the gap, then straight to `length`, from the outside of the fold. With a `gap` of 0 it's folded shut: what comes back over
+  the wall lies on it, and they're one solid there.
 - `rounded`: the same at `bend_radius`.
 - `teardrop`: a turn of `degrees`, more than 180, at `bend_radius`, then straight on for `length`, leaning back toward
   the wall. One that would come back down onto the wall is refused.
@@ -261,7 +309,9 @@ fold `side.2`.
 
 **A tab** is a region drawn on the plane of a wall, on either of its faces, made the sheet's thickness through the wall
 and joined to it. It can overlap the wall or only meet its side. Where it overlaps the part, that has to be flat wall
-square through the sheet: a tab over a bend is refused. Its faces are named as an extrude's of its region.
+square through the sheet: a tab over a bend is refused. Where it comes up beside the end of a bend on that wall, its
+`relief`, or the part's, is cut between them, as deep into the wall past the bend's start as it says and all the way out
+along the tab; without one, a tab that touches a bend's end is refused. Its faces are named as an extrude's of its region.
 
 **A bend along a line** folds a part along the one line in its sketch, which is drawn on the plane of a wall and has to
 go right across it, cutting the part in two. The part on the line's left moves, seen from along the sketch's normal, or
@@ -270,6 +320,30 @@ on its right with `"moves": "right"`, and it bends toward the side the sketch's 
 pattern stays just as it was. With `"position": "center"` that strip is centred on the line, and with `start` it starts
 at the line, on the side that moves. Everything on the side that moves goes with it, flanges included. The strip has to
 be plain flat wall right across, and the side that moves mustn't run into the rest of the part.
+
+**`convert`** turns a part, thin, shelled or solid, into sheet metal by its faces:
+`{"type": "convert", "faces": ["f2:start", "f2:side.0", "f2:side.1"], "bend_edges": {"on_face": "f2:start"}, "thickness": 2}`.
+Each flat face in `faces` becomes a wall, the face with the thickness put behind it, or outside it with `flip`, so its
+holes and notches come with it. The rest of the part goes, and the part keeps its body's name. Two faces in the list that
+share an edge get a bend there if `bend_edges` picks it, with both cut back to where the bend starts. If not, it's a rip:
+the one listed first keeps its edge, and the other stops `minimal_gap` clear of it. A round face in the list, going smoothly
+into the ones beside it, is a bend at the radius it has. Where a wall goes on past the end of a bend, `relief` is cut out
+beside it, as for a flange. A list that doesn't hang together by its bends is refused.
+
+The bends are numbered by where their two faces are in the list, and after them the round faces, by theirs:
+`f3:bend.0`. A wall's kept side is `f3:start` and its other side `f3:end`, and its edges are `f3:wall.1` for the second face
+listed, each with the part's own face in its key: `f3:start[f2:side.0]`, `f3:wall.1[f2:end]`. It's laid flat from the first flat
+face listed that's still there. `bend_radius`, `k_factor`, `minimal_gap`, `corner` and the reliefs are what later features go by, as in
+`sheet_metal`.
+
+**`join`** puts a bend between two walls, of one part or of two, which then are one and keep the first edge's name:
+`{"type": "join", "edges": {"any": [{"near": [50, 15, 2]}, {"near": [60, 15, 10]}]}}`. Each edge is where a wall's face meets its
+end, on either face, and the two have to be parallel. Each wall is carried on, over the stretch where both run, to where
+the bend starts, or cut back to it. Walls in line with each other are joined flat.
+
+**`rip`** cuts a slit through the wall whose plane its `sketch` is on, `gap` wide with the line down its middle, such as to
+open a tube so that it can be laid flat. A rip that would cut the part in two is refused, and so is one that runs into a
+bend.
 
 ```json
 {"id": 3, "name": "Sides", "type": "flange", "edges": {"any": [{"near": [50, 0, 2]}, {"near": [100, 30, 2]}]}, "length": 20, "corner": "closed"}
@@ -281,8 +355,11 @@ be plain flat wall right across, and the side that moves mustn't run into the re
 The MCP's `flat_pattern` lays a part out flat. It's unfolded from the plate's face on its sketch, or the first wall's face
 on the lines' side, which stays where it is, and each wall beyond a bend is laid down where it would be with the bend
 undone, the bend itself a strip as long as its neutral line: its angle times its inner radius plus `k_factor` times the
-thickness. Holes cut through walls come with it. It gives the outline and holes, and each bend's middle line, its angle,
-inner radius, which way it goes, up toward the side away from the starting face or down, and the strip's width.
+thickness. Holes cut through walls come with it, and so do cuts across a bend or into it, if they're square through the sheet: their
+sides square to the bend's axis, or on planes through it. It gives the outline and holes, and each bend's middle line, its angle,
+inner radius, which way it goes, up toward the side away from the starting face or down, the strip's width, its name and its
+k-factor. With a `path` it's also written as a DXF, in millimetres, with the layers `OUTLINE`, `HOLES`, `BEND_UP` and
+`BEND_DOWN`.
 
 ## Face keys
 
@@ -507,8 +584,14 @@ parts it acts on.
 
 - **Where.** A constrained sketch's points: those `points` names, as constraints name them, so a circle's center or a line's end
   will do, or with no `points` every point entity in it. Or `[x, y]` points on any [plane](#planes): on a face's plane, they move
-  with the face. Each hole goes in against the sketch's or the plane's normal, which for a face's plane is into the part, or along
+  with the face. Or places on a cylinder's `face`, by its name or key: see below. Each hole goes in against the sketch's or the plane's normal, which for a face's plane is into the part, or along
   it with `opposite`.
+- **On a cylinder's face.** `{"type": "hole", "face": "f2:side.3", "points": [[20, 90]], ...}` puts a hole 20 along the axis and 90
+  degrees round it, square to the face, into the part: toward the axis on a shaft, away from it in a bore. Along is measured from the
+  axis's `point` and the way its `direction` goes, and round from its `zero`, all as `faces_list` gives them, counterclockwise looking
+  against the direction. So holes stay where they are along and round when the radius changes. In Rust, `on_cylinder` gives both for a
+  point picked on the face. A place off the face's end is refused; one where something has been cut from the face isn't, and the hole
+  starts at the next material. `from_sketch` isn't for these.
 - **Where it starts.** Where its axis first meets the parts, going in, even if the sketch is above the part or inside it: then
   it's where the axis comes out behind the sketch. On a curved or slanted face, its top, at its widest, carries on back from
   there as far as the face it goes in through stands proud within that width, and a fiftieth more, so it opens cleanly. On a flat
@@ -517,26 +600,40 @@ parts it acts on.
   undercuts if it's wider than the floor at the wall's foot. A countersink carries on back as a cylinder at its
   diameter, not as its cone, which would cut a slanted face ever wider. With `from_sketch` it starts at the sketch's plane
   instead, and goes no further back; one that would then leave a sealed hollow inside a part is refused.
-- **What it's like.** `simple`, `counterbore` (`cbore_diameter`, `cbore_depth`) or `countersink` (`csink_diameter`, and
-  `csink_angle`, default 90). `diameter` is the hole's own. A blind hole has a drill point, `tip_angle` degrees (default 118), or
-  a flat bottom at 180. A `size` fills in whatever isn't given, from the tables below.
+- **What it's like.** `simple`, `counterbore` (`cbore_diameter`, `cbore_depth`), `countersink` (`csink_diameter`, and
+  `csink_angle`, default 90, or 82 for an inch size), `spot_face` or `counterdrill`. A spot face is `cbore_diameter` wide and
+  `cbore_depth` deep, or without that only as deep as it takes to leave a flat all round, and at most a twentieth more: a face
+  falling away steeper than 80 degrees is taken for the edge of what's to be flat. On a face already flat it has to be given.
+  A counterdrill is a wider hole, `cbore_diameter`, to `cbore_depth` at its full width, whose drill point, `csink_angle` (default
+  118), leads into the hole's own; no table gives one. `diameter` is the hole's own. A blind hole has a drill point, `tip_angle` degrees (default 118), or
+  a flat bottom at 180. A `size` fills in whatever isn't given, from the tables below: `M6`; `#10`, `1/4` or `1 1/4`, with a thread
+  as `1/4-20 UNC`, `1/4-28` or `1/4 UNF`, coarse if it's not said; or a pipe thread, `1/4 NPT`, `G 1/4` or `Rp 1/4`, for a tapped hole.
 - **Tapped.** `"tapped": true`, or `{"pitch": p, "depth": d}`, needs a `size`. It's drilled at the tap drill, and the thread
   isn't modelled: it's in the outcome's `holes`, with its size, pitch and depth, as a cosmetic thread. The pitch is the size's
   coarse one by default. A fine one takes ISO 2306's drill for it, and one ISO 2306 doesn't list for the size is drilled at the
-  major diameter less the pitch, with a note saying so. The thread goes as deep as the hole by default, or through.
+  major diameter less the pitch, with a note saying so. An inch or a pipe thread's pitch is in its size, and can't be given apart.
+  A taper thread is drilled straight, for tapping without reaming, and says `tapered`. The thread goes as deep as the hole by default, or through.
 - **How deep.** `"end": "blind"` with `depth`, measured from where the hole starts to the end of its full diameter, the drill
   point going on past it; `through_all`; or `up_to_next`, through the first wall it meets: as deep as rays down its middle and
   in two rings of 24 round it find that wall's far side, and half way on to what's behind. A blind hole deeper than the part
   along its axis goes through, as asked, and the feature notes it. Parts that touch are one wall. If what's behind
   comes within the hole's width before the wall ends all round, as with a hole half over a step, it's refused.
+- **Up to something.** `"end"` can be `{"type": "up_to_face", "face": ...}`, a face's name or key or a plane, `{"type": "up_to_part",
+  "part": "f3"}` or `{"type": "up_to_vertex", "vertex": ...}`, as an extrude's `end` takes them. The hole ends on that surface,
+  extended as far as it needs, with no drill point past it, so `tip_angle` does nothing. Up to a part is up to the first of its
+  faces the hole meets, and another part than the one it starts in. The surface can be a plane, cylinder, cone, sphere or torus, all
+  of the hole's top has to be on one side of it, and it isn't cut from the part it goes up to. If that's where the material ends, the
+  callout says `through`.
 - **Names.** Holes are numbered by their point's entity id when the feature takes every point of a sketch, so that deleting
   one doesn't renumber the others, and otherwise by their place in `points`. Hole 7's faces are `bore.7` (its own diameter),
-  `cbore.7` and `cbore_floor.7`, `csink.7` (its cone, and the cylinder carried back from it), `tip.7` (a drill point),
-  `floor.7` (a flat bottom) and `top.7` (the end of the top carried back, which shows only where something stands over the
+  `cbore.7` and `cbore_floor.7` (a spot face's too, and a counterdrill's wall), `csink.7` (its cone, and the cylinder carried back
+  from it, or a counterdrill's cone), `tip.7` (a drill point),
+  `floor.7` (a flat bottom, or the end of one that goes up to something) and `top.7` (the end of the top carried back, which shows only where something stands over the
   hole, as the ceiling of what the hole takes from under it). Two points at the same place make one hole,
   and the feature notes it.
 - **Callouts.** The outcome's `holes` list each hole: where it starts, which way it goes, and what a drawing would say, such
-  as `M6 clearance, ⌀6.6 through, counterbore ⌀11 6.4 deep` or `M6×1 tapped 12 deep, drill ⌀5 15 deep, 118° point`.
+  as `M6 clearance, ⌀6.6 through, counterbore ⌀11 6.4 deep` or `M6×1 tapped 12 deep, drill ⌀5 15 deep, 118° point`, or `1/4-20 UNC tapped through, drill ⌀5.1 through`, always in
+  millimetres. One that ends on a slant or a curve is `⌀8 30 deep on its axis, ending on the face f2:side.3`.
 
 | Size | Clearance, close / normal / loose | Tap drills (pitch) | Counterbore ⌀ × depth | Countersink ⌀ |
 |---|---|---|---|---|
@@ -567,6 +664,75 @@ So a head sits just under the face, and a
 countersunk head too, as form F is a little wider than the head. There's no countersink where form F has none. Where each
 was read, and how sure each is: [KNOWN_LIMITS.md](KNOWN_LIMITS.md#holes).
 
+Inch sizes, in inches but for the tap drills, which ISO 2306 gives in millimetres, each after its threads per inch:
+
+| Size | Clearance, close / normal / loose | UNC: drill | UNF: drill | Counterbore ⌀ | Countersink ⌀, 82° |
+|---|---|---|---|---|---|
+| #0 | 0.067 / 0.076 / 0.094 |  | 80: 1.25 |  | 0.138 |
+| #1 |  | 64: 1.55 | 72: 1.55 |  | 0.168 |
+| #2 | 0.094 / 0.102 / 0.116 | 56: 1.85 | 64: 1.9 | 3/16 | 0.197 |
+| #3 |  | 48: 2.1 | 56: 2.15 | 7/32 | 0.226 |
+| #4 | 0.120 / 0.128 / 0.144 | 40: 2.35 | 48: 2.4 | 7/32 | 0.255 |
+| #5 | 0.141 / 0.156 / 0.172 | 40: 2.65 | 44: 2.7 | 1/4 | 0.281 |
+| #6 | 0.154 / 0.170 / 0.185 | 32: 2.85 | 40: 2.95 | 9/32 | 0.307 |
+| #8 | 0.180 / 0.196 / 0.213 | 32: 3.5 | 36: 3.5 | 5/16 | 0.359 |
+| #10 | 0.206 / 0.221 / 0.238 | 24: 3.9 | 32: 4.1 | 3/8 | 0.411 |
+| #12 |  | 24: 4.5 | 28: 4.7 |  |  |
+| 1/4 | 0.266 / 0.281 / 0.297 | 20: 5.1 | 28: 5.5 | 7/16 | 0.531 |
+| 5/16 | 0.328 / 0.344 / 0.359 | 18: 6.6 | 24: 6.9 | 17/32 | 0.656 |
+| 3/8 | 0.391 / 0.406 / 0.422 | 16: 8 | 24: 8.5 | 5/8 | 0.781 |
+| 7/16 | 0.453 / 0.469 / 0.484 | 14: 9.4 | 20: 9.9 | 23/32 | 0.844 |
+| 1/2 | 0.531 / 0.562 / 0.609 | 13: 10.8 | 20: 11.5 | 13/16 | 0.938 |
+| 9/16 |  | 12: 12.2 | 18: 12.9 |  |  |
+| 5/8 | 0.656 / 0.688 / 0.734 | 11: 13.5 | 18: 14.5 | 1 | 1.188 |
+| 3/4 | 0.781 / 0.812 / 0.906 | 10: 16.5 | 16: 17.5 | 1 3/16 | 1.438 |
+| 7/8 | 0.906 / 0.938 / 1.031 | 9: 19.5 | 14: 20.4 | 1 3/8 | 1.688 |
+| 1 | 1.031 / 1.094 / 1.156 | 8: 22.25 | 12: 23.25 | 1 5/8 | 1.938 |
+| 1 1/8 | 1.156 / 1.219 / 1.312 | 7: 25 | 12: 26.5 |  | 2.188 |
+| 1 1/4 | 1.281 / 1.344 / 1.438 | 7: 28 | 12: 29.5 |  | 2.438 |
+| 1 3/8 | 1.438 / 1.500 / 1.609 | 6: 30.75 | 12: 32.75 |  | 2.688 |
+| 1 1/2 | 1.562 / 1.625 / 1.734 | 6: 34 | 12: 36 |  | 2.938 |
+| 1 3/4 |  | 5: 39.5 |  |  |  |
+| 2 |  | 4.5: 45 |  |  |  |
+
+Clearance holes are ASME B18.2.8's least diameters, and tap drills ISO 2306's tables 3 and 4. A counterbore is for an ASME B18.3
+socket head cap screw, as deep as its head is high, which is the size, so the head is level with the face. A countersink is as wide
+as a B18.3 flat countersunk head is at its sharp corner. Where a cell is empty, no source was found, and the hole's own dimensions
+have to be given.
+
+| NPT | Threads per inch | Drill, in |
+|---|---|---|
+| 1/8 | 27 | R (.339) |
+| 1/4 | 18 | 7/16 |
+| 3/8 | 18 | 37/64 |
+| 1/2 | 14 | 23/32 |
+| 3/4 | 14 | 59/64 |
+| 1 | 11.5 | 1 5/32 |
+| 1 1/4 | 11.5 | 1 1/2 |
+| 1 1/2 | 11.5 | 1 47/64 |
+| 2 | 11.5 | 2 7/32 |
+| 2 1/2 | 8 | 2 5/8 |
+| 3 | 8 | 3 1/4 |
+| 3 1/2 | 8 | 3 3/4 |
+| 4 | 8 | 4 1/4 |
+
+| G, Rp | Threads per inch | G drill, mm | Rp drill, mm |
+|---|---|---|---|
+| 1/8 | 28 | 8.8 | 8.6 |
+| 1/4 | 19 | 11.8 | 11.5 |
+| 3/8 | 19 | 15.25 | 15 |
+| 1/2 | 14 | 19 | 18.5 |
+| 5/8 | 14 | 21 |  |
+| 3/4 | 14 | 24.5 | 24 |
+| 7/8 | 14 | 28.25 |  |
+| 1 | 11 | 30.75 | 30.25 |
+| 1 1/4 | 11 | 39.5 | 39 |
+| 1 1/2 | 11 | 45 | 45 |
+| 1 3/4 | 11 | 51 |  |
+| 2 | 11 | 57 | 56.5 |
+
+NPT's drills are those for tapping without reaming first; G's and Rp's are ISO 2306's tables 5 and 6.
+
 ## Sheets
 
 A sheet is an open surface that's a body of its own. It has faces and edges like any body, and no inside: its volume is zero unless it closes. An edge with a face on only one side is its boundary. See [SHEET_BODIES_DESIGN.md](SHEET_BODIES_DESIGN.md).
@@ -585,11 +751,23 @@ Each connected piece is a body of its own, and each depends on nothing else in t
 
 **An open curve** in a plain sketch is a region whose `outer` is an `open_path`, with `start` and `moves` as a `path` has them, and nothing else in the region. In a constrained sketch it's any curves that close nothing, joined end to end into chains. A chain stops where three curves meet, so that no edge has three faces. A constrained sketch's open curves are refused, as they always were, unless a `surface` feature uses that sketch.
 
-**Keeping out of the way.** A feature with no `bodies` acts only on solids, as Onshape's merge scope does, so a sheet lying around doesn't get in the way of a cut or a fillet. `transform`, `thicken`, `copy_faces`, `sew` and `trim` take sheets as well, and a `pattern` or `mirror` of a feature that made one makes more. A sheet can be named in `bodies` by anything, and what needs a solid then refuses it, saying so: `boolean`, `fillet`, `chamfer`, `offset`, `shell`, `draft`, `delete_face`, and `remove`, `intersect` or `add` when they reach it.
+**Keeping out of the way.** A feature with no `bodies` acts only on solids, as Onshape's merge scope does, so a sheet lying around doesn't get in the way of a cut or a fillet. `transform`, `thicken`, `copy_faces`, `sew`, `trim`, `extend` and `mutual_trim` take sheets as well, and a `pattern` or `mirror` of a feature that made one makes more. `fillet`, `chamfer`, `draft` and `delete_face` go where the edges or faces they pick are: on sheets if that's where all of them are, and otherwise on the solids among them, leaving the sheets alone unless `bodies` names them. A sheet can be named in `bodies` by anything, as `offset` needs, and what needs a solid then refuses it, saying so: `shell`, which has no inside to hollow and points to `thicken`, and `remove`, `intersect` or `add` when they reach it.
 
 **From a sheet to a solid.** `thicken` takes a sheet's faces by name, or with `"faces": []` and `bodies`, all the faces of the sheets it names. `sew` joins sheets along boundaries that run together, cutting an edge to fit where one runs along part of another, and turning over whatever faces the wrong way. If nothing is left open, what comes out is a solid. Otherwise it's still a sheet. It keeps the first one's name.
 
-**Cutting.** `trim` cuts a sheet where a solid's surface, a plane or a sketch's outline crosses it. A piece keeps its face's name, and a sheet cut in two is two bodies. `outside` is what's outside a solid or a sketch's regions, or on the side a plane's normal points to, and `inside` is the rest. A sheet lying exactly on a solid's face or a plane isn't inside, so it's with `outside`, and the two parts always make up the sheet. With `both`, the part outside keeps the sheet's name.
+**Cutting.** `trim` cuts a sheet where a solid's surface, a plane or a sketch's outline crosses it. A piece keeps its face's name, and a sheet cut in two is two bodies. `outside` is what's outside a solid or a sketch's regions, or on the side a plane's normal points to, and `inside` is the rest. A sheet lying exactly on a solid's face or a plane isn't inside, so it's with `outside`, and the two parts always make up the sheet. With `both`, the part outside keeps the sheet's name. By a sheet, `outside` is what's in front of it, the way its faces face, and `inside` what's behind it. It has to reach right across, or be let to with `extend`. A sheet it doesn't reach isn't on either side of it: it's left as it is, or refused if it was named.
+
+`mutual_trim` cuts two crossing sheets by each other and joins one part of each along where they cross. `keep` says which side of the tool stays of the sheet it acts on, and `keep_tool` which side of that sheet stays of the tool, `outside` being in front.
+
+```
+{ "type": "mutual_trim", "tool": "f4", "keep": "outside", "keep_tool": "inside", "bodies": ["f2"] }
+```
+
+**Extending.** `extend` moves edges of a sheet's boundary. A distance is measured along the surface, square to the edge: a tube's rim goes along the tube, a curved panel's straight side round the cylinder by an arc that long. Planes, cylinders, cones, spheres and tori are the same surface everywhere, so that's exact. An extruded or turned curve carries on straight from its ends, and a free-form patch straight along its tangents across the side, so either meets what was there with one tangent plane and not one curvature. The edges beside a moved one carry on as they are: a line stays straight, an arc goes on round, and one cut by a surface goes on along that surface. At a fold where only one face's edge moves, that face gets a new edge along the rest of the fold. `up_to_part` stops at the first thing it meets there, which all of each edge has to reach. A sheet that would run into itself is refused.
+
+**Booleans.** `union` of two sheets is everything on either, once: where they lie on each other the first one's face stays, and boundaries that run together are joined. `intersect` is the area where they lie on each other, and `subtract` the first without that. What isn't a sheet is refused: a union that would put three or four faces on an edge, as where two cross, and an intersection or difference of two that only cross, which have a curve in common and no area. With a solid, `intersect` leaves the part of the sheet inside it and `subtract` the part outside. A union of a sheet and a solid is refused, and so is a sheet taken from a solid.
+
+**Offsetting and blending.** `offset` moves a sheet along its faces' normals. Folds stay sharp, and the boundary goes straight along the normals. `fillet` and `chamfer` take the edges between a sheet's faces, and end at its boundary; the boundary edges among those picked don't count. `draft` tapers a sheet's faces as it does a solid's. `delete_face` closes the gap over a hole's or a boss's faces inside a sheet, and over a strip such as a fillet that runs across it between two faces. A flap at the edge has nothing on its far side to close toward, so it takes `"leave_open": true`, and a solid given that becomes a sheet.
 
 ## Projects and assemblies
 
@@ -704,18 +882,40 @@ the front and the view from the right to its left, or `third_angle`, the other w
 | `left`, `right` | From -x, or +x, z up |
 | `iso` | From (1, -1, 1), z up |
 | `section` | The part cut by the plane through `point` square to `normal`, the half `normal` points to taken away, seen from that side, its cut faces hatched at 45 degrees, labelled `SECTION A-A` by its `letter`, with its cutting line on a view that sees the plane edge on |
+| `detail` | At what's within a circle on the view `of`, about the model point `center`, `radius` in the model's units, the way that view looks. Twice that view's scale unless it has its own. The circle and `letter` are drawn on that view |
+| `auxiliary` | Against `normal`, which the view `of` must see across the sheet, such as a slanted face's normal, so that the face shows its true shape. It's turned as if folded off that view, where an arrow and its `letter` show which way it looks |
 
 A view can also have `at`, its middle on the sheet in millimetres from the bottom left, `scale`, times the sheet's, and
-`hidden`, which is on for the six views and off for iso and sections. Seen edges are thick, hidden ones dashed, edges
+`hidden`, which is on for the six views and off for iso, sections and auxiliary views; a detail has them as its view does.
+`breaks` leaves stretches out of a long part's view: `[{"along": "horizontal", "from": [30, 0, 0], "to": [170, 0, 0]}]` takes out
+what's between those two model points as the view shows them, `horizontal` or `vertical`, and leaves a gap of 3 millimetres on the
+sheet with a zigzag line either side. A detail can't be broken. Seen edges are thick, hidden ones dashed, edges
 where faces meet smoothly thin, and circles seen face on get center marks and axes seen side on center lines.
 
-A dimension's `type` is `distance`, between `a` and `b`, measured `horizontal`, `vertical` or `aligned` on the sheet as the
-view shows them, or `diameter` or `radius`, of the circle seen face on nearest `near`. A point is `[x, y, z]`, or, for a
+| Dimension `type` | Measures |
+|---|---|
+| `distance` | Between `a` and `b`, `along` `horizontal`, `vertical` or `aligned` on the sheet, as the view shows them |
+| `diameter`, `radius` | The circle seen face on nearest `near` |
+| `angle` | Between the lines from `vertex` to `a` and to `b`, or the line through `a` and `a2` and the one through `b` and `b2`, on the side of where they cross that each reaches farther, as the view shows them. `offset` is how far its arc is past their near ends |
+| `chamfer` | A chamfer seen side on, from `a` to `b`, as `2 × 45°`: its length along the edge that ran into `a`, and its angle to it. `edge` is another point on that edge; without one it's across or up the view, whichever way the chamfer goes farther |
+| `ordinate` | How far each of `points` is from `origin`, `along` `horizontal` or `vertical`, all in one row with the origin's 0. Ones closer than 5 millimetres on the sheet are spread. A negative `offset` puts the row below, or to the right |
+
+A dimension across a break says the true length. A point is `[x, y, z]`, or, for a
 drawing of a part, anything a feature can name a point by (a corner as `vertices_list` gives it, or a sketch's point),
 which is looked up each time. `offset` is millimetres on the sheet from what's measured to the dimension line, 10 by
 default; `text` replaces the value, with `<>` in it standing for the value. A dimension that can't be drawn, as when its
-point has gone, is left off, and said. `auto_dimensions` adds each of the six views' overall width and height, and each
+point has gone, or is in what a break or a detail's circle leaves out, is left off, and said, and so is a view, such as a section
+whose plane misses the part on either side. `auto_dimensions` adds each of the six views' overall width and height, and each
 whole circle's diameter that isn't dimensioned already.
+
+**Where the views went.** A laid out page says it for each view, in Rust as `Page::views` and in the MCP tools' answers as
+`views`: its `id` and `type`; `at`, its middle on the sheet; `scale`, millimetres on the sheet to one in the model; `right`, `up`
+and `toward`, the directions in the model that go right and up on the sheet and to the reader; `center`, the model point at its
+middle, as deep as the part's middle, or on a section's plane; and `box`, its bottom left and top right corners without its
+dimensions. So the model point p goes to `at + scale * ((p - center)·right, (p - center)·up)`, and the place s on the sheet is
+the model point `center + ((s - at).x * right + (s - at).y * up) / scale`, or any other along `toward` from it. A detail has the
+radius of its `circle` on the sheet too. A broken view has `across` and `upward`: where the view goes `from` and `to` along `right`
+and `up`, and its `breaks`, each from and to, for which that formula doesn't hold: `PlacedView::to_sheet` and `to_model` do it.
 
 The title block says `title`, `number`, `part`, `material`, `author`, `date`, `company` and `revision`, with the scale,
 sheet and units, and the projection's symbol, as ISO 7200 lays them out.
