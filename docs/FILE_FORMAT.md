@@ -75,11 +75,11 @@ Common fields: `id`, `name`, `suppressed` (default false), `bodies` (default all
 |---|---|
 | `sketch` | `plane` (default XY; `{"on_plane": "top"}` or `{"on_plane": 7}` puts it on a [plane](#planes) and it follows it, and with `"on_face": "f2:end"` it follows that flat face, keeping its own origin), `regions` |
 | `plane` | A plane, not a part: `plane_type` and its fields, and `flip`. See [Planes](#planes) |
-| `sheet_metal` | `sketch`, `thickness`, `bend_radius` (default the thickness), `k_factor` (default 0.45), `depth` for a chain of lines, `flip`, and the part's defaults for what comes after: `minimal_gap` (default a tenth of the thickness) and `corner` (`open`, the default, or `closed`). A new sheet metal part. See [Sheet metal](#sheet-metal) |
-| `flange` | `edges` (a [selection](#edge-selections)), `length`, `degrees` (default 90), `alignment` (`outer`, the default, `inner` or `bend`), `bend_radius` (default the part's), `flip`, `corner` (default the part's) and `gap` (default the part's minimal gap) where its edges meet. See [Sheet metal](#sheet-metal) |
-| `hem` | `edges`, `kind` (`straight`, `rounded`, `teardrop` or `rolled`), `length` (not for `rolled`), `gap` (`straight` only, default the part's minimal gap), `bend_radius` (not for `straight`, default the part's), `degrees` (`teardrop`, default 225, and `rolled`, default 270), `alignment`, `flip`. See [Sheet metal](#sheet-metal) |
-| `tab` | `sketch`, whose regions are drawn on the plane of a sheet metal wall. See [Sheet metal](#sheet-metal) |
-| `bend` | `sketch`, holding one line on the plane of a sheet metal wall, `degrees` (default 90), `bend_radius` (default the part's), `position` (`center`, the default, or `start`), `moves` (`left`, the default, or `right`), `flip`. See [Sheet metal](#sheet-metal) |
+| `sheet_metal` | `sketch`, `thickness`, `bend_radius` (default the thickness), `k_factor` (default 0.45), `depth` for a chain of lines, `flip`, and the part's defaults for what comes after: `minimal_gap` (default a tenth of the thickness) and `corner` (`open`, the default, or `closed`), `relief` and `corner_relief`, and [`bends`](#sheet-metal) for a chain's. A new sheet metal part. See [Sheet metal](#sheet-metal) |
+| `flange` | `edges` (a [selection](#edge-selections)), `length`, `degrees` (default 90), `alignment` (`outer`, the default, `inner` or `bend`), `bend_radius` (default the part's), `flip`, `corner` (default the part's) and `gap` (default the part's minimal gap) where its edges meet, `span`, `relief`, `corner_relief`, `corners` and [`bends`](#sheet-metal). See [Sheet metal](#sheet-metal) |
+| `hem` | `edges`, `kind` (`straight`, `rounded`, `teardrop` or `rolled`), `length` (not for `rolled`), `gap` (`straight` only, default the part's minimal gap, 0 to fold it shut), `bend_radius` (not for `straight`, default the part's), `degrees` (`teardrop`, default 225, and `rolled`, default 270), `alignment`, `flip`, `span`, `relief`, `corner_relief`, `corners` and [`bends`](#sheet-metal). See [Sheet metal](#sheet-metal) |
+| `tab` | `sketch`, whose regions are drawn on the plane of a sheet metal wall, and `relief` beside bends. See [Sheet metal](#sheet-metal) |
+| `bend` | `sketch`, holding one line on the plane of a sheet metal wall, `degrees` (default 90), `bend_radius` (default the part's), `position` (`center`, the default, or `start`), `moves` (`left`, the default, or `right`), `flip`, and [`bends`](#sheet-metal). See [Sheet metal](#sheet-metal) |
 | `extrude` | `sketch`, `length`, `start` (default 0), `mode` (default `add`), and optionally `regions`, `faces`, `end`, `opposite` and `thin`: see [below](#extrude-regions-and-ends) and [Thin walls](#thin-walls) |
 | `loft` | `sections`, in order, each a sketch id, for a sketch holding one outline, or a region `{"sketch": 2, "region": "r..."}`, so that one sketch with several outlines can feed it, and `mode`. Straight between two, and a smooth cubic through three or more. A region that has gone fails the feature, saying what's there. Optionally `thin`: see [Thin walls](#thin-walls), and the options in [Lofts](#lofts) below: to a point, round in a ring, along guides, and square or rounded ends |
 | `revolve` | `sketch`, `degrees` (default 360), `mode`, and `axis`: `{"point": [x, y], "direction": [dx, dy]}`, a line in the sketch's plane, in its coordinates, to turn around as drawn, right-handed around its direction, or any [line](#planes) lying in the sketch's plane, which the revolve then follows: `{"sketch": 3, "line": 7}` for a line of its sketch, or a straight edge. One out of the plane is refused, saying how far off it is. Without an `axis`, profile x is the distance from the sketch's Z axis, and profile y the height along it. Optionally `regions`, as an extrude has them: see [below](#extrude-regions-and-ends), and `thin`: see [Thin walls](#thin-walls) |
@@ -197,9 +197,11 @@ flat. `sheet_metal` makes one from a sketch, as a new part:
 
 - **From one region,** a plate: the region `thickness` thick, on the side of the sketch its normal points to, or the
   other with `flip`. Its holes are holes in the plate.
-- **From one chain of lines,** an `open_path` or a constrained sketch's open curves: walls `depth` deep along the sketch's
+- **From one chain of lines and arcs,** an `open_path` or a constrained sketch's open curves: walls `depth` deep along the sketch's
   normal, on the chain's left as it runs, or its right with `flip`, with a bend at each corner. The lines are one face of
   the sheet: where the chain turns toward the sheet, they're the bend's outside, and its inside radius is `bend_radius`.
+  An arc is a bend at the radius it's drawn, and has to go smoothly into what's either side of it, a line or another arc.
+  A chain needs a line somewhere, as the first is the wall it's laid flat from.
 
 A `flange` adds a bend and a wall along each edge it's given, where a wall's face meets its side, the face that's the
 sheet's thickness across. It bends toward the face the edge is on, by `degrees`, or away from it with `flip`. `length` is
@@ -221,6 +223,20 @@ flange's two ends. The flange for the second edge a feature is given is `region.
 the lines first, a wall and then a bend at each corner, then across the far end, back along the other side, and across
 the near end, so `side.0` is the first wall's face on the lines' side.
 
+**Part of an edge.** `span` says how much of each edge a flange or hem takes: `left` and `right`, how far it stays from
+the edge's ends, or `width` with either of those, or with neither, centred. Left and right are as seen from outside the
+part, looking at the edge with the side it bends toward up. The wall is cut back only as far as the flange goes, and
+beside each end that stops short a `relief` is cut out of the wall, so that the bend can be made:
+
+- `rectangle`, the default: a slot `width` along the edge, and `depth` into the wall past where the bend starts. Both
+  default to the thickness.
+- `obround`: the same with a round end, so its depth is at least half its width.
+- `tear`: a slit as wide as the part's minimal gap and only as deep as the bend's start, so nothing at all for a flange
+  with its bend at the edge.
+
+A relief is its name, or `{"type": "obround", "width": 3, "depth": 4}`. An end that stops short of the edge's end but too
+close to a flange round the corner is refused, saying how far clear it has to be.
+
 **Corners.** With `"corner": "closed"`, two flanges of one feature that meet at a corner close it instead. Each one's
 bend still stops short, but its wall runs on into the corner: going round anticlockwise, seen from the side they bend
 toward, each flange's wall runs over the end of the next one's, out to that one's outside, and the next one's runs up to
@@ -228,10 +244,32 @@ within `gap` of the first one's inside. That leaves a square hole where the bend
 90 degrees on edges that meet square at an outside corner of the wall, and `gap` has to be more than 0 and less than the
 bend radius. Each piece that runs on is named as its flange's wall, and its underside, over the hole, is `side.5`.
 
+`corner_relief` cuts a hole at each corner, centred where the two bends would start to meet: `square` or `round`, or
+`{"type": "round", "size": 6}`, where the size is the square's side or the hole's diameter, by default one and a half
+times the bend's outside radius. The bends stop as far short as the hole reaches. `simple`, the default, is only what the
+bends leave. A square one needs edges that meet square.
+
+`corners` makes some corners differently from the rest, each `between` two bends of the feature by their numbers:
+`{"between": [0, 1], "corner": "closed", "gap": 0.5, "over": 1, "relief": "round"}`. `over` is the one whose wall runs
+over the other's end at a closed corner.
+
+A flange or hem can also meet one from an earlier feature at a corner. The earlier one gives way just as if both had
+been made in one feature, and the corner is made as the later feature says. In `corners`, the earlier bend goes by its
+name: `{"between": [0, "f3:bend.1"], "corner": "closed", "over": "f3:bend.1"}`. The faces the corner leaves on the earlier
+one keep its names, and the underside of a wall it runs on over the corner is the later feature's `side.5`.
+
+**Each bend's own sizes.** A bend has a name that stays the same when dimensions change:
+`f3:bend.0` is on the first edge flange or hem `f3` is given, by its region's number, a chain's are numbered along it,
+and a bend along a line is `bend.0`. `bends` gives some of a feature's bends sizes of their own:
+`"bends": [{"bend": 1, "bend_radius": 3, "k_factor": 0.4}]`, and for a flange or hem a `span` and a `relief` too. An arc's
+radius is the one it's drawn at, and a straight hem's is half its gap. The MCP's `bends_list` gives a part's bends as a
+table, and `bend_edit` changes one by its name.
+
 **Hems** fold an edge back over its wall, toward the face the edge is on, or the other way with `flip`:
 
 - `straight`: half a turn with `gap` between the wall and what comes back over it, so the fold's inner radius is half
-  the gap, then straight to `length`, from the outside of the fold.
+  the gap, then straight to `length`, from the outside of the fold. With a `gap` of 0 it's folded shut: what comes back over
+  the wall lies on it, and they're one solid there.
 - `rounded`: the same at `bend_radius`.
 - `teardrop`: a turn of `degrees`, more than 180, at `bend_radius`, then straight on for `length`, leaning back toward
   the wall. One that would come back down onto the wall is refused.
@@ -246,7 +284,9 @@ fold `side.2`.
 
 **A tab** is a region drawn on the plane of a wall, on either of its faces, made the sheet's thickness through the wall
 and joined to it. It can overlap the wall or only meet its side. Where it overlaps the part, that has to be flat wall
-square through the sheet: a tab over a bend is refused. Its faces are named as an extrude's of its region.
+square through the sheet: a tab over a bend is refused. Where it comes up beside the end of a bend on that wall, its
+`relief`, or the part's, is cut between them, as deep into the wall past the bend's start as it says and all the way out
+along the tab; without one, a tab that touches a bend's end is refused. Its faces are named as an extrude's of its region.
 
 **A bend along a line** folds a part along the one line in its sketch, which is drawn on the plane of a wall and has to
 go right across it, cutting the part in two. The part on the line's left moves, seen from along the sketch's normal, or
@@ -266,8 +306,11 @@ be plain flat wall right across, and the side that moves mustn't run into the re
 The MCP's `flat_pattern` lays a part out flat. It's unfolded from the plate's face on its sketch, or the first wall's face
 on the lines' side, which stays where it is, and each wall beyond a bend is laid down where it would be with the bend
 undone, the bend itself a strip as long as its neutral line: its angle times its inner radius plus `k_factor` times the
-thickness. Holes cut through walls come with it. It gives the outline and holes, and each bend's middle line, its angle,
-inner radius, which way it goes, up toward the side away from the starting face or down, and the strip's width.
+thickness. Holes cut through walls come with it, and so do cuts across a bend or into it, if they're square through the sheet: their
+sides square to the bend's axis, or on planes through it. It gives the outline and holes, and each bend's middle line, its angle,
+inner radius, which way it goes, up toward the side away from the starting face or down, the strip's width, its name and its
+k-factor. With a `path` it's also written as a DXF, in millimetres, with the layers `OUTLINE`, `HOLES`, `BEND_UP` and
+`BEND_DOWN`.
 
 ## Face keys
 

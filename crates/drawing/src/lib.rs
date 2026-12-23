@@ -6,6 +6,7 @@
 //! A drawing is plain data, `Drawing`, which reads and writes as JSON. `page` turns it and a body into a `Page` of lines,
 //! filled shapes and text, in millimetres on the sheet, and `out` writes a page.
 
+pub mod flat_dxf;
 pub mod hlr;
 pub mod out;
 

@@ -1404,6 +1404,35 @@ fn flat_pattern_lays_a_sheet_metal_part_out() {
     let plate = parsed(&c.ok("flat_pattern", r#"{"upto":1}"#));
     assert_eq!(plate.get("bends").and_then(Value::as_array).map(|l| l.len()), Some(0));
     assert!((plate.get("area").and_then(Value::as_f64).unwrap() - 6000.0).abs() < 1e-6);
+    // Written as a DXF.
+    let wrote = c.ok("flat_pattern", r#"{"path":"flat.dxf"}"#);
+    assert!(wrote.contains("Wrote"), "{wrote}");
+    let dxf = std::fs::read_to_string(root.join("flat.dxf")).unwrap();
+    assert!(dxf.contains("BEND_UP") && dxf.ends_with("EOF\n"));
+    assert!(c.refused("flat_pattern", r#"{"path":"flat.txt"}"#).contains("dxf"));
+}
+
+#[test]
+fn a_bend_is_listed_and_edited_by_its_name() {
+    let root = folder("bends");
+    let mut c = Client::start(&root);
+    c.ok("feature_add", r#"{"feature":{"type":"sketch","regions":[{"outer":{"type":"rect","x":0,"y":0,"w":100,"h":60}}]}}"#);
+    c.ok("feature_add", r#"{"feature":{"type":"sheet_metal","sketch":1,"thickness":2}}"#);
+    c.ok("feature_add", r#"{"feature":{"type":"flange","edges":{"near":[50,60,2]},"length":20}}"#);
+    let row = |c: &mut Client| parsed(&c.ok("bends_list", "{}")).as_array().unwrap()[0].clone();
+    let get = |r: &Value, k: &str| r.get(k).and_then(Value::as_f64).unwrap();
+    let r = row(&mut c);
+    assert_eq!(r.get("bend").and_then(Value::as_str), Some("f3:bend.0"));
+    assert_eq!((get(&r, "radius"), get(&r, "k_factor"), get(&r, "degrees")), (2.0, 0.45, 90.0));
+    assert!((get(&r, "length") - 100.0).abs() < 1e-9 && r.get("own").is_none());
+    c.ok("bend_edit", r#"{"bend":"f3:bend.0","bend_radius":3,"k_factor":0.4}"#);
+    let r = row(&mut c);
+    assert_eq!((get(&r, "radius"), get(&r, "k_factor")), (3.0, 0.4));
+    c.ok("bend_edit", r#"{"bend":"f3:bend.0","bend_radius":null}"#);
+    let r = row(&mut c);
+    assert_eq!((get(&r, "radius"), get(&r, "k_factor")), (2.0, 0.4));
+    assert!(c.refused("bend_edit", r#"{"bend":"f3:bend.0"}"#).contains("to change"));
+    assert!(c.refused("bend_edit", r#"{"bend":"f2:end","k_factor":0.4}"#).contains("isn't a bend's name"));
 }
 
 #[test]
