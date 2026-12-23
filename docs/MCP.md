@@ -84,12 +84,13 @@ Every instance of a part shares one mesh, and a mesh is only worked out again wh
 
 ## Sheets
 
-A sheet is an open surface that's a body of its own: `bodies_list` marks it `"sheet": true`, with how many `boundary_edges` it has, and its volume is 0. It's made by features: `fill`, `copy_faces`, or `extrude`, `revolve`, `sweep`, `loft` and `helix` with `"mode": "surface"`. `thicken`, `sew` and `trim` take it on from there. In `edges_list` an edge with a face on one side only says `"boundary": true`, and its `select` goes by where it is. [FILE_FORMAT.md](FILE_FORMAT.md#sheets) has the fields.
+A sheet is an open surface that's a body of its own: `bodies_list` marks it `"sheet": true`, with how many `boundary_edges` it has, and its volume is 0. It's made by features: `fill`, `copy_faces`, or `extrude`, `revolve`, `sweep`, `loft` and `helix` with `"mode": "surface"`. `extend`, `trim`, `mutual_trim`, `sew`, `boolean`, `offset`, `fillet`, `chamfer`, `draft`, `delete_face` and `thicken` take it on from there. In `edges_list` an edge with a face on one side only says `"boundary": true`, and its `select` goes by where it is. [FILE_FORMAT.md](FILE_FORMAT.md#sheets) has the fields.
 
 ```
 feature_add { "feature": { "type": "sketch", "regions": [{ "outer": { "type": "open_path", "start": [0, 0], "moves": [{ "line_to": [10, 0] }, { "line_to": [10, 7] }] } }] } }
 feature_add { "feature": { "type": "extrude", "sketch": 1, "length": 5, "mode": "surface" } }
 feature_add { "feature": { "type": "trim", "point": [0, 0, 2], "normal": [0, 0, 1] } }
+feature_add { "feature": { "type": "extend", "edges": { "near": [5, 0, 5] }, "distance": 3 } }
 ```
 
 ## Assemblies

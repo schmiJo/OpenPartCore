@@ -1242,11 +1242,16 @@ fn sheets_can_be_made_cut_thickened_and_sewn_through_the_tools() {
     assert!(answer.contains("\"id\": 3"), "{answer}");
     assert_eq!(bodies(&mut c)[0].get("area").and_then(Value::as_f64), Some(1200.0));
 
-    // What needs a solid says so.
+    // A flat one has no edge between two faces to round, and that's said.
     let (content, _) = c.call("feature_add", r#"{"feature":{"type":"fillet","edges":"all","radius":1}}"#);
     let said = content.iter().filter_map(|x| x.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join(" ");
-    assert!(said.contains("needs a solid"), "{said}");
+    assert!(said.contains("sheet's boundary"), "{said}");
     c.ok("feature_delete", r#"{"id":4}"#);
+    // Nor has it an inside to hollow.
+    let (content, _) = c.call("feature_add", r#"{"feature":{"type":"shell","bodies":["f2"],"thickness":1}}"#);
+    let said = content.iter().filter_map(|x| x.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join(" ");
+    assert!(said.contains("thicken it"), "{said}");
+    c.ok("feature_delete", r#"{"id":5}"#);
 
     // Into a solid, by name, with no faces picked.
     c.ok("feature_add", r#"{"feature":{"type":"thicken","bodies":["f2"],"faces":[],"thickness":2,"mode":"new_body"}}"#);
@@ -1260,6 +1265,34 @@ fn sheets_can_be_made_cut_thickened_and_sewn_through_the_tools() {
     c.ok("document_new", "{}");
     c.ok("document_open", r#"{"path":"sheets.coreshape"}"#);
     assert_eq!(bodies(&mut c).len(), 2);
+}
+
+#[test]
+fn sheets_are_extended_trimmed_by_each_other_and_rounded_through_the_tools() {
+    let dir = folder("sheet_edits");
+    let mut c = Client::start(&dir);
+    let area = |c: &mut Client, name: &str| -> f64 {
+        let list = bodies(c);
+        let body = list.iter().find(|b| b.get("body").and_then(Value::as_str) == Some(name)).unwrap_or_else(|| panic!("no {name}: {list:?}"));
+        body.get("area").and_then(Value::as_f64).unwrap()
+    };
+    // The example in docs/MCP.md.
+    c.ok("feature_add", r#"{"feature":{"type":"sketch","regions":[{"outer":{"type":"open_path","start":[0,0],"moves":[{"line_to":[10,0]},{"line_to":[10,7]}]}}]}}"#);
+    c.ok("feature_add", r#"{"feature":{"type":"extrude","sketch":1,"length":5,"mode":"surface"}}"#);
+    c.ok("feature_add", r#"{"feature":{"type":"trim","point":[0,0,2],"normal":[0,0,1]}}"#);
+    c.ok("feature_add", r#"{"feature":{"type":"extend","edges":{"near":[5,0,5]},"distance":3}}"#);
+    assert!((area(&mut c, "f2") - (51.0 + 30.0)).abs() < 1e-9);
+    // A plate across it, and the two trimmed by each other.
+    c.ok("feature_add", r#"{"feature":{"type":"sketch","plane":{"origin":[0,0,4]},"regions":[{"outer":{"type":"rect","x":-5,"y":-5,"w":15,"h":12}}]}}"#);
+    c.ok("feature_add", r#"{"feature":{"type":"fill","sketch":5}}"#);
+    c.ok("feature_add", r#"{"feature":{"type":"extend","edges":{"on_face":"f6:end"},"distance":1,"bodies":["f6"]}}"#);
+    assert!((area(&mut c, "f6") - 17.0 * 14.0).abs() < 1e-9);
+    // It has to reach across, and says so when it doesn't.
+    let (content, _) = c.call("feature_add", r#"{"feature":{"type":"mutual_trim","tool":"f6","bodies":["f2"]}}"#);
+    let said = content.iter().filter_map(|x| x.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join(" ");
+    assert!(said.contains("partway"), "{said}");
+    c.ok("feature_delete", r#"{"id":8}"#);
+    assert!(c.ok("format_guide", "{}").contains("mutual_trim"));
 }
 
 #[test]

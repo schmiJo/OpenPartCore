@@ -28,6 +28,7 @@ use coreshape::curve::Curve;
 use coreshape::topo::{Body, FaceTag};
 use coreshape::delete::delete_faces;
 use coreshape::helix::{helix, Helix};
+use coreshape::sheet_extend::{extend_sheet, extend_sheet_to};
 use coreshape::sheet::{extrude_open, fill, revolve_open, sew, sheet_from_faces, sides_of, turned_over};
 use coreshape::flat::flat_face_profile;
 use coreshape::thicken::thicken;
@@ -768,12 +769,27 @@ pub enum Mode {
 /// What cuts a sheet.
 #[derive(Clone, Debug, PartialEq)]
 pub enum TrimTool {
-    /// A solid body.
+    /// A body: a solid, or a sheet that reaches right across. `Outside` of a sheet is in front of it, the way its faces face.
     Body(BodyId),
     /// A plane. `Outside` is the side its normal points to.
     Plane(PlaneRef),
     /// A sketch's regions, swept through the sheet along the sketch's normal, as a cookie cutter is.
     Sketch(FeatureId),
+    /// A sheet, carried on past its boundary, as `ExtendSheet` would, as far as it takes to cut right across. The tool itself
+    /// stays as it is.
+    ExtendedBody(BodyId),
+}
+
+/// How far an extended sheet's edges go.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SheetEnd {
+    /// This far along the sheet's surface. Negative pulls them back in.
+    Distance(Expr),
+    /// To the whole surface a face is on, as far as it goes.
+    UpToFace(FaceKey),
+    UpToPlane(PlaneRef),
+    /// To a part, solid or sheet, which all of each edge has to reach.
+    UpToPart(BodyId),
 }
 
 /// What a split cuts with.
@@ -900,6 +916,16 @@ pub enum Op {
     /// Deletes faces, picked by name or key, and closes the gap by letting their neighbours grow. It adds no faces, and
     /// what's left keeps its names.
     DeleteFace { faces: Vec<FaceKey> },
+    /// Deletes faces and leaves the gap open, so what's left is a sheet, whether the body was one or a solid.
+    RemoveFaces { faces: Vec<FaceKey> },
+    /// Moves edges of a sheet's boundary along its surface: out, which extends it, or in, if the distance is negative, or out to
+    /// something. The edges picked that are between two faces don't count, so all of a sheet's can be picked at once. The
+    /// surfaces and the edges beside them carry on as what they are. No face is added, and names stay.
+    ExtendSheet { edges: EdgeSelect, end: SheetEnd },
+    /// Trims two sheets by each other and joins them where they cross: the one it acts on, and `tool`, which becomes part of
+    /// it. `keep` and `keep_tool` say which part of each stays: in front of the other, the way its faces face (`Outside`), or
+    /// behind it (`Inside`).
+    MutualTrim { tool: BodyId, keep: TrimKeep, keep_tool: TrimKeep },
     /// A solid between faces and a copy of them moved along their normals, `thickness` outward, or inward if negative.
     /// Named as this feature's start cap for the near faces, its end cap for the far ones, and sides for the walls.
     Thicken { faces: Vec<FaceKey>, thickness: Expr, mode: Mode },
@@ -1247,7 +1273,9 @@ impl Op {
             Op::Chamfer { .. } => "chamfer",
             Op::Sweep { .. } => "sweep",
             Op::Helix { .. } => "helix",
-            Op::DeleteFace { .. } => "delete_face",
+            Op::DeleteFace { .. } | Op::RemoveFaces { .. } => "delete_face",
+            Op::ExtendSheet { .. } => "extend",
+            Op::MutualTrim { .. } => "mutual_trim",
             Op::Thicken { .. } => "thicken",
             Op::Loft { .. } => "loft",
             Op::Pattern { .. } => "pattern",
@@ -1288,6 +1316,7 @@ impl Op {
             Op::Mirror { plane, .. }
             | Op::Draft { neutral: plane, .. }
             | Op::Trim { tool: TrimTool::Plane(plane), .. }
+            | Op::ExtendSheet { end: SheetEnd::UpToPlane(plane), .. }
             | Op::Split { tool: SplitTool::Plane(plane), .. }
             | Op::Extrude { end: ExtrudeEnd::UpToPlane(plane), .. }
             | Op::Hole { at: HoleAt::Plane { plane, .. }, .. } => vec![Geo::Plane(plane)],
@@ -1321,7 +1350,14 @@ impl Op {
 
     /// Whether a feature with no list of bodies acts on sheets as well as solids. The rest only ever reach solids unless told.
     fn takes_sheets(&self) -> bool {
-        matches!(self, Op::Transform { .. } | Op::Thicken { .. } | Op::CopyFaces { .. } | Op::Sew { .. } | Op::Trim { .. } | Op::Split { .. })
+        matches!(self, Op::Transform { .. } | Op::Thicken { .. } | Op::CopyFaces { .. } | Op::Sew { .. } | Op::Trim { .. } | Op::Split { .. } | Op::ExtendSheet { .. } | Op::MutualTrim { .. })
+            || self.picks_faces_or_edges()
+    }
+
+    /// Whether this works on the faces or edges it picks, which are on sheets as well as solids. If any of them are on a solid,
+    /// those on sheets are left out unless the feature names the sheet.
+    fn picks_faces_or_edges(&self) -> bool {
+        matches!(self, Op::DeleteFace { .. } | Op::RemoveFaces { .. } | Op::Fillet { .. } | Op::FilletRadii { .. } | Op::Chamfer { .. } | Op::Draft { .. })
     }
 
     /// Whether this uses a sketch's open curves: to make a surface from, or as a sweep's path.
@@ -1361,7 +1397,9 @@ impl Op {
             Op::Chamfer { .. } => "Chamfer",
             Op::Sweep { .. } => "Sweep",
             Op::Helix { .. } => "Helix",
-            Op::DeleteFace { .. } => "Delete face",
+            Op::DeleteFace { .. } | Op::RemoveFaces { .. } => "Delete face",
+            Op::ExtendSheet { .. } => "Extend",
+            Op::MutualTrim { .. } => "Mutual trim",
             Op::Thicken { .. } => "Thicken",
             Op::Loft { .. } => "Loft",
             Op::Pattern { .. } => "Pattern",
@@ -1422,11 +1460,19 @@ impl Op {
             }
             Op::Hole { at: HoleAt::Sketch { sketch, .. }, .. } => out.push(*sketch),
             Op::BooleanBodies { tools, .. } => out.extend(tools.iter().map(|b| b.feature)),
-            Op::Trim { tool: TrimTool::Body(body), .. } => out.push(body.feature),
+            Op::Trim { tool: TrimTool::Body(body) | TrimTool::ExtendedBody(body), .. } | Op::MutualTrim { tool: body, .. } => out.push(body.feature),
+            Op::ExtendSheet { edges, end } => {
+                edges.references(&mut out);
+                match end {
+                    SheetEnd::UpToFace(key) => key.references(&mut out),
+                    SheetEnd::UpToPart(part) => out.push(part.feature),
+                    SheetEnd::Distance(_) | SheetEnd::UpToPlane(_) => {}
+                }
+            }
             Op::Trim { tool: TrimTool::Sketch(sketch), .. } => out.push(*sketch),
             Op::Split { tool: SplitTool::Body(body), .. } => out.push(body.feature),
             Op::Split { tool: SplitTool::Face(key), .. } => key.references(&mut out),
-            Op::DeleteFace { faces } | Op::Thicken { faces, .. } | Op::CopyFaces { faces } => {
+            Op::DeleteFace { faces } | Op::RemoveFaces { faces } | Op::Thicken { faces, .. } | Op::CopyFaces { faces } => {
                 for key in faces {
                     key.references(&mut out);
                 }
@@ -1489,7 +1535,13 @@ impl Op {
         match self {
             Op::ImportStep { .. } | Op::ImportStepParts { .. } | Op::Fill { .. } | Op::CopyFaces { .. } | Op::Tab { .. } => {}
             Op::Sew { tolerance } => out.extend(tolerance.iter()),
-            Op::Trim { .. } | Op::Split { .. } => {}
+            Op::Trim { .. } | Op::Split { .. } | Op::MutualTrim { .. } => {}
+            Op::ExtendSheet { edges, end } => {
+                edges.collect_exprs(&mut out);
+                if let SheetEnd::Distance(d) = end {
+                    out.push(d);
+                }
+            }
             Op::Rib { thickness, .. } => out.push(thickness),
             Op::Hole { at, spec, end, .. } => {
                 if let HoleAt::Plane { points, .. } = at {
@@ -1562,7 +1614,7 @@ impl Op {
                     }
                 }
             }
-            Op::DeleteFace { .. } => {}
+            Op::DeleteFace { .. } | Op::RemoveFaces { .. } => {}
             Op::Helix { pitch, turns, .. } => out.extend([pitch, turns]),
             Op::Thicken { thickness, .. } => out.push(thickness),
             Op::Sweep { path, thin, .. } => {
@@ -2079,6 +2131,89 @@ impl Changes {
     }
 }
 
+/// A Boolean with a sheet in it. What each comes to is in the kernel's `boolean::sheets`: between two sheets, the points on
+/// either, on both, or on the first and not the second, where that's a sheet. A sheet with a solid can be intersected, which
+/// leaves its part inside, or have the solid subtracted, which leaves its part outside.
+fn boolean_with_sheets(feature: &Feature, scope: &[(BodyId, Arc<Body>)], tools: &[(BodyId, Arc<Body>)], operation: BodyBoolean, keep_tools: bool) -> Result<RunResult> {
+    let tag = feature.id.0;
+    let refuse = |why: &str| Err(Error::InvalidInput(why.into()));
+    let mut out = Changes::default();
+    if operation == BodyBoolean::Subtract {
+        if feature.scope.is_empty() {
+            return refuse("subtracting has to name its targets");
+        }
+        if tools.is_empty() {
+            return refuse("subtracting needs at least one tool");
+        }
+        let mut reached = false;
+        for (id, target) in scope {
+            let mut left = (**target).clone();
+            for (_, tool) in tools.iter().filter(|(t, b)| t != id && boxes_meet(target, b)) {
+                if left.faces.is_empty() {
+                    break;
+                }
+                left = match (left.sheet, tool.sheet) {
+                    (true, true) => coreshape::subtract_sheet(&left, tool)?,
+                    (true, false) => trim_sheet(&left, tool, Keep::Outside)?,
+                    (false, true) => return refuse("a sheet has no volume to take out of a solid. A split cuts the solid along it"),
+                    (false, false) => boolean_many(&left, &[(**tool).clone()], BoolOp::Subtract)?,
+                };
+            }
+            let area = |b: &Body| coreshape::mass_properties(b).area;
+            if left.faces.is_empty() || (area(&left) - area(target)).abs() > 1e-9 * area(target).max(1.0) {
+                reached = true;
+                out.settle(*id, left, tag);
+            }
+        }
+        if !reached {
+            return refuse("the tools don't reach the targets, so there's nothing to subtract");
+        }
+        if !keep_tools {
+            for (id, _) in tools {
+                if !out.changed.iter().any(|(c, _)| c == id) {
+                    out.changed.push((*id, None));
+                }
+            }
+        }
+        return Ok(out.done(None));
+    }
+    let mut list: Vec<(BodyId, Arc<Body>)> = scope.to_vec();
+    for t in tools {
+        if !list.iter().any(|(id, _)| *id == t.0) {
+            list.push(t.clone());
+        }
+    }
+    if list.len() < 2 {
+        return refuse("a Boolean needs at least two bodies");
+    }
+    let mut made = (*list[0].1).clone();
+    for (_, next) in &list[1..] {
+        made = match (operation, made.sheet, next.sheet) {
+            (BodyBoolean::Union, true, true) => coreshape::unite_sheets(&made, next)?,
+            (BodyBoolean::Union, ..) => return refuse("a union of a solid and a sheet would be neither. Thicken the sheet, or trim it by the solid"),
+            (_, true, true) => coreshape::overlap_of_sheets(&made, next)?,
+            (_, true, false) => trim_sheet(&made, next, Keep::Inside)?,
+            (_, false, true) => trim_sheet(next, &made, Keep::Inside)?,
+            (_, false, false) => intersect(&made, next)?,
+        };
+        if made.faces.is_empty() {
+            return refuse("these bodies don't overlap, so nothing is left of them");
+        }
+    }
+    if operation == BodyBoolean::Union && made.solid_count() >= list.iter().map(|(_, b)| b.solid_count()).sum::<usize>() {
+        return refuse("these sheets don't meet, so there's nothing to join");
+    }
+    if keep_tools {
+        out.added = made.solids().into_iter().map(Arc::new).collect();
+    } else {
+        out.settle(list[0].0, made, tag);
+        for (id, _) in &list[1..] {
+            out.changed.push((*id, None));
+        }
+    }
+    Ok(out.done(None))
+}
+
 fn boxes_meet(a: &Body, b: &Body) -> bool {
     let (a, b) = (a.aabb().inflated(4.0 * TOL), b.aabb());
     a.min.x <= b.max.x && b.min.x <= a.max.x && a.min.y <= b.max.y && b.min.y <= a.max.y && a.min.z <= b.max.z && b.min.z <= a.max.z
@@ -2175,9 +2310,25 @@ fn trim_parts(
     match tool {
         TrimTool::Body(id) => {
             let solid = all.iter().find(|h| h.id == *id).ok_or_else(|| Error::InvalidInput(format!("it cuts with body {}, which isn't there at this point", id.text())))?;
+            if solid.body.sheet {
+                let (front, back) = coreshape::split_sheet_by_sheet(sheet, &solid.body)?;
+                // One the tool doesn't reach is on neither side of it, and isn't cut.
+                if front.faces.is_empty() || back.faces.is_empty() {
+                    return Ok((None, None));
+                }
+                return Ok((want_out.then_some(front), want_in.then_some(back)));
+            }
             let outside = want_out.then(|| trim_sheet(sheet, &solid.body, Keep::Outside)).transpose()?;
             let inside = want_in.then(|| trim_sheet(sheet, &solid.body, Keep::Inside)).transpose()?;
             Ok((outside, inside))
+        }
+        TrimTool::ExtendedBody(id) => {
+            let tool = all.iter().find(|h| h.id == *id).ok_or_else(|| Error::InvalidInput(format!("it cuts with body {}, which isn't there at this point", id.text())))?;
+            if !tool.body.sheet {
+                return Err(Error::InvalidInput(format!("body {} is a solid, and only a sheet can be extended to cut with", id.text())));
+            }
+            let (front, back) = coreshape::split_sheet_extending(sheet, &tool.body)?;
+            Ok((want_out.then_some(front), want_in.then_some(back)))
         }
         TrimTool::Plane(plane) => {
             let f = plane_at(plane)?;
@@ -2569,6 +2720,33 @@ fn named_by_region(closed: Vec<Body>, curves: Vec<Body>, by_entity: bool) -> Vec
 
 /// Refuses what was picked if it's all on sheets, which a feature needing a solid has nothing to do with. Picking everything
 /// takes in sheets too, and simply leaves them out, as long as there's a solid among it.
+/// The edges picked on a body that a blend can go on. A sheet's boundary edges have a face on one side only, so they don't count,
+/// and a whole face or sheet can be picked, as long as there's an edge between two faces among them.
+fn blendable(body: &Body, list: Vec<usize>, what: &str) -> Result<Vec<usize>> {
+    if !body.sheet {
+        return Ok(list);
+    }
+    let rim = body.boundary_edges();
+    let left: Vec<usize> = list.into_iter().filter(|e| !rim.contains(e)).collect();
+    if left.is_empty() {
+        return Err(Error::InvalidInput(format!("{what} goes on an edge between two faces, and all it picks is on a sheet's boundary, where there's a face on one side only")));
+    }
+    Ok(left)
+}
+
+/// The bodies a feature that picks faces or edges works on: those it names, or whichever have what it picks, leaving out the
+/// sheets if there's a solid among them.
+fn reached(feature: &Feature, scope: &[(BodyId, Arc<Body>)], all: &[Held], picks: &[usize], size: impl Fn(&Body) -> usize) -> Vec<(BodyId, Arc<Body>)> {
+    if !feature.scope.is_empty() || only_on_sheets(all, picks, size, "").is_err() {
+        return scope.to_vec();
+    }
+    scope.iter().filter(|(_, b)| !b.sheet).cloned().collect()
+}
+
+fn no_shell() -> Error {
+    Error::InvalidInput("a shell hollows a solid, and this is a sheet, which has no inside. To give a sheet walls of a thickness, thicken it".into())
+}
+
 fn only_on_sheets(all: &[Held], picks: &[usize], size: impl Fn(&Body) -> usize, what: &str) -> Result<()> {
     let mut first = 0;
     let mut on_sheet = None;
@@ -3292,7 +3470,8 @@ impl Document {
             // So does one made from faces or edges, which can be on any part.
             let looks_around = matches!(&feature.op, Op::Extrude { end, faces, .. } if *end != ExtrudeEnd::Blind || !faces.is_empty())
                 || matches!(&feature.op, Op::Sweep { path: SweepPath::Edges(_), .. })
-                || matches!(&feature.op, Op::Split { tool: SplitTool::Face(_), .. });
+                || matches!(&feature.op, Op::Split { tool: SplitTool::Face(_), .. })
+                || matches!(&feature.op, Op::ExtendSheet { .. });
             let independent = match &feature.op {
                 Op::Thicken { .. } => false,
                 _ if looks_around => false,
@@ -3317,7 +3496,7 @@ impl Document {
                         body_key ^= key_of(id).rotate_left(29);
                     }
                 }
-                if let Op::Trim { tool: TrimTool::Body(id), .. } | Op::Split { tool: SplitTool::Body(id), .. } = &feature.op {
+                if let Op::Trim { tool: TrimTool::Body(id) | TrimTool::ExtendedBody(id), .. } | Op::Split { tool: SplitTool::Body(id), .. } | Op::MutualTrim { tool: id, .. } = &feature.op {
                     body_key ^= key_of(id).rotate_left(29);
                 }
             }
@@ -3833,11 +4012,82 @@ impl Document {
             Op::DeleteFace { faces } => {
                 let everything = whole().ok_or_else(|| Error::InvalidInput("deleting faces needs a body to work on".into()))?;
                 let picked = keyed_faces(&everything, faces)?;
-                only_on_sheets(all, &picked, |b| b.faces.len(), "deleting a face")?;
+                let scope = &reached(feature, scope, all, &picked, |b| b.faces.len());
                 let mut out = Changes::default();
                 for (at, list) in by_body(all, scope, &picked, |b| b.faces.len()) {
-                    out.settle(scope[at].0, delete_faces(&scope[at].1, &list).map_err(|e| on_body(e, scope[at].0, scope.len() > 1))?, tag);
+                    let work = if scope[at].1.sheet { coreshape::delete_sheet_faces } else { delete_faces };
+                    out.settle(scope[at].0, work(&scope[at].1, &list).map_err(|e| on_body(e, scope[at].0, scope.len() > 1))?, tag);
                 }
+                Ok(out.done(None))
+            }
+            Op::RemoveFaces { faces } => {
+                let everything = whole().ok_or_else(|| Error::InvalidInput("deleting faces needs a body to work on".into()))?;
+                let picked = keyed_faces(&everything, faces)?;
+                let scope = &reached(feature, scope, all, &picked, |b| b.faces.len());
+                let mut out = Changes::default();
+                for (at, list) in by_body(all, scope, &picked, |b| b.faces.len()) {
+                    out.settle(scope[at].0, coreshape::remove_faces(&scope[at].1, &list).map_err(|e| on_body(e, scope[at].0, scope.len() > 1))?, tag);
+                }
+                Ok(out.done(None))
+            }
+            Op::ExtendSheet { edges, end } => {
+                let everything = whole().ok_or_else(|| Error::InvalidInput("extending needs a sheet to work on".into()))?;
+                let picked = select_edges(edges, &everything, env)?;
+                let lists = by_body(all, scope, &picked, |b| b.edges.len());
+                let mut out = Changes::default();
+                for (at, list) in lists {
+                    let (id, sheet) = &scope[at];
+                    if !sheet.sheet {
+                        return Err(Error::InvalidInput(format!("extending is for sheets, and body {} is a solid", id.text())));
+                    }
+                    let rim = sheet.boundary_edges();
+                    let list: Vec<usize> = list.into_iter().filter(|e| rim.contains(e)).collect();
+                    if list.is_empty() {
+                        continue;
+                    }
+                    let made = match end {
+                        SheetEnd::Distance(d) => extend_sheet(sheet, &list, num(d, env)?),
+                        SheetEnd::UpToPart(part) => {
+                            let to = all.iter().find(|h| h.id == *part).ok_or_else(|| Error::InvalidInput(format!("it goes up to body {}, which isn't there at this point", part.text())))?;
+                            if part == id {
+                                return Err(Error::InvalidInput("a sheet can't be extended up to itself".into()));
+                            }
+                            extend_sheet_to(sheet, &list, &to.body)
+                        }
+                        SheetEnd::UpToFace(_) | SheetEnd::UpToPlane(_) => {
+                            // Room for the sheet to get to it, wherever that is.
+                            let mut around = everything.aabb();
+                            let more = around.diagonal();
+                            around = around.inflated(more);
+                            let to = match end {
+                                SheetEnd::UpToFace(key) => face_cutter(&look, key, &around, tag)?.0,
+                                SheetEnd::UpToPlane(plane) => half_space(&look.plane(plane)?, &around, tag)?,
+                                _ => unreachable!("a face or a plane"),
+                            };
+                            extend_sheet_to(sheet, &list, &to)
+                        }
+                    };
+                    out.settle(*id, made.map_err(|e| on_body(e, *id, scope.len() > 1))?, tag);
+                }
+                if out.changed.is_empty() {
+                    return Err(Error::InvalidInput("none of the edges it picks is on a sheet's boundary".into()));
+                }
+                Ok(out.done(None))
+            }
+            Op::MutualTrim { tool, keep, keep_tool } => {
+                let side = |k: &TrimKeep| match k {
+                    TrimKeep::Outside => Ok(true),
+                    TrimKeep::Inside => Ok(false),
+                    TrimKeep::Both => Err(Error::InvalidInput("a mutual trim keeps one side of each sheet, outside or inside, as both of both would put four faces on an edge".into())),
+                };
+                let by = all.iter().find(|h| h.id == *tool).ok_or_else(|| Error::InvalidInput(format!("it trims with body {}, which isn't there at this point", tool.text())))?;
+                let own: Vec<&(BodyId, Arc<Body>)> = scope.iter().filter(|(id, b)| id != tool && (b.sheet || !feature.scope.is_empty())).collect();
+                let [(id, sheet)] = own[..] else {
+                    return Err(Error::InvalidInput(format!("a mutual trim is between two sheets, and besides its tool this has {}. Name the one it acts on", own.len())));
+                };
+                let mut out = Changes::default();
+                out.settle(*id, coreshape::mutual_trim(sheet, &by.body, [side(keep)?, side(keep_tool)?])?, tag);
+                out.changed.push((*tool, None));
                 Ok(out.done(None))
             }
             Op::Thicken { faces, thickness, mode } => {
@@ -3937,16 +4187,16 @@ impl Document {
             }
             Op::Offset { distance } => {
                 let d = num(distance, env)?;
-                each("an offset", &|b| offset(b, d))
+                each("an offset", &|b| if b.sheet { coreshape::offset_sheet(b, d) } else { offset(b, d) })
             }
             Op::Shell { open, thickness } => {
                 let t = num(thickness, env)?;
                 let everything = whole().ok_or_else(|| Error::InvalidInput("a shell needs a body to work on".into()))?;
                 if open.is_empty() {
-                    return each("a shell", &|b| shell(b, &[], t, tag));
+                    return each("a shell", &|b| if b.sheet { Err(no_shell()) } else { shell(b, &[], t, tag) });
                 }
                 let picked = named_faces(&everything, open)?;
-                only_on_sheets(all, &picked, |b| b.faces.len(), "a shell")?;
+                only_on_sheets(all, &picked, |b| b.faces.len(), "a shell").map_err(|_| no_shell())?;
                 let mut out = Changes::default();
                 for (at, list) in by_body(all, scope, &picked, |b| b.faces.len()) {
                     out.settle(scope[at].0, shell(&scope[at].1, &list, t, tag).map_err(|e| on_body(e, scope[at].0, scope.len() > 1))?, tag);
@@ -3959,19 +4209,20 @@ impl Document {
                 if picked.is_empty() {
                     return Err(Error::InvalidInput("a draft needs at least one face".into()));
                 }
-                only_on_sheets(all, &picked, |b| b.faces.len(), "a draft")?;
+                let scope = &reached(feature, scope, all, &picked, |b| b.faces.len());
                 let plane = look.plane(neutral)?;
                 let (p, n, a) = (plane.z, plane.origin, num(degrees, env)?.to_radians());
                 let mut out = Changes::default();
                 for (at, list) in by_body(all, scope, &picked, |b| b.faces.len()) {
-                    out.settle(scope[at].0, draft(&scope[at].1, &list, p, n, a).map_err(|e| on_body(e, scope[at].0, scope.len() > 1))?, tag);
+                    let work = if scope[at].1.sheet { coreshape::draft_sheet } else { draft };
+                    out.settle(scope[at].0, work(&scope[at].1, &list, p, n, a).map_err(|e| on_body(e, scope[at].0, scope.len() > 1))?, tag);
                 }
                 Ok(out.done(None))
             }
             Op::Fillet { edges, radius, propagate } => {
                 let everything = whole().ok_or_else(|| Error::InvalidInput("a fillet needs a body to work on".into()))?;
                 let picked = select_edges(edges, &everything, env)?;
-                only_on_sheets(all, &picked, |b| b.edges.len(), "a fillet")?;
+                let scope = &reached(feature, scope, all, &picked, |b| b.edges.len());
                 let options = BlendOptions { propagate: *propagate };
                 let r = num(radius, env)?;
                 let mut out = Changes::default();
@@ -3982,7 +4233,9 @@ impl Document {
                     out.settle(first.0, fillet_with(&first.1, &[], r, options, tag)?, tag);
                 }
                 for (at, list) in lists {
-                    out.settle(scope[at].0, fillet_with(&scope[at].1, &list, r, options, tag).map_err(|e| on_body(e, scope[at].0, scope.len() > 1))?, tag);
+                    let work = if scope[at].1.sheet { coreshape::fillet_sheet } else { fillet_with };
+                    let list = blendable(&scope[at].1, list, "a fillet")?;
+                    out.settle(scope[at].0, work(&scope[at].1, &list, r, options, tag).map_err(|e| on_body(e, scope[at].0, scope.len() > 1))?, tag);
                 }
                 Ok(out.done(None))
             }
@@ -3990,12 +4243,12 @@ impl Document {
                 let everything = whole().ok_or_else(|| Error::InvalidInput("a fillet needs a body to work on".into()))?;
                 // Each body's edges from each set, with the set's radius.
                 let mut for_body: Vec<(usize, Vec<(Vec<usize>, coreshape::Radius)>)> = Vec::new();
-                for set in sets {
-                    let picked = select_edges(&set.edges, &everything, env)?;
+                let picks = sets.iter().map(|set| select_edges(&set.edges, &everything, env)).collect::<Result<Vec<_>>>()?;
+                let scope = &reached(feature, scope, all, &picks.concat(), |b| b.edges.len());
+                for (set, picked) in sets.iter().zip(picks) {
                     if picked.is_empty() {
                         return Err(Error::InvalidInput("one of this fillet's sets of edges has nothing in it".into()));
                     }
-                    only_on_sheets(all, &picked, |b| b.edges.len(), "a fillet")?;
                     let radius = match &set.radius {
                         RadiusLaw::Constant(r) => coreshape::Radius::Constant(num(r, env)?),
                         RadiusLaw::Along { stations, start } => {
@@ -4011,6 +4264,7 @@ impl Document {
                         }
                     };
                     for (at, list) in by_body(all, scope, &picked, |b| b.edges.len()) {
+                        let list = blendable(&scope[at].1, list, "a fillet")?;
                         match for_body.iter_mut().find(|x| x.0 == at) {
                             Some(entry) => entry.1.push((list, radius.clone())),
                             None => for_body.push((at, vec![(list, radius.clone())])),
@@ -4019,14 +4273,15 @@ impl Document {
                 }
                 let mut out = Changes::default();
                 for (at, list) in for_body {
-                    out.settle(scope[at].0, coreshape::fillet_radii(&scope[at].1, &list, tag).map_err(|e| on_body(e, scope[at].0, scope.len() > 1))?, tag);
+                    let work = if scope[at].1.sheet { coreshape::fillet_sheet_radii } else { coreshape::fillet_radii };
+                    out.settle(scope[at].0, work(&scope[at].1, &list, tag).map_err(|e| on_body(e, scope[at].0, scope.len() > 1))?, tag);
                 }
                 Ok(out.done(None))
             }
             Op::Chamfer { edges, distance, propagate } => {
                 let everything = whole().ok_or_else(|| Error::InvalidInput("a chamfer needs a body to work on".into()))?;
                 let picked = select_edges(edges, &everything, env)?;
-                only_on_sheets(all, &picked, |b| b.edges.len(), "a chamfer")?;
+                let scope = &reached(feature, scope, all, &picked, |b| b.edges.len());
                 let options = BlendOptions { propagate: *propagate };
                 let d = num(distance, env)?;
                 let mut out = Changes::default();
@@ -4036,7 +4291,9 @@ impl Document {
                     out.settle(first.0, chamfer_with(&first.1, &[], d, options, tag)?, tag);
                 }
                 for (at, list) in lists {
-                    out.settle(scope[at].0, chamfer_with(&scope[at].1, &list, d, options, tag).map_err(|e| on_body(e, scope[at].0, scope.len() > 1))?, tag);
+                    let work = if scope[at].1.sheet { coreshape::chamfer_sheet } else { chamfer_with };
+                    let list = blendable(&scope[at].1, list, "a chamfer")?;
+                    out.settle(scope[at].0, work(&scope[at].1, &list, d, options, tag).map_err(|e| on_body(e, scope[at].0, scope.len() > 1))?, tag);
                 }
                 Ok(out.done(None))
             }
@@ -4136,10 +4393,18 @@ impl Document {
                 Ok(out.done(None))
             }
             Op::Trim { tool, keep } => {
-                let list: Vec<&(BodyId, Arc<Body>)> = scope.iter().filter(|(_, b)| !feature.scope.is_empty() || b.sheet).collect();
+                let own = match tool {
+                    TrimTool::Body(id) | TrimTool::ExtendedBody(id) => Some(*id),
+                    _ => None,
+                };
+                let list: Vec<&(BodyId, Arc<Body>)> = scope.iter().filter(|(id, b)| !feature.scope.is_empty() || (b.sheet && own != Some(*id))).collect();
                 if list.is_empty() {
                     return Err(Error::InvalidInput("there's no sheet here to trim".into()));
                 }
+                if list.iter().any(|(id, _)| own == Some(*id)) {
+                    return Err(Error::InvalidInput("a sheet can't be trimmed by itself".into()));
+                }
+                let mut cut = false;
                 let mut out = Changes::default();
                 for (id, sheet) in list {
                     let (outside, inside) = trim_parts(sheet, tool, *keep, all, &|r| look.plane(r), &sketch_output).map_err(|e| on_body(e, *id, scope.len() > 1))?;
@@ -4149,8 +4414,15 @@ impl Document {
                             out.added.extend(b.solids().into_iter().filter(|p| !p.faces.is_empty()).map(Arc::new));
                         }
                         (Some(a), None) | (None, Some(a)) => out.settle(*id, a, tag),
-                        (None, None) => {}
+                        (None, None) if !feature.scope.is_empty() => {
+                            return Err(Error::InvalidInput(format!("the cutting sheet doesn't reach across body {}, so it has no sides there to keep. \"extend\" carries it on until it does", id.text())));
+                        }
+                        (None, None) => continue,
                     }
+                    cut = true;
+                }
+                if !cut {
+                    return Err(Error::InvalidInput("the cutting sheet doesn't reach across any sheet here. \"extend\" carries it on until it does".into()));
                 }
                 Ok(out.done(None))
             }
@@ -4404,6 +4676,9 @@ impl Document {
         for id in tools {
             let h = all.iter().find(|h| h.id == *id).ok_or_else(|| Error::InvalidInput(format!("it uses body {}, which isn't there at this point", id.text())))?;
             tool_bodies.push((h.id, h.body.clone()));
+        }
+        if scope.iter().chain(&tool_bodies).any(|(_, b)| b.sheet) {
+            return boolean_with_sheets(feature, scope, &tool_bodies, operation, keep_tools);
         }
         let mut out = Changes::default();
         match operation {
@@ -5073,6 +5348,14 @@ fn read_corner(v: &Value, what: &str) -> Result<Option<Corner>> {
         .transpose()
 }
 
+/// A switch that's off unless it says otherwise.
+fn read_yes(v: &Value, key: &str) -> Result<bool> {
+    match v.get(key) {
+        None => Ok(false),
+        Some(b) => b.as_bool().ok_or_else(|| Error::InvalidInput(format!("\"{key}\" must be true or false"))),
+    }
+}
+
 fn read_flip(v: &Value) -> Result<bool> {
     match v.get("flip") {
         None => Ok(false),
@@ -5090,6 +5373,23 @@ fn read_expr(v: &Value) -> Result<Expr> {
 
 fn field<'a>(v: &'a Value, key: &str, what: &str) -> Result<&'a Value> {
     v.get(key).ok_or_else(|| Error::InvalidInput(format!("{what} needs a \"{key}\"")))
+}
+
+fn keep_value(keep: &TrimKeep) -> Value {
+    Value::str(match keep {
+        TrimKeep::Outside => "outside",
+        TrimKeep::Inside => "inside",
+        TrimKeep::Both => "both",
+    })
+}
+
+fn read_keep(v: &Value, key: &str) -> Result<TrimKeep> {
+    match v.get(key).map(|k| k.as_str().unwrap_or("something that isn't text")) {
+        None | Some("outside") => Ok(TrimKeep::Outside),
+        Some("inside") => Ok(TrimKeep::Inside),
+        Some("both") => Ok(TrimKeep::Both),
+        Some(other) => Err(Error::InvalidInput(format!("unknown \"{key}\" of \"{other}\"; expected outside, inside or both"))),
+    }
 }
 
 fn extrude_end_value(end: &ExtrudeEnd) -> Value {
@@ -5864,16 +6164,26 @@ pub fn op_value(op: &Op) -> Value {
                 }
                 TrimTool::Plane(plane) => items.push(("plane", plane_ref_value(plane))),
                 TrimTool::Sketch(id) => items.push(("sketch", Value::Num(id.0 as f64))),
+                TrimTool::ExtendedBody(id) => {
+                    items.push(("tool", Value::str(id.text())));
+                    items.push(("extend", Value::Bool(true)));
+                }
             }
-            items.push((
-                "keep",
-                Value::str(match keep {
-                    TrimKeep::Outside => "outside",
-                    TrimKeep::Inside => "inside",
-                    TrimKeep::Both => "both",
-                }),
-            ));
+            items.push(("keep", keep_value(keep)));
             Value::obj(items)
+        }
+        Op::ExtendSheet { edges, end } => {
+            let mut items = vec![("type", Value::str("extend")), ("edges", edge_select_value(edges))];
+            items.push(match end {
+                SheetEnd::Distance(d) => ("distance", expr_value(d)),
+                SheetEnd::UpToFace(key) => ("up_to_face", Value::str(key.text())),
+                SheetEnd::UpToPlane(plane) => ("up_to_face", plane_ref_value(plane)),
+                SheetEnd::UpToPart(part) => ("up_to_part", Value::str(part.text())),
+            });
+            Value::obj(items)
+        }
+        Op::MutualTrim { tool, keep, keep_tool } => {
+            Value::obj(vec![("type", Value::str("mutual_trim")), ("tool", Value::str(tool.text())), ("keep", keep_value(keep)), ("keep_tool", keep_value(keep_tool))])
         }
         Op::Hole { at, spec, end, from_sketch, opposite } => {
             let mut items = vec![("type", Value::str("hole"))];
@@ -6079,6 +6389,7 @@ pub fn op_value(op: &Op) -> Value {
             Value::obj(items)
         }
         Op::DeleteFace { faces } => Value::obj(vec![("type", Value::str("delete_face")), ("faces", key_list_value(faces))]),
+        Op::RemoveFaces { faces } => Value::obj(vec![("type", Value::str("delete_face")), ("faces", key_list_value(faces)), ("leave_open", Value::Bool(true))]),
         Op::Thicken { faces, thickness, mode } => Value::obj(vec![
             ("type", Value::str("thicken")),
             ("faces", key_list_value(faces)),
@@ -6381,24 +6692,44 @@ pub fn read_op(v: &Value, extra: &[&str]) -> Result<Op> {
             Ok(Op::Sew { tolerance: v.get("tolerance").map(read_expr).transpose()? })
         }
         "trim" => {
-            with(&["type", "tool", "point", "normal", "plane", "sketch", "keep"])?;
+            with(&["type", "tool", "extend", "point", "normal", "plane", "sketch", "keep"])?;
+            let extend = read_yes(v, "extend")?;
             let tool = match (v.get("tool"), v.get("point"), v.get("sketch"), v.get("plane")) {
                 (Some(t), None, None, None) => {
                     let name = t.as_str().ok_or_else(|| Error::InvalidInput("a trim's \"tool\" must be the name of a body, like f3 or f3.2".into()))?;
-                    TrimTool::Body(BodyId::parse(name)?)
+                    let id = BodyId::parse(name)?;
+                    if extend { TrimTool::ExtendedBody(id) } else { TrimTool::Body(id) }
                 }
+                _ if extend => return Err(Error::InvalidInput("a trim's \"extend\" is for a \"tool\" that's a sheet. A plane and a sketch already reach right across".into())),
                 (None, Some(p), None, None) => TrimTool::Plane(PlaneRef::Given { point: read_point3(p)?, normal: read_point3(field(v, "normal", "a trim by a plane")?)? }),
                 (None, None, Some(_), None) => TrimTool::Sketch(read_sketch_id(v)?),
                 (None, None, None, Some(p)) if v.get("normal").is_none() => TrimTool::Plane(read_plane_ref(p)?),
                 _ => return Err(Error::InvalidInput("a trim takes one of \"tool\", a body, \"plane\", or \"point\" and \"normal\", a plane, or \"sketch\"".into())),
             };
-            let keep = match v.get("keep").and_then(Value::as_str) {
-                None | Some("outside") => TrimKeep::Outside,
-                Some("inside") => TrimKeep::Inside,
-                Some("both") => TrimKeep::Both,
-                Some(other) => return Err(Error::InvalidInput(format!("unknown \"keep\" of \"{other}\"; expected outside, inside or both"))),
-            };
+            let keep = read_keep(v, "keep")?;
             Ok(Op::Trim { tool, keep })
+        }
+        "extend" => {
+            with(&["type", "edges", "distance", "up_to_face", "up_to_part"])?;
+            let edges = read_edge_select(field(v, "edges", "extending a sheet")?)?;
+            let end = match (v.get("distance"), v.get("up_to_face"), v.get("up_to_part")) {
+                (Some(d), None, None) => SheetEnd::Distance(read_expr(d)?),
+                (None, Some(face), None) => match face.as_str() {
+                    Some(name) if !matches!(name, "top" | "front" | "right") => SheetEnd::UpToFace(FaceKey::parse(name)?),
+                    _ => SheetEnd::UpToPlane(read_plane_ref(face)?),
+                },
+                (None, None, Some(part)) => {
+                    let name = part.as_str().ok_or_else(|| Error::InvalidInput("\"up_to_part\" must be the name of a body, like f3 or f3.2".into()))?;
+                    SheetEnd::UpToPart(BodyId::parse(name)?)
+                }
+                _ => return Err(Error::InvalidInput("extending a sheet takes one of \"distance\", \"up_to_face\" and \"up_to_part\"".into())),
+            };
+            Ok(Op::ExtendSheet { edges, end })
+        }
+        "mutual_trim" => {
+            with(&["type", "tool", "keep", "keep_tool"])?;
+            let tool = field(v, "tool", "a mutual trim")?.as_str().ok_or_else(|| Error::InvalidInput("a mutual trim's \"tool\" must be the name of a body, like f3 or f3.2".into()))?;
+            Ok(Op::MutualTrim { tool: BodyId::parse(tool)?, keep: read_keep(v, "keep")?, keep_tool: read_keep(v, "keep_tool")? })
         }
         "rib" => {
             with(&["type", "sketch", "thickness", "direction", "flip", "extend"])?;
@@ -6690,8 +7021,9 @@ pub fn read_op(v: &Value, extra: &[&str]) -> Result<Op> {
             })
         }
         "delete_face" => {
-            with(&["type", "faces"])?;
-            Ok(Op::DeleteFace { faces: read_key_list(v, "faces")? })
+            with(&["type", "faces", "leave_open"])?;
+            let faces = read_key_list(v, "faces")?;
+            Ok(if read_yes(v, "leave_open")? { Op::RemoveFaces { faces } } else { Op::DeleteFace { faces } })
         }
         "thicken" => {
             with(&["type", "faces", "thickness", "mode"])?;

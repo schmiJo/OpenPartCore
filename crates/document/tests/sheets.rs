@@ -329,43 +329,46 @@ fn what_needs_a_solid_refuses_a_sheet_it_names() {
     doc.set_scope(cut, vec![id(f)]).unwrap();
     assert!(fails(&mut doc).contains("needs a solid"));
 
-    let (mut doc, f) = setup();
-    let off = doc.with(Op::Offset { distance: 1.0.into() });
-    doc.set_scope(off, vec![id(f)]).unwrap();
-    assert!(fails(&mut doc).contains("needs a solid"));
-
-    // By picking what's on it, with nothing to leave out. A sheet alone is no body to work on.
+    // By picking what's on it, where there's nothing for it to do on one flat face, each says what it needs.
     let (mut doc, f) = setup();
     doc.with(Op::fillet(EdgeSelect::OnFace(f.end_cap()), 1.0));
-    assert!(fails(&mut doc).contains("needs a solid"));
+    assert!(fails(&mut doc).contains("between two faces"));
 
     let (mut doc, f) = setup();
     let set = |r: f64| RadiusSet { edges: EdgeSelect::OnFace(f.end_cap()), radius: RadiusLaw::Constant(r.into()) };
     doc.with(Op::FilletRadii { sets: vec![set(1.0)] });
-    assert!(fails(&mut doc).contains("needs a solid"));
+    assert!(fails(&mut doc).contains("between two faces"));
 
     let (mut doc, f) = setup();
     doc.with(Op::chamfer(EdgeSelect::OnFace(f.end_cap()), 1.0));
-    assert!(fails(&mut doc).contains("needs a solid"));
+    assert!(fails(&mut doc).contains("between two faces"));
 
     let (mut doc, f) = setup();
     doc.with(Op::DeleteFace { faces: vec![FaceKey::plain(f.end_cap())] });
-    assert!(fails(&mut doc).contains("needs a solid"));
+    assert!(fails(&mut doc).contains("every face"));
 
     let (mut doc, f) = setup();
     doc.with(Op::Draft { faces: vec![f.end_cap()], neutral: PlaneRef::through(point3(0.0, 0.0, 0.0), point3(0.0, 0.0, 1.0)), degrees: 5.0.into() });
-    assert!(fails(&mut doc).contains("needs a solid"));
+    assert!(fails(&mut doc).contains("runs along the pull"));
 
+    // A shell has nothing to hollow, and says what does the job, whether it names the sheet or a face of it.
     let (mut doc, f) = setup();
     doc.with(Op::Shell { open: vec![f.end_cap()], thickness: 1.0.into() });
-    assert!(fails(&mut doc).contains("needs a solid"));
+    assert!(fails(&mut doc).contains("thicken"));
+    let (mut doc, f) = setup();
+    let hollow = doc.with(Op::Shell { open: vec![], thickness: 1.0.into() });
+    doc.set_scope(hollow, vec![id(f)]).unwrap();
+    assert!(fails(&mut doc).contains("thicken"));
 
-    // A Boolean between bodies.
+    // A Boolean between a sheet and a solid that would be neither, and one that takes a sheet from a solid.
     let (mut doc, f) = setup();
     let block = doc.with(Op::solid(Primitive::Box { dx: 2.0.into(), dy: 2.0.into(), dz: 2.0.into() }, Placement::xy(0.0), Mode::NewBody));
     let b = doc.with(Op::BooleanBodies { operation: BodyBoolean::Union, tools: vec![id(block)], keep_tools: false });
     doc.set_scope(b, vec![id(f)]).unwrap();
-    assert!(fails(&mut doc).contains("needs a solid"));
+    assert!(fails(&mut doc).contains("neither"));
+    doc.edit(b, Op::BooleanBodies { operation: BodyBoolean::Subtract, tools: vec![id(f)], keep_tools: false }).unwrap();
+    doc.set_scope(b, vec![id(block)]).unwrap();
+    assert!(fails(&mut doc).contains("no volume"));
 }
 
 #[test]
@@ -684,15 +687,31 @@ fn a_trim_says_what_it_cant_do() {
     doc.set_scope(t, vec![BodyId { feature: b, index: 0 }]).unwrap();
     assert!(fails(&mut doc).contains("this is a solid"));
 
-    // A sheet as the tool, which is what isn't built.
+    // A sheet as the tool cuts what it reaches right across, by its sides, and isn't cut itself.
     let mut doc = Document::new();
     let f = wide(&mut doc);
     let other = doc.with(Op::sketch(Placement::new(point3(20.0, -5.0, -5.0), point3(1.0, 0.0, 0.0), point3(0.0, 1.0, 0.0)), vec![Region::new(Shape::rect(0.0, 0.0, 50.0, 10.0))]));
     let tool = doc.with(Op::Fill { sketch: other });
+    // Another out of its way, which it leaves alone.
+    let far = doc.with(Op::sketch(Placement::xy(300.0), vec![Region::new(Shape::rect(0.0, 0.0, 3.0, 4.0))]));
+    let far = doc.with(Op::Fill { sketch: far });
+    let whole = ok(&mut doc);
+    let area = |o: &Outcome, f: FeatureId| mass_properties(&o.bodies.iter().find(|b| b.id == BodyId { feature: f, index: 0 }).unwrap().body).area;
+    let (all, of_tool) = (area(&whole, f), area(&whole, tool));
+    let mut sum = 0.0;
     let t = doc.with(Op::Trim { tool: TrimTool::Body(BodyId { feature: tool, index: 0 }), keep: TrimKeep::Outside });
-    doc.set_scope(t, vec![BodyId { feature: f, index: 0 }]).unwrap();
-    let why = fails(&mut doc);
-    assert!(why.contains("another sheet") && why.contains("no inside"), "{why}");
+    for keep in [TrimKeep::Outside, TrimKeep::Inside] {
+        doc.edit(t, Op::Trim { tool: TrimTool::Body(BodyId { feature: tool, index: 0 }), keep }).unwrap();
+        let o = ok(&mut doc);
+        let part = area(&o, f);
+        assert!(part > 0.1 * all && part < 0.9 * all);
+        assert_eq!(area(&o, tool), of_tool);
+        assert_eq!(area(&o, far), 12.0);
+        sum += part;
+    }
+    doc.set_scope(t, vec![BodyId { feature: far, index: 0 }]).unwrap();
+    assert!(fails(&mut doc).contains("doesn't reach across"));
+    assert!((sum - all).abs() < 1e-9 * all, "{sum} of {all}");
 
     // A tool that isn't there.
     let mut doc = Document::new();
