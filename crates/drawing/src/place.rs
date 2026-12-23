@@ -1,0 +1,354 @@
+//! A view on the sheet: how the model's points go onto it and back, what a break leaves out of it, and what a detail's
+//! circle keeps.
+
+use crate::hlr::{Circle, ViewFrame, ViewLines};
+use crate::View;
+use coreshape::error::{Error, Result};
+use coreshape::math::*;
+use std::rc::Rc;
+
+/// How far apart a break leaves the two sides of what it takes out, in millimetres on the sheet.
+pub const BREAK_GAP: f64 = 3.0;
+
+/// One direction across a view, with the stretches that breaks leave out of it, in the model's units.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Axis {
+    pub lo: f64,
+    pub hi: f64,
+    /// What's left out, from and to, in order, none touching the next.
+    pub breaks: Vec<(f64, f64)>,
+}
+
+impl Axis {
+    /// How long it is on the sheet, at a scale.
+    pub fn length(&self, scale: f64) -> f64 {
+        (self.hi - self.lo) * scale - self.breaks.iter().map(|b| (b.1 - b.0) * scale - BREAK_GAP).sum::<f64>()
+    }
+
+    /// Where a place on it goes on the sheet, from the view's middle there.
+    fn out(&self, x: f64, scale: f64) -> f64 {
+        if self.breaks.is_empty() {
+            return (x - (self.lo + self.hi) * 0.5) * scale;
+        }
+        let mut at = (x - self.lo) * scale;
+        for &(a, b) in &self.breaks {
+            if x >= b {
+                at += BREAK_GAP - (b - a) * scale;
+            } else if x > a {
+                at += (x - a) * (BREAK_GAP / (b - a) - scale);
+            }
+        }
+        at - self.length(scale) * 0.5
+    }
+
+    /// The place on it that goes this far from the view's middle, or nothing in a break's gap.
+    fn back(&self, d: f64, scale: f64) -> Option<f64> {
+        if self.breaks.is_empty() {
+            return Some(d / scale + (self.lo + self.hi) * 0.5);
+        }
+        let mut x = (d + self.length(scale) * 0.5) / scale + self.lo;
+        for &(a, b) in &self.breaks {
+            if x <= a {
+                break;
+            }
+            if x < a + BREAK_GAP / scale {
+                return None;
+            }
+            x += (b - a) - BREAK_GAP / scale;
+        }
+        Some(x)
+    }
+
+    /// Which of the stretches between breaks a place is on, counted from the low end, or nothing if it's left out.
+    pub fn piece(&self, x: f64) -> Option<usize> {
+        let tol = 1e-9 * (self.hi - self.lo).abs().max(1e-9);
+        if self.breaks.iter().any(|b| x > b.0 + tol && x < b.1 - tol) {
+            return None;
+        }
+        Some(self.breaks.iter().filter(|b| x >= b.1 - tol).count())
+    }
+
+    /// The stretches that are drawn, the first and last without end.
+    fn pieces(&self) -> Vec<(f64, f64)> {
+        let mut out = Vec::with_capacity(self.breaks.len() + 1);
+        let mut from = f64::NEG_INFINITY;
+        for b in &self.breaks {
+            out.push((from, b.0));
+            from = b.1;
+        }
+        out.push((from, f64::INFINITY));
+        out
+    }
+}
+
+/// Where a view went on the sheet, for an app to turn a place on the sheet into one in the model and back.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlacedView {
+    pub id: u32,
+    /// What it is, as its `type` says: `front`, `section` and so on.
+    pub kind: &'static str,
+    /// Its middle on the sheet, in millimetres from the bottom left: what a view's `at` sets.
+    pub at: Vec2,
+    /// Millimetres on the sheet to one in the model: the sheet's scale times the view's.
+    pub scale: f64,
+    pub frame: ViewFrame,
+    /// The model point at its middle, as deep as the middle of the part, or on a section's plane. Where breaks leave
+    /// something out, it's the middle of the whole, which may be in what's left out.
+    pub center: Vec3,
+    /// Its corners on the sheet, bottom left and top right, without its dimensions and labels.
+    pub lo: Vec2,
+    pub hi: Vec2,
+    /// Across it and up it, in the model's units along `frame.right` and `frame.up`, with what its breaks leave out.
+    pub across: Axis,
+    pub upward: Axis,
+    /// A detail's circle: its radius on the sheet, about the middle.
+    pub circle: Option<f64>,
+}
+
+impl PlacedView {
+    /// Where a model point goes on the sheet. One that a break leaves out goes in the break's gap.
+    pub fn to_sheet(&self, p: Vec3) -> Vec2 {
+        let q = self.frame.flat(p);
+        self.at + v2(self.across.out(q.x, self.scale), self.upward.out(q.y, self.scale))
+    }
+
+    /// The model point under a place on the sheet, as deep as `center`. Nothing in the gap of a break.
+    pub fn to_model(&self, at: Vec2) -> Option<Vec3> {
+        let d = at - self.at;
+        let q = v2(self.across.back(d.x, self.scale)?, self.upward.back(d.y, self.scale)?);
+        Some(self.frame.right * q.x + self.frame.up * q.y + self.frame.toward * self.center.dot(self.frame.toward))
+    }
+}
+
+/// A view placed on the sheet, with what it shows.
+#[derive(Clone)]
+pub(crate) struct Placed<'a> {
+    pub view: &'a View,
+    pub frame: ViewFrame,
+    pub lines: Rc<ViewLines>,
+    pub center: Vec3,
+    pub across: Axis,
+    pub upward: Axis,
+    /// A detail's circle, in the view's plane.
+    pub circle: Option<(Vec2, f64)>,
+    pub at: Vec2,
+    pub scale: f64,
+}
+
+impl Placed<'_> {
+    pub fn sheet(&self, q: Vec2) -> Vec2 {
+        self.at + v2(self.across.out(q.x, self.scale), self.upward.out(q.y, self.scale))
+    }
+
+    /// Half its width and height on the sheet.
+    pub fn half(&self) -> Vec2 {
+        v2(self.across.length(self.scale), self.upward.length(self.scale)) * 0.5
+    }
+
+    /// Its extent on the sheet.
+    pub fn bounds(&self) -> (Vec2, Vec2) {
+        (self.at - self.half(), self.at + self.half())
+    }
+
+    pub fn broken(&self) -> bool {
+        !self.across.breaks.is_empty() || !self.upward.breaks.is_empty()
+    }
+
+    /// Which piece of a broken view a place is on, or nothing if it's left out.
+    pub fn piece(&self, q: Vec2) -> Option<(usize, usize)> {
+        Some((self.across.piece(q.x)?, self.upward.piece(q.y)?))
+    }
+
+    /// Refuses a place that a break or a detail's circle leaves out.
+    pub fn shows(&self, q: Vec2) -> Result<()> {
+        if self.piece(q).is_none() {
+            return Err(Error::InvalidInput("a point it measures is in what the view's break leaves out".into()));
+        }
+        match self.circle {
+            Some((o, r)) if q.dist(o) > r * (1.0 + 1e-9) => Err(Error::InvalidInput("a point it measures is outside the detail's circle".into())),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether a circle is drawn as one: not split by a break, and with some of its rim in a detail.
+    pub fn shows_circle(&self, c: &Circle) -> bool {
+        let r = v2(c.radius, c.radius);
+        let whole = match (self.piece(c.center - r), self.piece(c.center + r), self.piece(c.center)) {
+            (Some(a), Some(b), Some(_)) => a == b,
+            _ => false,
+        };
+        whole && self.circle.map_or(true, |(o, far)| (c.center.dist(o) - c.radius).abs() < far)
+    }
+
+    /// The stretches of the view between breaks, as boxes in its plane.
+    fn boxes(&self) -> Vec<(Vec2, Vec2)> {
+        let ups = self.upward.pieces();
+        self.across.pieces().iter().flat_map(|x| ups.iter().map(move |y| (v2(x.0, y.0), v2(x.1, y.1)))).collect()
+    }
+
+    /// A line of the view as it goes on the sheet: in pieces, where there are breaks or a detail's circle.
+    pub fn run(&self, points: &[Vec2]) -> Vec<Vec<Vec2>> {
+        let map = |run: &[Vec2]| run.iter().map(|q| self.sheet(*q)).collect::<Vec<_>>();
+        if self.broken() {
+            return self.boxes().iter().flat_map(|(lo, hi)| clip(points, |a, b| in_box(a, b, *lo, *hi))).map(|r| map(&r)).collect();
+        }
+        self.keep(map(points))
+    }
+
+    /// A line on the sheet, or what a detail's circle keeps of it.
+    pub fn keep(&self, line: Vec<Vec2>) -> Vec<Vec<Vec2>> {
+        match self.circle {
+            Some((_, r)) => clip(&line, |a, b| in_circle(a, b, self.at, r * self.scale)),
+            None => vec![line],
+        }
+    }
+
+    /// The cut faces' triangles on the sheet, split where breaks take something out.
+    pub fn cut(&self) -> Vec<[Vec2; 3]> {
+        let map = |t: [Vec2; 3]| [self.sheet(t[0]), self.sheet(t[1]), self.sheet(t[2])];
+        if !self.broken() {
+            return self.lines.cut.iter().map(|t| map(*t)).collect();
+        }
+        let mut out = Vec::new();
+        for (lo, hi) in self.boxes() {
+            for t in &self.lines.cut {
+                let p = polygon_in_box(t, lo, hi);
+                for k in 2..p.len() {
+                    out.push(map([p[0], p[k - 1], p[k]]));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn told(&self) -> PlacedView {
+        let (lo, hi) = self.bounds();
+        PlacedView {
+            id: self.view.id,
+            kind: self.view.kind.name(),
+            at: self.at,
+            scale: self.scale,
+            frame: self.frame,
+            center: self.center,
+            lo,
+            hi,
+            across: self.across.clone(),
+            upward: self.upward.clone(),
+            circle: self.circle.map(|c| c.1 * self.scale),
+        }
+    }
+}
+
+/// What's inside a convex shape of a line, given how far along each piece of it is inside, from 0 to 1.
+fn clip(points: &[Vec2], inside: impl Fn(Vec2, Vec2) -> Option<(f64, f64)>) -> Vec<Vec<Vec2>> {
+    let mut out: Vec<Vec<Vec2>> = Vec::new();
+    let mut open = false;
+    for w in points.windows(2) {
+        let Some((t0, t1)) = inside(w[0], w[1]).filter(|t| t.1 > t.0) else {
+            open = false;
+            continue;
+        };
+        let (a, b) = (w[0].lerp(w[1], t0), w[0].lerp(w[1], t1));
+        match out.last_mut() {
+            Some(run) if open && t0 <= 0.0 => run.push(b),
+            _ => out.push(vec![a, b]),
+        }
+        open = t1 >= 1.0;
+    }
+    out
+}
+
+fn in_box(a: Vec2, b: Vec2, lo: Vec2, hi: Vec2) -> Option<(f64, f64)> {
+    let (mut t0, mut t1) = (0.0f64, 1.0f64);
+    for (p, q, l, h) in [(a.x, b.x, lo.x, hi.x), (a.y, b.y, lo.y, hi.y)] {
+        let d = q - p;
+        if d == 0.0 {
+            if p < l || p > h {
+                return None;
+            }
+            continue;
+        }
+        let (u, v) = ((l - p) / d, (h - p) / d);
+        t0 = t0.max(u.min(v));
+        t1 = t1.min(u.max(v));
+    }
+    (t1 > t0).then_some((t0, t1))
+}
+
+fn in_circle(a: Vec2, b: Vec2, o: Vec2, r: f64) -> Option<(f64, f64)> {
+    let (d, f) = (b - a, a - o);
+    let (qa, qb, qc) = (d.dot(d), f.dot(d), f.dot(f) - r * r);
+    let disc = qb * qb - qa * qc;
+    if qa <= 0.0 || disc <= 0.0 {
+        return None;
+    }
+    let s = disc.sqrt();
+    let (t0, t1) = (((-qb - s) / qa).max(0.0), ((-qb + s) / qa).min(1.0));
+    (t1 > t0).then_some((t0, t1))
+}
+
+fn polygon_in_box(t: &[Vec2; 3], lo: Vec2, hi: Vec2) -> Vec<Vec2> {
+    let mut p = t.to_vec();
+    // How far inside each of the four sides a point is. Sides without end keep everything.
+    let sides: [&dyn Fn(Vec2) -> f64; 4] = [&|q| q.x - lo.x, &|q| hi.x - q.x, &|q| q.y - lo.y, &|q| hi.y - q.y];
+    for side in sides {
+        let mut next = Vec::with_capacity(p.len() + 1);
+        for i in 0..p.len() {
+            let (a, b) = (p[i], p[(i + 1) % p.len()]);
+            let (da, db) = (side(a), side(b));
+            if da >= 0.0 {
+                next.push(a);
+            }
+            if (da >= 0.0) != (db >= 0.0) {
+                next.push(a.lerp(b, da / (da - db)));
+            }
+        }
+        p = next;
+    }
+    p
+}
+
+/// How far a view's dimensions, marks and labels go past it on each side, on the sheet: left, right, down and up.
+pub(crate) type Overhang = [f64; 4];
+
+/// Room between views, and half as much between them and the border, at least.
+pub(crate) const GAP: f64 = 22.0;
+/// Room between one view's dimensions and labels and the next's.
+const CLEAR: f64 = 4.0;
+
+/// The grid the views are laid out on, at a scale: its size, and the middle of each view's cell from its top left corner.
+/// Views in a column have their middles above each other, and in a row beside each other. Columns and rows are `GAP`
+/// apart, or as far as what hangs over the views in them needs.
+pub(crate) fn grid(halves: &[Vec2], over: &[Overhang], cells: &[(i32, i32)]) -> (Vec2, Vec<Vec2>) {
+    // Along one direction: each line's place, half its widest view, and how far that and its overhangs go each way.
+    let along = |key: &dyn Fn(usize) -> i32, half: &dyn Fn(usize) -> f64, low: &dyn Fn(usize) -> f64, high: &dyn Fn(usize) -> f64| -> (f64, Vec<(i32, f64)>) {
+        let mut lines: Vec<(i32, f64, f64, f64)> = Vec::new();
+        for i in 0..cells.len() {
+            let (h, l, r) = (half(i), half(i) + low(i), half(i) + high(i));
+            match lines.iter_mut().find(|x| x.0 == key(i)) {
+                Some(x) => *x = (x.0, x.1.max(h), x.2.max(l), x.3.max(r)),
+                None => lines.push((key(i), h, l, r)),
+            }
+        }
+        lines.sort_by_key(|x| x.0);
+        let mut places = Vec::with_capacity(lines.len());
+        let mut end = 0.0;
+        for (k, x) in lines.iter().enumerate() {
+            let at = match k {
+                0 => (x.1 + GAP / 2.0).max(x.2 + 1.0),
+                _ => {
+                    let (last, before): (&(i32, f64, f64, f64), f64) = (&lines[k - 1], places.last().map_or(0.0, |p: &(i32, f64)| p.1));
+                    before + (last.1 + x.1 + GAP).max(last.3 + x.2 + CLEAR)
+                }
+            };
+            places.push((x.0, at));
+            end = at + (x.1 + GAP / 2.0).max(x.3 + 1.0);
+        }
+        (end, places)
+    };
+    let (w, cols) = along(&|i| cells[i].0, &|i| halves[i].x, &|i| over[i][0], &|i| over[i][1]);
+    // Down the rows, up comes first.
+    let (h, rows) = along(&|i| cells[i].1, &|i| halves[i].y, &|i| over[i][3], &|i| over[i][2]);
+    let find = |list: &[(i32, f64)], k: i32| list.iter().find(|x| x.0 == k).map_or(0.0, |x| x.1);
+    (v2(w, h), cells.iter().map(|c| v2(find(&cols, c.0), -find(&rows, c.1))).collect())
+}

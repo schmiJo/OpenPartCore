@@ -998,24 +998,34 @@ PNG by hand: see [FILE_FORMAT.md](FILE_FORMAT.md#drawings). Checked against wher
 lines exactly at its sides, a cylinder's outline exactly at its radius, a section's hatching over exactly its cut area,
 and each format's structure.
 
-- **What hides what is worked out on a mesh,** a ten-thousandth of the part's size fine or a twentieth of a millimetre on
-  the sheet, whichever is finer, and a point counts as hidden when a triangle is in front of it by more than twice that.
+- **What hides what is worked out on a mesh,** as fine as a twentieth of a millimetre on the sheet but no finer than a
+  ten-thousandth of the part's size, and a point counts as hidden when a triangle is in front of it by more than twice that.
+  A view drawn so large that this would show, as a detail can be, gets a mesh of its own, down to a hundred-thousandth.
   The edges themselves are exact. Where a curved face turns away, its outline is traced on the mesh, where the surface's
   true normal is square to the view, then moved onto the exact line on a cylinder or a sphere; on a cone, torus or
   free-form face it stays as traced, within the mesh's fineness. A hidden line half under a seen one is drawn where it
   isn't under it; one wholly under it isn't drawn.
 - **Round faces are cut in two by the kernel.** Where that cut is exactly where the face turns away from a view, as a
   vertical cylinder's is from the front, the cut is drawn as its outline; anywhere else it isn't drawn at all.
-- **Layout** is a grid round the front view, with iso and sections in the columns to its right, 22 mm apart for
-  dimensions. It doesn't move views apart when their dimensions or labels collide, though diameters of circles round one
-  center go out in four directions, and a view can be placed by hand. No detail views, broken views or auxiliary views.
-- **Dimensions** are distances, diameters and radii, not angles, chamfers or ordinate dimensions, and a diameter or radius
-  needs its circle seen face on. Text is the reader's sans serif in SVG, PDF and DXF, so its width is only estimated for
+- **Layout** is a grid round the front view, with iso, sections, details and auxiliary views in the columns to its right. Views
+  are 22 mm apart, or farther where their dimensions, marks and labels need it, by the text's estimated width, and the scale
+  is picked to fit all of that. Within a view, dimensions aren't moved off each other or off the part, apart from an ordinate
+  dimension's own numbers and diameters of circles round one center, which go out in four directions. A view placed by hand
+  is put where it's told, over another if need be. An auxiliary view isn't lined up with the view it's folded off, but marked
+  with an arrow and a letter.
+- **A view that can't be drawn** is left off with a note: a section that misses the part on either side or only touches it, a
+  detail or auxiliary view whose view isn't there. The cutting line of a section isn't drawn on a view whose break leaves its
+  place out, or that it would cross at a slant, and a detail's circle isn't where a break runs into it; each is said.
+- **Dimensions** measure what the view shows, so on a view that isn't square to it a length or an angle is foreshortened,
+  and nothing says so. A diameter or radius needs its circle seen face on, and one that a break cuts is refused, as is an
+  angle across a break. Text is the reader's sans serif in SVG, PDF and DXF, so its width is only estimated for
   centering, from the built-in Noto Sans's; the PNG draws it with Noto Sans itself.
 - **The PDF and DXF** are the simplest that work: PDF 1.4 with Helvetica, every reader's, in WinAnsi, so characters
-  outside Latin-1 become question marks, and R12 DXF, lines as LINEs, no polylines or blocks. Neither has been opened in a
-  CAD or PDF program here, only checked for its structure: each PDF object where its cross-reference table says, and each
-  DXF entity complete.
+  outside Latin-1 become question marks, and R12 DXF, lines as LINEs, no polylines or blocks, with × written x and other
+  characters by their code, `\U+00FC`. Opened on 2026-12-23: the PDF in Poppler, MuPDF and Ghostscript, without a complaint, and
+  Poppler's picture looks the same as the PNG; the DXF in FreeCAD 1.1.4's importer, all 6,109 lines of the example there and their
+  total length the same. FreeCAD's importer wasn't asked for texts and left out the filled arrowheads, so those aren't checked
+  in a CAD program.
 
 ## Not tested
 

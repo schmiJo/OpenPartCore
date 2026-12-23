@@ -41,13 +41,47 @@ impl ViewFrame {
 }
 
 /// A circle seen face on: where its center is in the view, its radius, and its center in the model.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Circle {
     pub center: Vec2,
     pub radius: f64,
     pub at: Vec3,
-    /// How much of the circle the body's edges go round, in radians.
+    /// How far the body's edges go round the circle, in radians, each edge counted: a hole's two rims are twice round.
     pub sweep: f64,
+    /// Where each of those edges is on it, from and to, in radians anticlockwise from the view's right.
+    pub arcs: Vec<(f64, f64)>,
+}
+
+impl Circle {
+    /// How much of the circle there are edges on, in radians, each place counted once.
+    pub fn covered(&self) -> f64 {
+        // Each arc unrolled from 0, one past the full turn in two.
+        let mut spans: Vec<(f64, f64)> = Vec::new();
+        for &(a, b) in &self.arcs {
+            let from = a.rem_euclid(TAU);
+            let to = from + (b - a).min(TAU);
+            spans.push((from, to.min(TAU)));
+            if to > TAU {
+                spans.push((0.0, to - TAU));
+            }
+        }
+        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let (mut sum, mut end) = (0.0, 0.0f64);
+        for (a, b) in spans {
+            sum += (b - a.max(end)).max(0.0);
+            end = end.max(b);
+        }
+        sum
+    }
+
+    pub fn whole(&self) -> bool {
+        self.covered() > TAU - 1e-6
+    }
+
+    /// Whether there's an edge on it at an angle.
+    pub fn has(&self, angle: f64) -> bool {
+        self.arcs.iter().any(|&(a, b)| (angle - a + 1e-9).rem_euclid(TAU) <= b - a + 2e-9)
+    }
 }
 
 /// What a view shows, in the model's units, in the view's plane.
@@ -271,8 +305,24 @@ fn lies_on(run: &[Vec2], lines: &[Vec<Vec2>], tol: f64) -> bool {
     run.iter().all(|p| near(*p)) && run.windows(2).all(|w| near((w[0] + w[1]) * 0.5))
 }
 
-/// How fine a body's mesh is for a drawing of it, in the model's units: a size's ten-thousandth, and no coarser than
-/// what's asked.
+/// Leaves out the points of a run that lie straight between their neighbours, as the samples along a straight edge do.
+fn straighten(run: &mut Vec<Vec2>, tol: f64) {
+    let mut kept: Vec<Vec2> = Vec::with_capacity(run.len());
+    for i in 0..run.len() {
+        if let (Some(a), Some(b)) = (kept.last(), run.get(i + 1)) {
+            let (d, r) = (*b - *a, run[i] - *a);
+            let along = r.dot(d);
+            if along >= 0.0 && along <= d.dot(d) && d.cross(r).abs() <= tol * d.norm() {
+                continue;
+            }
+        }
+        kept.push(run[i]);
+    }
+    *run = kept;
+}
+
+/// How fine a body's mesh is for a drawing of it, in the model's units: as fine as asked, but no finer than a
+/// ten-thousandth of its size.
 pub fn mesh_chord(body: &Body, finest: f64) -> f64 {
     (body.aabb().diagonal() * 1e-4).max(finest).max(1e-6)
 }
@@ -334,9 +384,15 @@ pub fn project(body: &Body, view: &ViewFrame, chord: f64, hidden: bool) -> cores
                 let center = view.flat(frame.origin);
                 let edge = &body.edges[e];
                 let sweep = (edge.t1 - edge.t0).abs();
+                let out_to = view.flat(frame.point(edge.t0.min(edge.t1).cos(), edge.t0.min(edge.t1).sin(), 0.0) - frame.origin);
+                let from = out_to.y.atan2(out_to.x);
+                let arc = if frame.z.dot(view.toward) > 0.0 { (from, from + sweep) } else { (from - sweep, from) };
                 match out.circles.iter_mut().find(|c| c.center.dist(center) < 1e-9 * size && (c.radius - radius).abs() < 1e-9 * size) {
-                    Some(c) => c.sweep += sweep,
-                    None => out.circles.push(Circle { center, radius: *radius, at: frame.origin, sweep }),
+                    Some(c) => {
+                        c.sweep += sweep;
+                        c.arcs.push(arc);
+                    }
+                    None => out.circles.push(Circle { center, radius: *radius, at: frame.origin, sweep, arcs: vec![arc] }),
                 }
             }
         }
@@ -419,6 +475,11 @@ pub fn project(body: &Body, view: &ViewFrame, chord: f64, hidden: bool) -> cores
         }
     }
     out.hidden = kept_hidden;
+    for runs in [&mut out.visible, &mut out.hidden, &mut out.tangent] {
+        for run in runs.iter_mut() {
+            straighten(run, 1e-10 * size);
+        }
+    }
     // Axes of round faces seen side on, from end to end of the face.
     for (f, face) in body.faces.iter().enumerate() {
         let (Surface::Cylinder { frame, .. } | Surface::Cone { frame, .. }) = &face.surface else { continue };
