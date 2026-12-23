@@ -580,6 +580,22 @@ fn a_converted_part_is_laid_flat_from_the_first_face_listed() {
         let flat = doc.flat_pattern(&o, None).unwrap();
         assert!(flat.frame.z.dist(into) < 1e-9 && flat.frame.origin.dot(into).abs() < 1e-9, "{faces}: {:?}", flat.frame);
     }
+    // And in any order of three, with a cut into each since.
+    let (z, y, x) = (("f2:start", v3(0.0, 0.0, 1.0)), ("f2:side.0", v3(0.0, 1.0, 0.0)), ("f2:side.1", v3(-1.0, 0.0, 0.0)));
+    for order in [[z, y, x], [z, x, y], [y, z, x], [y, x, z], [x, y, z], [x, z, y]] {
+        let faces: Vec<String> = order.iter().map(|f| format!("\"{}\"", f.0)).collect();
+        let mut doc = made(&[
+            BLOCK[0],
+            BLOCK[1],
+            &format!(r#"{{"type": "convert", "faces": [{}], "bend_edges": {{"any": [{{"between": ["f2:start", "f2:side.0"]}}, {{"between": ["f2:start", "f2:side.1"]}}]}}, "thickness": 2}}"#, faces.join(", ")),
+            r#"{"type": "sketch", "plane": {"origin": [0, -5, 0], "z": [0, 1, 0], "x": [0, 0, 1]}, "regions": [{"outer": {"type": "circle", "cx": 15, "cy": 30, "r": 4}}]}"#,
+            r#"{"type": "extrude", "sketch": 4, "length": 10, "mode": "remove"}"#,
+            r#"{"type": "sketch", "regions": [{"outer": {"type": "circle", "cx": 50, "cy": 30, "r": 4}}]}"#,
+            r#"{"type": "extrude", "sketch": 6, "length": 10, "mode": "remove"}"#,
+        ]);
+        let o = built(&mut doc);
+        assert!(doc.flat_pattern(&o, None).unwrap().frame.z.dist(order[0].1) < 1e-9, "{faces:?}");
+    }
     // With that one cut away, it's the next one's turn.
     let mut doc = made(&[
         BLOCK[0],

@@ -700,9 +700,10 @@ put in on purpose in stage 1, 13 were caught, and the one missed showed code tha
 stage 2, all were caught, two of them only once a test moved a bend's line and a tab's sketch on their own.
 
 Since then: every choice, corners at 60 and 120 degrees, flats' DXF read back, blocks and shelled boxes turned into sheet
-metal with walls at any angle, rips and joins, by hand formulas. Of 54 bugs put in on purpose, 52 are caught, 13 of them only
-once a test was added or sharpened for them; one of the others only takes out a second check behind another, and one a guard
-on faces that never come to it.
+metal with walls at any angle, rips and joins, by hand formulas. Of 56 bugs put in on purpose, 52
+are caught, 13 of them only once a test was added or sharpened for them. Of the other four, one showed code that did
+nothing, which is gone, and three take out guards that nothing tested gets as far as: a second check for a sheet closing on
+itself behind the first, one on which faces are a bend's, and one on which wall a flat starts from.
 
 `cargo run --release -p coreshape-document --example fuzz_sheet_metal` makes random plates of any shape with flanges, hems,
 spans, reliefs, corners and later features, and blocks turned into sheet metal. Each has to be sound, the same volume
