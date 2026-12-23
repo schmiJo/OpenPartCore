@@ -737,9 +737,9 @@ them out; OpenCASCADE reads it as valid and makes the volume 1.2e-6 more, off th
 
 ## Sheet metal
 
-Stages 1 and 2 of Onshape's sheet metal: a part from a sketch's one region (a plate) or one chain of lines (walls with a
-bend at each corner), flanges on edges, hems of four kinds, tabs, bends along a line, open and closed corners, defaults
-the part sets for what comes after, and flat patterns. Each part is made by extruding outlines, so its Booleans only put
+Onshape's sheet metal, but for forming tools: a part from a sketch's one region (a plate) or one chain of lines and arcs
+(walls with a bend at each corner), flanges on edges, hems of four kinds, tabs, bends along a line, open and closed corners, defaults the part
+sets for what comes after, rips, joins, parts turned into sheet metal by their faces, and flat patterns. Each part is made by extruding outlines, so its Booleans only put
 pieces together face to face.
 
 Checked against hand formulas, and each laid flat. Stage 1: an L both ways round, a flange with each alignment both
@@ -750,33 +750,69 @@ flange with it, whose flat has to be the one it started from; and a bend and a t
 put in on purpose in stage 1, 13 were caught, and the one missed showed code that did nothing, which is gone. Of 20 in
 stage 2, all were caught, two of them only once a test moved a bend's line and a tab's sketch on their own.
 
+Since then: every choice, corners at 60 and 120 degrees, flats' DXF read back, blocks and shelled boxes turned into sheet
+metal with walls at any angle, rips and joins, by hand formulas. Of 56 bugs put in on purpose, 52
+are caught, 13 of them only once a test was added or sharpened for them. Of the other four, one showed code that did
+nothing, which is gone, and three take out guards that nothing tested gets as far as: a second check for a sheet closing on
+itself behind the first, one on which faces are a bend's, and one on which wall a flat starts from.
+
+`cargo run --release -p coreshape-document --example fuzz_sheet_metal` makes random plates of any shape with flanges, hems,
+spans, reliefs, corners and later features, and blocks turned into sheet metal. Each has to be sound, the same volume
+however it's turned, and laid flat its own volume and what its bends add, or be refused with a reason. OpenCASCADE reads five
+of the parts, and their flats, as sound solids of the same volume and area.
+
 - **Every flange and hem is checked for running into the part,** by volume: what it adds has to all be new. So is the
-  side that moves in a bend along a line. One that does is refused, saying where.
+  side that moves in a bend along a line. One that does is refused, saying where. Since 2026-12-23 one that only lies
+  against the part is refused too, by area: one with its end against the side of an earlier bend used to be run together
+  with it without a word. A `span` keeps it clear.
+- **Where a plate goes on past the end of a flange's edge,** as on one side of a hexagon, between rounded corners, or at a
+  corner turning in, it used to be left standing against the end of the bend, as one solid with it. Since 2026-12-23 it's
+  cut back there by a relief, so such a part comes out a little lighter than it did.
 - **Every flat pattern is checked by volume:** laid flat, a part has to come to its own volume plus what the bends'
   neutral lines add, width times thickness squared times angle times (k - 1/2). Anything not square through the sheet,
-  or not reached across bends from the face it starts from, fails that and is refused.
-- **Corners.** Folds of one feature that meet at a corner leave it open: each stops short by as far as it reaches back
-  over the wall, which for a flange of 90 degrees or less is as far as the wall is cut back, leaving a square cut out
-  of the corner, and for a hem or a flange leaning back over the wall is that and the minimal gap, so that they don't
-  touch. A closed corner is built for flanges of 90 degrees on edges meeting square at an outside corner, with a gap
-  more than 0 and less than the bend radius; others are refused, saying which. Its bends still leave a square hole.
-  Which flange runs over the other follows one rule, going round anticlockwise; choosing per corner, and corner reliefs
-  of other shapes, round or sized, aren't built.
-- **A fold from a later feature beside an earlier one's corner is refused,** as the wall's side there now runs on into
-  the first one's end: flanges and hems that meet at a corner go in one feature, and the message says so.
+  or not reached across bends from the face it starts from, fails that and is refused. And by the area of its sides: two
+  parts of the sheet that would lie against each other in the flat are refused, rather than run into one outline.
+- **Corners.** Folds that meet at a corner leave it open: each stops short by as far as the other reaches back over the
+  wall, which for a flange of 90 degrees or less is as far as the wall is cut back for it, leaving a square cut out of the
+  corner, and for a hem or a flange leaning back over the wall is that and the minimal gap, so that they don't touch. At a
+  corner sharper than square they stop where those lines cross: flanges there used to run into each other, and were refused.
+  A closed corner is built for flanges of 90 degrees on edges meeting square at an outside corner, with a gap more than 0
+  and less than the bend radius; others are refused, saying which. Its bends still leave a square hole. Which flange runs
+  over the other follows one rule, going round anticlockwise, unless the corner says.
+- **Corner reliefs** are holes centred where the bends would start to meet, and the bends stop short by as far as the hole
+  reaches, straight across: Onshape's round one is also cut into the bends' ends, which here would be a cut that isn't
+  square through the sheet. A square one needs a square corner. Reliefs scaled by a factor aren't built, only sized ones.
+- **A fold beside an earlier feature's** makes the corner the two would have made in one feature, which is how it's tested,
+  corner by corner, over ten kinds of fold. The earlier one has to be plain where it gives way: a bend and a flat wall with
+  nothing on it or cut into it there. Along the side of a flange that ends flush with its plate, there's no corner to
+  make without cutting the plate, so it's refused, and needs a `span`.
+- **A tear** is a slit as wide as the minimal gap, not one of no width: two walls touching along a face can't be one solid.
 - **Hems never touch their wall:** a straight hem keeps its gap, and a teardrop or a roll that would come back down onto
-  the wall is refused. A closed hem, folded flat with no gap, isn't built. The kernel makes an arc of more than half a
-  turn as two faces, which the flat pattern takes together as one bend.
-- **A tab is drawn in a wall's plane** and joins flat wall only: one over a bend is refused. Bend reliefs for a tab
-  aren't made.
+  the wall is refused. A straight hem with a gap of 0 is folded shut, and lies on its wall as one solid with it. A flat
+  pattern can't see the wall under one, so it's laid out from the wall's other side, and a wall with one on each side is
+  refused. The kernel makes an arc of more than half a turn as two faces, which the flat pattern takes together as one
+  bend.
+- **A tab is drawn in a wall's plane** and joins flat wall only: one over a bend is refused. Its relief beside a bend's end
+  goes all the way out along the tab, as in the flat the flange lies beside it.
+- **An arc in a chain** has to go smoothly into the lines or arcs beside it. A corner between a line and an arc is refused.
 - **A bend along a line** takes one straight line, right across a flat wall, with nothing cut into or standing on the
   strip that becomes the bend. A line crossing a hole or a flange's bend is refused, as is one that stops short, and
   one of 180 degrees.
-- **Not built yet:** arcs in a chain (only lines, with their bends made from `bend_radius`), flanges along part of an
-  edge and the reliefs they need, rips and joins, turning a part into sheet metal, forming tools, a table of bends to
-  edit, and DXF of the flat. Each is refused in plain words where it could be asked for.
-- **A flat pattern refuses** a bend with anything cut across or into it, a rounded edge where a bend would be, a sheet
-  that closes on itself (it would need a rip), and a face going on smoothly from a wall that's neither flat nor a bend.
+- **Turning a part into sheet metal** keeps flat faces, and round ones that go smoothly into them. A round one has to be a
+  whole strip, with nothing cut into it, and edges between kept faces have to be straight. Walls are square through the
+  sheet, so at a corner sharper than 90 degrees the one that runs over sticks out past the other's face, by the thickness
+  over the tangent of the angle. A bend rounds its edge off inside the part, where the part had a sharp one. Walls either
+  side of a corner that turns in lie over each other laid flat, which the flat pattern refuses.
+- **A join** needs parallel edges, one from each wall, and a wall that has to be cut back can't be wider than the one it's
+  joined to. Walls that end the same way, side by side, aren't joined. The part's sizes are those of whichever part's feature
+  comes first.
+- **A rip** is along straight lines in one flat wall. Edges are ripped by turning a part into sheet metal: a bend that's
+  there already isn't turned into a rip.
+- **Not built yet:** forming tools.
+- **A cut across a bend, or into it,** is laid flat exactly if it's square through the sheet: its sides square to the
+  bend's axis, or on planes through it, such as a slot across it cut from the side. Any other, such as a round hole drilled
+  through a bend, is a different shape on the sheet's two sides, so no one outline is right, and it's refused.
+- **A flat pattern refuses** a rounded edge where a bend would be, a sheet that closes on itself, which needs a rip, and a face going on smoothly from a wall that's neither flat nor a bend.
 - **Up and down** in a flat are seen from the side it's unfolded from: a bend is up when what's beyond it rises toward the
   sheet's other side.
 

@@ -7,6 +7,7 @@
 //! filled shapes and text, in millimetres on the sheet, and `out` writes a page.
 
 mod dims;
+pub mod flat_dxf;
 pub mod hlr;
 pub mod out;
 mod place;

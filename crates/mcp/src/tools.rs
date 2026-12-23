@@ -3,6 +3,7 @@
 mod assembly;
 mod drawing;
 mod mesh;
+mod sheet;
 
 pub use mesh::{FlatMesh, InstanceMesh};
 
@@ -107,12 +108,12 @@ const TOOLS: &[(&str, &str, &str, &str)] = &[
     ("sketch_arrangement", "Every closed region a sketch's curves make, split at crossings and T-junctions, each with a stable id, plus the curves that make none and why.", r#"{"sketch": {"type": "object"}, "context": {"type": "object", "description": "Where the sketch is, for projected entities: {\"plane\": placement, \"position\": n}, n being where the sketch is or will go in the history. Their geometry is worked out from the parts the features before n make. plane defaults to XY and position to the end."}}"#, r#"["sketch"]"#),
     ("planes_list", "Where each plane is: Top, Front and Right, then each plane feature and each sketch, in history order, with its position, origin, normal, and x and y directions, or why it didn't build. With upto, as the history stood after that position, for rolling back past them.", r#"{"upto": {"type": "integer", "description": "As after the feature at this position."}}"#, "[]"),
     ("holes_list", "Each hole that hole features made, in history order: its feature and number, where it starts on its axis, the way it goes in, what a drawing would say (\"M6 clearance, ⌀6.6 through, counterbore ⌀11 6 deep\"), its bore face's name, and for a tapped hole its thread, which isn't modelled: size, major diameter, pitch, whether it's tapered, and depth from the start, or through. With upto, as the history stood after that position.", r#"{"upto": {"type": "integer", "description": "As after the feature at this position."}}"#, "[]"),
-    ("flat_pattern", "A sheet metal part laid out flat, unfolded from its first wall's face on its sketch's side, which stays where it is: the frame it lies in (z into the sheet), its outline and holes as lines and arcs in that frame's x and y, each bend's middle line there with its angle, inner radius, whether what's beyond it goes up (toward +z) and how wide its strip is, its size, thickness and k-factor. With body, that part, and without, the only sheet metal part. With upto, as the history stood after that position.", r#"{"body": {"type": "string", "description": "One body, like f3 or f3.2. bodies_list gives the names."}, "upto": {"type": "integer", "description": "As after the feature at this position."}}"#, "[]"),
+    ("flat_pattern", "A sheet metal part laid out flat, unfolded from its first wall's face on its sketch's side, which stays where it is: the frame it lies in (z into the sheet), its outline and holes as lines and arcs in that frame's x and y, each bend's middle line there with its name, angle, inner radius, whether what's beyond it goes up (toward +z), how wide its strip is and its k-factor, its size, thickness and k-factor. With path, it's also written as a DXF in millimetres, with the outline, the holes, and the lines of bends that go up and down on layers of their own: OUTLINE, HOLES, BEND_UP and BEND_DOWN. With body, that part, and without, the only sheet metal part. With upto, as the history stood after that position.", r#"{"body": {"type": "string", "description": "One body, like f3 or f3.2. bodies_list gives the names."}, "upto": {"type": "integer", "description": "As after the feature at this position."}, "path": {"type": "string", "description": "A .dxf file to write it to, under the server's root folder."}}"#, "[]"),
     ("vertices_list", "The solid's corners: where each is, the edges that meet there, and the vertex that picks it, {\"faces\": [...], \"near\": [x, y, z]}, as an extrude's up_to_vertex and a sketch's projected vertex take it.", r#"{"body": {"type": "string", "description": "One body, like f3 or f3.2. bodies_list gives the names. Leave it out for all of them."}}"#, "[]"),
 ];
 
 pub fn exists(name: &str) -> bool {
-    TOOLS.iter().chain(assembly::TOOLS).chain(drawing::TOOLS).any(|t| t.0 == name)
+    TOOLS.iter().chain(assembly::TOOLS).chain(drawing::TOOLS).chain(sheet::TOOLS).any(|t| t.0 == name)
 }
 
 pub fn list() -> Value {
@@ -121,6 +122,7 @@ pub fn list() -> Value {
             .iter()
             .chain(assembly::TOOLS)
             .chain(drawing::TOOLS)
+            .chain(sheet::TOOLS)
             .map(|(name, description, properties, required)| {
                 Value::obj(vec![
                     ("name", Value::str(*name)),
@@ -219,11 +221,13 @@ fn flat_value(flat: &FlatPattern) -> Value {
         .iter()
         .map(|b| {
             Value::obj(vec![
+                ("bend", Value::str(b.name.as_str())),
                 ("line", Value::Arr(vec![point2(b.a), point2(b.b)])),
                 ("degrees", Value::Num(b.degrees)),
                 ("radius", Value::Num(b.radius)),
                 ("direction", Value::str(if b.up { "up" } else { "down" })),
                 ("width", Value::Num(b.width)),
+                ("k_factor", Value::Num(b.k_factor)),
             ])
         })
         .collect();
@@ -514,6 +518,12 @@ impl Session {
                 };
                 let o = self.doc.rebuild(upto);
                 let flat = self.doc.flat_pattern(&o, body).map_err(|e| e.to_string())?;
+                if let Some(path) = args.get("path").and_then(Value::as_str) {
+                    let target = self.writable(path, &["dxf"])?;
+                    let dxf = coreshape_drawing::flat_dxf::flat_dxf(&flat);
+                    std::fs::write(&target, &dxf).map_err(|why| format!("can't write {}: {why}", target.display()))?;
+                    return Ok(vec![text(format!("Wrote {} bytes to {}.", dxf.len(), target.display())), text(flat_value(&flat).to_pretty())]);
+                }
                 Ok(vec![text(flat_value(&flat).to_pretty())])
             }
             "vertices_list" => {
@@ -552,7 +562,7 @@ impl Session {
                 Err(why) => Err(why.to_json().to_text()),
             },
             "sketch_arrangement" => Ok(vec![text(self.sketch_arg(args)?.arrangement().to_json().to_text())]),
-            other => self.call_assembly(other, args).or_else(|| self.call_drawing(other, args)).unwrap_or_else(|| Err(format!("there is no tool named \"{other}\""))),
+            other => self.call_assembly(other, args).or_else(|| self.call_drawing(other, args)).or_else(|| self.call_sheet(other, args)).unwrap_or_else(|| Err(format!("there is no tool named \"{other}\""))),
         }
     }
 

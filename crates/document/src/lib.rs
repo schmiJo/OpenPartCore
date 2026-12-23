@@ -52,13 +52,20 @@ pub mod sha256;
 #[doc(hidden)]
 pub mod trace;
 mod rib;
+mod sheet_choices;
+mod sheet_flat;
 mod sheet_metal;
+mod sheet_make;
+mod sheet_table;
 mod sweep;
 mod thin;
 mod up_to;
+pub use sheet_choices::{BendChoice, BendRef, CornerChoice, CornerReliefChoice, ReliefChoice, SheetChoices, SpanChoice};
+pub use sheet_flat::{FlatBend, FlatEdge, FlatPattern};
+pub use sheet_metal::{Alignment, BendPosition, Corner, CornerRelief, HemKind, ReliefKind};
+pub use sheet_table::BendRow;
 pub use sweep::{SweepHow, SweepTurning};
 use sweep::{how_items, path_from_sketch, read_how, surface_to_keep_to, HOW_FIELDS};
-pub use sheet_metal::{Alignment, BendPosition, Corner, FlatBend, FlatEdge, FlatPattern, HemKind};
 use keys::Keys;
 pub use file_text::FileText;
 pub use rib::RibDirection;
@@ -1031,6 +1038,29 @@ pub enum Op {
     /// on its right with `right`; it bends toward the side the sketch's normal points to, or the other way with `flip`.
     /// `position` says where the bend is against the line.
     Bend { sketch: FeatureId, degrees: Option<Expr>, bend_radius: Option<Expr>, position: BendPosition, flip: bool, right: bool },
+    /// A part turned into sheet metal: the faces kept become walls, `thickness` behind them, or outside them with `flip`,
+    /// with a bend along each of `bend_edges` between two of them and a rip along every other edge two share, where the
+    /// one listed first runs over the other. A round face kept is a bend already. The rest of the part goes.
+    Convert {
+        faces: Vec<FaceKey>,
+        bend_edges: Option<EdgeSelect>,
+        thickness: Expr,
+        bend_radius: Option<Expr>,
+        k_factor: Option<Expr>,
+        minimal_gap: Option<Expr>,
+        corner: Corner,
+        flip: bool,
+    },
+    /// Two sheet metal walls, of one part or two, joined by a bend between the edges at their ends, or flat if they're in
+    /// line. Each wall is carried on or cut back to where the bend starts.
+    Join { edges: EdgeSelect, bend_radius: Option<Expr> },
+    /// Slits through sheet metal walls, `gap` (default the part's minimal gap) wide, along the lines of a sketch on the
+    /// plane of a wall.
+    Rip { sketch: FeatureId, gap: Option<Expr> },
+    /// One of the sheet metal features above, with choices beyond its plain sizes: how much of an edge it takes, reliefs,
+    /// how each corner is made, and a radius and a k-factor for each bend. In a file it's the plain feature with more
+    /// fields. Without any, it's the plain feature.
+    SheetWith { op: Box<Op>, with: SheetChoices },
     /// Holes at points of a sketch or a plane, cut from the parts it acts on: see `HoleSpec` for what each is like, and
     /// `HoleEnd` for how deep. Each goes in against the sketch's normal, or along it with `opposite`, and starts where
     /// its axis first meets the parts, or at the sketch's plane with `from_sketch`. Its faces are named for its hole:
@@ -1284,8 +1314,25 @@ impl Op {
         Op::Chamfer { edges, distance: distance.into(), propagate: true }
     }
 
-    pub fn kind(&self) -> &'static str {
+    /// The feature itself, without the choices a sheet metal one may have beside it.
+    pub fn plain(&self) -> &Op {
         match self {
+            Op::SheetWith { op, .. } => op.plain(),
+            other => other,
+        }
+    }
+
+    /// A sheet metal feature's choices beyond its plain sizes, or none.
+    pub fn choices(&self) -> &SheetChoices {
+        match self {
+            Op::SheetWith { with, .. } => with,
+            _ => &sheet_choices::NO_CHOICES,
+        }
+    }
+
+    pub fn kind(&self) -> &'static str {
+        match self.plain() {
+            Op::SheetWith { .. } => unreachable!("its plain feature"),
             Op::Sketch { .. } => "sketch",
             Op::ConstrainedSketch { .. } => "constrained_sketch",
             Op::Extrude { .. } => "extrude",
@@ -1323,6 +1370,9 @@ impl Op {
             Op::Hem { .. } => "hem",
             Op::Tab { .. } => "tab",
             Op::Bend { .. } => "bend",
+            Op::Convert { .. } => "convert",
+            Op::Join { .. } => "join",
+            Op::Rip { .. } => "rip",
             Op::Hole { .. } => "hole",
         }
     }
@@ -1371,7 +1421,7 @@ impl Op {
 
     /// How this combines with a body, for the features that make a solid.
     pub fn mode(&self) -> Option<Mode> {
-        match self {
+        match self.plain() {
             Op::Extrude { mode, .. }
             | Op::Revolve { mode, .. }
             | Op::Solid { mode, .. }
@@ -1408,7 +1458,7 @@ impl Op {
             || matches!(self, Op::Loft { sections, thin: Some(_), .. } if sections.iter().any(|s| s.sketch == id && s.region.is_none()))
             || matches!(self, Op::Loft { shape, .. } if shape.guides.contains(&id))
             || matches!(self, Op::Sweep { path, .. } if path.sketches().contains(&id))
-            || matches!(self, Op::SheetMetal { sketch, .. } | Op::Bend { sketch, .. } | Op::Rib { sketch, .. } if *sketch == id)
+            || matches!(self.plain(), Op::SheetMetal { sketch, .. } | Op::Bend { sketch, .. } | Op::Rip { sketch, .. } | Op::Rib { sketch, .. } if *sketch == id)
     }
 
     /// The sketch this makes a surface from, whose open curves it can use.
@@ -1420,7 +1470,8 @@ impl Op {
     }
 
     fn label(&self) -> &'static str {
-        match self {
+        match self.plain() {
+            Op::SheetWith { .. } => unreachable!("its plain feature"),
             Op::Sketch { .. } | Op::ConstrainedSketch { .. } => "Sketch",
             Op::Extrude { .. } => "Extrude",
             Op::Revolve { .. } => "Revolve",
@@ -1456,6 +1507,9 @@ impl Op {
             Op::Hem { .. } => "Hem",
             Op::Tab { .. } => "Tab",
             Op::Bend { .. } => "Bend",
+            Op::Convert { .. } => "Convert to sheet metal",
+            Op::Join { .. } => "Join",
+            Op::Rip { .. } => "Rip",
             Op::Hole { .. } => "Hole",
         }
     }
@@ -1463,7 +1517,8 @@ impl Op {
     /// Features this one needs to come after.
     pub fn references(&self) -> Vec<FeatureId> {
         let mut out = Vec::new();
-        match self {
+        self.choices().references(&mut out);
+        match self.plain() {
             Op::Extrude { sketch, regions, faces, end, .. } => {
                 out.extend(*sketch);
                 out.extend(regions.iter().map(|r| r.sketch));
@@ -1480,7 +1535,7 @@ impl Op {
                 out.push(*sketch);
                 path.references(&mut out);
             }
-            Op::Helix { sketch, .. } | Op::Fill { sketch } | Op::SheetMetal { sketch, .. } | Op::Tab { sketch } | Op::Bend { sketch, .. } | Op::Rib { sketch, .. } => out.push(*sketch),
+            Op::Helix { sketch, .. } | Op::Fill { sketch } | Op::SheetMetal { sketch, .. } | Op::Tab { sketch } | Op::Bend { sketch, .. } | Op::Rip { sketch, .. } | Op::Rib { sketch, .. } => out.push(*sketch),
             Op::Loft { sections, shape, .. } => {
                 out.extend(sections.iter().map(|s| s.sketch));
                 out.extend(shape.guides.iter().copied());
@@ -1513,7 +1568,15 @@ impl Op {
                     key.references(&mut out);
                 }
             }
-            Op::Fillet { edges, .. } | Op::Chamfer { edges, .. } | Op::Flange { edges, .. } | Op::Hem { edges, .. } => edges.references(&mut out),
+            Op::Fillet { edges, .. } | Op::Chamfer { edges, .. } | Op::Flange { edges, .. } | Op::Hem { edges, .. } | Op::Join { edges, .. } => edges.references(&mut out),
+            Op::Convert { faces, bend_edges, .. } => {
+                for key in faces {
+                    key.references(&mut out);
+                }
+                if let Some(edges) = bend_edges {
+                    edges.references(&mut out);
+                }
+            }
             Op::FilletRadii { sets } => {
                 for set in sets {
                     set.edges.references(&mut out);
@@ -1683,6 +1746,23 @@ impl Op {
                 out.extend(length.iter().chain(gap).chain(bend_radius).chain(degrees));
             }
             Op::Bend { degrees, bend_radius, .. } => out.extend(degrees.iter().chain(bend_radius)),
+            Op::Convert { bend_edges, thickness, bend_radius, k_factor, minimal_gap, .. } => {
+                if let Some(edges) = bend_edges {
+                    edges.collect_exprs(&mut out);
+                }
+                out.push(thickness);
+                out.extend(bend_radius.iter().chain(k_factor).chain(minimal_gap));
+            }
+            Op::Join { edges, bend_radius } => {
+                edges.collect_exprs(&mut out);
+                out.extend(bend_radius);
+            }
+            Op::Rip { gap, .. } => out.extend(gap),
+            Op::SheetWith { op, with } => {
+                out.extend(op.exprs());
+                with.exprs(&mut out);
+                return out;
+            }
             Op::FilletRadii { sets } => {
                 for set in sets {
                     set.edges.collect_exprs(&mut out);
@@ -2876,7 +2956,7 @@ struct Sheet {
 
 /// The sizes and defaults a sheet metal feature sets, checked.
 fn sheet_settings(op: &Op, feature: FeatureId, env: &Env) -> Result<Sheet> {
-    let Op::SheetMetal { thickness, bend_radius, k_factor, minimal_gap, corner, .. } = op else {
+    let (Op::SheetMetal { thickness, bend_radius, k_factor, minimal_gap, corner, .. } | Op::Convert { thickness, bend_radius, k_factor, minimal_gap, corner, .. }) = op.plain() else {
         return Err(Error::InvalidInput("this isn't a sheet metal feature".into()));
     };
     let (t, r, k) = sheet_sizes(thickness, bend_radius.as_ref(), k_factor.as_ref(), env)?;
@@ -3203,7 +3283,7 @@ impl Document {
     }
 
     fn check_sketch_refs(op: &Op, before: &[Feature]) -> Result<()> {
-        let list: Vec<FeatureId> = match op {
+        let list: Vec<FeatureId> = match op.plain() {
             Op::Extrude { sketch, regions, .. } => sketch.iter().copied().chain(regions.iter().map(|r| r.sketch)).collect(),
             Op::Revolve { sketch, regions, .. } => std::iter::once(*sketch).chain(regions.iter().map(|r| r.sketch)).collect(),
             Op::Sweep { sketch, path, .. } => std::iter::once(*sketch).chain(path.sketches()).collect(),
@@ -3212,7 +3292,8 @@ impl Document {
             | Op::Trim { tool: TrimTool::Sketch(sketch), .. }
             | Op::SheetMetal { sketch, .. }
             | Op::Tab { sketch }
-            | Op::Bend { sketch, .. } => vec![*sketch],
+            | Op::Bend { sketch, .. }
+            | Op::Rip { sketch, .. } => vec![*sketch],
             Op::Loft { sections, shape, .. } => sections.iter().map(|s| s.sketch).chain(shape.guides.iter().copied()).collect(),
             _ => Vec::new(),
         };
@@ -3249,7 +3330,7 @@ impl Document {
     fn sheet_of(&self, body: &Body, env: &Env) -> Result<Sheet> {
         let mut first: Option<usize> = None;
         for face in &body.faces {
-            if let Some(at) = self.features.iter().position(|f| f.id.0 == face.tag.feature && matches!(f.op, Op::SheetMetal { .. })) {
+            if let Some(at) = self.features.iter().position(|f| f.id.0 == face.tag.feature && matches!(f.op.plain(), Op::SheetMetal { .. } | Op::Convert { .. })) {
                 first = Some(first.map_or(at, |was| was.min(at)));
             }
         }
@@ -3276,14 +3357,9 @@ impl Document {
             }
         };
         let Sheet { t, k, feature: id, .. } = self.sheet_of(&named.body, &env)?;
-        let Some(Op::SheetMetal { sketch, .. }) = self.feature(id).map(|f| &f.op) else { unreachable!("found as sheet metal") };
-        // A plate starts from the face on its sketch, a chain from its first wall's face on the lines' side.
-        let plate = !self.sketch_output(*sketch)?.profiles.is_empty();
-        let start = FaceRef { feature: id, slot: if plate { SLOT_START_CAP } else { SLOT_SEG_BASE } };
-        let seed = named.body.faces.iter().position(|f| f.tag == start.tag()).ok_or_else(|| {
-            Error::InvalidInput(format!("the face this part is laid flat from, {}, has been cut away", start.name()))
-        })?;
-        sheet_metal::flat_pattern(&named.body, seed, t, k, id.0)
+        let seed = self.flat_start(&named.body, id, &env)?;
+        let bend = self.bends_of(&named.body, k, &env)?;
+        sheet_flat::flat_pattern(&named.body, seed, t, k, &bend, id.0)
     }
 
     /// Replaces what a feature does, keeping its id, name and position.
@@ -3526,7 +3602,7 @@ impl Document {
                 }
             }
             let mixed = |list: &[FeatureId]| list.iter().enumerate().fold(0u64, |sum, (k, id)| sum ^ keys.get(id).copied().unwrap_or(0).rotate_left(17 + k as u32));
-            let key = match &feature.op {
+            let key = match feature.op.plain() {
                 Op::Sketch { .. } | Op::ConstrainedSketch { .. } | Op::Plane { .. } => hash_text(1, &own),
                 Op::Extrude { sketch, regions, .. } => {
                     let sketches: Vec<FeatureId> = sketch.iter().copied().chain(regions.iter().map(|r| r.sketch)).collect();
@@ -3546,6 +3622,7 @@ impl Document {
                 | Op::SheetMetal { sketch, .. }
                 | Op::Tab { sketch }
                 | Op::Bend { sketch, .. }
+                | Op::Rip { sketch, .. }
                 | Op::Rib { sketch, .. }
                 | Op::Hole { at: HoleAt::Sketch { sketch, .. }, .. } => hash_text(body_key ^ mixed(&[*sketch]), &own),
                 Op::Loft { sections, shape, .. } => {
@@ -3660,7 +3737,8 @@ impl Document {
         let at_point = |p: &Point3| -> Result<Vec3> { Ok(v3(num(&p[0], env)?, num(&p[1], env)?, num(&p[2], env)?)) };
         let sketch_output = |id: &FeatureId| -> Result<SketchOutput> { self.sketch_output(*id) };
         let look = Looker::new(self, env, all);
-        match &feature.op {
+        match feature.op.plain() {
+            Op::SheetWith { .. } => unreachable!("its plain feature"),
             Op::Sketch { plane, regions } => {
                 let list = resolve_regions(regions, env)?;
                 let open = resolve_open(regions, env)?;
@@ -4569,11 +4647,9 @@ impl Document {
                         if !(d.abs() >= MIN_FEATURE) {
                             return Err(Error::InvalidInput(format!("a sheet metal chain's depth can't be {d}")));
                         }
-                        let mut points = sheet_metal::chain_points(chain)?;
-                        if *flip {
-                            points.reverse();
-                        }
-                        extrude(&sheet_metal::chain_profile(&points, t, r)?, &out.frame, d, tag)?
+                        let chain = self.chain_of(feature, chain, t, r, env)?;
+                        feature.op.choices().check_bends(chain.bends())?;
+                        extrude(&chain.profile, &out.frame, d, tag)?
                     }
                     ([], []) => return Err(Error::InvalidInput("the sketch has nothing to make sheet metal from".into())),
                     (regions, chains) => {
@@ -4586,33 +4662,10 @@ impl Document {
                 };
                 applied(vec![body], Mode::NewBody)
             }
-            Op::Flange { edges, length, degrees, alignment, bend_radius, flip, corner, gap } => {
-                let length = num(length, env)?;
-                let angle = degrees.as_ref().map_or(Ok(90.0), |e| num(e, env))?.to_radians();
-                self.fold_edges(edges, all, scope, env, tag, "flange", &|sheet| {
-                    let radius = bend_radius.as_ref().map_or(Ok(sheet.r), |e| num(e, env))?;
-                    let fold = sheet_metal::FlangeSize { length, angle, radius, thickness: sheet.t, alignment: *alignment }.fold()?;
-                    let gap = gap.as_ref().map_or(Ok(sheet.gap), |e| num(e, env))?;
-                    Ok((fold, *flip, corner.unwrap_or(sheet.corner), gap))
-                })
-            }
-            Op::Hem { edges, kind, length, gap, bend_radius, degrees, alignment, flip } => {
-                check_hem_fields(*kind, length.is_some(), gap.is_some(), bend_radius.is_some(), degrees.is_some())?;
-                let length = length.as_ref().map_or(Ok(0.0), |e| num(e, env))?;
-                self.fold_edges(edges, all, scope, env, tag, "hem", &|sheet| {
-                    let radius = match kind {
-                        HemKind::Straight => gap.as_ref().map_or(Ok(sheet.gap), |e| num(e, env))? / 2.0,
-                        _ => bend_radius.as_ref().map_or(Ok(sheet.r), |e| num(e, env))?,
-                    };
-                    let angle = match kind {
-                        HemKind::Straight | HemKind::Rounded => PI,
-                        HemKind::Teardrop => degrees.as_ref().map_or(Ok(225.0), |e| num(e, env))?.to_radians(),
-                        HemKind::Rolled => degrees.as_ref().map_or(Ok(270.0), |e| num(e, env))?.to_radians(),
-                    };
-                    let fold = sheet_metal::HemSize { kind: *kind, length, radius, angle, thickness: sheet.t, alignment: *alignment }.fold()?;
-                    Ok((fold, *flip, Corner::Open, sheet.gap))
-                })
-            }
+            Op::Flange { .. } | Op::Hem { .. } => self.fold_edges(feature, all, scope, env, tag),
+            Op::Convert { .. } => self.run_convert(feature, all, scope, env),
+            Op::Join { .. } => self.run_join(feature, all, scope, env),
+            Op::Rip { .. } => self.run_rip(feature, scope, env),
             Op::Tab { sketch } => {
                 let drawn = sketch_output(sketch)?;
                 let regions = drawn.closed(*sketch, "a tab")?;
@@ -4625,7 +4678,7 @@ impl Document {
                 for (i, region) in regions.iter().enumerate() {
                     let mut took = false;
                     for (id, body, sheet, touched) in parts.iter_mut() {
-                        let joined = sheet_metal::tab(body, region, &drawn.frame, sheet.t, tag, &|b| with_region(b, i as u32)).map_err(|e| on_body(e, *id, several))?;
+                        let joined = sheet_metal::tab(body, region, &drawn.frame, sheet.t, self.tab_relief(feature, sheet, env)?, tag, &|b| with_region(b, i as u32)).map_err(|e| on_body(e, *id, several))?;
                         if let Some(joined) = joined {
                             (*body, *touched, took) = (joined, true, true);
                             break;
@@ -4671,7 +4724,10 @@ impl Document {
                         continue;
                     }
                     let radius = bend_radius.as_ref().map_or(Ok(sheet.r), |e| num(e, env))?;
-                    let size = sheet_metal::LineBend { angle, radius, thickness: sheet.t, k_factor: sheet.k, position: *position, flip: *flip, right: *right };
+                    let own = feature.op.choices();
+                    own.check_bends(1)?;
+                    let (radius, k_factor) = (own.radius(0, radius, env)?, own.k_factor(0, sheet.k, env)?);
+                    let size = sheet_metal::LineBend { angle, radius, thickness: sheet.t, k_factor, position: *position, flip: *flip, right: *right };
                     if let Some(bent) = sheet_metal::bend_along(body, &drawn.frame, a, b, &size, tag).map_err(|e| on_body(e, *id, several))? {
                         out.settle(*id, bent, tag);
                     }
@@ -4682,43 +4738,6 @@ impl Document {
                 Ok(out.done(None))
             }
         }
-    }
-
-    /// Folds along edges of sheet metal parts, as a flange or a hem: `fold` says how, for each part, from its sizes and
-    /// defaults.
-    fn fold_edges(
-        &self,
-        edges: &EdgeSelect,
-        all: &[Held],
-        scope: &[(BodyId, Arc<Body>)],
-        env: &Env,
-        tag: u32,
-        what: &str,
-        fold: &dyn Fn(&Sheet) -> Result<(sheet_metal::Fold, bool, Corner, f64)>,
-    ) -> Result<RunResult> {
-        let everything = whole_of(all).ok_or_else(|| Error::InvalidInput(format!("a {what} needs a sheet metal part to go on")))?;
-        let picked = select_edges(edges, &everything, env)?;
-        if picked.is_empty() {
-            return Err(Error::InvalidInput(format!("a {what} needs an edge to go on, and none is picked")));
-        }
-        let mut out = Changes::default();
-        let mut region = 0u32;
-        for (at, list) in by_body(all, scope, &picked, |b| b.edges.len()) {
-            let (id, body) = &scope[at];
-            let several = scope.len() > 1;
-            let sheet = self.sheet_of(body, env).map_err(|e| on_body(e, *id, several))?;
-            let (shape, flip, corner, gap) = fold(&sheet).map_err(|e| on_body(e, *id, several))?;
-            let made = sheet_metal::folds(body, &list, &shape, flip, corner, gap, &format!("a {what}"), tag).map_err(|e| on_body(e, *id, several))?;
-            let made: Vec<(Body, Option<Body>)> = made
-                .into_iter()
-                .map(|(piece, trim)| {
-                    region += 1;
-                    (with_region(piece, region - 1), trim)
-                })
-                .collect();
-            out.settle(*id, sheet_metal::add_folds(body, &made, what).map_err(|e| on_body(e, *id, several))?, tag);
-        }
-        Ok(out.done(None))
     }
 
     /// A Boolean between bodies. As in Onshape, bodies that don't meet are refused, and without `keep_tools` the tools go.
@@ -5989,6 +6008,13 @@ fn read_mode(v: &Value) -> Result<Mode> {
 /// A feature's operation as JSON, with the fields a caller supplies.
 pub fn op_value(op: &Op) -> Value {
     match op {
+        Op::SheetWith { op, with } => match op_value(op) {
+            Value::Obj(mut items) => {
+                items.extend(with.values().into_iter().map(|(k, v)| (k.to_string(), v)));
+                Value::Obj(items)
+            }
+            other => other,
+        },
         Op::Sketch { plane, regions } => Value::obj(vec![
             ("type", Value::str("sketch")),
             ("plane", placement_value(plane)),
@@ -6127,6 +6153,39 @@ pub fn op_value(op: &Op) -> Value {
             Value::obj(items)
         }
         Op::Tab { sketch } => Value::obj(vec![("type", Value::str("tab")), ("sketch", Value::Num(sketch.0 as f64))]),
+        Op::Convert { faces, bend_edges, thickness, bend_radius, k_factor, minimal_gap, corner, flip } => {
+            let mut items = vec![("type", Value::str("convert")), ("faces", key_list_value(faces))];
+            if let Some(edges) = bend_edges {
+                items.push(("bend_edges", edge_select_value(edges)));
+            }
+            items.push(("thickness", expr_value(thickness)));
+            for (key, e) in [("bend_radius", bend_radius), ("k_factor", k_factor), ("minimal_gap", minimal_gap)] {
+                if let Some(e) = e {
+                    items.push((key, expr_value(e)));
+                }
+            }
+            if *corner != Corner::Open {
+                items.push(("corner", Value::str(corner.word())));
+            }
+            if *flip {
+                items.push(("flip", Value::Bool(true)));
+            }
+            Value::obj(items)
+        }
+        Op::Join { edges, bend_radius } => {
+            let mut items = vec![("type", Value::str("join")), ("edges", edge_select_value(edges))];
+            if let Some(e) = bend_radius {
+                items.push(("bend_radius", expr_value(e)));
+            }
+            Value::obj(items)
+        }
+        Op::Rip { sketch, gap } => {
+            let mut items = vec![("type", Value::str("rip")), ("sketch", Value::Num(sketch.0 as f64))];
+            if let Some(e) = gap {
+                items.push(("gap", expr_value(e)));
+            }
+            Value::obj(items)
+        }
         Op::Bend { sketch, degrees, bend_radius, position, flip, right } => {
             let mut items = vec![("type", Value::str("bend")), ("sketch", Value::Num(sketch.0 as f64))];
             for (key, e) in [("degrees", degrees), ("bend_radius", bend_radius)] {
@@ -6543,6 +6602,17 @@ fn read_sketch_id(v: &Value) -> Result<FeatureId> {
 
 /// Reads a feature's operation from JSON. `extra` lists fields owned by the caller.
 pub fn read_op(v: &Value, extra: &[&str]) -> Result<Op> {
+    // A sheet metal feature's choices are fields of its own, read apart from its plain ones.
+    let choices = sheet_choices::fields_of(v.get("type").and_then(Value::as_str).unwrap_or(""));
+    if !choices.is_empty() {
+        let with = SheetChoices::read(v)?;
+        let op = read_plain_op(v, &[extra, choices].concat())?;
+        return Ok(if with.is_empty() { op } else { Op::SheetWith { op: Box::new(op), with } });
+    }
+    read_plain_op(v, extra)
+}
+
+fn read_plain_op(v: &Value, extra: &[&str]) -> Result<Op> {
     let with = |own: &[&str]| -> Result<()> {
         let mut all: Vec<&str> = own.to_vec();
         all.extend_from_slice(extra);
@@ -7121,6 +7191,27 @@ pub fn read_op(v: &Value, extra: &[&str]) -> Result<Op> {
                 check_hem_fields(*kind, length.is_some(), gap.is_some(), bend_radius.is_some(), degrees.is_some())?;
             }
             Ok(op)
+        }
+        "convert" => {
+            with(&["type", "faces", "bend_edges", "thickness", "bend_radius", "k_factor", "minimal_gap", "corner", "flip"])?;
+            Ok(Op::Convert {
+                faces: read_key_list(v, "faces")?,
+                bend_edges: v.get("bend_edges").map(read_edge_select).transpose()?,
+                thickness: expr_field(v, "thickness", "turning a part into sheet metal")?,
+                bend_radius: v.get("bend_radius").map(read_expr).transpose()?,
+                k_factor: v.get("k_factor").map(read_expr).transpose()?,
+                minimal_gap: v.get("minimal_gap").map(read_expr).transpose()?,
+                corner: read_corner(v, "sheet metal")?.unwrap_or(Corner::Open),
+                flip: read_flip(v)?,
+            })
+        }
+        "join" => {
+            with(&["type", "edges", "bend_radius"])?;
+            Ok(Op::Join { edges: read_edge_select(field(v, "edges", "a join")?)?, bend_radius: v.get("bend_radius").map(read_expr).transpose()? })
+        }
+        "rip" => {
+            with(&["type", "sketch", "gap"])?;
+            Ok(Op::Rip { sketch: read_sketch_id(v)?, gap: v.get("gap").map(read_expr).transpose()? })
         }
         "tab" => {
             with(&["type", "sketch"])?;
