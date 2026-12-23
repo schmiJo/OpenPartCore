@@ -269,6 +269,8 @@ fn a_detail_is_a_circle_of_another_view_drawn_larger() {
     // The arc of a circle of radius 4 within 3 of a point on it: twice the angle whose half chord is 1.5.
     near(rim, 4.0 * 4.0 * (1.5f64 / 4.0).asin() * v.scale, 0.1, "how much of it");
     assert!(page.texts.iter().any(|t| t.text == format!("DETAIL B ({})", format_scale(v.scale))), "{:?}", page.texts);
+    let label = page.texts.iter().find(|t| t.text.starts_with("DETAIL B")).unwrap().at;
+    assert!(label.y < v.at.y - 3.0 * v.scale - 5.0 && (label.x - v.at.x).abs() < 1e-9, "under it: {label:?}");
     // Marked on the top view: a circle of radius 3 about its middle, and its letter.
     let o = t.to_sheet(v3(10.0, 16.0, 0.0));
     assert!(page.lines.iter().any(|(pen, l)| *pen == Pen::Thin && l.len() > 40 && l.iter().all(|q| (q.dist(o) - 3.0 * t.scale).abs() < 1e-9)));
@@ -305,6 +307,24 @@ fn a_detail_at_a_large_scale_is_made_from_a_finer_mesh() {
         }
     }
     assert!(count > 30 && worst < 0.21, "{count} pieces, {worst} off");
+    // A ring's end, seen from beside it, is a half circle that's traced on the mesh, so it's only as good as that is.
+    let ring = torus(&at(0.0, 0.0, 0.0), 500.0, 100.0, 1).unwrap();
+    let mut d = plain();
+    d.scale = Some(0.2);
+    let front = d.add_view(ViewKind::Front, None);
+    let detail = d.add_view(ViewKind::Detail { of: front, center: v3(500.0, 0.0, 0.0), radius: 120.0, letter: "B".into() }, None);
+    d.views[1].scale = Some(25.0);
+    let page = made(&d, &ring);
+    let v = view(&page, detail);
+    let middle = v.to_sheet(v3(500.0, 0.0, 0.0));
+    let (mut worst, mut length) = (0.0f64, 0.0);
+    for (_, l) in page.lines.iter().filter(|(pen, _)| *pen == Pen::Thick) {
+        for w in l.windows(2).filter(|w| w.iter().all(|q| q.dist(v.at) < 120.0 * v.scale && q.x > middle.x + 1.0)) {
+            worst = worst.max((((w[0] + w[1]) * 0.5).dist(middle) - 100.0 * v.scale).abs());
+            length += w[0].dist(w[1]);
+        }
+    }
+    assert!(length > 3.0 * 100.0 * v.scale && worst < 0.2, "{length} long, {worst} off");
 }
 
 /// A block 40 by 30 by 20 whose top right edge is cut off at a slant from (25, 20) to (40, 10), with a hole of radius 3
@@ -351,6 +371,11 @@ fn an_auxiliary_view_shows_a_slanted_face_as_it_is() {
     // What the front view sees nearest, y = 0, is on the side the front view is.
     let nearer = v.to_sheet(v3(25.0, 0.0, 20.0)) - v.to_sheet(v3(25.0, 30.0, 20.0));
     assert!(nearer.dot(f.frame.flat(n)) < 0.0, "{nearer:?}");
+    // The arrow on the front view is off the slant's side of it, pointing back at it, with its letter past its tail.
+    let (way, letter) = (f.frame.flat(n), text_at(&page, "C"));
+    let arrow = page.fills.iter().find(|a| a[0].dist(letter) < 20.0).expect("an arrow by the letter");
+    assert!((arrow[0] - f.at).dot(way) > 0.0 && (arrow[1] - arrow[0]).dot(way) > 0.0 && (letter - arrow[0]).dot(way) > 5.0, "{arrow:?} {letter:?}");
+    assert!(arrow[0].x > f.to_sheet(b).x || arrow[0].y > f.to_sheet(a).y, "clear of the view: {arrow:?}");
     // The top view as an auxiliary one of the front is the top view, and the right view of it the right view.
     for (kind, normal) in [(ViewKind::Top, Vec3::Z), (ViewKind::Right, Vec3::X), (ViewKind::Left, -Vec3::X), (ViewKind::Bottom, -Vec3::Z)] {
         let mut d = plain();
@@ -392,6 +417,13 @@ fn angles_are_measured_where_their_lines_cross() {
     let ends = [corner + v2(-12.0, 0.0), corner + v2(15.0, -10.0).normalized() * 12.0];
     close(arc[0], ends[0], 1e-9, "from the top");
     close(arc[arc.len() - 1], ends[1], 1e-9, "to the slant");
+    // The lines the other way about, it's the same arc from its other end.
+    d.dimensions.clear();
+    d.add_dimension(front, DimKind::Angle { a: [p(25.0, 0.0, 20.0), p(40.0, 0.0, 10.0)], b: [p(25.0, 0.0, 20.0), p(0.0, 0.0, 20.0)] }, 12.0, None).unwrap();
+    let page = made(&d, &body);
+    let arc = page.lines.iter().find(|(pen, l)| *pen == Pen::Thin && l.len() > 10).map(|x| &x.1).unwrap();
+    close(arc[0], ends[1], 1e-9, "from the slant");
+    close(arc[arc.len() - 1], ends[0], 1e-9, "to the top");
     d.dimensions.clear();
     d.add_dimension(front, DimKind::Angle { a: [p(0.0, 0.0, 20.0), p(0.0, 0.0, 0.0)], b: [p(40.0, 0.0, 10.0), p(25.0, 0.0, 20.0)] }, 12.0, None).unwrap();
     d.add_dimension(front, DimKind::Angle { a: [p(0.0, 0.0, 20.0), p(25.0, 0.0, 20.0)], b: [p(0.0, 0.0, 0.0), p(40.0, 0.0, 0.0)] }, 12.0, None).unwrap();
@@ -494,6 +526,12 @@ fn an_arc_is_dimensioned_where_it_is() {
         assert!(tip.x <= 6.0 + 1e-9 && tip.y <= 6.0 + 1e-9, "{tip:?}");
         near(v2(tip.x - 6.0, tip.y - 6.0).norm(), 6.0, 1e-9, "on the arc");
     }
+    // From below, where circles run the other way round.
+    let mut d = plain();
+    let below = d.add_view(ViewKind::Bottom, None);
+    d.add_dimension(below, DimKind::Radius { near: p(6.0, 6.0, 0.0) }, 5.0, None).unwrap();
+    let page = made(&d, &body);
+    near_corner(view(&page, below).to_model(page.fills[0][0]).unwrap());
     // Both rims of a half round don't make a whole circle, so it isn't given a diameter by itself.
     let slot = union(&box_solid(&at(0.0, 0.0, 0.0), 30.0, 20.0, 10.0, 1).unwrap(), &cylinder(&at(30.0, 10.0, 0.0), 10.0, 10.0, 2).unwrap()).unwrap();
     let mut d = Drawing::default();
@@ -549,6 +587,82 @@ fn views_keep_clear_of_each_others_dimensions() {
         near(view(&page, 1).at.x, view(&page, 2).at.x, 1e-9, "top with front");
         near(view(&page, 1).at.y, view(&page, 3).at.y, 1e-9, "right with front");
     }
+}
+
+#[test]
+fn a_dimension_far_out_on_one_side_keeps_its_view_on_the_sheet() {
+    // 200 wide in the middle of an A3 sheet's 390, it would be off the sheet by 5, on the left or on the right.
+    for offset in [100.0, -100.0] {
+        let mut d = plain();
+        d.scale = Some(1.0);
+        let front = d.add_view(ViewKind::Front, None);
+        d.add_dimension(front, DimKind::Distance { a: p(0.0, 0.0, 0.0), b: p(200.0, 0.0, 10.0), along: Along::Vertical }, offset, None).unwrap();
+        let page = made(&d, &bar());
+        let (lo, hi) = boxes(&d, &bar())[0];
+        let mut alone = d.clone();
+        alone.dimensions.clear();
+        near(view(&made(&alone, &bar()), front).at.x, (20.0 + page.width - 10.0) / 2.0, 1e-9, "in the middle by itself");
+        assert!(hi.x - lo.x > 295.0, "it's far out: {lo:?} {hi:?}");
+        assert!(lo.x > 20.0 && hi.x < page.width - 10.0, "{offset}: {lo:?} {hi:?}");
+    }
+}
+
+#[test]
+fn a_break_is_not_measured_round_and_aligned_across_it_is_true() {
+    let mut d = plain();
+    d.scale = Some(1.0);
+    let front = d.add_view(ViewKind::Front, None);
+    d.views[0].breaks = vec![Break { along: Along::Horizontal, from: v3(40.0, 0.0, 0.0), to: v3(140.0, 0.0, 0.0) }];
+    d.add_dimension(front, DimKind::Angle { a: [p(0.0, 0.0, 0.0), p(200.0, 0.0, 0.0)], b: [p(0.0, 0.0, 0.0), p(0.0, 0.0, 10.0)] }, 12.0, None).unwrap();
+    d.add_dimension(front, DimKind::Chamfer { a: p(20.0, 0.0, 0.0), b: p(180.0, 0.0, 10.0), edge: None }, 6.0, None).unwrap();
+    d.add_dimension(front, DimKind::Distance { a: p(0.0, 0.0, 0.0), b: p(200.0, 0.0, 10.0), along: Along::Aligned }, 12.0, None).unwrap();
+    let page = made(&d, &bar());
+    assert_eq!(page.notes.len(), 2, "{:?}", page.notes);
+    assert!(page.notes[0].contains("break is across the angle") && page.notes[1].contains("break is across the chamfer"), "{:?}", page.notes);
+    // The true length, on a line along the way its ends are on the sheet, where the bar's shorter, so steeper.
+    text_at(&page, &format_length(40100f64.sqrt()));
+    let v = view(&page, front);
+    let (a, b) = (v.to_sheet(v3(0.0, 0.0, 0.0)), v.to_sheet(v3(200.0, 0.0, 10.0)));
+    let line = page.lines.iter().find(|(pen, l)| *pen == Pen::Thin && l[0].dist(l[l.len() - 1]) > 90.0).expect("its line");
+    let way = (line.1[line.1.len() - 1] - line.1[0]).normalized();
+    assert!(way.cross((b - a).normalized()).abs() < 1e-9, "{way:?}");
+}
+
+#[test]
+fn a_broken_shafts_axis_goes_past_its_ends_and_not_into_the_break() {
+    let shaft = cylinder(&Frame::new(Vec3::ZERO, Vec3::X, Vec3::Y), 8.0, 200.0, 1).unwrap();
+    let mut d = plain();
+    d.scale = Some(1.0);
+    let front = d.add_view(ViewKind::Front, None);
+    d.views[0].breaks = vec![Break { along: Along::Horizontal, from: v3(50.0, 0.0, 0.0), to: v3(150.0, 0.0, 0.0) }];
+    let page = made(&d, &shaft);
+    let v = view(&page, front);
+    let mut spans: Vec<(f64, f64)> = page.lines.iter().filter(|(pen, l)| *pen == Pen::Center && (l[0].y - l[l.len() - 1].y).abs() < 1e-9).map(|(_, l)| (l[0].x.min(l[l.len() - 1].x), l[0].x.max(l[l.len() - 1].x))).collect();
+    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let x = |x: f64| v.to_sheet(v3(x, 0.0, 0.0)).x;
+    let want = [(x(0.0) - 3.0, x(0.0) + 50.0), (x(200.0) - 50.0, x(200.0) + 3.0)];
+    assert_eq!(spans.len(), 2, "{spans:?}");
+    for (a, b) in spans.iter().zip(&want) {
+        near(a.0, b.0, 1e-9, "where it starts");
+        near(a.1, b.1, 1e-9, "where it ends");
+    }
+}
+
+#[test]
+fn a_detail_is_twice_its_own_views_scale() {
+    let mut d = plain();
+    d.scale = Some(0.5);
+    let top = d.add_view(ViewKind::Top, None);
+    let detail = |of: u32, letter: &str| ViewKind::Detail { of, center: v3(10.0, 16.0, 0.0), radius: 3.0, letter: letter.into() };
+    let one = d.add_view(detail(top, "B"), None);
+    let own = d.add_view(ViewKind::Front, None);
+    d.views[2].scale = Some(0.2);
+    let two = d.add_view(detail(own, "C"), None);
+    let page = made(&d, &block());
+    near(view(&page, one).scale, 1.0, 1e-12, "of one at the sheet's scale");
+    // A view's own scale is times the sheet's.
+    near(view(&page, own).scale, 0.1, 1e-12, "a fifth of the sheet's");
+    near(view(&page, two).scale, 0.2, 1e-12, "of one at its own");
 }
 
 #[test]

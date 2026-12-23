@@ -231,44 +231,47 @@ fn onto_outline(surface: &Surface, p: Vec3, toward: Vec3) -> Vec3 {
 
 /// Splits a run of points along a curve into what's seen and what's hidden, adding each piece to `seen` or `hidden`.
 /// Between samples whose answers differ, the change is found by halving. Points closer together than `step` in the
-/// view aren't sampled further.
-fn split_by_sight(points: &[Vec3], view: &ViewFrame, screen: &Screen, margin: f64, step: f64, seen: &mut Vec<Vec<Vec2>>, hidden: Option<&mut Vec<Vec<Vec2>>>) {
+/// view aren't sampled further. `off` moves each point to where it's looked at from, if that isn't where it is.
+fn split_by_sight(points: &[Vec3], off: &[Vec3], view: &ViewFrame, screen: &Screen, margin: f64, step: f64, seen: &mut Vec<Vec<Vec2>>, hidden: Option<&mut Vec<Vec<Vec2>>>) {
     if points.len() < 2 {
         return;
     }
-    let hidden_at = |p: Vec3| screen.covered(view.flat(p), view.depth(p), margin);
+    let hidden_at = |(p, o): (Vec3, Vec3)| screen.covered(view.flat(p + o), view.depth(p + o), margin);
+    let off_at = |i: usize| off.get(i).copied().unwrap_or(Vec3::ZERO);
     // Every sample, close enough together in the view.
-    let mut samples: Vec<Vec3> = vec![points[0]];
-    for w in points.windows(2) {
+    let mut samples: Vec<(Vec3, Vec3)> = vec![(points[0], off_at(0))];
+    for (i, w) in points.windows(2).enumerate() {
+        let (from, to) = (off_at(i), off_at(i + 1));
         let n = ((view.flat(w[1]) - view.flat(w[0])).norm() / step).ceil().clamp(1.0, 2000.0) as usize;
         for k in 1..=n {
-            samples.push(w[0] + (w[1] - w[0]) * (k as f64 / n as f64));
+            let t = k as f64 / n as f64;
+            samples.push((w[0] + (w[1] - w[0]) * t, from + (to - from) * t));
         }
     }
     let states: Vec<bool> = samples.iter().map(|p| hidden_at(*p)).collect();
     let mut runs: Vec<(bool, Vec<Vec2>)> = Vec::new();
-    let mut current: Vec<Vec2> = vec![view.flat(samples[0])];
+    let mut current: Vec<Vec2> = vec![view.flat(samples[0].0)];
     let mut state = states[0];
     for i in 1..samples.len() {
         if states[i] == state {
-            current.push(view.flat(samples[i]));
+            current.push(view.flat(samples[i].0));
             continue;
         }
         // Where it changes, between this sample and the last.
         let (mut a, mut b) = (samples[i - 1], samples[i]);
         for _ in 0..24 {
-            let m = (a + b) * 0.5;
+            let m = ((a.0 + b.0) * 0.5, (a.1 + b.1) * 0.5);
             if hidden_at(m) == state {
                 a = m;
             } else {
                 b = m;
             }
         }
-        let at = view.flat((a + b) * 0.5);
+        let at = view.flat((a.0 + b.0) * 0.5);
         current.push(at);
         runs.push((state, std::mem::take(&mut current)));
         current.push(at);
-        current.push(view.flat(samples[i]));
+        current.push(view.flat(samples[i].0));
         state = states[i];
     }
     runs.push((state, current));
@@ -374,9 +377,9 @@ pub fn project(body: &Body, view: &ViewFrame, chord: f64, hidden: bool) -> cores
             continue;
         }
         if smooth && !outline {
-            split_by_sight(line, view, &screen, margin, step, &mut out.tangent, None);
+            split_by_sight(line, &[], view, &screen, margin, step, &mut out.tangent, None);
         } else {
-            split_by_sight(line, view, &screen, margin, step, &mut out.visible, hidden.then_some(&mut out.hidden));
+            split_by_sight(line, &[], view, &screen, margin, step, &mut out.visible, hidden.then_some(&mut out.hidden));
         }
         // A circle seen face on.
         if let Curve::Circle { frame, radius } = &body.edges[e].curve {
@@ -456,7 +459,17 @@ pub fn project(body: &Body, view: &ViewFrame, chord: f64, hidden: bool) -> cores
         }
         let surface = &body.faces[face].surface;
         let points: Vec<Vec3> = run.iter().map(|k| onto_outline(surface, point_on[k], view.toward)).collect();
-        split_by_sight(&points, view, &screen, margin, step, &mut out.visible, hidden.then_some(&mut out.hidden));
+        // One traced on the mesh is a little inside the surface, and just beside it, the mesh in front reaches farther out: so it's
+        // looked at from just off the surface, clear of its own face. How far that is, is no more than the mesh is off.
+        let off: Vec<Vec3> = points
+            .iter()
+            .map(|p| {
+                let n = surface.normal(surface.project(*p)) * if body.faces[face].flipped { -1.0 } else { 1.0 };
+                let flat = n - view.toward * n.dot(view.toward);
+                if flat.norm() > 0.5 { flat.normalized() * margin } else { Vec3::ZERO }
+            })
+            .collect();
+        split_by_sight(&points, &off, view, &screen, margin, step, &mut out.visible, hidden.then_some(&mut out.hidden));
     }
     // A line drawn twice, or a hidden one lying under one that's seen, as a back face's edge behind its front's, is drawn
     // once, as seen.
