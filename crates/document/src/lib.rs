@@ -15,7 +15,9 @@
 
 use coreshape::blend::{chamfer_with, fillet_with, BlendOptions};
 use coreshape::boolean::{intersect, split_by_sheet, subtract, trim_sheet, trim_sheet_by_plane, union, BoolOp, Keep};
-use coreshape::multi::{boolean_many, merged_tools, sweep, sweep_along, PathCurve, PathStep};
+use coreshape::multi::{boolean_many, merged_tools, sweep, PathStep};
+use coreshape::sweep_path::{path_of_steps, sweep_path, SweepOptions};
+use coreshape::PathPiece;
 use coreshape::build::{
     box_solid, cone_frustum, cylinder, extrude, revolve, sphere, torus, SLOT_END_CAP, SLOT_SEG_BASE, SLOT_START_CAP,
 };
@@ -50,8 +52,11 @@ pub mod sha256;
 pub mod trace;
 mod rib;
 mod sheet_metal;
+mod sweep;
 mod thin;
 mod up_to;
+pub use sweep::{SweepHow, SweepTurning};
+use sweep::{how_items, path_from_sketch, read_how, surface_to_keep_to, HOW_FIELDS};
 pub use sheet_metal::{Alignment, BendPosition, Corner, FlatBend, FlatEdge, FlatPattern, HemKind};
 use keys::Keys;
 pub use file_text::FileText;
@@ -891,8 +896,8 @@ pub enum Op {
     /// With `thin` it lofts walls through the sections' outlines or open curves, each as thick as it says in its own
     /// section's plane: see `Thin`.
     Loft { sections: Vec<LoftSection>, mode: Mode, thin: Option<Thin>, shape: LoftShape },
-    /// Sweeps a sketch along a smooth path of lines and arcs: steps from the sketch plane, heading along its normal, or a
-    /// sketch's curves, or a part's edges. See `SweepPath`. With `thin` it sweeps a wall along the sketch's outlines and
+    /// Sweeps a sketch along a path: steps from the sketch plane, heading along its normal, or a sketch's curves, or a
+    /// part's edges, of any kind and with corners, which are mitred. See `SweepPath`. With `thin` it sweeps a wall along the sketch's outlines and
     /// open curves in place of its regions: see `Thin`.
     Sweep { sketch: FeatureId, path: SweepPath, mode: Mode, thin: Option<Thin> },
     /// Sweeps a sketch along a helix around an axis: a spring, a thread or a twisted bar. `pitch` is how far along the axis
@@ -1207,6 +1212,8 @@ pub enum SweepPath {
     Sketch(FeatureId),
     /// Edges of a part, end to end.
     Edges(EdgeSelect),
+    /// One of those, with the profile turning along it other than by staying square to it.
+    Turning(Box<SweepTurning>),
 }
 
 /// Where a pattern's copies go. `count` includes the original.
@@ -1364,7 +1371,7 @@ impl Op {
             || matches!(self, Op::Sweep { sketch, thin: Some(_), .. } if *sketch == id)
             || matches!(self, Op::Loft { sections, thin: Some(_), .. } if sections.iter().any(|s| s.sketch == id && s.region.is_none()))
             || matches!(self, Op::Loft { shape, .. } if shape.guides.contains(&id))
-            || matches!(self, Op::Sweep { path: SweepPath::Sketch(along), .. } if *along == id)
+            || matches!(self, Op::Sweep { path, .. } if path.sketches().contains(&id))
             || matches!(self, Op::SheetMetal { sketch, .. } | Op::Bend { sketch, .. } | Op::Rib { sketch, .. } if *sketch == id)
     }
 
@@ -1433,11 +1440,7 @@ impl Op {
             }
             Op::Sweep { sketch, path, .. } => {
                 out.push(*sketch);
-                match path {
-                    SweepPath::Steps(_) => {}
-                    SweepPath::Sketch(id) => out.push(*id),
-                    SweepPath::Edges(edges) => edges.references(&mut out),
-                }
+                path.references(&mut out);
             }
             Op::Helix { sketch, .. } | Op::Fill { sketch } | Op::SheetMetal { sketch, .. } | Op::Tab { sketch } | Op::Bend { sketch, .. } | Op::Rib { sketch, .. } => out.push(*sketch),
             Op::Loft { sections, shape, .. } => {
@@ -1600,18 +1603,7 @@ impl Op {
             Op::Thicken { thickness, .. } => out.push(thickness),
             Op::Sweep { path, thin, .. } => {
                 out.extend(thin.iter().map(|t| &t.thickness));
-                match path {
-                    SweepPath::Steps(steps) => {
-                        for step in steps {
-                            match step {
-                                SweepStep::Line { length } => out.push(length),
-                                SweepStep::Arc { radius, degrees, toward_degrees } => out.extend([radius, degrees, toward_degrees]),
-                            }
-                        }
-                    }
-                    SweepPath::Sketch(_) => {}
-                    SweepPath::Edges(edges) => edges.collect_exprs(&mut out),
-                }
+                path.collect_exprs(&mut out);
             }
             Op::Pattern { along, .. } => match along {
                 PatternPath::Linear { count, spacing, .. } => out.extend([count, spacing]),
@@ -3036,9 +3028,8 @@ impl Document {
         let list: Vec<FeatureId> = match op {
             Op::Extrude { sketch, regions, .. } => sketch.iter().copied().chain(regions.iter().map(|r| r.sketch)).collect(),
             Op::Revolve { sketch, regions, .. } => std::iter::once(*sketch).chain(regions.iter().map(|r| r.sketch)).collect(),
-            Op::Sweep { sketch, path: SweepPath::Sketch(along), .. } => vec![*sketch, *along],
-            Op::Sweep { sketch, .. }
-            | Op::Helix { sketch, .. }
+            Op::Sweep { sketch, path, .. } => std::iter::once(*sketch).chain(path.sketches()).collect(),
+            Op::Helix { sketch, .. }
             | Op::Fill { sketch }
             | Op::Trim { tool: TrimTool::Sketch(sketch), .. }
             | Op::SheetMetal { sketch, .. }
@@ -3324,7 +3315,8 @@ impl Document {
             let makes_its_own = |f: &FeatureId| self.feature(*f).is_some_and(|g| matches!(g.op.mode(), Some(Mode::NewBody | Mode::Surface)));
             // So does one made from faces or edges, which can be on any part.
             let looks_around = matches!(&feature.op, Op::Extrude { end, faces, .. } if *end != ExtrudeEnd::Blind || !faces.is_empty())
-                || matches!(&feature.op, Op::Sweep { path: SweepPath::Edges(_), .. } | Op::Hole { end: HoleEnd::UpTo(_), .. } | Op::Hole { at: HoleAt::Cylinder { .. }, .. })
+                || matches!(&feature.op, Op::Sweep { path, .. } if path.looks_around())
+                || matches!(&feature.op, Op::Hole { end: HoleEnd::UpTo(_), .. } | Op::Hole { at: HoleAt::Cylinder { .. }, .. })
                 || matches!(&feature.op, Op::Split { tool: SplitTool::Face(_), .. });
             let independent = match &feature.op {
                 Op::Thicken { .. } => false,
@@ -3365,9 +3357,11 @@ impl Document {
                     let sketches: Vec<FeatureId> = std::iter::once(*sketch).chain(regions.iter().map(|r| r.sketch)).collect();
                     hash_text(body_key ^ mixed(&sketches), &own)
                 }
-                Op::Sweep { sketch, path: SweepPath::Sketch(along), .. } => hash_text(body_key ^ mixed(&[*sketch, *along]), &own),
-                Op::Sweep { sketch, .. }
-                | Op::Helix { sketch, .. }
+                Op::Sweep { sketch, path, .. } => {
+                    let sketches: Vec<FeatureId> = std::iter::once(*sketch).chain(path.sketches()).collect();
+                    hash_text(body_key ^ mixed(&sketches), &own)
+                }
+                Op::Helix { sketch, .. }
                 | Op::Fill { sketch }
                 | Op::Trim { tool: TrimTool::Sketch(sketch), .. }
                 | Op::SheetMetal { sketch, .. }
@@ -3808,18 +3802,15 @@ impl Document {
                     None => (out.closed(*sketch, "a sweep")?, Vec::new()),
                 };
                 let SketchOutput { frame, by_entity, .. } = out;
-                let along: Option<Vec<PathCurve>> = match path {
-                    SweepPath::Steps(_) => None,
-                    SweepPath::Sketch(id) => Some(path_from_sketch(*id, &sketch_output(id)?)?),
-                    SweepPath::Edges(query) => {
-                        let everything = whole().ok_or_else(|| Error::InvalidInput("a sweep along edges needs a part to take them from".into()))?;
-                        Some(path_from_edges(&everything, &select_edges(query, &everything, env)?)?)
-                    }
+                let (along, how) = path.parts();
+                let from_sketch = |id: &FeatureId, what: &str| -> Result<Vec<PathPiece>> {
+                    let out = sketch_output(id)?;
+                    path_from_sketch(*id, &out.frame, &out.open, &out.profiles, what)
                 };
-                let no_steps = Vec::new();
-                let steps = match path {
-                    SweepPath::Steps(steps) => steps,
-                    _ => &no_steps,
+                let everything = || whole().ok_or_else(|| Error::InvalidInput("a sweep along edges needs a part to take them from".into()));
+                let steps = match along {
+                    SweepPath::Steps(steps) => steps.as_slice(),
+                    _ => &[],
                 };
                 let steps = steps
                     .iter()
@@ -3834,12 +3825,40 @@ impl Document {
                         })
                     })
                     .collect::<Result<Vec<PathStep>>>()?;
+                let pieces: Option<Vec<PathPiece>> = match along {
+                    SweepPath::Steps(_) if how.is_none() => None,
+                    SweepPath::Steps(_) => Some(path_of_steps(&frame, &steps)?),
+                    SweepPath::Sketch(id) => Some(from_sketch(id, "a sweep's path")?),
+                    SweepPath::Edges(query) => {
+                        let body = everything()?;
+                        Some(select_edges(query, &body, env)?.into_iter().map(|e| PathPiece::of_edge(&body, e)).collect::<Result<_>>()?)
+                    }
+                    SweepPath::Turning(_) => return Err(Error::InvalidInput("a sweep's profile can turn in one way, not two".into())),
+                };
+                let guide = match how {
+                    Some(SweepHow::Guide(id)) => Some(from_sketch(id, "a sweep's guide")?),
+                    _ => None,
+                };
+                let face = match how {
+                    Some(SweepHow::Face(key)) => Some(surface_to_keep_to(&*everything()?, key)?),
+                    _ => None,
+                };
+                let options = SweepOptions {
+                    keep_orientation: matches!(how, Some(SweepHow::KeepOrientation)),
+                    twist: match how {
+                        Some(SweepHow::TwistDegrees(e)) => num(e, env)?.to_radians(),
+                        Some(SweepHow::TwistTurns(e)) => num(e, env)? * std::f64::consts::TAU,
+                        _ => 0.0,
+                    },
+                    guide: guide.as_deref(),
+                    face: face.as_ref(),
+                };
                 let tools = list
                     .iter()
                     .enumerate()
                     .map(|(k, p)| {
-                        let made = match &along {
-                            Some(pieces) => sweep_along(p, &frame, pieces, tag),
+                        let made = match &pieces {
+                            Some(pieces) => sweep_path(p, &frame, pieces, &options, tag),
                             None => sweep(p, &frame, &steps, tag),
                         };
                         if thin.is_some() {
@@ -4879,59 +4898,6 @@ fn with_region(mut body: Body, region: u32) -> Body {
         }
     }
     body
-}
-
-/// A sketch's curves as a sweep's path, in space: its open curves, or else the outline of its one region.
-fn path_from_sketch(id: FeatureId, out: &SketchOutput) -> Result<Vec<PathCurve>> {
-    let outlines: usize = out.profiles.iter().map(|p| 1 + p.holes.len()).sum();
-    if !out.open.is_empty() && outlines > 0 {
-        return Err(Error::InvalidInput(format!("a sweep's path is one chain of curves, and f{} has {outlines} closed outline(s) as well as open curves", id.0)));
-    }
-    if out.open.is_empty() && outlines != 1 {
-        return Err(Error::InvalidInput(format!("a sweep's path is one chain of curves, and f{} has {outlines} closed outlines", id.0)));
-    }
-    let wires: Vec<&Wire> = if out.open.is_empty() { vec![&out.profiles[0].outer] } else { out.open.iter().collect() };
-    let f = &out.frame;
-    let mut pieces = Vec::new();
-    for seg in wires.iter().flat_map(|w| &w.segs) {
-        pieces.push(match seg.geom {
-            SegGeom::Line { a, b } => PathCurve::Line { from: f.point(a.x, a.y, 0.0), to: f.point(b.x, b.y, 0.0) },
-            SegGeom::Arc { center, radius, a0, a1 } => PathCurve::Arc {
-                center: f.point(center.x, center.y, 0.0),
-                axis: if a1 > a0 { f.z } else { -f.z },
-                from: f.point(center.x + radius * a0.cos(), center.y + radius * a0.sin(), 0.0),
-                angle: (a1 - a0).abs(),
-            },
-            SegGeom::Spline(_) => {
-                return Err(Error::InvalidInput(format!("a sweep's path can be lines and arcs for now, and f{} has a spline or an ellipse in it", id.0)))
-            }
-        });
-    }
-    Ok(pieces)
-}
-
-/// A part's edges as a sweep's path.
-fn path_from_edges(body: &Body, edges: &[usize]) -> Result<Vec<PathCurve>> {
-    edges
-        .iter()
-        .map(|&e| {
-            let edge = &body.edges[e];
-            let (a, b) = (body.vertices[edge.v0], body.vertices[edge.v1]);
-            match &edge.curve {
-                Curve::Line { .. } => Ok(PathCurve::Line { from: a, to: b }),
-                Curve::Circle { frame, .. } => Ok(PathCurve::Arc { center: frame.origin, axis: frame.z, from: a, angle: edge.t1 - edge.t0 }),
-                other => {
-                    let m = edge.eval_mid();
-                    let kind = match other {
-                        Curve::Ellipse { .. } => "an ellipse",
-                        Curve::Spline(_) => "a spline",
-                        _ => "an intersection curve",
-                    };
-                    Err(Error::InvalidInput(format!("a sweep's path can be lines and arcs for now, and the edge through ({:.3}, {:.3}, {:.3}) is {kind}", m.x, m.y, m.z)))
-                }
-            }
-        })
-        .collect()
 }
 
 /// An extruded face's walls and ends, named for it. A wall swept from segment `id` is `wall.entry`, holding the faces
@@ -6073,6 +6039,7 @@ pub fn op_value(op: &Op) -> Value {
         }
         Op::Sweep { sketch, path, mode, thin } => {
             let mut items = vec![("type", Value::str("sweep")), ("sketch", Value::Num(sketch.0 as f64)), ("path", sweep_path_value(path)), ("mode", mode_value(*mode))];
+            items.extend(how_items(path.parts().1));
             items.extend(thin.as_ref().map(|t| ("thin", thin_value(t))));
             Value::obj(items)
         }
@@ -6203,6 +6170,7 @@ fn sweep_path_value(path: &SweepPath) -> Value {
         ),
         SweepPath::Sketch(id) => Value::obj(vec![("sketch", Value::Num(id.0 as f64))]),
         SweepPath::Edges(edges) => Value::obj(vec![("edges", edge_select_value(edges))]),
+        SweepPath::Turning(t) => sweep_path_value(&t.along),
     }
 }
 
@@ -6644,7 +6612,12 @@ pub fn read_op(v: &Value, extra: &[&str]) -> Result<Op> {
             Ok(Op::Loft { sections, mode: read_mode(v)?, thin: read_thin(v)?, shape })
         }
         "sweep" => {
-            with(&["type", "sketch", "path", "mode", "thin"])?;
+            with(&[&["type", "sketch", "path", "mode", "thin"], HOW_FIELDS.as_slice()].concat())?;
+            let how = read_how(v)?;
+            let turning = |path: SweepPath| match how {
+                Some(how) => path.turning(how),
+                None => path,
+            };
             let given = field(v, "path", "a sweep")?;
             if given.as_array().is_none() {
                 let path = if given.get("sketch").is_some() {
@@ -6656,7 +6629,7 @@ pub fn read_op(v: &Value, extra: &[&str]) -> Result<Op> {
                 } else {
                     return Err(Error::InvalidInput("a sweep's path is a list of steps, {\"sketch\": 5} or {\"edges\": selection}".into()));
                 };
-                return Ok(Op::Sweep { sketch: read_sketch_id(v)?, path, mode: read_mode(v)?, thin: read_thin(v)? });
+                return Ok(Op::Sweep { sketch: read_sketch_id(v)?, path: turning(path), mode: read_mode(v)?, thin: read_thin(v)? });
             }
             let mut path = Vec::new();
             for step in given.as_array().unwrap_or_default() {
@@ -6674,7 +6647,7 @@ pub fn read_op(v: &Value, extra: &[&str]) -> Result<Op> {
                     return Err(Error::InvalidInput("a sweep step is {\"line\": length} or {\"arc_radius\": r, \"degrees\": a, \"toward_degrees\": d}".into()));
                 }
             }
-            Ok(Op::Sweep { sketch: read_sketch_id(v)?, path: SweepPath::Steps(path), mode: read_mode(v)?, thin: read_thin(v)? })
+            Ok(Op::Sweep { sketch: read_sketch_id(v)?, path: turning(SweepPath::Steps(path)), mode: read_mode(v)?, thin: read_thin(v)? })
         }
         "pattern" => {
             let of = read_ids(v)?;

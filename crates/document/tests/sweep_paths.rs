@@ -165,26 +165,15 @@ fn what_it_cant_follow_it_says() {
     // Starting away from the profile's plane.
     let why = attempt(Placement::xy(0.0), vec![open([0.0, 2.0], vec![line(0.0, 10.0)])]);
     assert!(why.contains("starts 2.0000 from the profile's plane"), "{why}");
-    // Leaving it at a slant.
-    let why = attempt(Placement::xy(0.0), vec![open([0.0, 0.0], vec![line(5.0, 5.0)])]);
-    assert!(why.contains("45.000 degrees from square"), "{why}");
-    // A corner.
-    let why = attempt(Placement::xy(0.0), vec![open([0.0, 0.0], vec![line(0.0, 10.0), line(5.0, 10.0)])]);
-    assert!(why.contains("corner of 90.000 degrees at (0.0000, 0.0000, 10.0000)"), "{why}");
-    // A spline.
-    let why = attempt(Placement::xy(0.0), vec![open([0.0, 0.0], vec![Move::Spline { through: vec![point(1.0, 5.0), point(0.0, 10.0)] }])]);
-    assert!(why.contains("lines and arcs for now"), "{why}");
+    // Leaving it along the plane itself.
+    let why = attempt(Placement::xy(0.0), vec![open([0.0, 0.0], vec![line(5.0, 0.0)])]);
+    assert!(why.contains("sets off along the profile's plane"), "{why}");
+    // A bend tighter than the profile.
+    let why = attempt(Placement::xy(0.0), vec![open([0.0, 0.0], vec![Move::Spline { through: vec![point(0.2, 10.0), point(0.9, 0.0)] }])]);
+    assert!(why.contains("too tight"), "{why}");
     // Two pieces apart.
     let why = attempt(Placement::xy(0.0), vec![open([0.0, 0.0], vec![line(0.0, 10.0)]), open([5.0, 20.0], vec![line(5.0, 30.0)])]);
     assert!(why.contains("don't join"), "{why}");
-
-    // A part's edges with corners, as a block's top outline has.
-    let mut doc = Document::new();
-    let block = doc.add(Op::solid(Primitive::Box { dx: 10.0.into(), dy: 6.0.into(), dz: 4.0.into() }, Placement::xy(0.0), Mode::Add)).unwrap();
-    let profile = doc.add(Op::sketch(Placement::new(point3(5.0, 0.0, 4.0), point3(1.0, 0.0, 0.0), point3(0.0, 1.0, 0.0)), vec![circle(0.5)])).unwrap();
-    doc.add(sweep(profile, SweepPath::Edges(EdgeSelect::OnFace(block.end_cap())), Mode::NewBody)).unwrap();
-    let why = failure(&mut doc);
-    assert!(why.contains("corner of 90.000 degrees"), "{why}");
 }
 
 #[test]
