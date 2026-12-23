@@ -26,7 +26,7 @@ pub(crate) struct Chain {
     pub(crate) id: u32,
 }
 
-fn split_span(h: &[Hom], s: f64) -> (Vec<Hom>, Vec<Hom>) {
+pub(crate) fn split_span(h: &[Hom], s: f64) -> (Vec<Hom>, Vec<Hom>) {
     let n = h.len();
     let mut work = h.to_vec();
     let (mut left, mut right) = (vec![Hom::ZERO; n], vec![Hom::ZERO; n]);
@@ -40,7 +40,7 @@ fn split_span(h: &[Hom], s: f64) -> (Vec<Hom>, Vec<Hom>) {
     (left, right)
 }
 
-fn elevate(h: &[Hom]) -> Vec<Hom> {
+pub(crate) fn elevate(h: &[Hom]) -> Vec<Hom> {
     let p = h.len() - 1;
     let mut out = Vec::with_capacity(p + 2);
     out.push(h[0]);
@@ -1539,7 +1539,7 @@ fn sides_keep_apart(wires: &[Vec<Arc<Patch>>]) -> Result<()> {
 }
 
 /// A frame for a patch that's flat, whose normal is the patch's.
-fn flat_frame(patch: &Patch) -> Option<Frame> {
+pub(crate) fn flat_frame(patch: &Patch) -> Option<Frame> {
     if !patch.is_polynomial() {
         return None;
     }
