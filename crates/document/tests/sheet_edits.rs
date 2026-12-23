@@ -155,7 +155,7 @@ fn two_sheets_trimmed_by_each_other() {
     let mut doc = Document::new();
     let p = plate(&mut doc, 0.0, 10.0);
     let w = wall(&mut doc, 4.0, 0.0, 6.0);
-    let mut sum = 0.0;
+    let mut got = Vec::new();
     let t = doc.with(Op::MutualTrim { tool: id(w), keep: TrimKeep::Outside, keep_tool: TrimKeep::Outside });
     doc.set_scope(t, vec![id(p)]).unwrap();
     for keep in [TrimKeep::Outside, TrimKeep::Inside] {
@@ -163,10 +163,14 @@ fn two_sheets_trimmed_by_each_other() {
             doc.edit(t, Op::MutualTrim { tool: id(w), keep, keep_tool }).unwrap();
             let o = ok(&mut doc);
             assert_eq!((o.bodies.len(), o.bodies[0].body.faces.len()), (1, 2));
-            sum += area(&o, p);
+            got.push(area(&o, p));
         }
     }
-    near(sum, 2.0 * (60.0 + 48.0), "each part twice");
+    // 24 or 36 of the plate, with 18 or 30 of the wall.
+    got.sort_by(f64::total_cmp);
+    for (a, b) in got.iter().zip([42.0, 54.0, 54.0, 66.0]) {
+        near(*a, b, "each part with each");
+    }
     round_trip(&mut doc);
     doc.edit(t, Op::MutualTrim { tool: id(w), keep: TrimKeep::Both, keep_tool: TrimKeep::Outside }).unwrap();
     assert!(fails(&mut doc).contains("one side of each"));

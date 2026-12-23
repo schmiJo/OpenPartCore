@@ -131,6 +131,8 @@ fn tubes_and_cones_and_curved_panels() {
     let side = edges(&panel, &f, |q| q.x < 0.1);
     let out = extend_sheet(&panel, &side, 4.0).unwrap();
     near(area(&out), (2.5 * PI + 4.0) * 6.0, "round");
+    // By a whole turn and an eighth it would come out looking as if it had gone an eighth.
+    assert!(extend_sheet(&panel, &side, 5.0 * TAU * 1.125).is_err());
     // Past half a turn it takes two faces, and past a whole one it runs into itself.
     let out = extend_sheet(&panel, &side, 3.0 * PI).unwrap();
     sound(&out);

@@ -173,6 +173,32 @@ fn panels_tapered() {
     }
 }
 
+/// A slot too narrow to be given a thickness inside, so whichever way its faces look decides which side the solid goes. Turned
+/// over, and drafted by the opposite angle, it has to come out in the same place.
+#[test]
+fn a_narrow_slot_tapers_the_same_from_either_side() {
+    let slot = chain(&[v2(0.0, 10.0), v2(0.0, 0.0), v2(1.0, 0.0), v2(1.0, 10.0)], 5.0);
+    let f = turned();
+    let up = f.dir_to_world(Vec3::Z);
+    let over = turned_over(&slot);
+    for a in [2f64.to_radians(), -2f64.to_radians()] {
+        let one = draft_sheet(&slot, &[0, 1, 2], up, f.origin, a).unwrap();
+        let two = draft_sheet(&over, &[0, 1, 2], up, f.origin, -a).unwrap();
+        sound(&one);
+        sound(&two);
+        near(area(&one), area(&two), "either way round");
+        for v in &one.vertices {
+            assert!(two.vertices.iter().any(|w| w.dist(*v) < 1e-6), "{v:?} is somewhere else");
+        }
+        // The far ends lean apart or together by the height's tangent, each side.
+        let wide = |b: &Body| {
+            let tops: Vec<Vec3> = b.vertices.iter().map(|v| f.to_local(*v)).filter(|q| q.z > 4.9 && q.y > 5.0).collect();
+            (tops[0].x - tops[1].x).abs()
+        };
+        near((wide(&one) - 1.0).abs(), 10.0 * a.abs().tan(), "how wide it is at the top");
+    }
+}
+
 #[test]
 fn folded_panels_thickened() {
     let l = ell();
