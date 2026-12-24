@@ -2,10 +2,10 @@
 //! feature added gives the part before it, a helix's volume has a closed form, and a thick layer's mesh has to agree with
 //! its exact volume. A refusal isn't a failure, and gets counted. A wrong answer is.
 //!
-//! `cargo run --release --example fuzz_features -- <count> [delete|helix|thicken|offset|curved]`, or `-- one <kind> <seed>` to look at one.
+//! `cargo run --release --example fuzz_features -- <count> [delete|helix|thicken|offset|curved|necks]`, or `-- one <kind> <seed>` to look at one.
 
 use coreshape::boolean::{subtract, union};
-use coreshape::profile::{Profile, Wire};
+use coreshape::profile::{PathBuilder, Profile, Wire};
 use coreshape::*;
 use std::f64::consts::{PI, TAU};
 use std::time::Instant;
@@ -252,7 +252,7 @@ fn offset_curved_case(seed: u64) -> Outcome {
         _ => {
             let c = coreshape::spline::Spline::ellipse_arc(v3(cx, cy, 0.0), Vec3::X, Vec3::Y, r, r * rng.range(0.6, 0.95), 0.0, TAU);
             match c {
-                Ok(c) => extrude(&Profile::new(coreshape::profile::PathBuilder::new(v2(cx + r, cy)).spline_to(c).close()), &Frame::WORLD, h, BASE),
+                Ok(c) => extrude(&Profile::new(PathBuilder::new(v2(cx + r, cy)).spline_to(c).close()), &Frame::WORLD, h, BASE),
                 Err(e) => Err(e),
             }
         }
@@ -262,10 +262,126 @@ fn offset_curved_case(seed: u64) -> Outcome {
 }
 
 fn offset_check(b: Body, w: f64, d: f64, h: f64, mut rng: Rng) -> Outcome {
-    use coreshape::boolean::classify::{BodyLoc, Index};
     let Ok(part) = feature(&b, w, d, h, &mut rng) else { return Outcome::Skipped };
     let distance = rng.range(0.3, (w.min(d).min(h)) * 0.35) * if rng.int(0, 1) == 0 { 1.0 } else { -1.0 };
-    let moved = match offset(&part, distance) {
+    let all = part.aabb().inflated(distance.abs() * 1.2);
+    check_moved(&part, distance, &[all], rng)
+}
+
+/// Two lobes with a neck between them, waisted some way or other and off their middles, moved past half its width, or the
+/// same as a hollow in a block, moved out to where it closes.
+fn neck_case(seed: u64) -> Outcome {
+    let mut rng = Rng::new(seed ^ 0x9EC4);
+    let long = rng.range(12.0, 24.0);
+    let (waist, flare) = (rng.range(1.5, 4.0), rng.range(1.5, 4.0));
+    let along = |x: f64, y: f64, z: f64| Frame::new(v3(x, y, z), Vec3::X, Vec3::Y);
+    let (y, z) = (rng.range(-2.0, 2.0), rng.range(-2.0, 2.0));
+    let wide = waist + flare;
+    // How far the neck runs into each lobe.
+    let deep = 2.0;
+    let whole = long + 2.0 * deep;
+    let mut lone = false;
+    let which = rng.int(0, 5);
+    let neck = match which {
+        // Cones, tip to tip.
+        0 => {
+            let at = whole * rng.range(0.4, 0.6);
+            let path = PathBuilder::new(v2(0.0, 0.0)).line_to(v2(wide, 0.0)).line_to(v2(waist, at)).line_to(v2(wide, whole)).line_to(v2(0.0, whole)).close();
+            revolve(&Profile::new(path), &along(0.0, y, z), TAU, TOOL)
+        }
+        // An arc all the way.
+        1 => {
+            let r = (whole * whole / 4.0 + flare * flare) / (2.0 * flare);
+            let path = PathBuilder::new(v2(0.0, 0.0)).line_to(v2(wide, 0.0)).arc_to(v2(wide, whole), v2(waist + r, whole / 2.0), false).line_to(v2(0.0, whole)).close();
+            revolve(&Profile::new(path), &along(0.0, y, z), TAU, TOOL)
+        }
+        // A rod, for a fillet at each end.
+        2 => cylinder(&along(0.0, y, z), waist, whole, TOOL),
+        // Lofted, round and square.
+        3 => {
+            let c = |r: f64| Profile::new(Wire::circle(v2(0.0, 0.0), r));
+            loft(&[(&c(wide), along(0.0, y, z)), (&c(waist), along(whole * 0.5, y, z)), (&c(wide * rng.range(0.8, 1.2)), along(whole, y, z))], TOOL)
+        }
+        4 => {
+            let k = rng.range(1.0, 1.6);
+            let c = |r: f64| Profile::new(Wire::rect_centered(2.0 * r * k, 2.0 * r));
+            lone = rng.int(0, 1) == 0;
+            loft(&[(&c(wide), along(0.0, y, z)), (&c(waist), along(whole * 0.5, y, z)), (&c(wide), along(whole, y, z))], TOOL)
+        }
+        // Extruded across, between two spline sides.
+        _ => {
+            let side = |s: f64, back: bool| {
+                let p = |x: f64, y: f64| v3(x, s * y, 0.0);
+                let list = vec![p(0.0, wide), p(whole * 0.25, wide), p(whole * 0.5, 2.0 * waist - wide), p(whole * 0.75, wide), p(whole, wide)];
+                let c = coreshape::spline::Spline::new(3, vec![0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 2.0, 2.0, 2.0], list, vec![1.0; 5]).unwrap();
+                if back { c.reversed() } else { c }
+            };
+            lone = rng.int(0, 1) == 0;
+            let path = PathBuilder::new(v2(0.0, -wide)).spline_to(side(-1.0, false)).line_to(v2(whole, wide)).spline_to(side(1.0, true)).close();
+            extrude(&Profile::new(path), &Frame { origin: v3(0.0, y, z - 6.0), ..Frame::WORLD }, 12.0, TOOL)
+        }
+    };
+    let Ok(neck) = neck else { return Outcome::Skipped };
+    let filleted = neck.faces.iter().all(|f| matches!(f.surface, Surface::Cylinder { .. } | Surface::Plane(_)));
+    let mut shapes: Vec<(&str, f64)> = Vec::new();
+    let mut lobe = |x: f64, way: f64| -> Result<Body> {
+        // Mostly room enough for what the neck leaves on it.
+        let size = wide + 1.9 * waist + rng.range(1.0, 5.0);
+        let kind = rng.int(0, 2);
+        shapes.push((["block", "ball", "drum"][kind as usize], size));
+        match kind {
+            0 => box_solid(&at(if way < 0.0 { x - 2.0 * size } else { x }, -size, -size), 2.0 * size, 2.0 * size, 2.0 * size, BASE),
+            1 => {
+                // Far enough in for the neck to reach all round.
+                let reach = wide + 3.0;
+                sphere(&along(x + way * (size * size - reach * reach).max(0.0).sqrt(), 0.0, 0.0), size, BASE)
+            }
+            _ => cylinder(&along(if way < 0.0 { x - size } else { x }, 0.0, 0.0), size, size, BASE),
+        }
+    };
+    let part = if lone {
+        Ok(neck.clone())
+    } else {
+        lobe(deep, -1.0).and_then(|a| union(&a, &neck)).and_then(|a| union(&a, &lobe(deep + long, 1.0)?))
+    };
+    let Ok(mut part) = part else { return Outcome::Skipped };
+    if filleted {
+        let uses = part.edge_uses();
+        let of = |e: usize, f: u32| uses[e].iter().any(|u| part.faces[u.0].tag.feature == f);
+        let rims: Vec<usize> = (0..part.edges.len()).filter(|&e| of(e, TOOL) && of(e, BASE)).collect();
+        match fillet(&part, &rims, flare, TOOL + 1) {
+            Ok(b) => part = b,
+            Err(_) => return Outcome::Skipped,
+        }
+    }
+    let mut distance = -waist * rng.range(1.05, 1.9);
+    if rng.int(0, 3) == 0 {
+        // What's around it instead.
+        let room = part.aabb().inflated(3.0);
+        let size = room.max - room.min;
+        match box_solid(&Frame { origin: room.min, ..Frame::WORLD }, size.x, size.y, size.z, TOOL + 2).and_then(|b| subtract(&b, &part)) {
+            Ok(b) => part = b,
+            Err(_) => return Outcome::Skipped,
+        }
+        distance = -distance;
+    }
+    if std::env::args().nth(1).as_deref() == Some("one") {
+        let name = ["cones", "arc", "filleted rod", "round loft", "rectangular loft", "splines"][which as usize];
+        println!("{name} from {waist} to {wide} over {whole}, at y {y} z {z}, between {shapes:?}, moved {distance}");
+    }
+    let all = part.aabb().inflated(distance.abs() * 1.2);
+    let near = Aabb { min: v3(-1.0, y - wide, z - wide), max: v3(whole + 1.0, y + wide, z + wide) };
+    check_moved(&part, distance, &[all, near], rng)
+}
+
+/// A part moved, held to its distances: `within` says where to look, a hundred and twenty places in each.
+fn check_moved(part: &Body, distance: f64, within: &[Aabb], mut rng: Rng) -> Outcome {
+    use coreshape::boolean::classify::{BodyLoc, Index};
+    if std::env::args().nth(1).as_deref() == Some("one") {
+        let round: Vec<(bool, f64)> = part.faces.iter().filter_map(|f| if let Surface::Sphere { radius, .. } = f.surface { Some((f.flipped, radius)) } else { None }).collect();
+        println!("moved {distance}, spheres (hollow, radius) {round:?}");
+    }
+    let moved = match offset(part, distance) {
         Ok(x) => x,
         Err(e) => return Outcome::Refused(e.to_string()),
     };
@@ -284,17 +400,16 @@ fn offset_check(b: Body, w: f64, d: f64, h: f64, mut rng: Rng) -> Outcome {
         return Outcome::Wrong(format!("mesh {} against {}", mesh_of_moved.volume(), m.volume));
     }
     // The distance from a point to the part's own surface, by its mesh, which is good to the mesh's own chord.
-    let mesh = match tessellate(&part, &TessParams::for_size(part.aabb().diagonal())) {
+    let mesh = match tessellate(part, &TessParams::for_size(part.aabb().diagonal())) {
         Ok(m) => m,
         Err(e) => return Outcome::Wrong(format!("the part doesn't mesh: {e}")),
     };
     let to_surface = |p: Vec3| -> f64 {
         mesh.triangles.iter().map(|t| triangle_distance(p, mesh.positions[t[0] as usize], mesh.positions[t[1] as usize], mesh.positions[t[2] as usize])).fold(f64::INFINITY, f64::min)
     };
-    let (of_part, of_moved) = (Index::new(&part), Index::new(&moved));
-    let bounds = part.aabb().inflated(distance.abs() * 1.2);
+    let (of_part, of_moved) = (Index::new(part), Index::new(&moved));
     let slack = 2e-3 * part.aabb().diagonal();
-    for _ in 0..120 {
+    for bounds in within.iter().flat_map(|b| std::iter::repeat_n(b, 120)) {
         let p = v3(rng.range(bounds.min.x, bounds.max.x), rng.range(bounds.min.y, bounds.max.y), rng.range(bounds.min.z, bounds.max.z));
         let (in_part, in_moved) = (of_part.locate_in_body(p), of_moved.locate_in_body(p));
         // Sharp corners make the result reach further than the distance, by up to the root of 3 at a corner of three square
@@ -364,6 +479,7 @@ fn main() {
             "helix" => helix_case(seed),
             "offset" => offset_case(seed),
             "curved" => offset_curved_case(seed),
+            "necks" => neck_case(seed),
             _ => thicken_case(seed),
         };
         match out {
@@ -376,7 +492,7 @@ fn main() {
     }
     let count: u64 = args.get(1).and_then(|c| c.parse().ok()).unwrap_or(200);
     let only = args.get(2).cloned();
-    let kinds: Vec<(&str, fn(u64) -> Outcome)> = vec![("delete", delete_case), ("helix", helix_case), ("thicken", thicken_case), ("offset", offset_case), ("curved", offset_curved_case)];
+    let kinds: Vec<(&str, fn(u64) -> Outcome)> = vec![("delete", delete_case), ("helix", helix_case), ("thicken", thicken_case), ("offset", offset_case), ("curved", offset_curved_case), ("necks", neck_case)];
     for (name, case) in kinds {
         if only.as_deref().is_some_and(|o| o != name) {
             continue;

@@ -25,6 +25,7 @@ pub mod loft;
 pub mod mass;
 pub mod math;
 pub mod multi;
+mod necks;
 pub mod par;
 pub mod patch;
 pub mod profile;
