@@ -14,8 +14,9 @@ def measured(shape):
         return None
     face = shape.Faces[0]
     kind = type(face.Surface).__name__
-    straight = [e for e in face.Edges if type(e.Curve).__name__ == "Line"]
-    others = [e for e in face.Edges if type(e.Curve).__name__ != "Line"]
+    edges = [e for e in face.Edges if not e.Degenerated]  # A point a face comes to is an edge with no curve.
+    straight = [e for e in edges if type(e.Curve).__name__ == "Line"]
+    others = [e for e in edges if type(e.Curve).__name__ != "Line"]
     if kind == "SurfaceOfExtrusion" and len(straight) == 2 and len(others) == 2 and abs(others[0].Length - others[1].Length) < 1e-9:
         return others[0].Length * straight[0].Length
     if kind == "Sphere" and len(face.Wires) == 1 and all(type(e.Curve).__name__ == "Circle" for e in others) and not straight:
