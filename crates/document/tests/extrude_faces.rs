@@ -301,7 +301,7 @@ fn ellipses_and_splines_go_exactly() {
 }
 
 #[test]
-fn a_face_bounded_by_a_sampled_curve_is_refused_saying_which() {
+fn a_face_bounded_by_a_sampled_curve_goes_too() {
     // A loft from a circle to a square has free-form sides, and a tilted cut through them leaves a flat face whose edge is
     // where a plane meets a free-form surface.
     let mut doc = Document::new();
@@ -314,12 +314,14 @@ fn a_face_bounded_by_a_sampled_curve_is_refused_saying_which() {
     let body = o.body.as_ref().unwrap();
     let flat = find_faces(body, &key("f5:start"));
     assert_eq!(flat.len(), 1, "{:?}", face_keys(body).iter().map(|k| k.text()).collect::<Vec<_>>());
-    let sampled = body.faces[flat[0]].loops.iter().flatten().any(|c| matches!(body.edges[c.edge].curve, Curve::Sampled(_)));
+    assert!(body.faces[flat[0]].loops.iter().flatten().any(|c| matches!(body.edges[c.edge].curve, Curve::Sampled(_))), "the test needs a traced edge");
+    // Its area by Green's theorem over points of the edges themselves.
+    let z = body.faces[flat[0]].outward_normal(Vec3::ZERO);
+    let area: f64 = body.faces[flat[0]].loops.iter().flatten().map(|c| {
+        let n = 8000;
+        (0..n).map(|i| body.coedge_point(*c, i as f64 / n as f64).cross(body.coedge_point(*c, (i + 1) as f64 / n as f64)).dot(z) / 2.0).sum::<f64>()
+    }).sum();
+    let before = vol(body);
     doc.add(Op::extrude_faces(keys(&["f5:start"]), 2.0, Mode::NewBody)).unwrap();
-    if sampled {
-        let why = failure(&mut doc);
-        assert!(why.contains("f5:start") && why.contains("samples"), "{why}");
-    } else {
-        panic!("the cut face's edges all have an exact form, so this test no longer tests the refusal");
-    }
+    near(total(&ok(&mut doc)), before + 2.0 * area, 1e-4, "with the face's own prism");
 }

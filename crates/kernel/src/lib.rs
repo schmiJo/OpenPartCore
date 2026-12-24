@@ -46,6 +46,7 @@ pub mod sweep_path;
 pub mod tess;
 pub mod thicken;
 pub mod topo;
+pub mod traced;
 mod turned;
 pub mod tweak;
 pub mod validate;

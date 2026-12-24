@@ -2151,13 +2151,18 @@ fn project_edge(body: &Body, e: usize, frame: &Frame) -> Result<coreshape_sketch
         let tip = [c[0] + major.x, c[1] + major.y];
         Ok(if whole { G::Ellipse { center: c, major: tip, minor: minor.norm() } } else { G::EllipticalArc { center: c, major: tip, minor: minor.norm(), start: from, end: to } })
     };
-    match &edge.curve {
+    // A traced edge has no exact form, so the spline that keeps to it goes in its place.
+    let followed = match &edge.curve {
+        Curve::Sampled(_) => Some(Curve::Spline(Arc::new(coreshape::traced::follow_traced(edge, &body.vertices)?))),
+        _ => None,
+    };
+    match followed.as_ref().unwrap_or(&edge.curve) {
         Curve::Line { .. } => Ok(if gap(start, end) <= tiny { G::Point { at: start } } else { G::Line { start, end } }),
         Curve::Circle { frame: around, radius } => conic(around.origin, around.x * *radius, around.y * *radius),
         Curve::Ellipse { frame: around, major, minor } => conic(around.origin, around.x * *major, around.y * *minor),
         Curve::Spline(s) => {
             let (u0, u1) = s.domain();
-            let part = if edge.t0 > u0 || edge.t1 < u1 { s.sub(edge.t0.max(u0), edge.t1.min(u1))? } else { (**s).clone() };
+            let part = if followed.is_none() && (edge.t0 > u0 || edge.t1 < u1) { s.sub(edge.t0.max(u0), edge.t1.min(u1))? } else { (**s).clone() };
             let points: Vec<[f64; 2]> = part.points().iter().map(|p| flat(*p)).collect();
             if points.iter().all(|p| gap(*p, points[0]) <= tiny) {
                 return Ok(G::Point { at: points[0] });
@@ -2166,7 +2171,7 @@ fn project_edge(body: &Body, e: usize, frame: &Frame) -> Result<coreshape_sketch
                 .map_err(|why| Error::InvalidInput(format!("its projection isn't a spline a sketch can hold: {why}")))?;
             Ok(G::Spline(Arc::new(shape)))
         }
-        Curve::Sampled(_) => Err(Error::InvalidInput("it's an intersection curve the kernel holds as samples, with no exact form to project".into())),
+        Curve::Sampled(_) => unreachable!("followed by a spline above"),
     }
 }
 
