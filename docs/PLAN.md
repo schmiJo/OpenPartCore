@@ -64,6 +64,7 @@ progress happens on the `next` branch in `.worktrees/next`, so the main working 
 
 | Commit | Change | What to do |
 |---|---|---|
+| Saved imports | Nothing breaking, and nothing in the file format. The kernel gained `coreshape::saved`, and a `Session` `saved_import`, `offer_saved_import` and `import_sources`: a built STEP import as bytes, for opening the document again without reading the file. Change what importing, naming, measuring or meshing gives, and `saved::VERSION` has to go up: `m33_saved.rs` fails until it does | Nothing. An app that keeps the bytes has to do the import again when they're refused |
 | Loft sheets and thin tips | Nothing breaking. The kernel gained `loft_open_through`, `OpenSection`, `loft_walls_to_point`, `WallSection` and `guide_misses`. Refusals of a guide that misses now say where | Nothing |
 | Necks of any shape | Nothing breaking. Offsets and shells part a flared, lofted or extruded neck, inward and outward (`necks.rs`), where they were refused | Nothing |
 | Bites kept in an offset | An offset or shell that filled in a cut, or flattened a boss, that should only have got smaller is refused, saying where. It used to give a part without it | A document with such an offset now shows an error at it: offset before the cut, or by less |

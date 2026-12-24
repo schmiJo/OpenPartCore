@@ -1043,7 +1043,14 @@ mod tests {
                 for (i, key) in keys.iter().enumerate() {
                     let back = FaceKey::parse(&key.text()).unwrap();
                     let found = find_faces(&body, &back);
-                    let halves = found.iter().all(|&f| keys[f] == *key && body.faces[f].surface == body.faces[i].surface);
+                    // Halves of a turned face can each have been worked out on their own, and then differ in their last digits.
+                    let same = |f: usize| {
+                        let s = &body.faces[i].surface;
+                        body.faces[f].surface == *s
+                            || (body.faces[f].surface.name() == s.name()
+                                && body.faces[f].loops.iter().flatten().all(|c| (0..=8).all(|k| s.sdf(body.coedge_point(*c, k as f64 / 8.0)).abs() < 1e-7)))
+                    };
+                    let halves = found.iter().all(|&f| keys[f] == *key && same(f));
                     assert!(found.contains(&i) && halves, "{} {values:?}: {} picks {found:?}", m.id, key.text());
                 }
             }
@@ -1062,8 +1069,8 @@ mod tests {
         let mut rng = coreshape::Rng::new(78);
         let (mut compared, mut kept, mut lost, mut moved) = (0usize, 0usize, Vec::new(), Vec::new());
         for m in models::catalog() {
-            // The crossing walls demo is left out as well: faces going away as a slider moves is its whole point.
-            if m.id == "crossed" || m.id == "walls" {
+            // The crossing walls and the parted neck are left out as well: faces going away as a slider moves is their whole point.
+            if m.id == "crossed" || m.id == "walls" || m.id == "neck" {
                 continue;
             }
             // The slowest ones get fewer tries, as this is the same check on each.
@@ -1160,5 +1167,42 @@ mod crossing_walls_demo {
             let v = coreshape::mass_properties(o.body.as_ref().unwrap()).volume;
             assert!((v - want(d)).abs() < 1e-6 * want(d), "moved in by {d}: {v} against {}", want(d));
         }
+    }
+}
+
+#[cfg(test)]
+mod new_demos {
+    use crate::models;
+
+    fn built(id: &str, values: &[f64]) -> coreshape::Body {
+        let m = models::catalog().iter().find(|m| m.id == id).unwrap();
+        let mut doc = m.document(0);
+        m.apply(&mut doc, values);
+        let o = doc.rebuild(None);
+        assert_eq!(o.failed, None, "{id} at {values:?}: {:?}", o.steps);
+        o.body.unwrap().as_ref().clone()
+    }
+
+    #[test]
+    fn the_neck_parts_past_half_its_width() {
+        for (inward, pieces) in [(2.0, 1), (3.5, 1), (4.5, 2), (5.5, 2)] {
+            let b = built("neck", &[inward, 4.0, 2.0]);
+            assert_eq!(b.solids().len(), pieces, "moved in by {inward}");
+        }
+        // Far enough in for nothing to be left of the neck.
+        let v = coreshape::mass_properties(&built("neck", &[7.0, 4.0, 1.0])).volume;
+        assert!((v - 2.0 * 16f64.powi(3)).abs() < 1e-6 * v, "{v}");
+    }
+
+    #[test]
+    fn the_spire_is_a_pyramid_less_one_inside_it() {
+        // The door at its smallest still takes a little, so it's bounded by the wall with and without the biggest.
+        let (r, h, t) = (20.0f64, 70.0, 2.0);
+        let apothem = r * 0.75f64.sqrt();
+        let pyramid = |a: f64| 2.0 * 3f64.sqrt() * a * a * (h * a / apothem) / 3.0;
+        let whole = pyramid(apothem) - pyramid(apothem - t);
+        let v = coreshape::mass_properties(&built("spire", &[h, r, t, 0.0, 4.0])).volume;
+        let door = 4.0 * 6.0 * t;
+        assert!(v < whole - 0.8 * door && v > whole - 1.8 * door, "{v} against {whole} less about {door}");
     }
 }

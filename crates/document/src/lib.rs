@@ -27,6 +27,7 @@ use coreshape::profile::{PathBuilder, Profile, Seg, SegGeom, Wire};
 use coreshape::spline::Spline;
 use coreshape::surface::Surface;
 use coreshape::curve::Curve;
+use coreshape::saved::{SavedError, SavedImport};
 use coreshape::topo::{Body, FaceTag};
 use coreshape::delete::delete_faces;
 use coreshape::helix::{helix, Helix};
@@ -1968,6 +1969,26 @@ struct Cached {
     plane: Option<Frame>,
     /// A hole feature's holes.
     holes: Vec<HoleCallout>,
+    /// What an import brought in, for saving it.
+    import: Option<Arc<Imported>>,
+}
+
+/// What an import brought in: each use's number in the file, its part, where it goes and its name.
+struct Imported {
+    uses: Vec<(u32, Arc<Body>, Frame, Option<String>)>,
+    /// What's known of its parts, if it came from a saved import.
+    facts: Option<Vec<(Arc<Body>, coreshape::saved::Facts)>>,
+}
+
+/// Where an imported file's parts came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImportSource {
+    /// A saved import that was offered: see `Document::offer_import`.
+    Saved,
+    /// The file's text.
+    Built,
+    /// The file's text, and it can't be saved, for this reason.
+    NotSaveable(String),
 }
 
 /// What running one feature produced.
@@ -1985,6 +2006,7 @@ struct RunResult {
     names: Vec<Option<String>>,
     /// For each body it added, by its place in `added`, the body it's a copy of and where that's moved to, if it is one.
     copies: Vec<Option<CopyOf>>,
+    import: Option<Arc<Imported>>,
 }
 
 /// A body during a rebuild. Its key covers everything it depends on, so a change to one body doesn't rebuild another.
@@ -2831,6 +2853,34 @@ fn nothing_came_in(read: &coreshape::import::step::StepRead) -> Error {
     }
 }
 
+/// An imported file's parts, each use of each a body of its own where the file puts it.
+fn placed_parts(import: Imported, notes: Vec<String>, tag: u32) -> Result<RunResult> {
+    let names: Vec<Option<String>> = import.uses.iter().map(|(.., name)| name.clone()).collect();
+    let copies: Vec<Option<CopyOf>> = import.uses.iter().map(|(_, part, at, _)| Some(CopyOf { body: part.clone(), at: *at })).collect();
+    let solids: Vec<Body> = import
+        .uses
+        .iter()
+        .map(|(k, part, at, _)| {
+            let mut body = part.transformed(at);
+            if *k > 0 {
+                body.mark_copy(tag, *k);
+            }
+            body
+        })
+        .collect();
+    let import = Some(Arc::new(import));
+    // A file holding nothing but surfaces brings them in as they are, as there's nothing to merge them into.
+    if solids.iter().all(|b| b.sheet) {
+        return sheets(solids).map(|r| {
+            // A sheet in pieces is several bodies, and then the names don't go one to one.
+            let (names, copies) = if r.added.len() == names.len() { (names, copies) } else { (Vec::new(), Vec::new()) };
+            RunResult { notes, names, copies, import, ..r }
+        });
+    }
+    let solids = shared(solids);
+    Ok(RunResult { added: solids.to_vec(), tools: Some((solids, Mode::NewBody)), notes, names, copies, import, ..RunResult::default() })
+}
+
 fn sheets(made: Vec<Body>) -> Result<RunResult> {
     if made.is_empty() {
         return Err(Error::InvalidInput("the sketch has no closed regions, and no open curves".into()));
@@ -2946,6 +2996,8 @@ pub struct Document {
     deleted: Vec<(FeatureId, Cached)>,
     /// The bodies side by side, as the last rebuild left them.
     whole: Whole,
+    /// Saved imports the next rebuild can take in place of reading a file.
+    offers: Vec<Arc<SavedImport>>,
 }
 
 /// How many deleted features' results are kept.
@@ -3458,6 +3510,71 @@ impl Document {
         }
     }
 
+    /// Lets the next rebuild take a saved import in place of reading the file, for a feature with the same id, the same text
+    /// and the same mode. It's let go of after that rebuild, used or not.
+    pub fn offer_import(&mut self, saved: Arc<SavedImport>) {
+        self.offers.push(saved);
+    }
+
+    /// Each STEP import that's built as it is now, and where its parts came from.
+    pub fn import_sources(&self) -> Vec<(FeatureId, ImportSource)> {
+        let built = self.features.iter().filter(|f| matches!(f.op, Op::ImportStep { .. } | Op::ImportStepParts { .. }));
+        built
+            .filter_map(|f| match self.imported(f.id) {
+                Ok((_, import, _)) => Some((f.id, if import.facts.is_some() { ImportSource::Saved } else { ImportSource::Built })),
+                Err(_) if self.current(f).is_none() => None,
+                Err(SavedError::NotSaveable(why)) => Some((f.id, ImportSource::NotSaveable(why))),
+                Err(_) => None,
+            })
+            .collect()
+    }
+
+    /// What a feature built, if it's for the feature as it is now.
+    fn current(&self, f: &Feature) -> Option<&Cached> {
+        let own = Self::own_text(f, &self.environment().ok()?).ok()?;
+        self.cache.get(&f.id).filter(|c| c.own == hash_text(7, &own) && !f.suppressed)
+    }
+
+    fn imported(&self, id: FeatureId) -> std::result::Result<(&FileText, &Imported, &Cached), SavedError> {
+        let no = |why: &str| Err(SavedError::NotSaveable(why.to_string()));
+        let Some(f) = self.feature(id) else { return no("there's no such feature") };
+        let text = match &f.op {
+            Op::ImportStep { text, mode: Mode::NewBody } => text,
+            Op::ImportStep { .. } | Op::ImportStepParts { .. } => return no("only an import whose parts are each a body of their own can be saved so far"),
+            _ => return no("this feature isn't an import"),
+        };
+        match self.current(f) {
+            None => no("it isn't built"),
+            Some(c) => c.import.as_ref().map_or_else(|| no("it isn't built"), |i| Ok((text, i, c))),
+        }
+    }
+
+    /// What a built import has to be saved from, with what's known of each part from `part`: its measurements, or why it
+    /// can't be saved, and a mesh for showing it if there is one.
+    pub fn import_to_save(&self, id: FeatureId, part: &dyn Fn(&Arc<Body>) -> std::result::Result<coreshape::saved::Part, SavedError>) -> std::result::Result<SavedImport, SavedError> {
+        let (text, import, built) = self.imported(id)?;
+        let mut place: HashMap<usize, usize> = HashMap::new();
+        let header = coreshape::saved::Header { sha256: text.sha256().to_string(), feature: id.0, mode: 0 };
+        let mut out = SavedImport { header, parts: Vec::new(), uses: Vec::new(), notes: built.notes.clone() };
+        for (index, body, at, name) in &import.uses {
+            let k = match place.get(&(Arc::as_ptr(body) as usize)) {
+                Some(k) => *k,
+                None => {
+                    out.parts.push(part(body)?);
+                    place.insert(Arc::as_ptr(body) as usize, out.parts.len() - 1);
+                    out.parts.len() - 1
+                }
+            };
+            out.uses.push(coreshape::saved::Use { index: *index, part: k, at: *at, name: name.clone() });
+        }
+        Ok(out)
+    }
+
+    /// The parts that came from saved imports, with their measurements, so they needn't be measured again.
+    pub fn saved_facts(&self) -> impl Iterator<Item = &(Arc<Body>, coreshape::saved::Facts)> {
+        self.cache.values().filter_map(|c| c.import.as_ref()?.facts.as_ref()).flatten()
+    }
+
     /// What a feature's key takes from the feature itself: what it is, with every expression's value, and the bodies it's on.
     fn own_text(feature: &Feature, env: &Env) -> Result<String> {
         Ok(format!("{} on {:?}", Self::signature(&feature.op, env)?, feature.scope))
@@ -3707,6 +3824,7 @@ impl Document {
                             tools: result.tools,
                             plane: result.plane,
                             holes: result.holes,
+                            import: result.import,
                         },
                     );
                     steps.push(Step { notes, ..step(StepState::Rebuilt) });
@@ -3720,6 +3838,8 @@ impl Document {
             }
         }
         coreshape::progress::report("rebuild", last, last);
+        // Offers are for this rebuild, and hold on to every part of a file.
+        self.offers.clear();
         finished(steps, &held, failed, planes, holes, &mut self.whole)
     }
 
@@ -4351,6 +4471,13 @@ impl Document {
             }
             Op::ImportStep { text, mode: Mode::Surface } => sheets(coreshape::import::step::read_step_sheets(text, tag)?),
             Op::ImportStep { text, mode } => {
+                if *mode == Mode::NewBody {
+                    if let Some(saved) = self.offers.iter().find(|o| o.header.mode == 0 && o.header.feature == tag && o.header.sha256 == text.sha256()) {
+                        let uses = saved.uses.iter().map(|u| (u.index, saved.parts[u.part].body.clone(), u.at, u.name.clone())).collect();
+                        let facts = saved.parts.iter().map(|p| (p.body.clone(), p.facts.clone())).collect();
+                        return placed_parts(Imported { uses, facts: Some(facts) }, saved.notes.clone(), tag);
+                    }
+                }
                 // Whatever can come in does, and the feature says what didn't and why, as one bad part in an assembly of
                 // hundreds mustn't keep out the rest.
                 let read = coreshape::import::step::read_step_each(text, tag)?;
@@ -4359,22 +4486,13 @@ impl Document {
                 if uses.is_empty() {
                     return Err(nothing_came_in(&read));
                 }
-                let names: Vec<Option<String>> = uses.iter().map(|(k, ..)| read.structure.names.get(read.structure.instances[*k].0).cloned()).collect();
-                let copies: Vec<Option<CopyOf>> = uses.iter().map(|(_, part, at)| Some(CopyOf { body: part.clone(), at: *at })).collect();
+                if *mode == Mode::NewBody || uses.iter().all(|(_, b, _)| b.sheet) {
+                    let named = |k: usize| read.structure.names.get(read.structure.instances[k].0).cloned();
+                    let uses = uses.into_iter().map(|(k, part, at)| (k as u32, part, at, named(k))).collect();
+                    return placed_parts(Imported { uses, facts: None }, notes, tag);
+                }
+                // Merging is only for when that's asked for.
                 let solids: Vec<Body> = read.placed(tag).into_iter().map(|(_, b)| b).collect();
-                // A file holding nothing but surfaces brings them in as they are, as there's nothing to merge them into.
-                if solids.iter().all(|b| b.sheet) {
-                        // A sheet in pieces is several bodies, and then the names don't go one to one.
-                    return sheets(solids).map(|r| {
-                        let (names, copies) = if r.added.len() == names.len() { (names, copies) } else { (Vec::new(), Vec::new()) };
-                        RunResult { notes, names, copies, ..r }
-                    });
-                }
-                // A file's solids are parts, and each of them can be a body. Merging is only for when that's asked for.
-                if *mode == Mode::NewBody {
-                    let solids = shared(solids);
-                    return Ok(RunResult { added: solids.to_vec(), tools: Some((solids, *mode)), notes, names, copies, ..RunResult::default() });
-                }
                 let count = solids.len();
                 applied(solids, *mode)
                     .map(|r| RunResult { notes, ..r })

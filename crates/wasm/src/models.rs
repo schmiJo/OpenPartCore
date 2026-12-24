@@ -255,6 +255,31 @@ fn dumbbell(doc: &mut Document, _: usize) {
     doc.with(Op::Shell { open: vec![block.end_cap()], thickness: "wall".into() });
 }
 
+/// Two blocks with a waisted neck lofted between them, off their middles, and every face then moved in. Past half the neck's
+/// narrowest, it parts there, and what's left of it on each block closes up to a point.
+fn neck(doc: &mut Document, _: usize) {
+    let cube = |x: f64| Op::solid(Primitive::Box { dx: 30.0.into(), dy: 30.0.into(), dz: 30.0.into() }, Placement::at(point3(x, -13.0, -16.0)), Mode::Add);
+    doc.with(cube(-30.0));
+    let across = |x: Expr| Placement::new(point3(x, 0.0, 0.0), point3(1.0, 0.0, 0.0), point3(0.0, 1.0, 0.0));
+    let ring = |doc: &mut Document, x: Expr, r: Expr| doc.with(Op::sketch(across(x), vec![Region::new(Shape::circle(0.0, 0.0, r))]));
+    let sections = vec![ring(doc, 0.0.into(), "waist + flare".into()).into(), ring(doc, 12.0.into(), "waist".into()).into(), ring(doc, 24.0.into(), "waist + flare".into()).into()];
+    doc.with(Op::Loft { sections, mode: Mode::Add, thin: None, shape: Default::default() });
+    doc.with(cube(24.0));
+    doc.with(Op::Offset { distance: "-inward".into() });
+}
+
+/// A thin wall lofted from a six-sided outline up to a point, with a doorway cut through one side.
+fn spire(doc: &mut Document, _: usize) {
+    let corner = |c: &str, s: &str| point(format!("radius * {c}").as_str(), format!("radius * {s}").as_str());
+    let h = "0.8660254037844386";
+    let points = vec![corner("1", "0"), corner("0.5", h), corner("-0.5", h), corner("-1", "0"), corner("-0.5", &format!("-{h}")), corner("0.5", &format!("-{h}"))];
+    let base = doc.with(Op::sketch(xy(), vec![Region::new(Shape::Polygon { points })]));
+    let shape = LoftShape { to: Some(PointRef::At(point3("lean", 0.0, "height"))), ..Default::default() };
+    doc.with(Op::Loft { sections: vec![base.into()], mode: Mode::Add, thin: Some(Thin { thickness: "wall".into(), side: ThinSide::Inside }), shape });
+    let door = doc.with(Op::sketch(upright(), vec![Region::new(Shape::rect("-door / 2", 0.0, "door", "door * 1.5"))]));
+    doc.with(Op::extrude(door, 0.0, "radius * 2", Mode::Remove));
+}
+
 /// The upright plane through the Z axis, whose sketch x is the distance from the axis and whose y is the height.
 fn upright() -> Placement {
     Placement::new(point3(0.0, 0.0, 0.0), point3(0.0, -1.0, 0.0), point3(1.0, 0.0, 0.0))
@@ -995,6 +1020,18 @@ pub fn catalog() -> &'static [ModelDef] {
         mm("side", "Wall to the side", 1.0, 5.0, 2.0),
         mm("between", "Wall between", 1.0, 5.0, 2.0),
     ];
+    static NECK: [ParamDef; 3] = [
+        mm("inward", "Moved in by", 0.5, 7.0, 2.0),
+        mm("waist", "Neck radius", 3.0, 6.0, 4.0),
+        mm("flare", "Flare", 1.0, 4.0, 2.0),
+    ];
+    static SPIRE: [ParamDef; 5] = [
+        mm("height", "Height", 40.0, 100.0, 70.0),
+        mm("radius", "Radius", 15.0, 30.0, 20.0),
+        mm("wall", "Wall", 1.0, 4.0, 2.0),
+        mm("lean", "Lean", 0.0, 15.0, 0.0),
+        mm("door", "Door", 4.0, 10.0, 8.0),
+    ];
     static TEE: [ParamDef; 5] = [
         mm("main", "Pipe radius", 8.0, 16.0, 12.0),
         mm("branch", "Branch radius", 3.0, 7.0, 5.0),
@@ -1150,7 +1187,7 @@ pub fn catalog() -> &'static [ModelDef] {
         mm("top", "Top fillet", 0.5, 3.0, 2.0),
         mm("bottom", "Bottom fillet", 0.5, 3.0, 2.0),
     ];
-    static MODELS: [ModelDef; 31] = [
+    static MODELS: [ModelDef; 33] = [
         ModelDef {
             id: "bracket",
             name: "Bracket",
@@ -1381,6 +1418,22 @@ pub fn catalog() -> &'static [ModelDef] {
             blurb: "A dumbbell shelled from its top. Make the wall thicker than half the neck and the cavity comes apart in two: the shell is cut across the neck and each side moves in on its own.",
             params: &DUMBBELL,
             build: dumbbell,
+            assembly: None,
+        },
+        ModelDef {
+            id: "neck",
+            name: "Parted neck",
+            blurb: "Two blocks with a waisted, lofted neck between them, and every face moved in. Go past half the neck's width and it parts, and what's left on each block closes up to a point.",
+            params: &NECK,
+            build: neck,
+            assembly: None,
+        },
+        ModelDef {
+            id: "spire",
+            name: "Thin spire",
+            blurb: "A wall lofted from a six-sided outline up to a point, the same thickness all the way, with a doorway cut through it.",
+            params: &SPIRE,
+            build: spire,
             assembly: None,
         },
         ModelDef {

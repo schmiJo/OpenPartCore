@@ -282,6 +282,20 @@ pub(crate) fn box_distance(p: Vec3, lo: Vec3, hi: Vec3) -> f64 {
 }
 
 impl Spline {
+    /// All of it as bits, with what was worked out from the control data. For `saved`'s comparisons.
+    pub(crate) fn every_bit(&self, out: &mut Vec<u64>) {
+        let Spline { degree, knots, points, weights, spans, speed_bound, min_radius } = self;
+        out.extend([*degree as u64, knots.len() as u64, points.len() as u64, spans.len() as u64, speed_bound.to_bits(), min_radius.to_bits()]);
+        out.extend(knots.iter().chain(weights).map(|x| x.to_bits()));
+        out.extend(points.iter().flat_map(|p| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]));
+        for Span { t0, t1, h, lo, hi, min_w, start, end, n, c, v } in spans {
+            out.extend([t0, t1, min_w].map(|x| x.to_bits()));
+            out.extend(h.iter().flat_map(|q| [q.a.x.to_bits(), q.a.y.to_bits(), q.a.z.to_bits(), q.w.to_bits()]));
+            out.extend([lo, hi, start, end].into_iter().chain(n).chain(v).flat_map(|p| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]));
+            out.extend(c.iter().map(|x| x.to_bits()));
+        }
+    }
+
     /// A spline from its control data. Ends must be clamped: the first and last knots repeated
     /// `degree + 1` times, so that the curve starts and ends on its end control points.
     pub fn new(degree: usize, knots: Vec<f64>, points: Vec<Vec3>, weights: Vec<f64>) -> Result<Spline> {
@@ -948,6 +962,11 @@ impl PartialEq for PlaneCurve {
 }
 
 impl PlaneCurve {
+    pub(crate) fn every_bit(&self, out: &mut Vec<u64>) {
+        self.spline.every_bit(out);
+        out.extend([self.speed.to_bits(), self.reach.to_bits()]);
+    }
+
     pub fn new(spline: Spline) -> PlaneCurve {
         let mut reach = 0.0f64;
         for s in &spline.spans {

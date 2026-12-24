@@ -759,6 +759,38 @@ pub(crate) fn cut_lines(degree: usize, knots: &[f64], (a, b): (f64, f64), lines:
 }
 
 impl Patch {
+    /// All of it as bits, with what was worked out from the control points, but not its id, which is a new one each time, nor
+    /// the leaves of its cells, which are worked out when first wanted. For `saved`'s comparisons.
+    pub(crate) fn every_bit(&self, out: &mut Vec<u64>) {
+        let Patch { id: _, degree, knots, count, points, weights, cells, breaks, sides, poles, scale, lo, hi, min_radius, offset, moved_poles, pole_normals } = self;
+        let put = |out: &mut Vec<u64>, p: &Vec3| out.extend([p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]);
+        out.extend([degree.0, degree.1, count.0, count.1, knots.0.len(), knots.1.len(), points.len(), cells.len(), breaks.0.len(), breaks.1.len(), poles.len()].map(|n| n as u64));
+        out.extend([&knots.0, &knots.1, weights, &breaks.0, &breaks.1].into_iter().flatten().map(|x| x.to_bits()));
+        points.iter().chain(poles).chain(moved_poles).chain([lo, hi]).for_each(|p| put(out, p));
+        pole_normals.iter().for_each(|(p, n)| {
+            put(out, p);
+            put(out, n);
+        });
+        out.extend([scale.0, scale.1, *min_radius, *offset].map(|x| x.to_bits()));
+        for BezierCell { u, v, m, n, h, lo, hi, speed, center, levels, leaves: _ } in cells {
+            out.extend([*m as u64, *n as u64, *levels as u64]);
+            out.extend([u.0, u.1, v.0, v.1, speed.0, speed.1].map(|x| x.to_bits()));
+            for q in h {
+                put(out, &q.a);
+                out.push(q.w.to_bits());
+            }
+            [lo, hi, center].into_iter().for_each(|p| put(out, p));
+        }
+        for side in sides {
+            out.push(side.is_some() as u64);
+            if let Some((s, lo, hi)) = side {
+                s.every_bit(out);
+                put(out, lo);
+                put(out, hi);
+            }
+        }
+    }
+
     pub fn new(degree: (usize, usize), knots: (Vec<f64>, Vec<f64>), count: (usize, usize), points: Vec<Vec3>, weights: Vec<f64>) -> Result<Patch> {
         let bad = |why: String| Err(Error::InvalidInput(format!("free-form surface: {why}")));
         let (p, q) = degree;
