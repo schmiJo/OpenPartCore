@@ -1021,6 +1021,43 @@ fn just_as_far(base: &Body, result: &Body, distances: &[f64]) -> Result<()> {
     Ok(())
 }
 
+/// That nothing is left of a face which went, by where it would be. Being deep enough in the result says that of a boss, but
+/// anything is deep in a pocket that has been filled in. A point of it moved as far as the face is, that nothing else of the
+/// part comes nearer than it moves, is on the real result's surface: if it isn't on this one, the face shouldn't have gone.
+fn no_room_left(base: &Body, result: &Body, distances: &[f64], f: usize, points: &[Vec3]) -> Result<()> {
+    let d = distances[f];
+    // With walls moving in beside it, one moving out can be cut off by them.
+    if d == 0.0 || (d > 0.0 && distances.iter().any(|x| *x < 0.0)) {
+        return Ok(());
+    }
+    let near = 1e-5;
+    let (index, moved) = (Index::new(base), Index::new(result));
+    let side = if d < 0.0 { BodyLoc::Inside } else { BodyLoc::Outside };
+    for &p in points {
+        // Where faces before it went, the rest have been carried on past where the part had them.
+        if index.locate_on_face(f, p, 1e-6) != FaceLoc::Inside {
+            continue;
+        }
+        let q = p + base.faces[f].outward_normal(p) * d;
+        let clear = (0..base.faces.len()).all(|g| {
+            let s = &base.faces[g].surface;
+            // Its own surface too: a ball smaller than it moves comes out nearer its other side.
+            distances[g] * d <= 0.0 || s.sdf(q).abs() >= distances[g].abs() - near || index.locate_on_face(g, s.project(q), 1e-6) == FaceLoc::Outside
+        });
+        if clear
+            && base.edges.iter().all(|e| e.curve.closest(q, e.t0, e.t1).1 >= d.abs() + near)
+            && index.locate_in_body(q) == side
+            && distance_to_surface(result, &moved, q) > near
+        {
+            return Err(refuse(format!(
+                "a face that got in the way was taken off near ({:.3}, {:.3}, {:.3}), but some of it should still be there: what's left of it would need the part's faces rearranged, which this can't do yet",
+                p.x, p.y, p.z
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Whether two flat walls of a part, both moving in, face each other exactly as far apart as they move together, where
 /// they'd meet.
 fn touching_walls(body: &Body, distances: &[f64]) -> bool {
@@ -1362,7 +1399,10 @@ fn offset_directly(body: &Body, distances: &[f64]) -> Result<Body> {
             Ok(done)
         },
         &closes,
-        &|result: &Body, f: usize, points: &[Vec3]| redundant(result, distances[f], points),
+        &|result: &Body, f: usize, points: &[Vec3]| {
+            redundant(result, distances[f], points)?;
+            no_room_left(body, result, distances, f, points)
+        },
     )
 }
 

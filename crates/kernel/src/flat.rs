@@ -2,7 +2,8 @@
 //!
 //! The edges keep their exact form: a line stays a line, a circle an arc, and an ellipse or a spline maps into the
 //! plane exactly, as an affine map takes a rational spline's control points to the image's. An intersection curve the
-//! kernel only holds as samples has no exact form, so a face bounded by one is refused, saying so.
+//! kernel only holds as samples has no exact form, and a spline that keeps to it well inside the tolerance stands in for it,
+//! so that a Boolean takes a wall swept from the one to have the other as its edge.
 
 use crate::curve::Curve;
 use crate::error::{Error, Result};
@@ -11,6 +12,7 @@ use crate::profile::{Profile, Seg, SegGeom, Wire};
 use crate::spline::Spline;
 use crate::surface::Surface;
 use crate::topo::{Body, Coedge};
+use crate::traced::follow_traced;
 use std::sync::Arc;
 
 /// A flat face's outline and holes, in a frame on its plane whose z is the face's outward normal. Each segment's id is
@@ -73,9 +75,15 @@ pub fn flat_face_profile(body: &Body, face: usize) -> Result<(Frame, Profile, Ve
                     SegGeom::Spline(Arc::new(if c.reversed { part.reversed() } else { part }))
                 }
                 Curve::Sampled(_) => {
-                    return Err(Error::InvalidInput(
-                        "an edge of it is an intersection curve the kernel holds as samples, with no exact form to extrude".into(),
-                    ))
+                    let along = follow_traced(edge, &body.vertices)?;
+                    if let Some(far) = along.points().iter().map(|p| frame.to_local(*p).z.abs()).find(|h| *h > off_plane.max(10.0 * TOL)) {
+                        return Err(Error::Internal(format!("a traced edge bounding a flat face is {far:.1e} off its plane")));
+                    }
+                    let flat = along.mapped(|p| {
+                        let q = frame.to_local(p);
+                        v3(q.x, q.y, 0.0)
+                    });
+                    SegGeom::Spline(Arc::new(if c.reversed { flat.reversed() } else { flat }))
                 }
             };
             segs.push(Seg { geom, id });

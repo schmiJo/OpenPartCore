@@ -2578,11 +2578,26 @@ fn meet(body: &Body, chains: &[Chain], fitted: &[Fitted], m: &mut Mitre, kind: K
         let points = trace_between(x, y, from, to).ok_or_else(|| Error::NearDegenerate(format!("{}: where it meets the other at a corner couldn't be traced", too_big(kind))))?;
         meeting_curve(points, x, y)
     };
+    // Where the third edge is hardly a crease, and bends inwards, the two run almost side by side: where they cut each other
+    // comes out somewhere else than at the edge, and tracing it ends in a jump to there. What belongs there is a piece where
+    // the ball rolls round the edge, which this doesn't make.
+    let runs_smoothly = |c: &Curve| -> bool {
+        let Curve::Sampled(s) = c else { return true };
+        s.points.windows(3).all(|w| {
+            let (a, b) = (w[1] - w[0], w[2] - w[1]);
+            a.dot(b) > 0.9 * a.norm() * b.norm()
+        })
+    };
+    let side_by_side = || refuse("run almost side by side there, as the edge left sharp between them hardly bends near it, and where they cut each other doesn't come out at that edge. That needs a corner piece this kernel doesn't have");
     m.q = q;
     if ma.dist(mb) <= 2.0 * gap {
         // Regular: both reach the third edge at one point, M, and the curve where they meet runs from Q to it.
         let mm = (ma + mb) * 0.5;
-        m.curve = Some(traced(sa, sb, q, mm)?);
+        let curve = traced(sa, sb, q, mm)?;
+        if !runs_smoothly(&curve) {
+            return Err(side_by_side());
+        }
+        m.curve = Some(curve);
         m.m = mm;
         m.k = mm;
         m.at = [(va_q, va_m), (vb_q, vb_m)];
@@ -2626,7 +2641,11 @@ fn meet(body: &Body, chains: &[Chain], fitted: &[Fitted], m: &mut Mitre, kind: K
     m.cap_face = if e.left == m.shared { e.right } else { e.left };
     let (s_shallow, s_deeper) = if shallow == 0 { (sa, sb) } else { (sb, sa) };
     let mm = if deeper == 0 { ma } else { mb };
-    m.curve = Some(traced(s_shallow, s_deeper, q, k)?);
+    let curve = traced(s_shallow, s_deeper, q, k)?;
+    if !runs_smoothly(&curve) {
+        return Err(side_by_side());
+    }
+    m.curve = Some(curve);
     m.cap = Some(traced(s_deeper, &body.faces[m.cap_face].surface, k, mm)?);
     m.m = mm;
     m.k = k;

@@ -292,3 +292,59 @@ fn json_that_makes_no_sense_is_refused() {
     let old = r#"{"type": "trim", "tool": "f1", "keep": "inside"}"#;
     assert!(matches!(read_op(&json::parse(old).unwrap(), &[]).unwrap(), Op::Trim { tool: TrimTool::Body(_), keep: TrimKeep::Inside }));
 }
+
+#[test]
+fn extending_up_to_a_plane_or_face_it_never_comes_to_is_refused() {
+    // A wall in the xz plane, 40 long and 20 high, and its top edge. It used to stop where the block that stood for the
+    // plane ended, 190 further up.
+    let json = |end: &str| {
+        format!(
+            r#"{{"format":"coreshape-document","version":1,"units":"mm","next_id":4,"parameters":[],"features":[
+            {{"id":1,"name":"Line","type":"sketch","regions":[{{"outer":{{"type":"open_path","start":[0,0],"moves":[{{"line_to":[40,0]}}]}}}}]}},
+            {{"id":2,"name":"Wall","type":"extrude","sketch":1,"length":20,"mode":"surface"}},
+            {{"id":3,"name":"Extend","type":"extend","edges":{{"near":[20,0,20]}},{end}}}]}}"#
+        )
+    };
+    for plane in ["top", "right", "front"] {
+        let mut doc = Document::load_text(&json(&format!(r#""up_to_face":"{plane}""#))).unwrap();
+        let why = fails(&mut doc);
+        assert!(!why.is_empty() && !why.contains("internal"), "{plane}: {why}");
+    }
+    // Planes it's moving away from, beside it, and slanting towards it but behind it, facing both ways.
+    for n in [1.0, -1.0] {
+        for (o, z) in [((0.0, 0.0, -5.0), (0.0, 0.0, 1.0)), ((60.0, 0.0, 0.0), (1.0, 0.0, 0.0)), ((-3.0, 0.0, 0.0), (1.0, 0.0, 0.0)), ((0.0, 0.0, -30.0), (0.3, 0.0, 1.0)), ((0.0, 9.0, 0.0), (0.0, 1.0, 0.0))] {
+            let mut doc = Document::load_text(&json(r#""distance":1"#)).unwrap();
+            let edges = EdgeSelect::Near { point: point3(20.0, 0.0, 20.0), tolerance: 1e-3.into() };
+            let to = PlaneRef::through(point3(o.0, o.1, o.2), point3(n * z.0, n * z.1, n * z.2));
+            doc.edit(FeatureId(3), Op::ExtendSheet { edges, end: SheetEnd::UpToPlane(to) }).unwrap();
+            assert!(!fails(&mut doc).is_empty(), "{o:?} {z:?}");
+        }
+        // Ones it does come to, square and slanted: 40 by 50, and by 20 to 32 more on the slant.
+        for (o, z, want) in [((0.0, 0.0, 50.0), (0.0, 0.0, 1.0), 2000.0), ((0.0, 0.0, 40.0), (0.3, 0.0, 1.0), 40.0 * 34.0), ((0.0, 0.0, 900.0), (0.0, 0.0, 1.0), 36000.0)] {
+            let mut doc = Document::load_text(&json(r#""distance":1"#)).unwrap();
+            let edges = EdgeSelect::Near { point: point3(20.0, 0.0, 20.0), tolerance: 1e-3.into() };
+            let to = PlaneRef::through(point3(o.0, o.1, o.2), point3(n * z.0, n * z.1, n * z.2));
+            doc.edit(FeatureId(3), Op::ExtendSheet { edges, end: SheetEnd::UpToPlane(to) }).unwrap();
+            near(area(&ok(&mut doc), FeatureId(2)), want, "comes to it");
+        }
+    }
+}
+
+#[test]
+fn a_sheet_inside_a_tube_never_comes_to_its_wall_going_along_it() {
+    // A strip along the inside of a cylinder's surface, extended along its axis, and across to the wall.
+    let mut doc = Document::new();
+    let post = doc.with(Op::solid(Primitive::Cylinder { radius: 20.0.into(), height: 30.0.into() }, Placement::at(point3(5.0, 3.0, -15.0)), Mode::NewBody));
+    let o = ok(&mut doc);
+    let solid = o.bodies.iter().find(|b| b.id == id(post)).unwrap().body.clone();
+    let round = (0..solid.faces.len()).find(|f| matches!(solid.faces[*f].surface, coreshape::Surface::Cylinder { .. })).unwrap();
+    let key = face_keys(&solid)[round].clone();
+    // Standing up: its top goes along the axis.
+    let s = wall(&mut doc, 4.0, 1.0, 5.0);
+    let up = doc.with(Op::ExtendSheet { edges: EdgeSelect::Near { point: point3(4.0, 3.0, 5.0), tolerance: 1e-3.into() }, end: SheetEnd::UpToFace(key.clone()) });
+    doc.set_scope(up, vec![id(s)]).unwrap();
+    assert!(fails(&mut doc).contains("doesn't come to"));
+    // Its side goes across, to y = 3 + root(20^2 - 1).
+    doc.edit(up, Op::ExtendSheet { edges: EdgeSelect::Near { point: point3(4.0, 5.0, 1.0), tolerance: 1e-3.into() }, end: SheetEnd::UpToFace(key) }).unwrap();
+    near(area(&ok(&mut doc), s), 8.0 * (2.0 + 399f64.sqrt()), "across");
+}

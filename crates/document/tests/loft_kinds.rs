@@ -254,3 +254,160 @@ fn guides_and_set_ends_together() {
     let why = failure(&mut doc);
     assert!(why.contains("16.6992 degrees from square"), "{why}");
 }
+
+/// A sketch on a plane given by its origin, normal and x, holding one open curve.
+fn curve(doc: &mut Document, plane: ([f64; 3], [f64; 3], [f64; 3]), start: Point2, moves: Vec<Move>) -> FeatureId {
+    let p = |a: [f64; 3]| point3(a[0], a[1], a[2]);
+    doc.with(Op::sketch(Placement::new(p(plane.0), p(plane.1), p(plane.2)), vec![Region::new(Shape::OpenPath { start, moves })]))
+}
+
+fn surface(sections: Vec<LoftSection>, shape: LoftShape) -> Op {
+    Op::Loft { sections, mode: Mode::Surface, thin: None, shape }
+}
+
+fn area(doc: &mut Document) -> f64 {
+    ok(doc).bodies.iter().map(|b| mass_properties(&b.body).area).sum()
+}
+
+#[test]
+fn a_sheet_between_two_profiles_follows_two_rails() {
+    // Two lines 40 long, 30 apart, and arcs out by `sag` up both sides.
+    let mut doc = Document::new();
+    doc.set_parameter("sag", 3.0).unwrap();
+    let up = |x: f64| ([x, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    let base = |doc: &mut Document, y: f64| curve(doc, ([0.0, y, 0.0], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]), point(0.0, 0.0), vec![Move::Line { to: point(40.0, 0.0) }]);
+    let (a, b) = (base(&mut doc, 0.0), base(&mut doc, 30.0));
+    let rail = |doc: &mut Document, x: f64| curve(doc, up(x), point(0.0, 0.0), vec![Move::Spline { through: vec![point(15.0, "sag"), point(30.0, 0.0)] }]);
+    let (g, h) = (rail(&mut doc, 0.0), rail(&mut doc, 40.0));
+    doc.with(surface(vec![a.into(), b.into()], LoftShape { guides: vec![g, h], ..Default::default() }));
+    let first = area(&mut doc);
+    let body = ok(&mut doc).bodies[0].body.clone();
+    assert!(body.sheet && body.faces.len() == 1);
+    // One curve carried straight across: its length times 40.
+    let sides: Vec<f64> = body.edges.iter().map(|e| (0..2000).map(|i| { let t = |i: usize| e.t0 + (e.t1 - e.t0) * i as f64 / 2000.0; e.curve.eval(t(i)).dist(e.curve.eval(t(i + 1))) }).sum::<f64>()).filter(|l| (l - 40.0).abs() > 1e-6).collect();
+    assert_eq!(sides.len(), 2);
+    close(first, 40.0 * sides[0], 1e-6, "one rail carried across");
+    let keys = |body: &Body| body.faces.iter().map(|f| f.tag).collect::<Vec<_>>();
+    let before = keys(&body);
+    doc.set_parameter("sag", 6.0).unwrap();
+    assert!(area(&mut doc) > first);
+    assert_eq!(keys(&ok(&mut doc).bodies[0].body), before);
+    let text = doc.to_json().to_pretty();
+    let mut back = Document::load_text(&text).unwrap();
+    assert_eq!(back.to_json().to_pretty(), text);
+    close(area(&mut back), area(&mut doc), 1e-12, "loaded back");
+}
+
+#[test]
+fn open_curves_go_to_a_point_and_round_in_a_ring() {
+    // A line to a point is a triangle.
+    let mut doc = Document::new();
+    let a = curve(&mut doc, ([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]), point(0.0, 0.0), vec![Move::Line { to: point(10.0, 0.0) }]);
+    doc.with(surface(vec![a.into()], LoftShape { to: Some(PointRef::At(point3(3.0, 0.0, 8.0))), ..Default::default() }));
+    close(area(&mut doc), 40.0, 1e-9, "a triangle");
+    // Lines out from the axis with a circle at each end: a flat ring.
+    let mut doc = Document::new();
+    let sections: Vec<LoftSection> = [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)]
+        .iter()
+        .map(|&(x, y)| curve(&mut doc, ([0.0; 3], [y, -x, 0.0], [x, y, 0.0]), point(6.0, 0.0), vec![Move::Line { to: point(10.0, 0.0) }]).into())
+        .collect();
+    let guides: Vec<FeatureId> = [6.0, 10.0].iter().map(|&r| doc.with(Op::sketch(Placement::xy(0.0), vec![Region::new(Shape::Circle { cx: 0.0.into(), cy: 0.0.into(), r: r.into() })]))).collect();
+    doc.with(surface(sections, LoftShape { closed: true, guides, ..Default::default() }));
+    close(area(&mut doc), PI * 64.0, 1e-9, "a flat ring");
+}
+
+#[test]
+fn each_of_several_curves_has_guides_of_its_own() {
+    // Two lines side by side in each sketch, and a rail along an end of each: the first bowed, the second straight.
+    let mut doc = Document::new();
+    let two = |doc: &mut Document, y: f64| {
+        let line = |x: f64| Region::new(Shape::OpenPath { start: point(x, 0.0), moves: vec![Move::Line { to: point(x + 10.0, 0.0) }] });
+        doc.with(Op::sketch(Placement::new(point3(0.0, y, 0.0), point3(0.0, -1.0, 0.0), point3(1.0, 0.0, 0.0)), vec![line(0.0), line(20.0)]))
+    };
+    let (a, b) = (two(&mut doc, 0.0), two(&mut doc, 30.0));
+    let up = |x: f64| ([x, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    let bent = curve(&mut doc, up(20.0), point(0.0, 0.0), vec![Move::Line { to: point(15.0, 8.0) }, Move::Line { to: point(30.0, 0.0) }]);
+    let straight = curve(&mut doc, up(0.0), point(0.0, 0.0), vec![Move::Line { to: point(30.0, 0.0) }]);
+    doc.with(surface(vec![a.into(), b.into()], LoftShape { guides: vec![bent, straight], ..Default::default() }));
+    let o = ok(&mut doc);
+    let mut areas: Vec<f64> = o.bodies.iter().map(|b| mass_properties(&b.body).area).collect();
+    areas.sort_by(f64::total_cmp);
+    assert_eq!(areas.len(), 2);
+    close(areas[0], 300.0, 1e-9, "the flat one");
+    close(areas[1], 2.0 * 10.0 * 17.0, 1e-9, "the bent one");
+}
+
+#[test]
+fn a_thin_loft_goes_to_a_point() {
+    // A cone's wall, 1.5 thick across: the hollow is a cone that stops 1.5/8 of the way short.
+    let mut doc = Document::new();
+    doc.set_parameter("t", 1.5).unwrap();
+    let base = doc.with(Op::sketch(Placement::xy(0.0), vec![circle("8")]));
+    let cap = |side: ThinSide| Op::Loft {
+        sections: vec![base.into()],
+        mode: Mode::Add,
+        thin: Some(Thin { thickness: Expr::parse("t").unwrap(), side }),
+        shape: LoftShape { to: Some(PointRef::At(point3(0.0, 0.0, 20.0))), ..Default::default() },
+    };
+    let cone = |by: f64| PI * 64.0 * 20.0 / 3.0 * (1.0 + by / 8.0f64).powi(3);
+    let mut inside = doc.clone();
+    inside.with(cap(ThinSide::Inside));
+    close(volume(&mut inside), cone(0.0) - cone(-1.5), 1e-9, "a wall inside");
+    round_trip(&mut inside);
+    // Both sides have names, which stay when the wall gets thicker.
+    let names = |doc: &mut Document| {
+        let mut tags: Vec<FaceTag> = ok(doc).body.unwrap().faces.iter().map(|f| f.tag).collect();
+        tags.sort();
+        tags
+    };
+    let before = names(&mut inside);
+    // The wall's end, and an outside and an inside in two halves each.
+    let slots: Vec<u32> = before.iter().map(|t| t.slot).collect();
+    assert!(slots.len() == 5 && slots.contains(&build::SLOT_START_CAP) && !slots.contains(&build::SLOT_END_CAP), "{before:?}");
+    assert_eq!(slots.iter().filter(|s| **s >= build::SLOT_SEG_BASE + 1_000_000).count(), 2, "{before:?}");
+    inside.set_parameter("t", 2.5).unwrap();
+    assert_eq!(names(&mut inside), before);
+    let mut outside = doc.clone();
+    outside.with(cap(ThinSide::Outside));
+    close(volume(&mut outside), cone(1.5) - cone(0.0), 1e-9, "a wall outside");
+    let mut both = doc.clone();
+    both.with(cap(ThinSide::Both));
+    close(volume(&mut both), cone(0.75) - cone(-0.75), 1e-9, "a wall both ways");
+    // More than one outline, or an open curve, is refused.
+    let two = doc.with(Op::sketch(Placement::xy(0.0), vec![circle("8").hole(Shape::Circle { cx: 0.0.into(), cy: 0.0.into(), r: 3.0.into() })]));
+    let to = LoftShape { to: Some(PointRef::At(point3(0.0, 0.0, 20.0))), ..Default::default() };
+    doc.with(Op::Loft { sections: vec![two.into()], mode: Mode::Add, thin: Some(Thin { thickness: 1.0.into(), side: ThinSide::Inside }), shape: to });
+    let why = failure(&mut doc);
+    assert!(why.contains("one outline"), "{why}");
+}
+
+#[test]
+fn a_thin_loft_along_guides_takes_several_outlines() {
+    // A square with a square hole, both walled, with a guide of its own up a corner of each: one bowed out, one in.
+    let mut doc = Document::new();
+    let square = |half: f64| Shape::Rect { x: (-half).into(), y: (-half).into(), w: (2.0 * half).into(), h: (2.0 * half).into() };
+    let both = |doc: &mut Document, z: f64| doc.with(Op::sketch(Placement::xy(z), vec![Region::new(square(20.0)).hole(square(8.0))]));
+    let (a, b) = (both(&mut doc, 0.0), both(&mut doc, 30.0));
+    // On the plane y = `half`, from the corner out by `by` and back.
+    let mut guide = |half: f64, by: f64| {
+        let plane = Placement::new(point3(0.0, half, 0.0), point3(0.0, -1.0, 0.0), point3(1.0, 0.0, 0.0));
+        doc.with(Op::sketch(plane, vec![Region::new(Shape::OpenPath { start: point(half, 0.0), moves: vec![Move::Spline { through: vec![point(half + by, 15.0), point(half, 30.0)] }] })]))
+    };
+    let (outer, inner) = (guide(20.0, 3.0), guide(8.0, -2.0));
+    let thin = Some(Thin { thickness: 1.0.into(), side: ThinSide::Inside });
+    let op = |guides: Vec<FeatureId>| Op::Loft { sections: vec![a.into(), b.into()], mode: Mode::Add, thin: thin.clone(), shape: LoftShape { guides, ..Default::default() } };
+    // One guide moves every level alike, so each wall keeps its volume. Into the region is out from the hole.
+    let want = 30.0 * ((40.0 * 40.0 - 38.0 * 38.0) + (18.0 * 18.0 - 16.0 * 16.0));
+    for guides in [vec![outer, inner], vec![inner], vec![outer]] {
+        let mut one = doc.clone();
+        one.with(op(guides.clone()));
+        close(volume(&mut one), want, 1e-9, "two bent ducts");
+        let o = ok(&mut one);
+        let mesh: Vec<Vec3> = o.bodies.iter().flat_map(|b| tessellate(&b.body, &TessParams { chord: 1e-3, angle: 0.1 }).unwrap().positions).collect();
+        let reach = mesh.iter().map(|p| p.x).fold(f64::MIN, f64::max);
+        close(reach, if guides.contains(&outer) { 23.0 } else { 20.0 }, 1e-3, "out to its guide");
+        // The hole's wall, on its other side, goes in with its own.
+        let near = mesh.iter().filter(|p| p.x.abs() < 14.0 && p.y.abs() < 14.0).map(|p| p.x).fold(f64::MAX, f64::min);
+        close(near, if guides.contains(&inner) { -11.0 } else { -9.0 }, 2e-3, "the hole's wall");
+    }
+}

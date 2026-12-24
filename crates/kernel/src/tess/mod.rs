@@ -312,6 +312,9 @@ pub fn open_only_at_boundary(body: &Body, mesh: &Mesh) -> bool {
     })
 }
 
+/// How many times a mesh is tried, with twice the samples each time along the edges of the faces that failed.
+const TRIES: usize = 8;
+
 /// Tessellates a body into a watertight mesh.
 ///
 /// Two edges leaving a vertex at a small angle can have chords that cross even
@@ -340,7 +343,7 @@ pub fn tessellate(body: &Body, params: &TessParams) -> Result<Mesh> {
             faces_of[c.edge].push(f);
         }
     }
-    for _attempt in 0..8 {
+    for _attempt in 0..TRIES {
         // Every face that fails gets its more samples at once, or a part with many thin faces runs out of tries.
         let mut crossed = false;
         // Each face meshes on its own from its edges' polylines, so with many to do, they're shared among the cores, and
@@ -391,6 +394,29 @@ pub fn tessellate(body: &Body, params: &TessParams) -> Result<Mesh> {
         }
     }
     Err(last_error.unwrap())
+}
+
+/// Why `tessellate` would give up on a body for the sake of this one face, or nothing if the face comes right. Each try
+/// doubles the samples of a face's edges if it failed, and none can be doubled twice, so how a face that fails every time
+/// goes depends on no other face, and trying it alone says the same as meshing them all does, for much less work.
+pub(crate) fn never_meshes(body: &Body, f: usize, params: &TessParams) -> Option<Error> {
+    let mut bounds = Aabb::EMPTY;
+    for &p in &body.vertices {
+        bounds.add(p);
+    }
+    let min_gap = min_sample_gap(bounds.diagonal());
+    let mut polylines: Vec<Vec<Vec3>> = vec![Vec::new(); body.edges.len()];
+    let mut why = None;
+    for attempt in 0..TRIES {
+        for c in body.faces[f].loops.iter().flatten() {
+            polylines[c.edge] = edge_polyline(&body.edges[c.edge], &body.vertices, params, 1 << attempt, attempt > 0, min_gap);
+        }
+        match tessellate_face(body, f, &polylines, params, &mut Mesh::default()) {
+            Ok(()) => return None,
+            Err(e) => why = Some(e),
+        }
+    }
+    why
 }
 
 /// Points on a body that reach as far in every direction as a mesh of it with these settings does, for its bounds in any
