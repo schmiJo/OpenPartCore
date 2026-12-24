@@ -304,6 +304,9 @@ fn neck_case(seed: u64) -> Outcome {
         }
         4 => {
             let k = rng.range(1.0, 1.6);
+            if std::env::args().nth(1).as_deref() == Some("one") {
+                println!("{k} times as wide");
+            }
             let c = |r: f64| Profile::new(Wire::rect_centered(2.0 * r * k, 2.0 * r));
             lone = rng.int(0, 1) == 0;
             loft(&[(&c(wide), along(0.0, y, z)), (&c(waist), along(whole * 0.5, y, z)), (&c(wide), along(whole, y, z))], TOOL)
@@ -397,7 +400,15 @@ fn check_moved(part: &Body, distance: f64, within: &[Aabb], mut rng: Rng) -> Out
     }
     let m = mass_properties(&moved);
     if !(m.volume > 0.0) || (mesh_of_moved.volume() - m.volume).abs() > 0.02 * m.volume {
-        return Outcome::Wrong(format!("mesh {} against {}", mesh_of_moved.volume(), m.volume));
+        // What's left of a neck can be a small sliver of a thing, which that mesh is coarse for: a finer one has to be nearer.
+        let params = TessParams { chord: 2e-5 * moved.aabb().diagonal(), angle: 0.05 };
+        let finer = tessellate(&moved, &params).map_or(f64::INFINITY, |m| m.volume());
+        if !(m.volume > 0.0) || (finer - m.volume).abs() > 0.002 * m.volume {
+            return Outcome::Wrong(format!("mesh {} and finer {finer} against {}", mesh_of_moved.volume(), m.volume));
+        }
+        if std::env::args().nth(1).as_deref() == Some("one") {
+            println!("mesh {} and finer {finer} against {}", mesh_of_moved.volume(), m.volume);
+        }
     }
     // The distance from a point to the part's own surface, by its mesh, which is good to the mesh's own chord.
     let mesh = match tessellate(part, &TessParams::for_size(part.aabb().diagonal())) {
@@ -501,7 +512,8 @@ fn main() {
         let (mut fine, mut skipped, mut refused, mut wrong) = (0, 0, 0, 0);
         let mut why: std::collections::BTreeMap<String, (usize, u64)> = Default::default();
         for seed in 0..count {
-            match case(seed) {
+            let out = std::panic::catch_unwind(|| case(seed)).unwrap_or_else(|_| Outcome::Wrong("it crashed".into()));
+            match out {
                 Outcome::Ok => fine += 1,
                 Outcome::Skipped => skipped += 1,
                 Outcome::Refused(r) => {
