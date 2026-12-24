@@ -1,84 +1,127 @@
-//! A measurement, not a feature: how large a built STEP import is written out as plain bytes, and how long reading it back
-//! takes. Nothing in the kernel or the document uses this. `examples/saved_times.rs` and `examples/saved_wasm.rs` do.
+//! A built STEP import as bytes, so that opening a document again needn't read and build the file again. What's kept is each
+//! distinct part, exactly as it was built, with its measurements and a display mesh, and each use of it with its name.
 //!
-//! The bytes are two streams, whole numbers and floats, after a header with a checksum of both. Every float is written bit for
-//! bit. Splines, patches, plane curves and traced curves are written once each and referred to by number, whether they were
-//! shared in memory or only equal. What the kernel works out from them when they're made (a spline's spans, a patch's cells)
-//! isn't written but worked out again, and what it works out when first wanted (hints, a patch's leaves) is left for then.
+//! It's a cache and not a file format: the STEP text stays what a document holds, and bytes that are damaged, cut off, or
+//! written by another version or for another kind of machine are refused, for the import to be done again. A body is checked
+//! before it's written, not when it's read, as checking takes longer than reading.
+//!
+//! **Raise `VERSION` whenever the same STEP text would give other bytes,** so not only when the layout here changes, but when
+//! importing, naming, measuring or meshing does. `tests/m33_saved.rs` holds a hash of some, and fails until it's raised.
+//!
+//! After the header come three streams: whole numbers, floats, and the meshes' 32-bit words. Every float of a body is written
+//! bit for bit, the first bytes of all of them together, then the second ones, and so on, which compresses better. Splines,
+//! patches, plane curves and traced curves are written once each and referred to by number, whether they were shared in memory
+//! or only equal. What the kernel works out from them when they're made (a spline's spans, a patch's cells) isn't written but
+//! worked out again, and what it works out when first wanted (hints, a patch's leaves) is left for then.
 
 use crate::curve::{Curve, SampledCurve};
 use crate::hash::HashMap;
+use crate::mass::MassProps;
 use crate::math::*;
 use crate::patch::Patch;
 use crate::spline::{PlaneCurve, Spline};
 use crate::surface::{Chart, Surface};
 use crate::tess::Mesh;
 use crate::topo::{Body, Coedge, CopyStep, Edge, Face, FaceOrigin, FaceTag};
+use crate::validate::Report;
+use std::fmt;
 use std::sync::Arc;
 
-const MAGIC: &[u8; 8] = b"csSAVED\x01";
-/// Magic, flags, the length of each stream, and the checksum.
-const HEADER: usize = 40;
+/// See the notes above for when to raise this.
+pub const VERSION: u32 = 1;
 
-/// What the bytes are spent on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind {
-    Traced = 0,
-    Patches = 1,
-    Splines = 2,
-    Topology = 3,
-    Facts = 4,
-    Uses = 5,
+const MAGIC: &[u8; 8] = b"csSAVED\n";
+/// Magic, version, target, the text's SHA-256, feature, mode, the length of each stream, and the checksum.
+const HEADER: usize = 88;
+
+/// The kind of machine: sines and the like can differ in their last bit from one to another, and so can what's built with them.
+const TARGET: u32 = if cfg!(target_arch = "wasm32") {
+    1
+} else if cfg!(target_arch = "x86_64") {
+    2
+} else if cfg!(target_arch = "aarch64") {
+    3
+} else {
+    0
+};
+
+/// Why a saved import can't be used, or can't be made. Whichever it is, the import can still be done from its text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SavedError {
+    /// Written by another version.
+    Version { found: u32, wanted: u32 },
+    /// Written on another kind of machine.
+    Target,
+    /// Shorter than it says it is.
+    CutOff,
+    /// Not a saved import, or not as it was written.
+    Damaged,
+    /// This can't be saved, and why.
+    NotSaveable(String),
 }
 
-pub const KINDS: [&str; 6] = ["traced curves", "patches", "splines and plane curves", "faces, edges, vertices", "facts", "uses and names"];
+impl fmt::Display for SavedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SavedError::Version { found, wanted } => write!(f, "this saved import is of version {found}, and this kernel reads version {wanted}: import the file again"),
+            SavedError::Target => write!(f, "this saved import was made on another kind of machine: import the file again"),
+            SavedError::CutOff => write!(f, "this saved import is cut off: import the file again"),
+            SavedError::Damaged => write!(f, "this saved import is damaged: import the file again"),
+            SavedError::NotSaveable(why) => write!(f, "this import can't be saved: {why}"),
+        }
+    }
+}
 
-/// What the summary says of a shape, which takes far longer to work out than to read.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct SavedFacts {
-    pub volume: f64,
-    pub area: f64,
-    pub volume_error: f64,
-    /// Vertices, edges, faces and shells, then each shell's genus.
-    pub counts: Vec<usize>,
+impl std::error::Error for SavedError {}
+
+/// What a saved import is of, which is all of what the result depends on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Header {
+    /// The STEP text's SHA-256, as 64 lower-case hex digits.
+    pub sha256: String,
+    /// The feature, whose number is in its faces' names.
+    pub feature: u32,
+    /// How it's brought in. 0 is each part as a body of its own, which is the only way saved so far.
+    pub mode: u32,
+}
+
+/// What a summary says of a part, which takes far longer to work out than to read.
+#[derive(Clone, Debug)]
+pub struct Facts {
+    pub props: MassProps,
+    pub report: Report,
+    /// Points on it reaching as far as its mesh.
     pub points: Vec<Vec3>,
 }
 
-/// One use of a part: its number among all the uses, the part, and where it goes.
+#[derive(Clone, Debug)]
+pub struct Part {
+    pub body: Arc<Body>,
+    pub facts: Facts,
+    /// The chord it was meshed to, and the mesh, whose points and normals are kept to 32 bits: it's only for showing.
+    pub mesh: Option<(f64, Arc<Mesh>)>,
+}
+
+/// One use of a part: its number among all the uses in the file, the part, and where it goes.
 #[derive(Clone, Debug)]
 pub struct Use {
     pub index: u32,
     pub part: usize,
     pub at: Frame,
-    pub name: String,
+    pub name: Option<String>,
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct Saved {
-    pub parts: Vec<Arc<Body>>,
-    /// One for each part, or none at all.
-    pub facts: Vec<SavedFacts>,
+#[derive(Clone, Debug)]
+pub struct SavedImport {
+    pub header: Header,
+    pub parts: Vec<Part>,
     pub uses: Vec<Use>,
-}
-
-impl Saved {
-    /// Every use as a body of its own, as `StepRead::placed` makes them.
-    pub fn placed(&self, feature: u32) -> Vec<Body> {
-        self.uses
-            .iter()
-            .map(|u| {
-                let mut body = self.parts[u.part].transformed(&u.at);
-                if u.index > 0 {
-                    body.mark_copy(feature, u.index);
-                }
-                body
-            })
-            .collect()
-    }
+    /// What the import had to say, such as what it left out.
+    pub notes: Vec<String>,
 }
 
 /// A checksum of eight bytes at a time in four lanes: it finds damage, and isn't meant to withstand an attack.
-pub fn checksum(bytes: &[u8]) -> u64 {
+fn checksum(bytes: &[u8]) -> u64 {
     const K: u64 = 0x9E37_79B9_7F4A_7C15;
     let mut lanes = [1u64, 2, 3, 4];
     let mut chunks = bytes.chunks_exact(32);
@@ -104,8 +147,6 @@ pub fn checksum(bytes: &[u8]) -> u64 {
 struct Writer {
     whole: Vec<u8>,
     floats: Vec<f64>,
-    kind: usize,
-    spent: [usize; KINDS.len()],
     /// Where each shared thing was written, by its address, and by its content.
     by_place: HashMap<(u8, usize), usize>,
     by_content: HashMap<(u8, Vec<u64>), usize>,
@@ -120,7 +161,6 @@ const TRACED: u8 = 3;
 impl Writer {
     fn int(&mut self, mut n: usize) {
         loop {
-            self.spent[self.kind] += 1;
             if n < 128 {
                 self.whole.push(n as u8);
                 return;
@@ -131,13 +171,17 @@ impl Writer {
     }
 
     fn float(&mut self, x: f64) {
-        self.spent[self.kind] += 8;
         self.floats.push(x);
     }
 
     fn list(&mut self, xs: &[f64]) {
         self.int(xs.len());
         xs.iter().for_each(|x| self.float(*x));
+    }
+
+    fn text(&mut self, t: &str) {
+        self.int(t.len());
+        t.bytes().for_each(|b| self.int(b as usize));
     }
 
     fn vec3(&mut self, p: Vec3) {
@@ -164,8 +208,7 @@ impl Writer {
     }
 
     /// Writes something shared once, right where it's first used, and a reference to it anywhere after. 0 says it's new.
-    fn shared(&mut self, table: u8, place: usize, kind: Kind, content: impl FnOnce() -> Vec<u64>, write: impl FnOnce(&mut Writer)) {
-        let before = std::mem::replace(&mut self.kind, kind as usize);
+    fn shared(&mut self, table: u8, place: usize, content: impl FnOnce() -> Vec<u64>, write: impl FnOnce(&mut Writer)) {
         let found = self.by_place.get(&(table, place)).copied();
         let found = match found {
             Some(at) => Some(at),
@@ -182,14 +225,12 @@ impl Writer {
                     self.count[table as usize] += 1;
                     self.by_place.insert((table, place), at);
                     self.by_content.insert(content, at);
-                    self.kind = before;
                     return;
                 }
                 found
             }
         };
         self.int(found.unwrap() + 1);
-        self.kind = before;
     }
 
     fn spline_data(&mut self, s: &Spline) {
@@ -226,7 +267,6 @@ impl Writer {
             Surface::Extruded { curve, .. } | Surface::Revolved { curve, .. } => self.shared(
                 PLANE_CURVE,
                 Arc::as_ptr(curve) as usize,
-                Kind::Splines,
                 || {
                     let mut bits = Vec::new();
                     curve.every_bit(&mut bits);
@@ -237,7 +277,6 @@ impl Writer {
             Surface::Free { patch, .. } => self.shared(
                 PATCH,
                 Arc::as_ptr(patch) as usize,
-                Kind::Patches,
                 || {
                     let mut bits = Vec::new();
                     patch.every_bit(&mut bits);
@@ -281,7 +320,6 @@ impl Writer {
                 self.shared(
                     TRACED,
                     Arc::as_ptr(s) as usize,
-                    Kind::Traced,
                     || {
                         let mut bits = Vec::new();
                         curve_bits(c, &mut bits);
@@ -300,7 +338,6 @@ impl Writer {
                 self.shared(
                     SPLINE,
                     Arc::as_ptr(s) as usize,
-                    Kind::Splines,
                     || {
                         let mut bits = Vec::new();
                         s.every_bit(&mut bits);
@@ -313,7 +350,6 @@ impl Writer {
     }
 
     fn body(&mut self, b: &Body) {
-        self.kind = Kind::Topology as usize;
         self.vecs(&b.vertices);
         self.int(b.edges.len());
         for e in &b.edges {
@@ -369,51 +405,69 @@ impl Writer {
     }
 }
 
-/// The bytes, and how many of them went on each of `KINDS`. `planes` keeps the first bytes of all the floats together, then the
-/// second ones, and so on, which gzip makes more of.
-pub fn write(saved: &Saved, planes: bool) -> (Vec<u8>, [usize; KINDS.len()]) {
+/// The bytes, or why there can't be any.
+pub fn write(saved: &SavedImport) -> Result<Vec<u8>, SavedError> {
+    let bad = |why: &str| SavedError::NotSaveable(why.to_string());
+    let digest = unhex(&saved.header.sha256).ok_or_else(|| bad("its text's SHA-256 isn't 64 hex digits"))?;
+    if saved.uses.iter().any(|u| u.part >= saved.parts.len()) {
+        return Err(bad("a use of a part that isn't there"));
+    }
     let mut w = Writer::default();
     w.int(saved.parts.len());
-    for b in &saved.parts {
-        w.body(b);
+    for p in &saved.parts {
+        w.body(&p.body);
+        let Facts { props, report, points } = &p.facts;
+        w.float(props.volume);
+        w.float(props.area);
+        w.float(props.volume_error);
+        [report.vertices, report.edges, report.faces, report.shells, report.genus.len()].iter().chain(&report.genus).for_each(|n| w.int(*n));
+        w.vecs(points);
+        w.int(p.mesh.is_some() as usize);
+        if let Some((chord, _)) = &p.mesh {
+            w.float(*chord);
+        }
     }
-    w.kind = Kind::Facts as usize;
-    w.int(saved.facts.len());
-    for f in &saved.facts {
-        w.float(f.volume);
-        w.float(f.area);
-        w.float(f.volume_error);
-        w.int(f.counts.len());
-        f.counts.iter().for_each(|n| w.int(*n));
-        w.vecs(&f.points);
-    }
-    w.kind = Kind::Uses as usize;
     w.int(saved.uses.len());
     for u in &saved.uses {
         w.int(u.index as usize);
         w.int(u.part);
         w.frame(&u.at);
-        w.int(u.name.len());
-        u.name.bytes().for_each(|b| w.int(b as usize));
+        w.int(u.name.is_some() as usize);
+        if let Some(name) = &u.name {
+            w.text(name);
+        }
     }
+    w.int(saved.notes.len());
+    saved.notes.iter().for_each(|n| w.text(n));
+    let words = mesh_words(saved.parts.iter().filter_map(|p| p.mesh.as_ref()).map(|(_, m)| m.as_ref())).ok_or_else(|| bad("a mesh is too large"))?;
     let n = w.floats.len();
-    let mut out = Vec::with_capacity(HEADER + w.whole.len() + n * 8);
+    let mut out = Vec::with_capacity(HEADER + w.whole.len() + n * 8 + words.len() * 4);
     out.extend_from_slice(MAGIC);
-    out.extend_from_slice(&(planes as u64).to_le_bytes());
-    out.extend_from_slice(&(w.whole.len() as u64).to_le_bytes());
-    out.extend_from_slice(&(n as u64).to_le_bytes());
+    [VERSION, TARGET].iter().for_each(|x| out.extend_from_slice(&x.to_le_bytes()));
+    out.extend_from_slice(&digest);
+    [saved.header.feature, saved.header.mode].iter().for_each(|x| out.extend_from_slice(&x.to_le_bytes()));
+    [w.whole.len(), n, words.len()].iter().for_each(|x| out.extend_from_slice(&(*x as u64).to_le_bytes()));
     out.extend_from_slice(&[0; 8]);
     out.extend_from_slice(&w.whole);
-    if planes {
-        for k in 0..8 {
-            out.extend(w.floats.iter().map(|x| x.to_le_bytes()[k]));
-        }
-    } else {
-        w.floats.iter().for_each(|x| out.extend_from_slice(&x.to_le_bytes()));
+    for k in 0..8 {
+        out.extend(w.floats.iter().map(|x| x.to_le_bytes()[k]));
     }
-    let sum = checksum(&out[HEADER..]) ^ checksum(&out[..32]);
-    out[32..40].copy_from_slice(&sum.to_le_bytes());
-    (out, w.spent)
+    words.iter().for_each(|x| out.extend_from_slice(&x.to_le_bytes()));
+    let sum = sum_of(&out);
+    out[HEADER - 8..HEADER].copy_from_slice(&sum.to_le_bytes());
+    Ok(out)
+}
+
+fn sum_of(bytes: &[u8]) -> u64 {
+    checksum(&bytes[HEADER..]) ^ checksum(&bytes[..HEADER - 8])
+}
+
+fn unhex(text: &str) -> Option<[u8; 32]> {
+    let digits = text.bytes().map(|b| (b as char).to_digit(16).filter(|_| !b.is_ascii_uppercase())).collect::<Option<Vec<u32>>>()?;
+    if digits.len() != 64 {
+        return None;
+    }
+    Some(std::array::from_fn(|k| (digits[2 * k] << 4 | digits[2 * k + 1]) as u8))
 }
 
 // ----- Reading -----
@@ -421,7 +475,6 @@ pub fn write(saved: &Saved, planes: bool) -> (Vec<u8>, [usize; KINDS.len()]) {
 struct Reader<'a> {
     whole: &'a [u8],
     floats: &'a [u8],
-    planes: bool,
     at: usize,
     splines: Vec<Arc<Spline>>,
     plane_curves: Vec<Arc<PlaneCurve>>,
@@ -459,9 +512,15 @@ impl Reader<'_> {
         if self.at >= n {
             return None;
         }
-        let bytes = if self.planes { std::array::from_fn(|k| self.floats[k * n + self.at]) } else { self.floats[self.at * 8..self.at * 8 + 8].try_into().ok()? };
+        let bytes = std::array::from_fn(|k| self.floats[k * n + self.at]);
         self.at += 1;
         Some(f64::from_le_bytes(bytes))
+    }
+
+    fn text(&mut self) -> Option<String> {
+        let n = self.count()?;
+        let bytes = (0..n).map(|_| u8::try_from(self.int()?).ok()).collect::<Option<Vec<u8>>>()?;
+        String::from_utf8(bytes).ok()
     }
 
     fn list(&mut self) -> Option<Vec<f64>> {
@@ -554,6 +613,9 @@ impl Reader<'_> {
                 let at = self.int()?;
                 if at == 0 {
                     let points = self.vecs()?;
+                    if points.len() < 2 {
+                        return None;
+                    }
                     let tangents = self.some_vecs(points.len())?;
                     let surfaces = (self.surface()?, self.surface()?);
                     self.traced.push(Arc::new(SampledCurve::new(points, tangents, surfaces)));
@@ -631,90 +693,143 @@ impl Reader<'_> {
     }
 }
 
-/// What was written, or nothing if these aren't whole and undamaged bytes of this format.
-pub fn read(bytes: &[u8]) -> Option<Saved> {
-    let word = |k: usize| -> Option<u64> { Some(u64::from_le_bytes(bytes.get(k * 8..k * 8 + 8)?.try_into().ok()?)) };
-    if bytes.get(..8)? != MAGIC {
-        return None;
+/// What a saved import is of, from its first bytes: that it's one this kernel can read, not that all of it is there.
+pub fn header(bytes: &[u8]) -> Result<Header, SavedError> {
+    let magic = &bytes[..bytes.len().min(MAGIC.len())];
+    if !MAGIC.starts_with(magic) {
+        return Err(SavedError::Damaged);
     }
-    let (planes, whole, floats, sum) = (word(1)?, usize::try_from(word(2)?).ok()?, usize::try_from(word(3)?).ok()?, word(4)?);
-    if HEADER.checked_add(whole)?.checked_add(floats.checked_mul(8)?)? != bytes.len() || checksum(&bytes[HEADER..]) ^ checksum(&bytes[..32]) != sum {
-        return None;
+    let word = |at: usize| bytes.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).ok_or(SavedError::CutOff);
+    // The version comes before anything else is looked at, as another version can have the rest otherwise.
+    let found = word(8)?;
+    if found != VERSION {
+        return Err(SavedError::Version { found, wanted: VERSION });
     }
-    let (whole, floats) = bytes[HEADER..].split_at(whole);
-    let mut r = Reader { whole, floats, planes: planes == 1, at: 0, splines: Vec::new(), plane_curves: Vec::new(), patches: Vec::new(), traced: Vec::new() };
-    let mut out = Saved::default();
+    if word(12)? != TARGET {
+        return Err(SavedError::Target);
+    }
+    if bytes.len() < HEADER {
+        return Err(SavedError::CutOff);
+    }
+    Ok(Header { sha256: bytes[16..48].iter().map(|b| format!("{b:02x}")).collect(), feature: word(48)?, mode: word(52)? })
+}
+
+/// What was written, none of it borrowed from the bytes.
+pub fn read(bytes: &[u8]) -> Result<SavedImport, SavedError> {
+    let header = header(bytes)?;
+    let word = |at: usize| u64::from_le_bytes(std::array::from_fn(|k| bytes[at + k]));
+    let length = |at: usize| usize::try_from(word(at)).map_err(|_| SavedError::Damaged);
+    let (whole, floats, words) = (length(56)?, length(64)?, length(72)?);
+    let ends = || {
+        let floats_end = HEADER.checked_add(whole)?.checked_add(floats.checked_mul(8)?)?;
+        Some((HEADER + whole, floats_end, floats_end.checked_add(words.checked_mul(4)?)?))
+    };
+    let (whole_end, floats_end, end) = ends().ok_or(SavedError::Damaged)?;
+    if bytes.len() < end {
+        return Err(SavedError::CutOff);
+    }
+    if bytes.len() > end || sum_of(bytes) != word(HEADER - 8) {
+        return Err(SavedError::Damaged);
+    }
+    let r = Reader { whole: &bytes[HEADER..whole_end], floats: &bytes[whole_end..floats_end], at: 0, splines: Vec::new(), plane_curves: Vec::new(), patches: Vec::new(), traced: Vec::new() };
+    contents(header, r, &bytes[floats_end..]).ok_or(SavedError::Damaged)
+}
+
+fn contents(header: Header, mut r: Reader, meshes: &[u8]) -> Option<SavedImport> {
+    let mut out = SavedImport { header, parts: Vec::new(), uses: Vec::new(), notes: Vec::new() };
+    let mut meshes = Words(meshes);
     for _ in 0..r.count()? {
-        out.parts.push(Arc::new(r.body()?));
-    }
-    for _ in 0..r.count()? {
-        let (volume, area, volume_error) = (r.float()?, r.float()?, r.float()?);
+        let body = Arc::new(r.body()?);
+        let props = MassProps { volume: r.float()?, area: r.float()?, volume_error: r.float()? };
+        let (vertices, edges, faces, shells) = (r.int()?, r.int()?, r.int()?, r.int()?);
         let n = r.count()?;
-        let counts = (0..n).map(|_| r.int()).collect::<Option<Vec<usize>>>()?;
-        out.facts.push(SavedFacts { volume, area, volume_error, counts, points: r.vecs()? });
+        let genus = (0..n).map(|_| r.int()).collect::<Option<Vec<usize>>>()?;
+        let facts = Facts { props, report: Report { vertices, edges, faces, shells, genus }, points: r.vecs()? };
+        let mesh = if r.int()? != 0 { Some((r.float()?, Arc::new(meshes.mesh(body.faces.len())?))) } else { None };
+        out.parts.push(Part { body, facts, mesh });
     }
     for _ in 0..r.count()? {
         let (index, part, at) = (r.small()?, r.int()?, r.frame()?);
-        let n = r.count()?;
-        let name = (0..n).map(|_| u8::try_from(r.int()?).ok()).collect::<Option<Vec<u8>>>()?;
         if part >= out.parts.len() {
             return None;
         }
-        out.uses.push(Use { index, part, at, name: String::from_utf8(name).ok()? });
+        let name = if r.int()? != 0 { Some(r.text()?) } else { None };
+        out.uses.push(Use { index, part, at, name });
     }
-    (r.whole.is_empty() && r.at * 8 == floats.len()).then_some(out)
+    for _ in 0..r.count()? {
+        let note = r.text()?;
+        out.notes.push(note);
+    }
+    (r.whole.is_empty() && r.at * 8 == r.floats.len() && meshes.0.is_empty()).then_some(out)
 }
 
 // ----- Display meshes -----
 
-/// Display meshes as a page draws them, with positions, normals and edge lines to 32 bits, so what's read back is only for
-/// showing. Each is a run of 32-bit words. A real version would keep the size and fineness each was made for beside them.
-pub fn write_meshes(meshes: &[Mesh]) -> Vec<u8> {
-    let mut words: Vec<u32> = vec![meshes.len() as u32];
+/// Every mesh as a run of 32-bit words, one after another.
+fn mesh_words<'a>(meshes: impl Iterator<Item = &'a Mesh>) -> Option<Vec<u32>> {
+    let mut words: Vec<u32> = Vec::new();
     let vecs = |words: &mut Vec<u32>, list: &[Vec3]| list.iter().for_each(|p| words.extend([p.x, p.y, p.z].map(|x| (x as f32).to_bits())));
     for m in meshes {
-        words.extend([m.positions.len(), m.triangles.len(), m.edge_lines.len()].map(|n| n as u32));
+        for n in [m.positions.len(), m.triangles.len(), m.edge_lines.len()] {
+            words.push(u32::try_from(n).ok()?);
+        }
         vecs(&mut words, &m.positions);
         vecs(&mut words, &m.normals);
         words.extend(m.triangles.iter().flatten());
         words.extend(&m.face_of_triangle);
         for line in &m.edge_lines {
-            words.push(line.len() as u32);
+            words.push(u32::try_from(line.len()).ok()?);
             vecs(&mut words, line);
         }
     }
-    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-    let mut out = checksum(&bytes).to_le_bytes().to_vec();
-    out.extend(bytes);
-    out
+    Some(words)
 }
 
-pub fn read_meshes(bytes: &[u8]) -> Option<Vec<Mesh>> {
-    let (sum, rest) = bytes.split_at_checked(8)?;
-    if checksum(rest).to_le_bytes() != sum {
-        return None;
+struct Words<'a>(&'a [u8]);
+
+impl Words<'_> {
+    fn next(&mut self) -> Option<u32> {
+        let (word, rest) = self.0.split_first_chunk::<4>()?;
+        self.0 = rest;
+        Some(u32::from_le_bytes(*word))
     }
-    let mut words = rest.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
-    fn vecs(words: &mut impl ExactSizeIterator<Item = u32>, n: usize) -> Option<Vec<Vec3>> {
-        if n.checked_mul(3)? > words.len() {
-            return None;
+
+    /// Whether this many words are still there, before room is made for them.
+    fn has(&self, n: usize, each: usize) -> Option<()> {
+        (n.checked_mul(each)? <= self.0.len() / 4).then_some(())
+    }
+
+    fn vecs(&mut self, n: usize) -> Option<Vec<Vec3>> {
+        self.has(n, 3)?;
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            let mut one = || self.next().map(|w| f32::from_bits(w) as f64);
+            out.push(v3(one()?, one()?, one()?));
         }
-        let mut one = || f32::from_bits(words.next().unwrap_or(0)) as f64;
-        Some((0..n).map(|_| v3(one(), one(), one())).collect())
+        Some(out)
     }
-    let mut out = Vec::new();
-    for _ in 0..words.next()? {
-        let (n, t, l) = (words.next()? as usize, words.next()? as usize, words.next()? as usize);
-        let (positions, normals) = (vecs(&mut words, n)?, vecs(&mut words, n)?);
-        if t.checked_mul(4)? > words.len() || l > words.len() {
-            return None;
+
+    fn mesh(&mut self, faces: usize) -> Option<Mesh> {
+        let (n, t, l) = (self.next()? as usize, self.next()? as usize, self.next()? as usize);
+        let (positions, normals) = (self.vecs(n)?, self.vecs(n)?);
+        self.has(t, 4)?;
+        let mut triangles = Vec::with_capacity(t);
+        for _ in 0..t {
+            let triangle = [self.next()?, self.next()?, self.next()?];
+            if triangle.iter().any(|k| *k as usize >= n) {
+                return None;
+            }
+            triangles.push(triangle);
         }
-        let triangles = (0..t).map(|_| Some([words.next()?, words.next()?, words.next()?])).collect::<Option<Vec<_>>>()?;
-        let face_of_triangle = words.by_ref().take(t).collect();
-        let edge_lines = (0..l).map(|_| { let k = words.next()? as usize; vecs(&mut words, k) }).collect::<Option<Vec<_>>>()?;
-        out.push(Mesh { positions, normals, triangles, face_of_triangle, edge_lines });
+        let face_of_triangle = (0..t).map(|_| self.next().filter(|f| (*f as usize) < faces)).collect::<Option<Vec<u32>>>()?;
+        self.has(l, 1)?;
+        let mut edge_lines = Vec::with_capacity(l);
+        for _ in 0..l {
+            let k = self.next()? as usize;
+            edge_lines.push(self.vecs(k)?);
+        }
+        Some(Mesh { positions, normals, triangles, face_of_triangle, edge_lines })
     }
-    Some(out)
 }
 
 // ----- Comparing -----

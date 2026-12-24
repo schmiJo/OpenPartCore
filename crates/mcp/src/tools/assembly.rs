@@ -199,6 +199,13 @@ impl Session {
                 doc.keep_built_from(std::mem::take(was));
             }
         }
+        // Whichever tab they're of, and each goes only by its text and its feature's id.
+        let offers = std::mem::take(&mut self.offers);
+        for tab in self.project.tabs.iter_mut() {
+            if let TabContent::PartStudio(doc) = &mut tab.content {
+                offers.iter().for_each(|o| doc.offer_import(o.clone()));
+            }
+        }
         drop(old);
         self.doc = Document::new();
         self.studio = studio;

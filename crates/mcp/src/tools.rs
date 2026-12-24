@@ -7,6 +7,7 @@ mod sheet;
 
 pub use mesh::{FlatMesh, InstanceMesh};
 
+use coreshape::saved::{SavedError, SavedImport};
 use coreshape::{mass_properties, tessellate, validate, Body, Curve, Surface, TessParams};
 use coreshape_assembly::{Project, TabContent, TabId};
 use coreshape_document::json::{self, Value};
@@ -301,6 +302,16 @@ pub struct Session {
     facts: std::cell::RefCell<std::collections::HashMap<usize, (Arc<Body>, Arc<Facts>)>>,
     /// Each body's bounds, the same way. A copy's are its part's mesh moved, which is worth doing once.
     bounds: std::cell::RefCell<std::collections::HashMap<usize, (Arc<Body>, coreshape::Aabb)>>,
+    /// Saved imports for the next document that's opened.
+    offers: Vec<Arc<SavedImport>>,
+}
+
+/// What a saved import holds for showing it, as soon as it's read. Each body is the very one the document opened next will
+/// have as what its bodies are copies of.
+pub struct Offered {
+    pub header: coreshape::saved::Header,
+    /// Each distinct part, with the chord it was meshed to and the mesh, if it was saved with one.
+    pub parts: Vec<(Arc<Body>, Option<(f64, Arc<coreshape::Mesh>)>)>,
 }
 
 /// What a summary says of one body.
@@ -323,7 +334,34 @@ impl Session {
     pub fn new(root: PathBuf) -> Session {
         let project = Project::new();
         let studio = project.tabs[0].id;
-        Session { doc: Document::new(), outcome: None, root, project, studio, active: studio, meshes: Vec::new(), facts: Default::default(), bounds: Default::default() }
+        Session { doc: Document::new(), outcome: None, root, project, studio, active: studio, meshes: Vec::new(), facts: Default::default(), bounds: Default::default(), offers: Vec::new() }
+    }
+
+    /// A built import as bytes, for `offer_saved_import` when the document is opened again. It's of the Part Studio being
+    /// worked on. `mesh_of` gives a part's mesh and the chord it was made to, or nothing to save it without. A part that
+    /// doesn't check out as valid isn't saved, since nothing checks it when it's read.
+    pub fn saved_import(&self, feature: FeatureId, mesh_of: &dyn Fn(&Arc<Body>) -> Option<(f64, Arc<coreshape::Mesh>)>) -> Result<Vec<u8>, SavedError> {
+        let saved = self.doc.import_to_save(feature, &|body| {
+            let facts = self.facts_of(body);
+            let report = facts.check.clone().map_err(|why| SavedError::NotSaveable(format!("a part of it isn't valid: {}", why.join("; "))))?;
+            Ok(coreshape::saved::Part { body: body.clone(), facts: coreshape::saved::Facts { props: facts.props, report, points: facts.points.clone() }, mesh: mesh_of(body) })
+        })?;
+        coreshape::saved::write(&saved)
+    }
+
+    /// Reads a saved import, for the next document that's opened to take in place of the file's text, if it has an import
+    /// with the same text under the same id. Nothing refers to the bytes afterwards. After that rebuild it's let go of, used
+    /// or not: `import_sources` says which.
+    pub fn offer_saved_import(&mut self, bytes: &[u8]) -> Result<Offered, SavedError> {
+        let saved = Arc::new(coreshape::saved::read(bytes)?);
+        let parts = saved.parts.iter().map(|p| (p.body.clone(), p.mesh.clone())).collect();
+        self.offers.push(saved.clone());
+        Ok(Offered { header: saved.header.clone(), parts })
+    }
+
+    /// Each STEP import in the Part Studio being worked on that's built, and where its parts came from.
+    pub fn import_sources(&self) -> Vec<(FeatureId, ImportSource)> {
+        self.doc.import_sources()
     }
 
     /// The document being worked on.
@@ -668,6 +706,10 @@ impl Session {
 
     /// Measures every shape among these bodies that isn't measured yet, on every core at once, saying how far it's got.
     fn measure_new(&self, bodies: &[NamedBody]) {
+        for (body, facts) in self.doc.saved_facts() {
+            let known = || Arc::new(Facts { props: facts.props, check: Ok(facts.report.clone()), points: facts.points.clone() });
+            self.facts.borrow_mut().entry(Arc::as_ptr(body) as usize).or_insert_with(|| (body.clone(), known()));
+        }
         let mut todo: Vec<Arc<Body>> = Vec::new();
         {
             let known = self.facts.borrow();
