@@ -50,7 +50,33 @@ fn write(dir: &str) {
         (turn(c.domain().1) - turn(c.domain().0)) * 0.4 * 4.0
     };
     let longer = mass_properties(&over).area > mass_properties(&under).area;
+    // Lofts between open curves along rails: along arcs, flat between arcs, and the Coons patch in the tests. One to a point
+    // reads back valid too, but OpenCASCADE's integral of it is 1.4e-3 out, and its mesh, refined, goes to the right one.
+    let line = |a: (f64, f64), b: (f64, f64)| Wire { segs: vec![Seg { geom: SegGeom::Line { a: v2(a.0, a.1), b: v2(b.0, b.1) }, id: 0 }] };
+    let cubic = |p: [(f64, f64); 4]| {
+        let c = Spline::new(3, vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], p.iter().map(|q| v3(q.0, q.1, 0.0)).collect(), vec![1.0; 4]).unwrap();
+        Wire { segs: vec![Seg { geom: SegGeom::Spline(std::sync::Arc::new(c)), id: 0 }] }
+    };
+    let across_y = |y: f64| Frame { origin: v3(0.0, y, 0.0), x: Vec3::X, y: Vec3::Z, z: -Vec3::Y };
+    let across_x = |x: f64| Frame { origin: v3(x, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z, z: Vec3::X };
+    let upright = |a: f64| { let x = v3(a.cos(), a.sin(), 0.0); Frame { origin: Vec3::ZERO, x, y: Vec3::Z, z: x.cross(Vec3::Z) } };
+    let along = |curves: &[(Wire, Frame)], guides: &[(Wire, Frame)]| {
+        let through: Vec<OpenSection> = curves.iter().map(|(w, f)| OpenSection::Curve(w, *f)).collect();
+        loft_open_through(&through, &LoftOptions { guides: guides.iter().map(|(w, f)| (w, *f)).collect(), ..Default::default() }, 1).unwrap()
+    };
+    let quarter = [(line((5.0, 0.0), (5.0, 20.0)), upright(0.0)), (line((5.0, 0.0), (5.0, 20.0)), upright(PI / 2.0))];
+    let arcs = [(arc(5.0, 0.0, PI / 2.0), Frame::WORLD), (arc(5.0, 0.0, PI / 2.0), Frame::translation(v3(0.0, 0.0, 20.0)))];
+    let loft_tube = along(&quarter, &arcs);
+    let side = |s: f64| (Wire { segs: vec![Seg { geom: SegGeom::Arc { center: v2(s * 5.0, 5.0), radius: 50f64.sqrt(), a0: if s > 0.0 { -PI / 4.0 } else { PI * 1.25 }, a1: if s > 0.0 { PI / 4.0 } else { PI * 0.75 } }, id: 0 }] }, Frame::WORLD);
+    let loft_flat = along(&[(line((-10.0, 0.0), (10.0, 0.0)), across_y(0.0)), (line((-10.0, 0.0), (10.0, 0.0)), across_y(10.0))], &[side(-1.0), side(1.0)]);
+    let loft_coons = along(
+        &[(cubic([(0.0, 0.0), (10.0, 9.0), (28.0, 6.0), (40.0, 2.0)]), across_y(0.0)), (cubic([(0.0, 3.0), (14.0, -5.0), (25.0, 14.0), (40.0, 0.0)]), across_y(30.0))],
+        &[(cubic([(0.0, 0.0), (8.0, 7.0), (20.0, 9.0), (30.0, 3.0)]), across_x(0.0)), (cubic([(0.0, 2.0), (12.0, -6.0), (18.0, -3.0), (30.0, 0.0)]), across_x(40.0))],
+    );
     let list: Vec<(&str, &Body, f64)> = vec![
+        ("loft_tube", &loft_tube, PI / 2.0 * 100.0),
+        ("loft_flat", &loft_flat, 200.0 + 50.0 * (PI / 2.0 - 1.0)),
+        ("loft_coons", &loft_coons, 1282.35178398),
         ("tube_extended", &tube_up, TAU * 5.0 * 12.0),
         ("dome_extended", &dome_down, TAU * 25.0 * (1.0 - (PI / 6.0 - 0.2).sin())),
         ("wavy_extended", &wavy_out, (length + 3.0) * 7.0),

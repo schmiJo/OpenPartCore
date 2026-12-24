@@ -526,14 +526,30 @@ Besides `sections`, a loft can take:
 The sections are still gone through exactly: guides bend what's between them, and set ends only change how it leaves
 them. A loft leaves an end the way its guides do, so with a `normal` end every guide has to leave that section square, and
 with a `round` one come level to the point, or it's refused, saying by how many degrees one is off. A thin loft's guides run
-through the outline or curve that's drawn, and both sides of its wall follow them, as far off as they are at the sections;
-with guides, each section holds one. A thin loft can't go to a point yet: see
-[KNOWN_LIMITS.md](KNOWN_LIMITS.md#free-form-surfaces-and-lofts).
+through the outline or curve that's drawn, and both sides of its wall follow them, as far off as they are at the sections.
+Where a section holds several, each guide belongs to the one it meets, and bends only that one's wall. A thin loft goes to a
+point too, on its own and not along guides: see [Thin walls](#thin-walls).
 
 With `"mode": "surface"`, the sections can all be open curves in place of outlines, for a sheet between them: the first
 curve of each sketch, then the second, and so on, the same number in each. Which way each is drawn doesn't matter: the first
-says which way the sheet faces, as an extruded one would, and the others are turned to match it. It takes `start` and `end`,
-`normal` or `free`, and no points, ring or guides.
+says which way the sheet faces, as an extruded one would, and the others are turned to match it. It takes everything in the
+table:
+
+```json
+{ "id": 12, "type": "loft", "sections": [5, 6], "guides": [7, 8], "mode": "surface" }
+{ "id": 13, "type": "loft", "sections": [5], "to": [0, 0, 30], "mode": "surface" }
+```
+
+- **Two profiles and two rails** is the first of these. A guide can meet the curves anywhere, at their ends too, and there
+  the sheet's side is the guide, exactly. Between two curves with a guide at both ends, it's the Coons patch the four bound.
+  Before the first guide and past the last, the sheet moves as that guide does. A guide between the ends cuts a face in two,
+  and a sharp corner in one splits the faces there, as for outlines.
+- Each guide has to meet every curve, within a millionth of the loft's size, and is refused if it doesn't, saying where it
+  crosses that section's plane and how far off the curve that is, or how far short of the plane it stops. One that runs along
+  the curves' ends at one section has to at every section. Where a sketch holds several curves, a guide belongs to the one it
+  meets in the first section.
+- With `closed`, curves are matched by which of their ends are nearer, one to the next, or by their guides. A ring that would
+  come round turned over, with one side only, is refused.
 
 ### Thin walls
 
@@ -548,6 +564,7 @@ A `revolve`, a `sweep` and a `loft` take `thin` too, and do with the walls what 
 - **Revolve:** an open curve from the axis, square to it, turns into a cup with a floor: its wall's end there lies on the axis. One that leaves the axis at a slant, or any wall that reaches across it, is refused.
 - **Sweep:** a circle makes a tube, and an open curve a strip or a gutter. A bend tighter than the wall reaches round is refused.
 - **Loft:** each section's walls are made in its own plane, as thick as it says there, and the loft goes through them: the first wall of each section, then the second, and so on, so each section needs the same outlines and curves in the same order, and a section that has an outline where the first has an open curve is refused, saying which. Between sections the wall is what the loft makes of them, so where the loft runs at a slant to its sections, its wall is thinner than `thickness` measured square to it.
+- **Loft to a point:** each section holds one outline. The outline and the point are what's drawn, and the wall stays about as thick across, in the sections' planes, right up to its tip, so an `inside` wall's hollow stops short of the point, in a point of its own, and the tip above that is solid. The hollow ends where the loft is only just wide enough for the wall: a circle of radius r to a point is a cone in a cone, the hollow stopping `thickness` / r of the way short. An `outside` wall keeps the drawn shape as its hollow, right to the drawn point, and its outside goes on past it by the same rule, so the part is taller than what's drawn, by `thickness` / r. `both` does each by half. Over a `round` end, the two sides' tips are `thickness` apart instead. An open curve's wall can't go to a point, as it would have to thin to nothing.
 
 ```json
 { "id": 7, "type": "loft", "sections": [5, 6], "thin": {"thickness": 1.5} }
