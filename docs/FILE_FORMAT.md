@@ -502,7 +502,7 @@ A name that picks several faces, such as a patterned boss's top, extrudes them a
 
 With `"mode": "add"`, a wall that carries straight on from a face of the part, as the walls over a block's top do, becomes part of that face, which keeps its name. So `f6:wall.0` names only the walls that stand out on their own, and with `new_body` or `surface` it names them all.
 
-A face has to be flat, and bounded by edges with an exact form: lines, arcs, ellipses and splines. An edge that's an intersection curve held as samples, such as where a plane cuts a free-form face, is refused, saying which face. So is a curved face, and a face that has gone.
+A face has to be flat: a curved one is refused, saying which, and so is one that has gone. Its edges can be anything. Lines, arcs, ellipses and splines go exactly. An intersection curve held as samples, such as where a plane cuts a free-form face or the rim a shell leaves on a loft, has no exact form, so its wall is swept from a smooth spline that keeps within 2e-8 mm of it. With `add` the new wall and the face it carries on from share the edge itself, so a bore carried on this way is flush.
 
 
 ### Lofts
@@ -1018,7 +1018,7 @@ before the sketch, so whatever holds to it follows the part when the part change
 - **What it becomes:** a vertex is a `point`. An edge is whatever its projection is: a `line`, an `arc` or `circle`, an `ellipse`
   or `elliptical_arc`, or a `spline`. An edge seen end on is a `point`, and a round edge seen edge on is a `line` over as far as
   it reaches. A round edge is never a whole circle, as the kernel splits one into halves, so a hole's rim is two arcs, each
-  projected on its own. An intersection curve the kernel only holds as samples is refused, as it has no exact form.
+  projected on its own. An intersection curve the kernel only holds as samples comes in as a spline within 2e-8 mm of it.
 - **It's fixed.** It takes no freedom, nothing in the sketch moves it, and `sketch_drag` refuses to drag it. A constraint between
   two of them that doesn't already hold can't be met, and says so.
 - **Constraints use it like anything else,** with its parts: `"10"`, `"10.start"`, `"10.end"`, `"10.center"`. So a point

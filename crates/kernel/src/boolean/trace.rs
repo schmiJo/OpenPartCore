@@ -61,6 +61,87 @@ fn near_start(e: &Edge, c: Coedge, dist: f64) -> Vec3 {
     }
 }
 
+/// Edges leaving a vertex within this angle of each other are compared again at one distance from it. How far along each was
+/// looked at can differ, and on a bend that's enough to put two that start out nearly together the wrong way round.
+const CLOSE: f64 = 0.1;
+
+/// How far apart two edges have to come for which side each is on to mean anything: past what either can be off by.
+const TOLD_APART: f64 = 4.0 * TOL;
+
+/// The first point along a coedge at `dist` from the vertex it leaves, if it gets that far.
+fn at_distance(e: &Edge, c: Coedge, from: Vec3, dist: f64) -> Option<Vec3> {
+    let at = |s: f64| e.curve.eval(if c.reversed { e.t1 - s * (e.t1 - e.t0) } else { e.t0 + s * (e.t1 - e.t0) });
+    // Never further along than the distance still to go.
+    let step = (e.curve.param_step_for_distance(dist) / (e.t1 - e.t0)).min(1.0);
+    let (mut lo, mut hi) = (0.0, step);
+    while at(hi).dist(from) < dist {
+        if hi >= 1.0 {
+            return None;
+        }
+        (lo, hi) = (hi, (hi + step * 0.25).min(1.0));
+    }
+    for _ in 0..50 {
+        let m = (lo + hi) / 2.0;
+        if at(m).dist(from) < dist {
+            lo = m;
+        } else {
+            hi = m;
+        }
+    }
+    Some(at(hi))
+}
+
+/// The angles of coedges leaving a vertex, given as first found, put right where some leave nearly together. Two edges only
+/// cross at vertices, so whichever is on one side of the other further out is on that side all along: those are compared at
+/// one distance, as far out as it takes them to come apart. False if some never do, and those keep the angles they had.
+fn set_apart(fc: &FaceChart, edges: &[Edge], from: Vec3, leaving: &mut [(Coedge, f64)], reach: f64) -> bool {
+    let near = |a: f64, b: f64| wrap_pi(a - b).abs() < CLOSE;
+    let v = fc.view(from);
+    let mut all = true;
+    let mut done = vec![false; leaving.len()];
+    for first in 0..leaving.len() {
+        if done[first] {
+            continue;
+        }
+        // Everything within reach of this one's angle, or of another's that is.
+        let mut close = vec![first];
+        let mut k = 0;
+        while k < close.len() {
+            for j in 0..leaving.len() {
+                if !close.contains(&j) && near(leaving[close[k]].1, leaving[j].1) {
+                    close.push(j);
+                }
+            }
+            k += 1;
+        }
+        for &i in &close {
+            done[i] = true;
+        }
+        if close.len() < 2 {
+            continue;
+        }
+        let mut dist = reach * 0.25;
+        let found = loop {
+            let points: Option<Vec<Vec2>> = close.iter().map(|&i| at_distance(&edges[leaving[i].0.edge], leaving[i].0, from, dist).map(|p| fc.view(p) - v)).collect();
+            let Some(points) = points else { break None };
+            if (0..points.len()).all(|i| (0..i).all(|j| points[i].dist(points[j]) > TOLD_APART)) {
+                break Some(points);
+            }
+            dist *= 1.5;
+        };
+        let Some(points) = found else {
+            all = false;
+            continue;
+        };
+        // Set against the first, so that a bend they all share further out doesn't turn them against the rest.
+        let base = leaving[first].1;
+        for (&i, p) in close.iter().zip(&points) {
+            leaving[i].1 = base + points[0].cross(*p).atan2(points[0].dot(*p));
+        }
+    }
+    all
+}
+
 fn polygon_of(fc: &FaceChart, edges: &[Edge], lp: &[Coedge]) -> Vec<Vec2> {
     polygon_with(fc, edges, lp, 32)
 }
@@ -143,9 +224,26 @@ pub fn trace_faces(
         d.y.atan2(d.x)
     };
 
+    // Every coedge leaving each vertex, including the way back along each that arrives, with its angle.
+    let mut around: HashMap<usize, Vec<(Coedge, f64)>> = HashMap::default();
+    for c in half.iter().flat_map(|&c| [c, c.flipped()]) {
+        let here = around.entry(start_of(edges, c)).or_default();
+        if !here.iter().any(|(d, _)| *d == c) {
+            here.push((c, angle_leaving(c)));
+        }
+    }
+    let mut angles: HashMap<(usize, bool), f64> = HashMap::default();
+    let mut together: Vec<usize> = Vec::new();
+    for (&v, here) in &mut around {
+        if !set_apart(fc, edges, vertices[v], here, reach[&v]) {
+            together.push(v);
+        }
+        angles.extend(here.iter().map(|(c, angle)| ((c.edge, c.reversed), *angle)));
+    }
+
     let mut leaving: HashMap<usize, Vec<(usize, f64)>> = HashMap::default();
     for (i, &c) in half.iter().enumerate() {
-        leaving.entry(start_of(edges, c)).or_default().push((i, angle_leaving(c)));
+        leaving.entry(start_of(edges, c)).or_default().push((i, angles[&(c.edge, c.reversed)]));
     }
 
     // For each arriving edge, leave by the nearest edge clockwise from its reverse.
@@ -153,7 +251,7 @@ pub fn trace_faces(
     let mut claimed = vec![false; half.len()];
     for (i, &c) in half.iter().enumerate() {
         let v = end_of(edges, c);
-        let back = angle_leaving(c.flipped());
+        let back = angles[&(c.edge, !c.reversed)];
         let Some(options) = leaving.get(&v) else {
             return Err(Error::Internal(format!("edge {} ends at a vertex with no way out", c.edge)));
         };
@@ -176,6 +274,12 @@ pub fn trace_faces(
         let j = best.unwrap();
         if claimed[j] {
             let p = vertices[v];
+            if together.contains(&v) {
+                return Err(Error::NearDegenerate(format!(
+                    "two outlines on one {} nearly touch at ({:.4}, {:.4}, {:.4}): they leave it so close together that which is on which side can't be told",
+                    fc.surface.name(), p.x, p.y, p.z
+                )));
+            }
             let angles: Vec<String> = options.iter().map(|&(k, a)| format!("{}{:+.4}", half[k].edge, a)).collect();
             return Err(Error::Internal(format!(
                 "two edges claim the same continuation at ({:.5}, {:.5}, {:.5}) on this {}: arriving {} back angle {:.4}, options {:?}",

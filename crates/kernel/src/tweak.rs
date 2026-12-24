@@ -270,6 +270,26 @@ pub(crate) fn samples_across(body: &Body, index: &Index, f: usize) -> Vec<Vec3> 
     out
 }
 
+/// Points of a face a little way in from its edges, by a part of `reach`. A face mostly used up can have no more left than a
+/// strip along one of them, which points across the whole of it miss, as they do the spike a neck's wall leaves in a lobe.
+fn just_inside(body: &Body, f: usize, reach: f64) -> Vec<Vec3> {
+    let face = &body.faces[f];
+    let mut out = Vec::new();
+    for c in face.loops.iter().flatten() {
+        for k in 0..8 {
+            let s = (k as f64 + 0.5) / 8.0;
+            let p = body.coedge_point(*c, s);
+            // A loop runs with its face on the left, seen from outside.
+            let along = body.coedge_point(*c, s + 1e-3) - body.coedge_point(*c, s - 1e-3);
+            let way = face.outward_normal(p).cross(along);
+            if way.norm() > 0.0 {
+                out.extend([0.03, 0.1].iter().map(|k| face.surface.project(p + way.normalized() * (k * reach))));
+            }
+        }
+    }
+    out
+}
+
 /// The distance from a point to the surface of a body, faces and edges both.
 fn distance_to_surface(body: &Body, index: &Index, p: Vec3) -> f64 {
     let mut best = f64::INFINITY;
@@ -1039,7 +1059,10 @@ fn offset_within(body: &Body, distances: &[f64], depth: usize) -> Result<Body> {
             return Ok(done);
         }
     }
-    match offset_directly(body, distances) {
+    // Partway through taking a part apart, a piece's caps move other ways than its walls, and what they do past the part is
+    // nobody's business: the whole is checked when it's put together again.
+    let check = depth == 0 || !both_ways(distances);
+    match offset_directly(body, distances, check) {
         Ok(done) => Ok(done),
         Err(why) => {
             if depth >= MOST_DEPTH {
@@ -1095,7 +1118,7 @@ fn just_as_far(base: &Body, result: &Body, distances: &[f64]) -> Result<()> {
     let index = Index::new(base);
     let boxes: Vec<Aabb> = (0..base.faces.len()).map(|f| base.face_aabb(f)).collect();
     let moves_out = |q: Vec3| (0..base.faces.len()).any(|h| distances[h] > 0.0 && (base.faces[h].surface.sdf(q).abs() - distances[h]).abs() < near);
-    let one_way = !(distances.iter().any(|d| *d > 0.0) && distances.iter().any(|d| *d < 0.0));
+    let one_way = !both_ways(distances);
     let too_near = |q: Vec3, but: usize, least: f64| {
         (0..base.faces.len()).any(|g| {
             let s = &base.faces[g].surface;
@@ -1134,13 +1157,15 @@ fn just_as_far(base: &Body, result: &Body, distances: &[f64]) -> Result<()> {
         if d == 0.0 || base.faces[g].tag.feature == necks::CUT {
             continue;
         }
-        for p in samples_across(base, &index, g) {
+        for p in samples_across(base, &index, g).into_iter().chain(just_inside(base, g, d.abs())) {
             if index.locate_on_face(g, p, 1e-6) != FaceLoc::Inside {
                 continue;
             }
             let q = p + base.faces[g].outward_normal(p) * d;
             // Only plain cases: nothing else near it, and no wall moving the other way that might cut it off.
+            // Nor its own other side, which a ball or a hole smaller than it moves comes out nearer.
             let plain = !too_near(q, g, -near)
+                && !(base.faces[g].surface.sdf(q).abs() < d.abs() - near && index.locate_on_face(g, base.faces[g].surface.project(q), 1e-6) != FaceLoc::Outside)
                 && !base.edges.iter().any(|e| e.curve.closest(q, e.t0, e.t1).1 < d.abs() + near)
                 && (0..base.faces.len()).all(|h| distances[h] * d >= 0.0 || !boxes[h].inflated(distances[h].abs() + near).contains(q))
                 && !past_a_corner(q)
@@ -1552,7 +1577,15 @@ fn with_feature_apart(body: &Body, distances: &[f64], depth: usize, group: &[usi
     if distances.iter().all(|d| *d == d0) && d0 != 0.0 {
         stays_clear(body, &result, d0.abs())?;
     }
+    if depth == 0 || !both_ways(distances) {
+        just_as_far(body, &result, distances)?;
+    }
     Ok(result)
+}
+
+/// Whether some faces move out and some in.
+fn both_ways(distances: &[f64]) -> bool {
+    distances.iter().any(|d| *d > 0.0) && distances.iter().any(|d| *d < 0.0)
 }
 
 /// That a result is nowhere nearer a part's surface than this.
@@ -1585,7 +1618,7 @@ fn moved_faces(body: &Body, distance: &dyn Fn(usize) -> f64) -> Vec<Result<Surfa
 }
 
 /// One way through, moving faces where they are, which is exact and keeps the most names.
-fn offset_directly(body: &Body, distances: &[f64]) -> Result<Body> {
+fn offset_directly(body: &Body, distances: &[f64], check: bool) -> Result<Body> {
     // Moving out closes up what's concave, and moving in closes up what's convex.
     let closes = |f: usize, convex: bool| convex == (distances[f] < 0.0);
     let went = std::cell::Cell::new(false);
@@ -1647,7 +1680,7 @@ fn offset_directly(body: &Body, distances: &[f64]) -> Result<Body> {
     )?;
     // A face that went may have left a gap where some of it should still be, as well as standing in the way: a cone on a
     // block, whose narrow end goes, was taken off whole.
-    if went.get() {
+    if went.get() && check {
         just_as_far(body, &done, distances)?;
     }
     Ok(done)

@@ -708,3 +708,28 @@ fn arcs_past_the_views_right_count_all_the_way_round() {
     let part = circle(vec![(-PI / 2.0, PI / 2.0), (0.0, PI)]);
     assert!((part.covered() - 1.5 * PI).abs() < 1e-12 && !part.whole(), "{}", part.covered());
 }
+
+#[test]
+fn notes_are_in_plain_words_and_the_models_own_numbers() {
+    // The bar goes from x = 0 to 200. Seen from the back, right on the sheet is -x, and the range is still the bar's.
+    for (kind, along, want) in [
+        (ViewKind::Front, Along::Horizontal, "from x = 0 to 200"),
+        (ViewKind::Back, Along::Horizontal, "from x = 0 to 200"),
+        (ViewKind::Bottom, Along::Vertical, "from y = 0 to 10"),
+        (ViewKind::Left, Along::Horizontal, "from y = 0 to 10"),
+    ] {
+        let mut d = plain();
+        d.add_view(kind.clone(), None);
+        d.views[0].breaks = vec![Break { along, from: v3(-900.0, -900.0, -900.0), to: v3(900.0, 900.0, 900.0) }];
+        let page = made(&d, &bar());
+        assert!(page.notes.len() == 1 && page.notes[0].contains(want), "{kind:?}: {:?}", page.notes);
+    }
+    // A section that misses, and a dimension that can't be: what's wrong, without what sort of error it is.
+    let mut d = plain();
+    let top = d.add_view(ViewKind::Top, None);
+    d.add_view(ViewKind::Section { point: v3(0.0, 0.0, 99.0), normal: v3(0.0, 0.0, 1.0), letter: "A".into() }, None);
+    d.add_dimension(top, DimKind::Diameter { near: p(9000.0, 5.0, 10.0) }, 6.0, None).unwrap();
+    d.views[0].breaks = vec![Break { along: Along::Vertical, from: v3(0.0, 0.0, 0.0), to: v3(0.0, 10.0, 0.0) }];
+    let page = made(&d, &bar());
+    assert!(!page.notes.is_empty() && page.notes.iter().all(|n| !n.contains("invalid input")), "{:?}", page.notes);
+}

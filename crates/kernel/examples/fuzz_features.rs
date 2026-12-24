@@ -420,6 +420,23 @@ fn check_moved(part: &Body, distance: f64, within: &[Aabb], mut rng: Rng) -> Out
     };
     let (of_part, of_moved) = (Index::new(part), Index::new(&moved));
     let slack = 2e-3 * part.aabb().diagonal();
+    // A face that went has to be used up: a point of it, moved as far as it goes, that's clear of the part by that much, is on
+    // the result, or near it where a sharp corner reaches past it. A bite filled in leaves it deep inside.
+    let on_moved = |p: Vec3| -> f64 {
+        let m = &mesh_of_moved;
+        m.triangles.iter().map(|t| triangle_distance(p, m.positions[t[0] as usize], m.positions[t[1] as usize], m.positions[t[2] as usize])).fold(f64::INFINITY, f64::min)
+    };
+    let went: Vec<usize> = (0..mesh.triangles.len()).filter(|&t| !moved.faces.iter().any(|f| f.tag == part.faces[mesh.face_of_triangle[t] as usize].tag)).collect();
+    for &t in went.iter().step_by((went.len() / 150).max(1)) {
+        let face = &part.faces[mesh.face_of_triangle[t] as usize];
+        let middle = mesh.triangles[t].iter().fold(Vec3::ZERO, |s, v| s + mesh.positions[*v as usize]) * (1.0 / 3.0);
+        let c = face.surface.project(middle);
+        let q = c + face.outward_normal(c) * distance;
+        let side = if distance > 0.0 { BodyLoc::Outside } else { BodyLoc::Inside };
+        if of_part.locate_in_body(q) == side && to_surface(q) > distance.abs() - 0.1 * slack && on_moved(q) > 0.9 * distance.abs() + slack {
+            return Outcome::Wrong(format!("a face at {c:?} went, but moved by {distance} it's clear of the part, and {} from the result", on_moved(q)));
+        }
+    }
     for bounds in within.iter().flat_map(|b| std::iter::repeat_n(b, 120)) {
         let p = v3(rng.range(bounds.min.x, bounds.max.x), rng.range(bounds.min.y, bounds.max.y), rng.range(bounds.min.z, bounds.max.z));
         let (in_part, in_moved) = (of_part.locate_in_body(p), of_moved.locate_in_body(p));

@@ -513,6 +513,26 @@ fn auxiliary_frame(from: &ViewFrame, normal: Vec3) -> ViewFrame {
     ViewFrame { right: shared * c.x - from.toward * n.x, up: shared * c.y - from.toward * n.y, toward }
 }
 
+/// What an error says, for a note that already says what it's about.
+fn plainly(why: &Error) -> String {
+    match why {
+        Error::InvalidInput(what) => what.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// A stretch along a direction of the sheet, in the model's own coordinates: along x, y or z, the way that one goes, or where
+/// it's none of them, by the direction.
+fn model_range(along: Vec3, lo: f64, hi: f64) -> String {
+    for (name, on) in [("x", along.x), ("y", along.y), ("z", along.z)] {
+        if on.abs() > 1.0 - 1e-9 {
+            let (from, to) = if on > 0.0 { (lo, hi) } else { (-hi, -lo) };
+            return format!("from {name} = {} to {}", format_length(from), format_length(to));
+        }
+    }
+    format!("from {} to {} along ({:.4}, {:.4}, {:.4})", format_length(lo), format_length(hi), along.x, along.y, along.z)
+}
+
 /// The stretches a view's breaks leave out, across it and up it, and a note for each that can't be.
 fn read_out(v: &View, seen: &Seen, notes: &mut Vec<String>) -> (Axis, Axis) {
     let (lo, hi) = match seen.circle {
@@ -533,7 +553,7 @@ fn read_out(v: &View, seen: &Seen, notes: &mut Vec<String>) -> (Axis, Axis) {
         if b.along == Along::Aligned {
             no("must be horizontal or vertical".into());
         } else if !(x > axis.lo && y < axis.hi && y > x) {
-            no(format!("isn't between two places inside the view, which goes from {} to {} that way", format_length(axis.lo), format_length(axis.hi)));
+            no(format!("isn't between two places inside the view, which goes {} that way", model_range(if k == 0 { seen.frame.right } else { seen.frame.up }, axis.lo, axis.hi)));
         } else if axis.breaks.iter().any(|o| x <= o.1 && y >= o.0) {
             no("runs into another".into());
         } else {
@@ -573,7 +593,7 @@ pub fn page(drawing: &Drawing, body: &Body, locate: &dyn Fn(&Value) -> Result<Ve
             }
             match see(v, body, chord, &seen) {
                 Ok(s) => seen.push((v.id, s)),
-                Err(why) => page.notes.push(format!("view {}: {why}", v.id)),
+                Err(why) => page.notes.push(format!("view {}: {}", v.id, plainly(&why))),
             }
             false
         });
@@ -828,7 +848,7 @@ fn marks(drawing: &Drawing, placed: &[Placed], i: usize, locate: &dyn Fn(&Value)
                 let on = placed.iter().find(|o| o.view.kind.cell(drawing.projection).is_some() && o.frame.toward.dot(*normal).abs() < 1e-9);
                 if on.is_some_and(|o| o.view.id == p.view.id) {
                     if let Err(why) = cutting_line(&mut page, p, *point, *normal, letter) {
-                        page.notes.push(format!("view {}: its cutting line isn't drawn on view {}: {why}", q.view.id, p.view.id));
+                        page.notes.push(format!("view {}: its cutting line isn't drawn on view {}: {}", q.view.id, p.view.id, plainly(&why)));
                     }
                 }
             }
@@ -862,7 +882,7 @@ fn marks(drawing: &Drawing, placed: &[Placed], i: usize, locate: &dyn Fn(&Value)
     for d in drawing.dimensions.iter().filter(|d| d.view == p.view.id) {
         match dims::dimension(&mut page, p, d, locate) {
             Ok(on) => circles_done.extend(on),
-            Err(why) => page.notes.push(format!("dimension {}: {why}", d.id)),
+            Err(why) => page.notes.push(format!("dimension {}: {}", d.id, plainly(&why))),
         }
     }
     if drawing.auto_dimensions && p.view.kind.cell(drawing.projection).is_some() {
