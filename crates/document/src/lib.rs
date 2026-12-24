@@ -2485,6 +2485,25 @@ fn half_space(f: &Frame, around: &Aabb, tag: u32) -> Result<Body> {
     box_solid(&Frame { origin, ..*f }, 2.0 * reach, 2.0 * reach, reach, tag)
 }
 
+/// Whether a sheet extended up to `to`, a half space or the inside of a round surface, stopped at one of the flat faces that
+/// are only there to close that solid far out: any but the one on `plane`, if it stands for a plane.
+fn ends_on_a_makeshift_face(sheet: &Body, to: &Body, plane: Option<&Frame>) -> bool {
+    if to.sheet {
+        return false;
+    }
+    let makeshift: Vec<&Surface> = to
+        .faces
+        .iter()
+        .map(|f| &f.surface)
+        .filter(|s| match s {
+            Surface::Plane(f) => !plane.is_some_and(|p| f.z.cross(p.z).norm() < 1e-9 && s.sdf(p.origin).abs() < 1e-6),
+            _ => false,
+        })
+        .collect();
+    let on = |s: &Surface, e: &coreshape::topo::Edge| [0.0, 0.3, 0.5, 0.8, 1.0].iter().all(|k| s.sdf(e.curve.eval(e.t0 + (e.t1 - e.t0) * k)).abs() <= 1e-6);
+    sheet.boundary_edges().into_iter().any(|e| makeshift.iter().any(|s| on(s, &sheet.edges[e])))
+}
+
 /// What a split along a face cuts with: the solid in front of a plane or inside a round surface, or for an extruded or turned
 /// curve or a free-form face, a sheet, with whether it's a sheet. A sheet faces as the face does, out of its part.
 fn face_cutter(look: &Looker, key: &FaceKey, around: &Aabb, tag: u32) -> Result<(Body, bool)> {
@@ -4231,12 +4250,19 @@ impl Document {
                             let mut around = everything.aabb();
                             let more = around.diagonal();
                             around = around.inflated(more);
-                            let to = match end {
-                                SheetEnd::UpToFace(key) => face_cutter(&look, key, &around, tag)?.0,
-                                SheetEnd::UpToPlane(plane) => half_space(&look.plane(plane)?, &around, tag)?,
+                            let (to, plane) = match end {
+                                SheetEnd::UpToFace(key) => (face_cutter(&look, key, &around, tag)?.0, look.plane(&PlaneRef::Face(key.clone())).ok()),
+                                SheetEnd::UpToPlane(plane) => {
+                                    let f = look.plane(plane)?;
+                                    (half_space(&f, &around, tag)?, Some(f))
+                                }
                                 _ => unreachable!("a face or a plane"),
                             };
-                            extend_sheet_to(sheet, &list, &to)
+                            extend_sheet_to(sheet, &list, &to).and_then(|long| if ends_on_a_makeshift_face(&long, &to, plane.as_ref()) {
+                                Err(Error::InvalidInput("the sheet doesn't come to what it's extended up to: going on the way it does, it runs beside it or away from it".into()))
+                            } else {
+                                Ok(long)
+                            })
                         }
                     };
                     out.settle(*id, made.map_err(|e| on_body(e, *id, scope.len() > 1))?, tag);
