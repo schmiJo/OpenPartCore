@@ -338,7 +338,8 @@ impl Session {
     }
 
     /// A built import as bytes, for `offer_saved_import` when the document is opened again. It's of the Part Studio being
-    /// worked on. `mesh_of` gives a part's mesh and the chord it was made to, or nothing to save it without. A part that
+    /// worked on. `mesh_of` gives a part's mesh and the chord it was made to, or nothing to save it without. It's asked
+    /// once for each distinct part, in the order `Offered::parts` has them, which an app can keep things of its own by. A part that
     /// doesn't check out as valid isn't saved, since nothing checks it when it's read.
     pub fn saved_import(&self, feature: FeatureId, mesh_of: &dyn Fn(&Arc<Body>) -> Option<(f64, Arc<coreshape::Mesh>)>) -> Result<Vec<u8>, SavedError> {
         let saved = self.doc.import_to_save(feature, &|body| {

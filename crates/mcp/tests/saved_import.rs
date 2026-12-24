@@ -52,13 +52,21 @@ fn a_saved_import_opens_as_the_file_would_have() {
     let mut first = Session::new(PathBuf::from("."));
     let built = open(&mut first, &text);
     assert_eq!(first.import_sources(), [(FeatureId(1), ImportSource::Built)]);
-    let bytes = first.saved_import(FeatureId(1), &mesh).unwrap();
+    // Each part is asked about once, in the order it comes back in.
+    let asked = std::cell::RefCell::new(Vec::new());
+    let bytes = first
+        .saved_import(FeatureId(1), &|b| {
+            asked.borrow_mut().push(body_bits(b));
+            mesh(b)
+        })
+        .unwrap();
 
     let mut second = Session::new(PathBuf::from("."));
     let offered = second.offer_saved_import(&bytes).unwrap();
     drop(bytes);
     assert_eq!((offered.header.feature, offered.parts.len()), (1, 2));
     assert!(offered.parts.iter().all(|(_, m)| m.as_ref().is_some_and(|(c, m)| *c == 0.05 && m.open_edge_count() == 0)));
+    assert!(asked.into_inner() == offered.parts.iter().map(|(b, _)| body_bits(b)).collect::<Vec<_>>());
     let taken = open(&mut second, &text);
     assert_eq!(second.import_sources(), [(FeatureId(1), ImportSource::Saved)]);
     assert_eq!(sizes(&built), sizes(&taken));
