@@ -18,6 +18,7 @@
 //! 7. Assemble shells, separate non-manifold contacts, simplify and validate.
 
 pub mod classify;
+mod near_touch;
 pub mod roots;
 mod sheets;
 pub mod simplify;
@@ -149,7 +150,7 @@ pub fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Body> {
 pub fn boolean_with(a: &Body, b: &Body, op: BoolOp, checks: Checks) -> Result<Body> {
     a.needs_solid("a Boolean")?;
     b.needs_solid("a Boolean")?;
-    run(a, b, Plan::Solids(op, checks))
+    run(a, b, Plan::Solids(op, checks)).map_err(|why| near_touch::explained(a, b, why))
 }
 
 /// Which part of a sheet a trim keeps.
@@ -756,6 +757,12 @@ fn verify_meshable(result: &Body, inputs: [&Body; 2]) -> Result<()> {
             || crate::tess::face_meshes_cleanly(result, f, &is_new, &params)
     });
     if !changed_faces_mesh {
+        // One flat face can be enough to say that the whole won't mesh, and is far quicker than meshing free-form ones.
+        for f in (0..result.faces.len()).filter(|&f| matches!(result.faces[f].surface, Surface::Plane(_)) && result.faces[f].loops.iter().flatten().any(|c| is_new[c.edge])) {
+            if let Some(e) = crate::tess::never_meshes(result, f, &params) {
+                return Err(Error::NearDegenerate(format!("the result has edges too close to tell apart: {e}")));
+            }
+        }
         verify_by_meshing(result, &params)?;
     }
     Ok(())

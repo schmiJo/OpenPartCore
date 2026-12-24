@@ -14,6 +14,7 @@ cargo run --release -p coreshape --example replay -- <grid|rot|prism|gen|al|ext|
 These are missing, not failing. [PLAN.md](PLAN.md) has the order.
 
 - **Offset and shell through a flared neck off the axis of what it joins, or a neck in a curved lofted or swept face.** Round necks on a turned part, and straight rods between any two shapes, work, as do pockets, bosses, holes, slots and necks between flat walls: see [below](#offset-shell-and-draft).
+- **A Boolean of two outlines in one plane that nearly touch along a stretch,** within about a thousandth for many millimetres. It's refused, saying where and for how far. Extrude the rim itself in place of a sketch drawn close to it.
 - **A draft that changes the topology,** other than taking a fillet off and putting it back, and a draft of a face that meets one that isn't drafted smoothly along a curve. Draft on spline, turned and free-form faces is built: see [below](#offset-shell-and-draft).
 - **Sheets:** a fillet between sheets that aren't joined, a free-form patch carried on with its curvature (it goes straight on along its tangents), a union of a sheet with a solid, and three faces on an edge. Extending, trimming by each other, Booleans, offset, delete face, fillet, chamfer and draft are built since 2026-12-23: see [below](#sheet-bodies).
 - **Sheet metal:** forming tools; and refused, each saying why: a round hole drilled through a bend laid flat, closed corners other than between flanges of 90 degrees on edges meeting square, rips along curves, and turning a round face with something cut into it into sheet metal. See [below](#sheet-metal).
@@ -46,13 +47,17 @@ not tangency cases by construction, so they deserve a closer look:
 | 1305 | A sphere region crosses the other body but was not cut there |
 | 1881 | The result does not close: an edge is used by 1 face |
 | 2056 | Two edges claim the same continuation, on a cone |
-| 4609 | Two edges claim the same continuation, on a sphere |
+| 4609 | Two edges claim the same continuation, on a sphere. Comes right since 2026-12-24 |
 
 **Aligned refusals** are nearly all exact tangency between surfaces with no closed-form
 intersection, which integer grids produce often: a torus touching another or a cylinder, for
 example, gives a curve that crosses itself there. A few of these report as internal errors
 ("two edges claim the same continuation", "the result does not close") rather than naming the
 tangency, because the curve touches a face boundary tangentially at a vertex.
+
+Since 2026-12-24, edges that leave a vertex nearly together are put in order at one distance from
+it. Of the first 2,000 aligned cases that leaves 37 refused where it was 56, with none of the 37 new
+and none wrong. The table above is from before that.
 
 **Spline shapes,** in the same three checks, against a primitive or another of their kind. Run with `SPLINES=1`:
 
@@ -77,7 +82,7 @@ has volume 8126.09, against this kernel's 8126.16 and its reported 8127.58.
 
 ## Real parts
 
-`crates/mcp/tests/real_parts/` holds 61 parts and 5 assemblies: brackets, flanges, housings, gears, shafts, fasteners with real threads, enclosures, manifolds, pipes and a spring. Each is modelled the way a person does it, feature by feature through the tools an app uses, with flush faces, centred holes, ribs that meet walls exactly and fillets late in the history. If a step is refused, that's written down and it's turned off, so the rest still gets tried.
+`crates/mcp/tests/real_parts/` holds 62 parts and 5 assemblies: brackets, flanges, housings, gears, shafts, fasteners with real threads, enclosures, manifolds, pipes and a spring. Each is modelled the way a person does it, feature by feature through the tools an app uses, with flush faces, centred holes, ribs that meet walls exactly and fillets late in the history. If a step is refused, that's written down and it's turned off, so the rest still gets tried.
 
 Each one is then checked by things that don't depend on this kernel's own answer: a volume formula where one is easy (43 of the 61), the holes through it, where its bounds should be, a watertight mesh, its STEP file read by OpenCASCADE for validity, volume and solids, dimensions changed and changed back, and saved and reopened. `scripts/check_real_parts.sh <folder>` makes the table, and `scripts/real_parts_sheet.py` a picture of them all. `crates/mcp/tests/real_parts.rs` holds it to what's expected, with volumes from OpenCASCADE or a formula: a part that stops working fails it, and so does one that starts to, until the file says so.
 
@@ -104,9 +109,11 @@ Merging the fillet work also showed that one part counted whole was wrong all al
 | An assembly's new mate left its part a degree or so off, and turned by however its origin was placed | 2 | Fixed: a part turns about where it's held, and a new mate comes to rest at zero if it's that part's only one |
 | A pattern of a pattern, as for a grid of countersinks | 1 | Fixed |
 | A tangential inlet: a cylinder just touching another's wall from inside, as in a cyclone | 1 | Fixed: the curve is two loops crossing where they touch, and it's worked out directly |
-| Shelling a square-to-round duct | 1 | The shell is fixed, since 2026-12-23. Its two flanges are still refused, see below |
+| Shelling a square-to-round duct | 1 | The shell is fixed, since 2026-12-23. Flanges on its own rims go on, since 2026-12-24, and ones whose holes nearly follow the opening are refused, see below |
 
-**The duct adapter's flanges.** The wall is 3 thick measured square to it, and the sides lean and twist, so the opening isn't a rectangle 3 in all round: each long side touches that rectangle at one end, running along it as it does, and is 0.22 off at the other, and the short sides are 0.06 to 0.47 off. 13 mm from where they touch, they're still only 1e-4 apart. The square flange's hole is drawn as that rectangle, and the two are refused as too close together to tell apart, at (56.5344, -37, 0). With the hole 2, 2.9, 3.03, 3.2 or 3.5 in, the flange goes on, and the volume is the duct's and the ring's together. The round flange, with its hole at the wall's thickness too, is refused at the other end, with an internal error about two edges that doesn't name the cause. Carrying the duct's own rim on through the flange would give a flush bore, and is refused as well: the rim's inner edges are traced curves, which an extrude of a face can't take.
+**The duct adapter's flanges.** Flush flanges go on by carrying the duct's own rims on: extrude `f3:start` and `f3:end` by the flange's thickness, and put a ring round each. The rims' inner edges are traced curves, and an extrude takes those. That's `p64_duct_flush_flanges`, whole at every change. Its volume is the duct's, 5 times each rim's area and the two rings together, and OpenCASCADE reads it as one valid solid 1.2 mm³ off in 136,113, its integrator being 2.4 out on the duct by itself.
+
+Flanges drawn with their holes at the wall's thickness, as in `p53_duct_adapter`, are still refused, and now say why. The wall is 3 thick measured square to it, and the sides lean and twist, so the opening isn't a rectangle 3 in all round: each long side touches that rectangle at one end, running along it as it does, and is 0.22 off at the other, and the short sides are 0.06 to 0.47 off. 13 mm from where they touch, they're still only 1e-4 apart, so the ledge left between them comes to nothing over many millimetres. The refusal says that the outlines of the two parts nearly touch, near which point, and for how far they stay within 0.001 mm of each other: 25 mm for the square flange, and 30 for the round one, whose hole touches the opening at a tangency in several places. With the hole 2, 2.5, 3.03 or 3.2 in, either flange goes on, and the volume is the duct's and the ring's together. A round hole 3.03 in crosses the opening at a very slight slant, which used to fail with an internal error, as which edge was on which side of the other was judged at different distances from where they cross.
 
 **Fillet and chamfer failures the real parts found:**
 
@@ -566,7 +573,7 @@ An extrude can pick regions from any constrained sketches, and end through all, 
 - **A surface that the sketch sits across is refused,** as is one that some of the sketch would go past, even extended, such as a sphere narrower than the sketch.
 - **Through all, for a new solid, ends at the furthest part.** On a curved part, where the furthest point isn't on a vertex, this is only as close as the part's mesh gets. A cut always goes clear, so it leaves no sliver, which a test checks on a rod turned so that its top is on no vertex.
 - **Not built, of what Onshape offers around these:** an offset from the surface, a second end in the other direction, symmetric, and a draft along the way.
-- **A part's flat face can be extruded,** alone or with regions, each along its own normal: see [FILE_FORMAT.md](FILE_FORMAT.md#extruding-faces). `crates/document/tests/extrude_faces.rs` holds each against a formula, with every end. A face bounded by an intersection curve held as samples, such as where a plane cuts a free-form face, is refused saying which face, as there's no exact outline to sweep. In `add` mode a wall that carries straight on from a face of the part merges into it, so `wall.N` only names walls that stand out.
+- **A part's flat face can be extruded,** alone or with regions, each along its own normal: see [FILE_FORMAT.md](FILE_FORMAT.md#extruding-faces). `crates/document/tests/extrude_faces.rs` holds each against a formula, with every end. An edge held as samples, such as where a plane cuts a free-form face, is swept as a quintic spline within 2e-8 mm of it, and one with a corner in it, which no smooth curve follows, is refused saying where. A Boolean takes the spline and the traced edge for one edge. `crates/kernel/tests/m30_traced_faces.rs` holds the rims of a duct to an area found from its outer walls' distances alone, to 1e-8, and a torus's flat cut to its closed form. A cut going in along a wall that the part's own wall only touches, as from the duct's round end, where the two are upright together at four places, is refused as a tangency. Filling a hole made this way with a plug made the same way can be refused, as two such walls cut into pieces at different places aren't recognised as one. In `add` mode a wall that carries straight on from a face of the part merges into it, so `wall.N` only names walls that stand out.
 - **Regions from a plain `sketch` feature can't be picked,** as only constrained sketches have stable region ids. A sketch with no closed region at all builds, so its points and lines can place a plane; what needs a region from it fails, saying why it has none. A constrained sketch that picks regions it doesn't have still fails itself.
 - **Every part is looked at to decide where it ends,** so a change to any part reruns an extrude that ends anywhere but at a length. It's still only done when something changed.
 
@@ -575,7 +582,7 @@ An extrude can pick regions from any constrained sketches, and end through all, 
 A sketch can project a part's corners and edges onto its plane, worked out again at every rebuild: see [FILE_FORMAT.md](FILE_FORMAT.md#projected-geometry). `crates/document/tests/projected.rs` checks each kind of edge against where the part puts it, seen square on, end on, edge on and at a slant, and that a circle on a corner and a region closed by a part's edge follow the part when it changes.
 
 - **A hole's rim comes in as two arcs,** one for each of the kernel's half edges, each projected on its own. Onshape's Use gives the whole circle.
-- **An edge held as samples is refused,** such as where a plane cuts a free-form face, as there's no exact curve to project. Onshape fits one.
+- **An edge held as samples comes in as a spline fitted to it,** within 2e-8 mm, such as where a plane cuts a free-form face, as Onshape does.
 - **Only edges and vertices project.** Onshape's Use also takes a whole face's outline, and its intersection takes where a part cuts the sketch plane. Neither is built.
 - **A projection follows its edge or vertex by name,** so it lasts as long as the names do: see [FILE_FORMAT.md](FILE_FORMAT.md#face-keys). An edge selection by place, `near`, picks whatever is there after a change.
 
