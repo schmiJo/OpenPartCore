@@ -332,6 +332,25 @@ fn a_rim_passing_creased_rails_meets_itself_in_mitres() {
     }
 }
 
+#[test]
+fn a_rim_passing_rails_that_hardly_bend_inwards_is_refused_with_why() {
+    // A loft through three sections, narrowest in the middle. Its rails are smooth at the last one, and a little way down
+    // they bend inwards, by under a degree. The two halves of the rim's blend meeting at one run almost side by side, and
+    // where they cut each other was traced to the far side of the rail and jumped back: a face that crossed itself.
+    let at = |z: f64| Frame::translation(v3(0.0, 0.0, z));
+    let rect = Profile::new(Wire::rect(-30.0, -22.5, 60.0, 45.0));
+    let circle = Profile::new(Wire::circle(v2(0.0, 0.0), 14.0));
+    let last = Profile::new(PathBuilder::new(v2(22.0, 0.0)).spline_to(Spline::ellipse_arc(Vec3::ZERO, Vec3::X, Vec3::Y, 22.0, 15.4, 0.0, 2.0 * PI).unwrap()).close());
+    let b = loft(&[(&rect, at(0.0)), (&circle, at(44.0)), (&last, at(80.0))], 1).unwrap();
+    for radius in [0.5, 2.0] {
+        let why = fillet(&b, &edges_where(&b, at_height(80.0)), radius, 2).unwrap_err().to_string();
+        assert!(why.contains("almost side by side") && !why.contains("internal"), "{radius}: {why}");
+    }
+    // So small that the ball never comes to where they bend: one smooth ring, and the other end's rails are ridges.
+    check(&fillet(&b, &edges_where(&b, at_height(80.0)), 0.1, 2).unwrap());
+    assert!(check(&fillet(&b, &edges_where(&b, at_height(0.0)), 2.0, 2).unwrap()) < volume(&b));
+}
+
 // ----- What holds true of every result -----
 
 #[test]
