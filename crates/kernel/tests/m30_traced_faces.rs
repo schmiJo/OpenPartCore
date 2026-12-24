@@ -14,11 +14,15 @@ fn at(z: f64) -> Frame {
 
 /// A duct from 120 by 80 to a circle of radius 40, 100 up, before and after it's hollowed.
 fn duct(place: &Frame) -> (Body, Body) {
-    let square = Profile::new(Wire::rect_centered(120.0, 80.0));
-    let round = Profile::new(Wire::circle(v2(0.0, 0.0), 40.0));
-    let solid = loft(&[(&square, place.compose(&at(0.0))), (&round, place.compose(&at(100.0)))], 1).unwrap();
+    duct_of([120.0, 80.0], 40.0, 100.0, T, place)
+}
+
+fn duct_of(across: [f64; 2], radius: f64, height: f64, wall: f64, place: &Frame) -> (Body, Body) {
+    let square = Profile::new(Wire::rect_centered(across[0], across[1]));
+    let round = Profile::new(Wire::circle(v2(0.0, 0.0), radius));
+    let solid = loft(&[(&square, place.compose(&at(0.0))), (&round, place.compose(&at(height)))], 1).unwrap();
     let caps: Vec<usize> = (0..solid.faces.len()).filter(|&f| solid.faces[f].tag.slot < 2).collect();
-    let hollow = coreshape::tweak::shell(&solid, &caps, T, 2).unwrap();
+    let hollow = coreshape::tweak::shell(&solid, &caps, wall, 2).unwrap();
     (solid, hollow)
 }
 
@@ -249,6 +253,18 @@ fn the_curve_swept_keeps_to_the_edge() {
         }
     }
     assert_eq!(seen, 8);
+}
+
+#[test]
+fn an_edge_that_ends_where_its_surface_turns_off() {
+    // Past the end of these edges a wall carries on another way, 0.01 round from how it got there, and a direction taken
+    // from both sides of the end is between the two. No smooth curve followed the edge from there.
+    for (across, radius, height, wall) in [([144.84, 44.87], 39.3, 52.38, 1.6), ([66.42, 66.23], 17.82, 55.69, 3.25)] {
+        let (_, hollow) = duct_of(across, radius, height, wall, &Frame::WORLD);
+        let f = rim(&hollow, 1);
+        let area = area_by_its_edges(&hollow, f);
+        near(vol(&pushed(&hollow, f, 0.0, 5.0)), area * 5.0, 1e-8, "the round rim");
+    }
 }
 
 #[test]
