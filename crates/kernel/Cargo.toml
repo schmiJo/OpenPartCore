@@ -8,3 +8,8 @@ license.workspace = true
 # Deliberately empty. The kernel, its triangulator and its test tooling are all
 # written here. Add a dependency only with a written reason in docs/PLAN.md.
 [dependencies]
+
+# A measurement: reading saved solids back as WebAssembly, for scripts/time_saved.mjs.
+[[example]]
+name = "saved_wasm"
+crate-type = ["cdylib"]
