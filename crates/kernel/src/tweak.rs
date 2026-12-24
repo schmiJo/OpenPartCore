@@ -14,15 +14,19 @@
 //! inside the block and that far from the pocket. Moving out, a part with a boss is the part without it moved out, together
 //! with the boss moved out. Those pieces don't cross themselves, and a Boolean settles what they do to each other, including
 //! any splitting or joining. `delete` finds the pieces, so this takes what it takes: pockets, bosses, slots and the like.
+//!
+//! What parts at a neck and isn't made of such pieces is cut across it, or has the neck cut out, by `necks`, or is moved by
+//! its outline, by `turned`.
 
 use crate::boolean::classify::{BodyLoc, FaceLoc, Index};
 use crate::boolean::simplify::simplify;
 use crate::boolean::ssi::{self, Ssi};
-use crate::boolean::{subtract};
+use crate::boolean::subtract;
 use crate::delete::delete_faces_mapped;
 use crate::curve::Curve;
 use crate::error::{Error, Result};
 use crate::math::*;
+use crate::necks::{self, Along, Given};
 use crate::patch::Patch;
 use crate::rail::{near_tangent, Rail};
 use crate::spline::Spline;
@@ -193,8 +197,8 @@ fn surviving(
 /// Refuses walls that have crossed: a point of a moved face that has ended up nearer another face of the part than that
 /// face has moved. A real offset can't do that, since the moved copy of the other face would be in its way. It's checked
 /// around each face's edges, which works when crossed walls won't mesh, and at up to 24 points of it when they will. So a
-/// crossing smaller than those could get through.
-fn walls_clear(base: &Body, moved: &Body, distance: &dyn Fn(usize) -> f64) -> Result<()> {
+/// crossing smaller than those could get through. `of` says which of the part's faces each moved one is.
+fn walls_clear(base: &Body, moved: &Body, of: &[usize], distance: &dyn Fn(usize) -> f64) -> Result<()> {
     let mut points: Vec<Vec<Vec3>> = vec![Vec::new(); moved.faces.len()];
     for (f, face) in moved.faces.iter().enumerate() {
         for c in face.loops.iter().flatten() {
@@ -218,6 +222,7 @@ fn walls_clear(base: &Body, moved: &Body, distance: &dyn Fn(usize) -> f64) -> Re
     let uses = base.edge_uses();
     let beside = |f: usize, g: usize| uses.iter().any(|u| u.iter().any(|x| x.0 == f) && u.iter().any(|x| x.0 == g));
     for (f, list) in points.iter().enumerate() {
+        let f = of[f];
         for &q in list {
             for (g, face) in base.faces.iter().enumerate() {
                 // A wall moving in passes a face moving out quite properly, as a shell's do at an open face.
@@ -259,6 +264,26 @@ pub(crate) fn samples_across(body: &Body, index: &Index, f: usize) -> Vec<Vec3> 
             let p = face.surface.from_chart(&face.chart, uv);
             if index.locate_on_face(f, p, 1e-6) == FaceLoc::Inside {
                 out.push(p);
+            }
+        }
+    }
+    out
+}
+
+/// Points of a face a little way in from its edges, by a part of `reach`. A face mostly used up can have no more left than a
+/// strip along one of them, which points across the whole of it miss, as they do the spike a neck's wall leaves in a lobe.
+fn just_inside(body: &Body, f: usize, reach: f64) -> Vec<Vec3> {
+    let face = &body.faces[f];
+    let mut out = Vec::new();
+    for c in face.loops.iter().flatten() {
+        for k in 0..8 {
+            let s = (k as f64 + 0.5) / 8.0;
+            let p = body.coedge_point(*c, s);
+            // A loop runs with its face on the left, seen from outside.
+            let along = body.coedge_point(*c, s + 1e-3) - body.coedge_point(*c, s - 1e-3);
+            let way = face.outward_normal(p).cross(along);
+            if way.norm() > 0.0 {
+                out.extend([0.03, 0.1].iter().map(|k| face.surface.project(p + way.normalized() * (k * reach))));
             }
         }
     }
@@ -322,6 +347,35 @@ pub(crate) fn moved_surface(s: &Surface, d: f64, reach: &[Vec3]) -> Result<Surfa
         Surface::Sphere { frame, radius } => Surface::Sphere { frame, radius: positive(radius + d)? },
         Surface::Torus { frame, major, minor } => Surface::Torus { frame, major, minor: positive(minor + d)? },
     })
+}
+
+/// A free-form or swept face's surface, moved, over no more of it than the face covers.
+fn moved_where_it_is(body: &Body, f: usize, d: f64) -> Result<Surface> {
+    let reach = boundary_samples(body, f);
+    let (frame, patch) = match &body.faces[f].surface {
+        Surface::Free { frame, patch } => (*frame, patch.clone()),
+        s => {
+            let (frame, patch) = swept_as_patch(s, &reach)?;
+            (frame, Arc::new(patch))
+        }
+    };
+    let ((u0, u1), (v0, v1)) = patch.domain();
+    let (mut lo, mut hi) = (v2(u1, v1), v2(u0, v0));
+    for p in &reach {
+        let at = patch.foot(frame.to_local(*p));
+        lo = v2(lo.x.min(at.u), lo.y.min(at.v));
+        hi = v2(hi.x.max(at.u), hi.y.max(at.v));
+    }
+    // With as much more as there can be, since what's left of a wall can end up off a part of it that's been cut away.
+    let mut why = refuse("a face covers none of its surface".to_string());
+    for room in [0.3, 0.1, 0.03, 1e-3] {
+        let room = v2(room * (hi.x - lo.x), room * (hi.y - lo.y));
+        match patch.restricted(((lo.x - room.x).max(u0), (hi.x + room.x).min(u1)), ((lo.y - room.y).max(v0), (hi.y + room.y).min(v1))).and_then(|part| part.moved_by(d)) {
+            Ok(part) => return Ok(Surface::Free { frame, patch: Arc::new(part) }),
+            Err(e) => why = e,
+        }
+    }
+    Err(why)
 }
 
 /// An extruded or revolved spline as the rational patch it exactly is, over as much of it as `reach` calls for, with
@@ -619,7 +673,24 @@ fn rebuilt_curve(edge: &Edge, s: &Surface, t: &Surface, same_surface: bool, a: V
         })
         .collect();
     let cutter = same_surface.then(|| seam_plane(edge, s));
-    curve_between(s, cutter.as_ref().unwrap_or(t), a, b, edge.eval_mid(), matches!(edge.curve, Curve::Line { .. }), &samples)
+    let other = cutter.as_ref().unwrap_or(t);
+    let straight = matches!(edge.curve, Curve::Line { .. });
+    let found = curve_between(s, other, a, b, edge.eval_mid(), straight, &samples);
+    let doubles_back = |c: &Curve| matches!(c, Curve::Sampled(c) if c.points.windows(3).any(|w| (w[1] - w[0]).dot(w[2] - w[1]) < 0.0));
+    if !found.as_ref().is_ok_and(|f| doubles_back(&f.0)) {
+        return found;
+    }
+    // An arc that shrinks a lot keeps its old bulge that way, and starts off backwards from its ends. Shrunk and turned as
+    // its ends are, it doesn't.
+    let (p, q) = (edge.curve.eval(edge.t0), edge.curve.eval(edge.t1));
+    let (old, new) = (q - p, b - a);
+    let axis = old.cross(new);
+    let turned = |v: Vec3| {
+        let v = v * (new.norm() / old.norm());
+        if axis.norm() < 1e-12 * old.norm() * new.norm() { v } else { Frame::rotation(Vec3::ZERO, axis, axis.norm().atan2(old.dot(new))).dir_to_world(v) }
+    };
+    let samples: Vec<Vec3> = (1..n).map(|i| a + turned(edge.curve.eval(edge.t0 + (edge.t1 - edge.t0) * i as f64 / n as f64) - p)).collect();
+    curve_between(s, other, a, b, a + turned(edge.eval_mid() - p), straight, &samples)
 }
 
 /// A curve where two surfaces meet, from `a` to `b`, by the way nearest `middle`. It's exact if the two have a closed form
@@ -730,8 +801,8 @@ pub(crate) fn sampled_as_spline(curve: &Curve, t0: f64, t1: f64) -> Option<(Curv
 type TangentMap<'a> = &'a dyn Fn(usize, Vec3) -> Result<Vec3>;
 
 /// The body with each face on a new surface and the same topology. `moves` says how far each face has moved along its
-/// outward normal, for a change that's nothing but that.
-fn with_surfaces(body: &Body, surfaces: &[Surface], tangent_map: TangentMap<'_>, moves: Option<&dyn Fn(usize) -> f64>) -> std::result::Result<Body, Stuck> {
+/// outward normal, for a change that's nothing but that. `given` is what's known already about where a cut closed.
+fn with_surfaces(body: &Body, surfaces: &[Surface], tangent_map: TangentMap<'_>, moves: Option<&dyn Fn(usize) -> f64>, given: &Given) -> std::result::Result<Body, Stuck> {
     let uses = body.edge_uses();
     // What each edge is between.
     let mut tangent = vec![false; body.edges.len()];
@@ -741,6 +812,9 @@ fn with_surfaces(body: &Body, surfaces: &[Surface], tangent_map: TangentMap<'_>,
     for (e, edge) in body.edges.iter().enumerate() {
         if uses[e].len() != 2 {
             return Err(Error::Unsupported("an edge used by other than two faces can't be moved".into()).into());
+        }
+        if given.ridges.contains(&e) || matches!(given.along.get(&e), Some(Along::On(_))) {
+            continue;
         }
         let (f, g) = (uses[e][0].0, uses[e][1].0);
         same[e] = ssi::coincident(&body.faces[f].surface, &body.faces[g].surface, size).is_some();
@@ -800,9 +874,27 @@ fn with_surfaces(body: &Body, surfaces: &[Surface], tangent_map: TangentMap<'_>,
         if edges.is_empty() {
             continue;
         }
+        if let Some(p) = given.points.get(&v) {
+            vertices[v] = *p;
+            continue;
+        }
         let mut faces: Vec<usize> = edges.iter().flat_map(|&e| uses[e].iter().map(|u| u.0)).collect();
         faces.sort_unstable();
         faces.dedup();
+        // The other end of an edge whose curve is known is where that meets the rest.
+        let known = edges.iter().find_map(|e| match given.along.get(e) {
+            Some(Along::On(c)) => Some((*e, c)),
+            _ => None,
+        });
+        if let Some((e, c)) = known {
+            let others: Vec<Surface> = faces.iter().filter(|&&f| f != uses[e][0].0 && f != uses[e][1].0).map(|&f| surfaces[f].clone()).collect();
+            let p = point_along(c, tangent_map(e, body.vertices[v])?, &others);
+            if faces.iter().any(|&f| surfaces[f].sdf(p).abs() > 10.0 * TOL) {
+                return Err(Stuck { why: refuse("the new surfaces no longer meet at a corner".to_string()), faces: Vec::new(), edges: edges.clone() });
+            }
+            vertices[v] = p;
+            continue;
+        }
         let mut list: Vec<Surface> = faces.iter().map(|&f| surfaces[f].clone()).collect();
         // A vertex on a seam has to stay in the seam's plane, or the seam couldn't reach it.
         for &e in edges {
@@ -856,7 +948,13 @@ fn with_surfaces(body: &Body, surfaces: &[Surface], tangent_map: TangentMap<'_>,
     let turned: Vec<usize> = (0..body.edges.len())
         .filter(|&e| {
             let edge = &body.edges[e];
-            let (old, new) = (body.vertices[edge.v1] - body.vertices[edge.v0], vertices[edge.v1] - vertices[edge.v0]);
+            // One to where a neck closes goes the way it did to the cut, as where it closes is no place on the part.
+            let old = if given.points.contains_key(&edge.v0) || given.points.contains_key(&edge.v1) {
+                edge.curve.eval(edge.t1) - edge.curve.eval(edge.t0)
+            } else {
+                body.vertices[edge.v1] - body.vertices[edge.v0]
+            };
+            let new = vertices[edge.v1] - vertices[edge.v0];
             !uses[e].is_empty() && (new.norm() < MIN_FEATURE || (old.norm() > 1e-9 && old.dot(new) <= 0.0))
         })
         .collect();
@@ -870,6 +968,23 @@ fn with_surfaces(body: &Body, surfaces: &[Surface], tangent_map: TangentMap<'_>,
         let (a, b) = (out.vertices[edge.v0], out.vertices[edge.v1]);
         if let Some(rail) = &rails[e] {
             let (curve, t0, t1) = rail.curve(a, b)?;
+            out.edges.push(Edge { curve, t0, t1, v0: edge.v0, v1: edge.v1 });
+            continue;
+        }
+        if let Some(along) = given.along.get(&e) {
+            let middle = edge.eval_mid();
+            let found = match along {
+                Along::Straight => fitted(&Curve::line_through(a, b), a, b, middle),
+                // Past its end it goes on straight, as the face does.
+                Along::On(c) => match c {
+                    Curve::Spline(s) => {
+                        let back = Curve::Spline(Arc::new(s.reversed()));
+                        fitted(c, a, b, middle).or_else(|| fitted(&back, a, b, middle)).or_else(|| spliced(c, a, b)).or_else(|| spliced(&back, a, b))
+                    }
+                    _ => fitted(c, a, b, middle),
+                },
+            };
+            let (curve, t0, t1) = found.ok_or_else(|| refuse("an edge that runs to where a neck closes doesn't reach its other end".to_string()))?;
             out.edges.push(Edge { curve, t0, t1, v0: edge.v0, v1: edge.v1 });
             continue;
         }
@@ -944,7 +1059,10 @@ fn offset_within(body: &Body, distances: &[f64], depth: usize) -> Result<Body> {
             return Ok(done);
         }
     }
-    match offset_directly(body, distances) {
+    // Partway through taking a part apart, a piece's caps move other ways than its walls, and what they do past the part is
+    // nobody's business: the whole is checked when it's put together again.
+    let check = depth == 0 || !both_ways(distances);
+    match offset_directly(body, distances, check) {
         Ok(done) => Ok(done),
         Err(why) => {
             if depth >= MOST_DEPTH {
@@ -957,14 +1075,32 @@ fn offset_within(body: &Body, distances: &[f64], depth: usize) -> Result<Body> {
             if let Ok(done) = taken_apart(body, distances, depth) {
                 return Ok(done);
             }
-            match by_its_outline(body, distances) {
-                Ok(done) => Ok(done),
-                Err(_) if depth < MOST_NECK_DEPTH && crossing => through_the_neck(body, distances, depth).map_err(|_| why),
-                Err(_) => Err(why),
+            if let Ok(done) = by_its_outline(body, distances) {
+                return Ok(done);
+            }
+            if depth >= MOST_NECK_DEPTH {
+                return Err(why);
+            }
+            let there = match past_its_necks(body, distances, depth) {
+                Ok(done) => return Ok(done),
+                Err(there) => there.to_string(),
+            };
+            if crossing {
+                if let Ok(done) = through_the_neck(body, distances, depth) {
+                    return Ok(done);
+                }
+            }
+            // Which neck, if that's what it came down to.
+            match (&why, there.find(AT_A_NECK)) {
+                (Error::InvalidInput(first), Some(i)) if !first.contains(AT_A_NECK) => Err(refuse(format!("{first}; {}", &there[i..]))),
+                _ => Err(why),
             }
         }
     }
 }
+
+/// How a refusal that names a neck starts.
+const AT_A_NECK: &str = "the neck near ";
 
 /// Moves a part turned about one axis by moving its outline, which gets it past where its walls cross at the axis.
 fn by_its_outline(body: &Body, distances: &[f64]) -> Result<Body> {
@@ -980,12 +1116,13 @@ fn by_its_outline(body: &Body, distances: &[f64]) -> Result<Body> {
 fn just_as_far(base: &Body, result: &Body, distances: &[f64]) -> Result<()> {
     let near = 1e-5;
     let index = Index::new(base);
+    let boxes: Vec<Aabb> = (0..base.faces.len()).map(|f| base.face_aabb(f)).collect();
     let moves_out = |q: Vec3| (0..base.faces.len()).any(|h| distances[h] > 0.0 && (base.faces[h].surface.sdf(q).abs() - distances[h]).abs() < near);
-    let one_way = !(distances.iter().any(|d| *d > 0.0) && distances.iter().any(|d| *d < 0.0));
+    let one_way = !both_ways(distances);
     let too_near = |q: Vec3, but: usize, least: f64| {
         (0..base.faces.len()).any(|g| {
             let s = &base.faces[g].surface;
-            g != but && distances[g] != 0.0 && s.sdf(q).abs() < distances[g].abs() - least && index.locate_on_face(g, s.project(q), 1e-6) == FaceLoc::Inside
+            g != but && distances[g] != 0.0 && base.faces[g].tag.feature != necks::CUT && boxes[g].inflated(distances[g].abs()).contains(q) && s.sdf(q).abs() < distances[g].abs() - least && index.locate_on_face(g, s.project(q), 1e-6) == FaceLoc::Inside
         })
     };
     let mesh = crate::tess::tessellate(result, &crate::tess::TessParams::draft_for_size(result.aabb().diagonal()))?;
@@ -997,23 +1134,53 @@ fn just_as_far(base: &Body, result: &Body, distances: &[f64]) -> Result<()> {
         }
     }
     let moved = Index::new(result);
+    // Past an edge that the change opens up, the moved faces carry on to a sharp corner, which takes in places that are far
+    // enough from the part itself.
+    let uses = base.edge_uses();
+    let corners: Vec<(usize, usize, usize)> = (0..base.edges.len())
+        .filter_map(|e| {
+            let convex = edge_kind(base, &uses, e)?;
+            let (f, g) = (uses[e][0].0, uses[e][1].0);
+            (convex == (distances[f] > 0.0) && convex == (distances[g] > 0.0)).then_some((e, f, g))
+        })
+        .collect();
+    let past_a_corner = |q: Vec3, from: Vec3| {
+        corners.iter().any(|&(e, f, g)| {
+            // Just as far counts too: moved by half a wall's thickness, a place can be level with where both sides end up. But
+            // not from where the place comes from, which is always just as far, on its own face or another half of it.
+            let short = |h: usize| {
+                let s = &base.faces[h].surface;
+                let far = s.sdf(q).abs() - distances[h].abs();
+                far < -near || (far < near && s.project(q).dist(from) > 1e-3 * distances[h].abs())
+            };
+            let edge = &base.edges[e];
+            short(f) && short(g) && edge.curve.closest(q, edge.t0, edge.t1).1 < 4.0 * distances[f].abs().max(distances[g].abs())
+        })
+    };
     for g in 0..base.faces.len() {
         let d = distances[g];
         let side = if d < 0.0 { BodyLoc::Inside } else { BodyLoc::Outside };
-        if d == 0.0 {
+        if d == 0.0 || base.faces[g].tag.feature == necks::CUT {
             continue;
         }
-        for p in samples_across(base, &index, g) {
+        for p in samples_across(base, &index, g).into_iter().chain(just_inside(base, g, d.abs())) {
             if index.locate_on_face(g, p, 1e-6) != FaceLoc::Inside {
                 continue;
             }
             let q = p + base.faces[g].outward_normal(p) * d;
             // Only plain cases: nothing else near it, and no wall moving the other way that might cut it off.
+            // Nor its own other side, which a ball or a hole smaller than it moves comes out nearer.
             let plain = !too_near(q, g, -near)
+                && !(base.faces[g].surface.sdf(q).abs() < d.abs() - near && index.locate_on_face(g, base.faces[g].surface.project(q), 1e-6) != FaceLoc::Outside)
                 && !base.edges.iter().any(|e| e.curve.closest(q, e.t0, e.t1).1 < d.abs() + near)
-                && (0..base.faces.len()).all(|h| distances[h] * d >= 0.0)
+                && (0..base.faces.len()).all(|h| distances[h] * d >= 0.0 || !boxes[h].inflated(distances[h].abs() + near).contains(q))
+                && !past_a_corner(q, p)
                 && index.locate_in_body(q) == side;
             if plain && distance_to_surface(result, &moved, q) > near {
+                // A round dimple's mouth can close over before the rest of it has.
+                if d > 0.0 && moved.locate_in_body(q) == BodyLoc::Inside {
+                    return Err(refuse(format!("a hollow near ({:.3}, {:.3}, {:.3}) isn't used up at this distance, and would be filled in", q.x, q.y, q.z)));
+                }
                 return Err(refuse(format!("part of the result went missing near ({:.3}, {:.3}, {:.3})", q.x, q.y, q.z)));
             }
         }
@@ -1021,38 +1188,127 @@ fn just_as_far(base: &Body, result: &Body, distances: &[f64]) -> Result<()> {
     Ok(())
 }
 
-/// That nothing is left of a face which went, by where it would be. Being deep enough in the result says that of a boss, but
-/// anything is deep in a pocket that has been filled in. A point of it moved as far as the face is, that nothing else of the
-/// part comes nearer than it moves, is on the real result's surface: if it isn't on this one, the face shouldn't have gone.
-fn no_room_left(base: &Body, result: &Body, distances: &[f64], f: usize, points: &[Vec3]) -> Result<()> {
-    let d = distances[f];
-    // With walls moving in beside it, one moving out can be cut off by them.
-    if d == 0.0 || (d > 0.0 && distances.iter().any(|x| *x < 0.0)) {
-        return Ok(());
-    }
-    let near = 1e-5;
-    let (index, moved) = (Index::new(base), Index::new(result));
-    let side = if d < 0.0 { BodyLoc::Inside } else { BodyLoc::Outside };
-    for &p in points {
-        // Where faces before it went, the rest have been carried on past where the part had them.
-        if index.locate_on_face(f, p, 1e-6) != FaceLoc::Inside {
-            continue;
+/// Moves a part whose necks are narrower than its walls move between them, by cutting out every stretch of a neck that goes
+/// altogether, for the walls either side to close up in front of the cuts. Moving out, it's the gaps that close, which are
+/// the necks of what's around the part.
+fn past_its_necks(body: &Body, distances: &[f64], depth: usize) -> Result<Body> {
+    let result = if distances.iter().all(|d| *d >= 0.0) {
+        let most = distances.iter().copied().fold(0.0f64, f64::max);
+        let around = body.aabb().inflated(4.0 * most + 1.0);
+        let size = around.max - around.min;
+        let room = crate::build::box_solid(&Frame { origin: around.min, ..Frame::WORLD }, size.x, size.y, size.z, ROOM)?;
+        let rest = subtract(&room, body)?;
+        let moves = moves_of(&rest, body, distances, |tag| (tag.feature == ROOM).then_some(0.0))?.iter().map(|d| -d).collect::<Vec<f64>>();
+        let done = subtract(&room, &necks_cut(&rest, &moves, depth)?)?;
+        if done.faces.iter().any(|f| f.tag.feature == ROOM) {
+            return Err(refuse("the part reached too far".to_string()));
         }
-        let q = p + base.faces[f].outward_normal(p) * d;
-        let clear = (0..base.faces.len()).all(|g| {
-            let s = &base.faces[g].surface;
-            // Its own surface too: a ball smaller than it moves comes out nearer its other side.
-            distances[g] * d <= 0.0 || s.sdf(q).abs() >= distances[g].abs() - near || index.locate_on_face(g, s.project(q), 1e-6) == FaceLoc::Outside
+        done
+    } else {
+        necks_cut(body, distances, depth)?
+    };
+    validate(&result).map_err(|defects| refuse(format!("the result isn't a valid solid: {}", defects.join("; "))))?;
+    meshes_closed(&result)?;
+    let d = distances[0];
+    if distances.iter().all(|x| *x == d) {
+        stays_clear(body, &result, d.abs())?;
+    }
+    just_as_far(body, &result, distances)?;
+    deep_stays(body, &result, distances)?;
+    Ok(result)
+}
+
+/// What the box around a part tags its faces with, when it's what's around the part that moves.
+const ROOM: u32 = u32::MAX - 43;
+
+fn necks_cut(body: &Body, distances: &[f64], depth: usize) -> Result<Body> {
+    let found = necks::find(body, distances)?;
+    if found.is_empty() {
+        return Err(refuse("there's no neck here to cut out".to_string()));
+    }
+    cut_out(body, distances, depth, &found).map_err(|why| {
+        let p = found[0].middle();
+        let why = why.to_string();
+        refuse(format!("{AT_A_NECK}({:.3}, {:.3}, {:.3}) can't be parted: {}", p.x, p.y, p.z, why.strip_prefix("invalid input: ").unwrap_or(&why)))
+    })
+}
+
+/// Moves a part with these necks cut out of it.
+fn cut_out(body: &Body, distances: &[f64], depth: usize, found: &[necks::Neck]) -> Result<Body> {
+    let inmost = distances.iter().copied().fold(0.0f64, f64::min);
+    // Of the places to cut, the one whose walls are surest to close, and of those the deepest. Only that one is moved, as
+    // that's what takes the time.
+    let mut best: Option<(usize, Body, Vec<f64>)> = None;
+    let mut last = refuse("the walls of a neck don't close over where it's cut".to_string());
+    for attempt in (0..necks::MOST_TRIES).take_while(|&n| n == 0 || found.iter().any(|f| f.has_more(n))) {
+        let made = necks::without(body, found, attempt).and_then(|apart| {
+            let moves = moves_of(&apart, body, distances, |tag| (tag.feature == necks::CUT).then_some(inmost))?;
+            Ok((apart, moves))
         });
-        if clear
-            && base.edges.iter().all(|e| e.curve.closest(q, e.t0, e.t1).1 >= d.abs() + near)
-            && index.locate_in_body(q) == side
-            && distance_to_surface(result, &moved, q) > near
-        {
-            return Err(refuse(format!(
-                "a face that got in the way was taken off near ({:.3}, {:.3}, {:.3}), but some of it should still be there: what's left of it would need the part's faces rearranged, which this can't do yet",
-                p.x, p.y, p.z
-            )));
+        match made {
+            Ok((apart, moves)) => {
+                let sure = necks::can_close(&apart, &|f| moves[f], &mut moved_faces(&apart, &|f| moves[f]));
+                if let Some(sure) = sure.filter(|n| best.as_ref().is_none_or(|b| *n < b.0)) {
+                    best = Some((sure, apart, moves));
+                }
+            }
+            Err(why) => last = why,
+        }
+        if best.as_ref().is_some_and(|b| b.0 == 0) {
+            break;
+        }
+    }
+    let Some((_, apart, moves)) = best else { return Err(last) };
+    let left = NECK_CUTS_LEFT.with(|left| left.get());
+    if left == 0 {
+        return Err(refuse("cutting across necks has been tried as many times as it's worth".to_string()));
+    }
+    NECK_CUTS_LEFT.with(|cell| cell.set(left - 1));
+    // One level of taking apart, as for a cut across a neck.
+    let done = offset_within(&apart, &moves, (depth + 1).max(MOST_DEPTH - 1))?;
+    if done.faces.iter().any(|f| f.tag.feature == necks::CUT) {
+        return Err(refuse("the cut across the neck would shape the result".to_string()));
+    }
+    Ok(done)
+}
+
+/// How far each face of a piece of a part moves: as the part's face it's on does, found by name and surface, but for those
+/// `own` says.
+fn moves_of(piece: &Body, body: &Body, distances: &[f64], own: impl Fn(FaceTag) -> Option<f64>) -> Result<Vec<f64>> {
+    let size = body.rough_size().max(1.0);
+    piece
+        .faces
+        .iter()
+        .map(|f| {
+            own(f.tag)
+                .or_else(|| (0..body.faces.len()).find(|&g| body.faces[g].tag == f.tag && ssi::coincident(&body.faces[g].surface, &f.surface, size).is_some()).map(|g| distances[g]))
+                .ok_or_else(|| refuse("a side's face couldn't be told from the part's".to_string()))
+        })
+        .collect()
+}
+
+/// That what's well inside a part, moving in, is still there, and what's well outside it, moving out, is still outside: a
+/// point twice as far from every wall as that wall moves. A lobe that went missing whole would show here.
+fn deep_stays(base: &Body, result: &Body, distances: &[f64]) -> Result<()> {
+    const N: usize = 12;
+    let (index, moved) = (Index::new(base), Index::new(result));
+    let most = distances.iter().fold(0.0f64, |m, d| m.max(d.abs()));
+    let around = base.aabb().inflated(if distances.iter().all(|d| *d <= 0.0) { 0.0 } else { 2.5 * most });
+    let size = around.max - around.min;
+    for k in 0..N * N * N {
+        let s = v3(((k % N) as f64 + 0.47) / N as f64, ((k / N % N) as f64 + 0.53) / N as f64, ((k / N / N) as f64 + 0.51) / N as f64);
+        let p = around.min + v3(size.x * s.x, size.y * s.y, size.z * s.z);
+        let there = index.locate_in_body(p);
+        let deep = || {
+            (0..base.faces.len()).all(|f| {
+                let far = 2.0 * distances[f].abs();
+                let surface = &base.faces[f].surface;
+                !base.face_aabb(f).inflated(far).contains(p) || surface.sdf(p).abs() >= far || index.locate_on_face(f, surface.project(p), 1e-6) == FaceLoc::Outside
+            }) && base.edges.iter().all(|e| e.curve.closest(p, e.t0, e.t1).1 >= 2.0 * most)
+        };
+        let now = moved.locate_in_body(p);
+        if !matches!((there, now), (BodyLoc::OnFace(_), _) | (_, BodyLoc::OnFace(_))) && now != there && deep() {
+            return Err(refuse(format!("part of the result came out wrong near ({:.3}, {:.3}, {:.3})", p.x, p.y, p.z)));
         }
     }
     Ok(())
@@ -1195,25 +1451,10 @@ fn apart_at(body: &Body, distances: &[f64], depth: usize, point: Vec3, normal: V
     // A side's faces move as the part's they're on, found by name and surface; the cut's faces move in as far as the part's
     // inmost face does, which they never reach in the end if the cut is to be fair.
     let inmost = distances.iter().copied().fold(0.0f64, f64::min);
-    let size_tol = body.rough_size().max(1.0);
-    let moves_of = |side: &Body| -> Result<Vec<f64>> {
-        side.faces
-            .iter()
-            .map(|f| {
-                if f.tag.feature == NECK_CUT {
-                    return Ok(inmost);
-                }
-                (0..body.faces.len())
-                    .find(|&g| body.faces[g].tag == f.tag && ssi::coincident(&body.faces[g].surface, &f.surface, size_tol).is_some())
-                    .map(|g| distances[g])
-                    .ok_or_else(|| refuse("a side's face couldn't be told from the part's".to_string()))
-            })
-            .collect()
-    };
     let mut moved = Vec::new();
     for side in [&one, &other] {
         // Each side gets one level of taking apart, as for a stub of the neck left on it, and no more.
-        let m = offset_within(side, &moves_of(side)?, (depth + 1).max(MOST_DEPTH - 1))?;
+        let m = offset_within(side, &moves_of(side, body, distances, |tag| (tag.feature == NECK_CUT).then_some(inmost))?, (depth + 1).max(MOST_DEPTH - 1))?;
         if m.faces.iter().any(|f| f.tag.feature == NECK_CUT) {
             return Err(refuse("the cut across the neck would shape the result".to_string()));
         }
@@ -1342,7 +1583,15 @@ fn with_feature_apart(body: &Body, distances: &[f64], depth: usize, group: &[usi
     if distances.iter().all(|d| *d == d0) && d0 != 0.0 {
         stays_clear(body, &result, d0.abs())?;
     }
+    if depth == 0 || !both_ways(distances) {
+        just_as_far(body, &result, distances)?;
+    }
     Ok(result)
+}
+
+/// Whether some faces move out and some in.
+fn both_ways(distances: &[f64]) -> bool {
+    distances.iter().any(|d| *d > 0.0) && distances.iter().any(|d| *d < 0.0)
 }
 
 /// That a result is nowhere nearer a part's surface than this.
@@ -1360,50 +1609,87 @@ fn stays_clear(base: &Body, result: &Body, reach: f64) -> Result<()> {
     Ok(())
 }
 
+/// Each face's surface, moved, where it can be.
+fn moved_faces(body: &Body, distance: &dyn Fn(usize) -> f64) -> Vec<Result<Surface>> {
+    let cut = body.faces.iter().any(|f| f.tag.feature == necks::CUT);
+    let one = |(i, f): (usize, &crate::topo::Face)| {
+        let d = distance(i);
+        let reach = if matches!(f.surface, Surface::Extruded { .. } | Surface::Revolved { .. }) { boundary_samples(body, i) } else { Vec::new() };
+        let by = if f.flipped { -d } else { d };
+        let whole = moved_surface(&f.surface, by, &reach);
+        // What's been cut out of a neck may be all of a free-form face that folds, moved.
+        if cut && whole.is_err() { moved_where_it_is(body, i, by).or(whole) } else { whole }
+    };
+    body.faces.iter().enumerate().map(one).collect()
+}
+
 /// One way through, moving faces where they are, which is exact and keeps the most names.
-fn offset_directly(body: &Body, distances: &[f64]) -> Result<Body> {
+fn offset_directly(body: &Body, distances: &[f64], check: bool) -> Result<Body> {
     // Moving out closes up what's concave, and moving in closes up what's convex.
     let closes = |f: usize, convex: bool| convex == (distances[f] < 0.0);
-    surviving(
+    let went = std::cell::Cell::new(false);
+    let done = surviving(
         body,
         &mut |current: &Body, from: &[usize]| {
             let distance = |f: usize| distances[from[f]];
-            let mut surfaces = Vec::with_capacity(current.faces.len());
+            let mut moved = moved_faces(current, &distance);
+            // Where a neck was cut out, its walls meet in front of the cut.
+            let closed = necks::close(current, &distance, &mut moved);
             let (mut gone, mut first) = (Vec::new(), None);
-            for (i, f) in current.faces.iter().enumerate() {
-                let d = distance(i);
-                let reach = if matches!(f.surface, Surface::Extruded { .. } | Surface::Revolved { .. }) { boundary_samples(current, i) } else { Vec::new() };
-                match moved_surface(&f.surface, if f.flipped { -d } else { d }, &reach) {
-                    Ok(s) => surfaces.push(s),
+            let mut surfaces: Vec<Option<Surface>> = Vec::with_capacity(moved.len());
+            for (i, s) in moved.into_iter().enumerate() {
+                match s {
+                    Ok(s) => surfaces.push(Some(s)),
                     Err(why) => {
                         gone.push(i);
                         first.get_or_insert(why);
-                        surfaces.push(f.surface.clone());
+                        surfaces.push(None);
                     }
                 }
             }
             if let Some(why) = first {
                 return Err(Stuck { why, faces: gone, edges: Vec::new() });
             }
-            let uses = current.edge_uses();
+            let mut surfaces: Vec<Surface> = surfaces.into_iter().flatten().collect();
+            let none = Given::default();
+            let every: Vec<usize> = (0..current.faces.len()).collect();
+            let (now, given, of) = match &closed {
+                Some(c) => {
+                    surfaces = c.faces.iter().map(|&f| surfaces[f].clone()).collect();
+                    (&c.body, &c.given, &c.faces)
+                }
+                None => (current, &none, &every),
+            };
+            let distance_now = |f: usize| distance(of[f]);
+            let uses = now.edge_uses();
             let map = |e: usize, p: Vec3| -> Result<Vec3> {
                 let (f, g) = (uses[e][0].0, uses[e][1].0);
-                if (distance(f) - distance(g)).abs() > TOL {
+                if (distance_now(f) - distance_now(g)).abs() > TOL {
                     return Err(refuse("two faces that meet smoothly can't move by different distances".to_string()));
                 }
-                Ok(p + current.faces[f].outward_normal(p) * distance(f))
+                Ok(p + now.faces[f].outward_normal(p) * distance_now(f))
             };
-            let done = with_surfaces(current, &surfaces, &map, Some(&distance))?;
-            walls_clear(current, &done, &distance)?;
+            let done = with_surfaces(now, &surfaces, &map, Some(&distance_now), given).map_err(|stuck| match &closed {
+                Some(c) => Stuck { why: stuck.why, faces: stuck.faces.iter().map(|&f| c.faces[f]).collect(), edges: stuck.edges.iter().filter_map(|&e| c.edges[e]).collect() },
+                None => stuck,
+            })?;
+            // A cut is no wall, and nothing has to be clear of it.
+            walls_clear(current, &done, of, &|f| if current.faces[f].tag.feature == necks::CUT { 0.0 } else { distance(f) })?;
             meshes_closed(&done)?;
             Ok(done)
         },
         &closes,
         &|result: &Body, f: usize, points: &[Vec3]| {
-            redundant(result, distances[f], points)?;
-            no_room_left(body, result, distances, f, points)
+            went.set(true);
+            redundant(result, distances[f], points)
         },
-    )
+    )?;
+    // A face that went may have left a gap where some of it should still be, as well as standing in the way: a cone on a
+    // block, whose narrow end goes, was taken off whole.
+    if went.get() && check {
+        just_as_far(body, &done, distances)?;
+    }
+    Ok(done)
 }
 
 /// Moves every face outward by `distance`, or inward if negative.
@@ -1707,7 +1993,7 @@ fn draft_once(body: &Body, from: &[usize], faces: &[usize], pull: Vec3, neutral:
             _ => Err(Error::Unsupported("a curved smooth edge between drafted faces must be on a free-form, extruded or turned face".into())),
         }
     };
-    let done = with_surfaces(body, &surfaces, &map, None)?;
+    let done = with_surfaces(body, &surfaces, &map, None, &Given::default())?;
     meshes_closed(&done)?;
     Ok(done)
 }

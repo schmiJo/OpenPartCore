@@ -55,3 +55,14 @@ fn a_bite_smaller_than_the_move_does_go() {
         assert!((volume(&moved) - volume(&whole)).abs() < 1e-5 * volume(&whole), "{} against {}", volume(&moved), volume(&whole));
     }
 }
+
+#[test]
+fn a_hidden_bubble_goes_when_its_smaller_than_the_move_and_shrinks_when_it_isnt() {
+    let solid = box_solid(&Frame::WORLD, 20.0, 20.0, 20.0, 1).unwrap();
+    for (r, left) in [(1.2, 0.0), (1.6, 0.0), (3.0, 1.3f64)] {
+        let part = subtract(&solid, &sphere(&Frame::translation(v3(9.0, 10.0, 11.0)), r, 2).unwrap()).unwrap();
+        let want = 23.4f64.powi(3) - 2.0 / 3.0 * TAU * left.powi(3);
+        let got = volume(&offset(&part, 1.7).unwrap());
+        assert!((got - want).abs() < 1e-8 * want, "radius {r}: {got} against {want}");
+    }
+}

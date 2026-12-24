@@ -1088,7 +1088,8 @@ fn contour_at(
                 points.push(p);
             }
         }
-        if closed {
+        // With none left, as where the two only came close beside the faces, there's no curve.
+        if closed && !points.is_empty() {
             let first = points[0];
             if points.last().unwrap().dist(first) > 1e-9 {
                 points.push(first);

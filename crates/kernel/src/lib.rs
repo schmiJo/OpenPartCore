@@ -27,6 +27,7 @@ mod loft_tip;
 pub mod mass;
 pub mod math;
 pub mod multi;
+mod necks;
 pub mod par;
 pub mod patch;
 pub mod profile;
