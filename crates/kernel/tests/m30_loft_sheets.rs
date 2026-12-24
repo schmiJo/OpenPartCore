@@ -215,9 +215,19 @@ fn a_flat_sheet_with_arcs_for_sides_is_a_plane() {
     close(sheet_area(&sheet), 20.0 * h + 2.0 * segment, "flat, with round sides");
     assert_eq!(sheet.faces.len(), 1);
     assert!(matches!(sheet.faces[0].surface, Surface::Plane(_)));
+    // A corner in the last side, or the first, which leaves the face whole and is a corner of its edge.
+    for x in [10.0, -10.0] {
+        let kinked = |at: f64| (if at == x { PathBuilder::new(v2(x, 0.0)).line_to(v2(1.3 * x, 4.0)).line_to(v2(x, h)).open() } else { line((at, 0.0), (at, h)) }, Frame::WORLD);
+        let sheet = along(&[base(0.0), base(h)], &[kinked(-10.0), kinked(10.0)], LoftOptions::default()).unwrap();
+        close(sheet_area(&sheet), 20.0 * h + 3.0 * h / 2.0, "flat, with a corner in one side");
+        assert_eq!((sheet.faces.len(), sheet.edges.len(), sheet.vertices.len()), (1, 5, 5));
+        assert!(sheet.edges.iter().all(|e| matches!(e.curve, coreshape::curve::Curve::Line { .. })));
+    }
     // One side straight and the other round.
     let sheet = along(&[base(0.0), base(h)], &[(line((-10.0, 0.0), (-10.0, h)), Frame::WORLD), arc(10.0, 1.0)], LoftOptions::default()).unwrap();
     close(sheet_area(&sheet), 20.0 * h + segment, "flat, with one round side");
+    // The straight side is a line, though the arc's weights change how fast it's gone along.
+    assert_eq!(sheet.edges.iter().filter(|e| matches!(e.curve, coreshape::curve::Curve::Line { .. })).count(), 3);
     assert!(matches!(sheet.faces[0].surface, Surface::Plane(_)));
 }
 
@@ -381,6 +391,10 @@ fn open_curves_round_in_a_ring() {
         close(sheet_area(&tube), TAU * 70.0, "a cylinder");
         let middle = ring(&line((10.0, 0.0), (10.0, 7.0)), n, &[(Wire::circle(v2(0.0, 0.0), 10.0), at(3.0))]).unwrap();
         close(sheet_area(&middle), TAU * 70.0, "a cylinder along one circle");
+        // Spokes on their own, which turn as they go round: still flat, and matched inside to inside.
+        let spokes = ring(&line((6.0, 0.0), (10.0, 0.0)), n, &[]).unwrap();
+        let area = sheet_area(&spokes);
+        assert!((area - PI * 64.0).abs() < 0.2 * area && spokes.faces.iter().all(|f| matches!(f.surface, Surface::Plane(_))), "{area}");
         // On their own, close to it, as a ring of outlines is.
         let loose = ring(&line((10.0, 0.0), (10.0, 7.0)), n, &[]).unwrap();
         let area = sheet_area(&loose);
