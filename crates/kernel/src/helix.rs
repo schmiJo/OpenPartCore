@@ -47,11 +47,11 @@ pub struct Helix {
 
 /// A point on its way around, by angle.
 #[derive(Clone, Copy)]
-struct Screw {
-    origin: Vec3,
-    axis: Vec3,
-    per_radian: f64,
-    spin: f64,
+pub(crate) struct Screw {
+    pub(crate) origin: Vec3,
+    pub(crate) axis: Vec3,
+    pub(crate) per_radian: f64,
+    pub(crate) spin: f64,
 }
 
 impl Screw {
@@ -59,7 +59,7 @@ impl Screw {
         Screw { origin: h.origin, axis: h.axis.normalized(), per_radian: h.pitch / TAU, spin: if h.left_handed { -1.0 } else { 1.0 } }
     }
 
-    fn radial(&self, p: Vec3) -> (f64, Vec3) {
+    pub(crate) fn radial(&self, p: Vec3) -> (f64, Vec3) {
         let from = p - self.origin;
         let along = from.dot(self.axis);
         (along, from - self.axis * along)
@@ -80,13 +80,13 @@ impl Screw {
         (self.axis * self.per_radian + (side * c - r * s) * self.spin, -(r * c + side * s))
     }
 
-    fn frame_at(&self, f: &Frame, angle: f64) -> Frame {
+    pub(crate) fn frame_at(&self, f: &Frame, angle: f64) -> Frame {
         let turn = |d: Vec3| self.at(self.origin + d, angle) - self.at(self.origin, angle);
         Frame { origin: self.at(f.origin, angle), x: turn(f.x), y: turn(f.y), z: turn(f.z) }
     }
 
     /// The six control points of the quintic for one point from `a` to `b`, without repeating the first if `skip`.
-    fn quintic(&self, p: Vec3, a: f64, b: f64, out: &mut Vec<Vec3>, skip: bool) {
+    pub(crate) fn quintic(&self, p: Vec3, a: f64, b: f64, out: &mut Vec<Vec3>, skip: bool) {
         let h = b - a;
         let (f0, f1) = (self.at(p, a), self.at(p, b));
         let ((d0, s0), (d1, s1)) = (self.rates(p, a), self.rates(p, b));

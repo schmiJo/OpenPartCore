@@ -1523,6 +1523,43 @@ fn holes_list_says_what_each_hole_is() {
 }
 
 #[test]
+fn gears_list_says_what_each_gear_is_and_how_two_mesh() {
+    let root = folder("gears");
+    let mut c = Client::start(&root);
+    assert!(parsed(&c.ok("gears_list", "{}")).as_array().unwrap().is_empty());
+    let added = c.ok("feature_add", r#"{"feature":{"type":"gear","module":2,"teeth":12,"width":6,"bore":5,"profile_shift":0.2,"helix_angle":15,"mode":"new_body"}}"#);
+    assert!(added.contains("undercut") && !added.contains("left no faces"), "{added}");
+    c.ok("feature_add", r#"{"feature":{"type":"gear","module":2,"teeth":30,"width":6,"center":[60,0],"profile_shift":0.3,"helix_angle":15,"hand":"left","mode":"new_body"}}"#);
+    c.ok("feature_add", r#"{"feature":{"type":"gear","module":2,"teeth":50,"width":6,"center":[0,200],"internal":true,"rim":4,"mode":"new_body"}}"#);
+    let list = parsed(&c.ok("gears_list", "{}"));
+    let list = list.as_array().unwrap();
+    assert_eq!(list.len(), 3);
+    let number = |v: &Value, key: &str| v.get(key).and_then(Value::as_f64).unwrap_or_else(|| panic!("{key} in {v:?}"));
+    let first = &list[0];
+    assert_eq!(first.get("key").and_then(Value::as_str), Some("f1:tip"));
+    assert_eq!((number(first, "teeth"), number(first, "bore"), number(first, "helix_angle"), number(first, "pressure_angle")), (12.0, 5.0, 15.0, 20.0));
+    let pitch = 24.0 / 15f64.to_radians().cos();
+    assert!((number(first, "pitch_diameter") - pitch).abs() < 1e-12 && (number(first, "tip_diameter") - pitch - 4.8).abs() < 1e-12);
+    assert_eq!(first.get("undercut"), Some(&Value::Bool(true)));
+    assert_eq!(list[1].get("hand").and_then(Value::as_str), Some("left"));
+    assert!(list[1].get("undercut").is_none() && list[1].get("bore").is_none());
+    assert_eq!((list[2].get("internal"), number(&list[2], "outer_diameter")), (Some(&Value::Bool(true)), 100.0 + 5.0 + 8.0));
+    // By a feature or a key. Their shifts put them further apart than half the pitch diameters.
+    let pair = parsed(&c.ok("gears_list", r#"{"pair":[1,"f2:tip"]}"#));
+    assert_eq!(pair.get("gears").and_then(Value::as_array).map(|l| l.len()), Some(3));
+    let (far, angle) = (number(&pair, "center_distance"), number(&pair, "working_pressure_angle").to_radians());
+    let (plain, across) = (42.0 / 15f64.to_radians().cos(), (20f64.to_radians().tan() / 15f64.to_radians().cos()).atan());
+    assert!(far > plain + 0.9 && (far * angle.cos() - plain * across.cos()).abs() < 1e-9, "{pair:?}");
+    assert!(c.refused("gears_list", r#"{"pair":[1,3]}"#).contains("helix angles"));
+    assert!(c.refused("gears_list", r#"{"pair":[1,7]}"#).contains("there's f1:tip, f2:tip, f3:tip"));
+    assert!(c.refused("gears_list", r#"{"pair":[1]}"#).contains("two gears"));
+    assert_eq!(parsed(&c.ok("gears_list", r#"{"upto":0}"#)).as_array().unwrap().len(), 1);
+    // Its faces are there to pick.
+    let faces = c.ok("faces_list", r#"{"body":"f1"}"#);
+    assert!(faces.contains("f1:tip@f1.3") && faces.contains("f1:left_foot.12") && faces.contains("f1:bore"), "{faces}");
+}
+
+#[test]
 fn a_nozzle_taken_out_a_quarter_is_measured_closely() {
     // The nozzle loft, a rectangle through a circle to an ellipse, taken out a quarter. Its side edges go from sharp at the
     // rectangle's corners to smooth at the circle, where the moved faces meet nearly tangent. Its volume was once 1% high,

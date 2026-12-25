@@ -783,6 +783,20 @@ them out; OpenCASCADE reads it as valid and makes the volume 1.2e-6 more, off th
 - **Callouts are as made.** A later feature that moves the part, or fills the hole, doesn't change what `holes` says.
 - **Not built:** holes placed by position on a face that's round but not a cylinder, and callouts in inches.
 
+## Gears
+
+- **What there is:** spur and helical gears, outside and in a ring. There's no rack, bevel gear, worm or double helical gear
+  (two gears of opposite hands, one on the other, make that), no tip relief, crowning or chamfers, and no strength calculation.
+- **Flanks and feet are fitted,** within 5e-8 mm of the true curves, and a helical gear's faces within 5e-8 mm more. The tests hold
+  flanks to the definition of an involute at 201 places along each.
+- **The feet** of outside teeth are a rack's, not those of a gear shaper's cutter, which differ a little. A ring's are arcs. A
+  ring's own undercut by its cutter isn't modelled, and nothing checks whether a planet can be put in from the side.
+- **Two gears aren't checked against each other** when they're made: `interference_check` finds what overlaps. `center_distance` from
+  `gears_list` leaves only the backlashes between the flanks. With shifts that add up to more than 0, tips come nearer the other
+  gear's floors than usual, as nothing shortens the teeth for that: give a smaller `addendum`.
+- **A ring that meshes with a gear of other than the default sizes,** a longer `addendum` or a sharper rack, can touch its feet
+  with its default addendum.
+
 ## Sheet metal
 
 Onshape's sheet metal, but for forming tools: a part from a sketch's one region (a plate) or one chain of lines and arcs
