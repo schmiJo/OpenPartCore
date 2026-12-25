@@ -44,6 +44,7 @@ use std::sync::Arc;
 #[doc(hidden)]
 pub mod follow;
 mod file_text;
+mod gear;
 mod hole;
 mod hole_tables;
 mod keys;
@@ -75,6 +76,7 @@ pub use hole::{on_cylinder, Fit, HoleAt, HoleCallout, HoleEnd, HoleFace, HoleSiz
 pub use planes::{default_x, line_ref_value, plane_ref_value, point_ref_value, read_line_ref, read_plane_ref, read_point_ref, AlongEdge, LineRef, PlaneDef, PlaneRef, PointRef, TangentAt};
 use planes::{Geo, Looker};
 pub use hole_tables::hole_sizes;
+pub use gear::{GearRim, GearSpec, Hand};
 pub use keys::{face_keys, find_faces, find_one, FaceKey};
 pub use picks::{edge_picks, vertex_picks};
 
@@ -1069,6 +1071,10 @@ pub enum Op {
     /// `f9:bore.3`, `f9:cbore.3`, `f9:cbore_floor.3`, `f9:csink.3`, `f9:tip.3` and `f9:floor.3`. The outcome's
     /// `holes` say what each is, with its thread.
     Hole { at: HoleAt, spec: HoleSpec, end: HoleEnd, from_sketch: bool, opposite: bool },
+    /// A spur or helical gear, or a ring gear with its teeth inside: see `GearSpec`. Its faces are `start`, on its plane, `end`,
+    /// `tip`, all its teeth's tips together, `bore` or a ring's `rim`, and by tooth `left.3`, `right.3` and `root.3`. The outcome's `gears`
+    /// say what each is.
+    Gear { spec: Box<GearSpec>, mode: Mode },
 }
 
 /// A thin feature's wall: `thickness` thick, along each outline of the regions it takes and each open curve of its
@@ -1376,6 +1382,7 @@ impl Op {
             Op::Join { .. } => "join",
             Op::Rip { .. } => "rip",
             Op::Hole { .. } => "hole",
+            Op::Gear { .. } => "gear",
         }
     }
 
@@ -1396,6 +1403,7 @@ impl Op {
             Op::Sketch { plane, .. } | Op::ConstrainedSketch { plane, .. } | Op::Solid { at: plane, .. } if following(plane) => vec![Geo::Place(plane)],
             Op::Transform { motion: Motion::Frames { from, to }, .. } => [from, to].into_iter().filter(|p| following(p)).map(Geo::Place).collect(),
             Op::Plane { def, flip } => vec![Geo::Def(def, *flip)],
+            Op::Gear { spec, .. } => vec![Geo::Plane(&spec.plane)],
             Op::Mirror { plane, .. }
             | Op::Draft { neutral: plane, .. }
             | Op::Trim { tool: TrimTool::Plane(plane), .. }
@@ -1431,6 +1439,7 @@ impl Op {
             | Op::Loft { mode, .. }
             | Op::Sweep { mode, .. }
             | Op::Helix { mode, .. }
+            | Op::Gear { mode, .. }
             | Op::Thicken { mode, .. } => Some(*mode),
             Op::Rib { .. } => Some(Mode::Add),
             Op::ImportStepParts { .. } => Some(Mode::NewBody),
@@ -1514,6 +1523,7 @@ impl Op {
             Op::Join { .. } => "Join",
             Op::Rip { .. } => "Rip",
             Op::Hole { .. } => "Hole",
+            Op::Gear { .. } => "Gear",
         }
     }
 
@@ -1645,6 +1655,7 @@ impl Op {
                 }
             }
             Op::Rib { thickness, .. } => out.push(thickness),
+            Op::Gear { spec, .. } => spec.exprs(&mut out),
             Op::Hole { at, spec, end, .. } => {
                 if let HoleAt::Plane { points, .. } | HoleAt::Cylinder { points, .. } = at {
                     out.extend(points.iter().flatten());
@@ -4878,6 +4889,7 @@ impl Document {
                 }
                 Ok(RunResult { holes: drilled.callouts, notes: drilled.notes, ..done.done(Some((shared(drilled.tools), Mode::Remove))) })
             }
+            Op::Gear { .. } => Err(Error::Unsupported("a gear's shape isn't built yet".into())),
             Op::Rib { sketch, thickness, direction, flip, extend } => {
                 let out = sketch_output(sketch)?;
                 let parts: Vec<Body> = scope.iter().filter(|(_, b)| !b.sheet).map(|(_, b)| (**b).clone()).collect();
@@ -6670,6 +6682,11 @@ pub fn op_value(op: &Op) -> Value {
             }
             Value::obj(items)
         }
+        Op::Gear { spec, mode } => {
+            let mut items = spec.value();
+            items.push(("mode", mode_value(*mode)));
+            Value::obj(items)
+        }
         Op::Rib { sketch, thickness, direction, flip, extend } => Value::obj(vec![
             ("type", Value::str("rib")),
             ("sketch", Value::Num(sketch.0 as f64)),
@@ -7162,6 +7179,14 @@ fn read_plain_op(v: &Value, extra: &[&str]) -> Result<Op> {
             with(&["type", "tool", "keep", "keep_tool"])?;
             let tool = field(v, "tool", "a mutual trim")?.as_str().ok_or_else(|| Error::InvalidInput("a mutual trim's \"tool\" must be the name of a body, like f3 or f3.2".into()))?;
             Ok(Op::MutualTrim { tool: BodyId::parse(tool)?, keep: read_keep(v, "keep")?, keep_tool: read_keep(v, "keep_tool")? })
+        }
+        "gear" => {
+            with(&gear::FIELDS)?;
+            let mode = read_mode(v)?;
+            if mode == Mode::Surface {
+                return Err(Error::InvalidInput("a gear is a solid: its \"mode\" is add, remove, intersect or new_body".into()));
+            }
+            Ok(Op::Gear { spec: Box::new(GearSpec::read(v)?), mode })
         }
         "rib" => {
             with(&["type", "sketch", "thickness", "direction", "flip", "extend"])?;
