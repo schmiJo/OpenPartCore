@@ -1583,6 +1583,52 @@ fn the_rest_of_the_assembly_tools_work_through_the_protocol() {
 }
 
 #[test]
+fn a_drawings_dimensions_name_faces_and_wrong_forms_are_refused() {
+    let dir = folder("drawing_names");
+    let mut c = Client::start(&dir);
+    c.ok("parameter_set", r#"{"name":"d","value":28}"#);
+    c.ok("feature_add", r#"{"feature":{"type":"solid","shape":"box","dx":80,"dy":50,"dz":60}}"#);
+    c.ok("feature_add", r#"{"feature":{"type":"hole","plane":"f1:side.0","points":[[40,30]],"diameter":"d","end":"through_all"}}"#);
+    c.ok("feature_add", r#"{"feature":{"type":"fillet","edges":{"any":[{"between":["f1:end","f1:side.0"]},{"between":["f1:end","f1:side.2"]}]},"radius":2}}"#);
+    let (content, failed) = c.call("drawing_new", r#"{"sheet":"A2","scale":1,"language":"de","auto_dimensions":false,"views":[{"type":"front"},{"type":"section","point":[40,0,0],"normal":[1,0,0]}]}"#);
+    assert!(!failed, "{content:?}");
+    let answer = parsed(content[0].get("text").and_then(Value::as_str).unwrap());
+    let tab = answer.get("tab").and_then(Value::as_f64).unwrap();
+    // The place at the bore's corner names the bore in its refusal, and that name does it.
+    let why = c.refused("drawing_dimension_add", r#"{"view":2,"type":"diameter","near":[40,0,44]}"#);
+    assert!(why.contains(r#"{"face":"f2:bore.0"}"#), "{why}");
+    let (content, failed) = c.call("drawing_dimension_add", r#"{"view":2,"type":"diameter","near":{"face":"f2:bore.0"}}"#);
+    assert!(!failed, "{content:?}");
+    for (tool, args, why) in [
+        ("drawing_dimension_add", r#"{"view":2,"type":"diameter","near":"f2:bore.0"}"#, r#"a face is written {"face": "f2:bore.0"}"#),
+        ("drawing_dimension_add", r#"{"view":2,"type":"diameter","near":{"face":"f2:bore.0"},"offset":"far"}"#, r#""offset" must be a number"#),
+        ("drawing_dimension_add", r#"{"view":2,"type":"diameter","near":{"face":"f2:bore.0"},"text":5}"#, r#""text" must be text"#),
+        ("drawing_dimension_add", r#"{"view":2,"type":"diameter","near":{"face":"f2:bore.0"},"wibble":3}"#, "wibble"),
+        ("drawing_dimension_add", r#"{"view":2,"type":"diameter","near":{"face":"f2:bore.0","wibble":3}}"#, "wibble"),
+        ("drawing_view_add", r#"{"type":"front","scale":"big"}"#, r#""scale" must be a number"#),
+        ("drawing_edit", r#"{"title":{"titel":"x"}}"#, "titel"),
+        ("drawing_edit", r#"{"views":[{"id":1,"att":[1,2]}]}"#, "att"),
+        ("drawing_edit", r#"{"views":[{"id":1,"breaks":[{"along":"horizontal","from":[20,0,0],"to":[30,0,0],"gap":2}]}]}"#, "gap"),
+        ("drawing_edit", r#"{"language":"fr"}"#, "expected en or de"),
+    ] {
+        let said = c.refused(tool, args);
+        assert!(said.contains(why) && !said.contains("invalid input"), "{args}: {said}");
+    }
+    let svg = c.ok("drawing_export", r#"{"format":"svg"}"#);
+    assert!(svg.contains("SCHNITT A-A") && svg.contains(">MASSSTAB<") && svg.matches(">Ø28<").count() == 1, "none of the refused ones was kept");
+    // A point beside everything is drawn, and said.
+    let (content, failed) = c.call("drawing_dimension_add", r#"{"view":1,"type":"distance","a":[0,0,0],"b":[70,0,5]}"#);
+    let text = content[0].get("text").and_then(Value::as_str).unwrap();
+    assert!(!failed && text.contains("is on nothing in view 1"), "{text}");
+    c.ok("tab_select", r#"{"tab":1}"#);
+    c.ok("parameter_set", r#"{"name":"d","value":20}"#);
+    c.ok("tab_select", &format!(r#"{{"tab":{tab}}}"#));
+    assert!(!c.call("drawing_edit", r#"{"language":"en"}"#).1);
+    let svg = c.ok("drawing_export", r#"{"format":"svg"}"#);
+    assert!(svg.contains(">Ø20<") && svg.contains("SECTION A-A") && !svg.contains("SCHNITT"));
+}
+
+#[test]
 fn a_drawing_is_made_changed_and_written_through_the_tools() {
     let dir = folder("drawing");
     let mut c = Client::start(&dir);

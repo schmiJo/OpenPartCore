@@ -21,7 +21,7 @@ These are missing, not failing. [PLAN.md](PLAN.md) has the order.
 - **A draft that changes the topology,** other than taking a fillet off and putting it back, and a draft of a face that meets one that isn't drafted smoothly along a curve. Draft on spline, turned and free-form faces is built: see [below](#offset-shell-and-draft).
 - **Sheets:** a fillet between sheets that aren't joined, a free-form patch carried on with its curvature (it goes straight on along its tangents), a union of a sheet with a solid, and three faces on an edge. Extending, trimming by each other, Booleans, offset, delete face, fillet, chamfer and draft are built since 2026-12-23: see [below](#sheet-bodies).
 - **Sheet metal:** forming tools; and refused, each saying why: a round hole drilled through a bend laid flat, closed corners other than between flanges of 90 degrees on edges meeting square, rips along curves, and turning a round face with something cut into it into sheet metal. See [below](#sheet-metal).
-- **Holes and drawings:** Rc, NPTF and UNEF threads and the sizes no source was found for, and moving dimensions off each other within one view. See [Holes](#holes) and [Drawings](#drawings).
+- **Holes and drawings:** Rc, NPTF and UNEF threads and the sizes no source was found for, and moving dimensions that were placed by hand off each other. See [Holes](#holes) and [Drawings](#drawings).
 - **More kinds of blend.** There's no vertex blend, only mitres, where a blend passes a vertex where an edge it doesn't blend turns sharp: see [below](#fillets-and-chamfers). Corners for fitted blends are built since 2026-11-30: three chains meeting in a ball, two in a mitre, three chamfers at a point, ends that narrow to nothing, and ends at a reflex corner. Since 2026-12-02: a chain passing a vertex where an edge it doesn't blend is sharp, or turns sharp a little way along, as at the start of a loft's rail, is split there and its halves meet in a mitre; four or more fillets at a corner; a second fillet of a smaller radius running on between the first ones; a convex fillet and a concave one at a corner with the third edge sharp; and a radius varying along a chain meets ball corners, passes creases and runs into edges with radii of their own. Since 2026-12-04: corners of any number of edges, some left sharp, convex mixed with concave, chamfered, or come to with different radii. The mitre is refused where that edge hardly bends near the blend and bends inwards, as the rails of a loft that narrows and widens again can (a 60 by 45 rectangle, a circle of 14 and an ellipse of 22 by 15.4, filleted at the ellipse by 0.2 or more): the two halves are within thousandths of a millimetre of each other for a millimetre, and what belongs there is a piece where the ball rolls round the edge. A radius so small that the ball never comes to where the edge bends works.
 - **Sweeps:** rounding a corner in place of mitring it, more than one guide, and a twist or guide round a corner. Spline paths, corners, keeping the orientation, twist, a guide and keeping to a face are built since 2026-12-23: see [below](#sweeps).
 - **A split of a solid by a free-form face that doesn't reach across it.** The face can be extended as a sheet first, and the solid split by that.
@@ -766,7 +766,7 @@ them out; OpenCASCADE reads it as valid and makes the volume 1.2e-6 more, off th
   over that within the top is cut to that height. A countersink carries on back as a cylinder at its widest, as a counterbore
   does; a real countersink cutter on a slanted face would cut a wider cone there.
 - **A thread isn't modelled,** as in Onshape: a tapped hole is drilled at the tap drill, and its thread is in the outcome's
-  `holes` and MCP's `holes_list`, for an app to draw as a cosmetic thread. Nothing draws it yet. A blind tapped hole is
+  `holes` and MCP's `holes_list`, for an app to draw as a cosmetic thread. [Drawings](#drawings) draw it; the 3D view doesn't. A blind tapped hole is
   threaded to its bottom by default, which a tap can't do: give the thread a depth.
 - **The list of holes** has every copy of one, where it is. A scaled body's holes leave it, as an M6 hole at twice the size
   isn't one. A hole through two parts, of which one has moved, is in it twice, with one name.
@@ -776,7 +776,7 @@ them out; OpenCASCADE reads it as valid and makes the volume 1.2e-6 more, off th
 - **A blind hole deeper than the part** goes through it, as asked, and now the feature notes it. One from a sketch inside a
   part that stops short of every face, which would leave a sealed hollow, is refused.
 - **Callouts are as made.** A later feature that moves the part, or fills the hole, doesn't change what `holes` says.
-- **Not built:** drawing a thread, holes placed by position on a face that's round but not a cylinder, and callouts in inches.
+- **Not built:** holes placed by position on a face that's round but not a cylinder, and callouts in inches.
 
 ## Sheet metal
 
@@ -1145,17 +1145,25 @@ and each format's structure.
   vertical cylinder's is from the front, the cut is drawn as its outline; anywhere else it isn't drawn at all.
 - **Layout** is a grid round the front view, with iso, sections, details and auxiliary views in the columns to its right. Views
   are 22 mm apart, or farther where their dimensions, marks and labels need it, by the text's estimated width, and the scale
-  is picked to fit all of that. Within a view, dimensions aren't moved off each other or off the part, apart from an ordinate
-  dimension's own numbers and diameters of circles round one center, which go out in four directions. A view placed by hand
+  is picked to fit all of that. Automatic dimensions go where their text is clear of other text in their view, if one of the
+  places tried is. They can still cross the part's lines, and dimensions added by hand stay where they're told, over each other if
+  need be, apart from an ordinate dimension's own numbers. Text of another view and the title block aren't looked at. A view placed by hand
   is put where it's told, over another if need be. An auxiliary view isn't lined up with the view it's folded off, but marked
   with an arrow and a letter.
 - **A view that can't be drawn** is left off with a note: a section that misses the part on either side or only touches it, a
   detail or auxiliary view whose view isn't there. The cutting line of a section isn't drawn on a view whose break leaves its
   place out, or that it would cross at a slant, and a detail's circle isn't where a break runs into it; each is said.
+- **A section cuts each solid by itself,** so parts can touch or overlap, and hatches parts beside each other differently: up to the
+  right, up to the left, and each with its lines halfway between. Where parts overlap, both hatchings are drawn. One solid that
+  can't be cut leaves the view off, and the note says which it is. A sheet beside solids is trimmed and drawn; a section of nothing
+  but one sheet is refused.
 - **Dimensions** measure what the view shows, so on a view that isn't square to it a length or an angle is foreshortened,
-  and nothing says so. A diameter or radius needs its circle seen face on, and one that a break cuts is refused, as is an
-  angle across a break. Text is the reader's sans serif in SVG, PDF and DXF, so its width is only estimated for
+  and nothing says so. A diameter or radius placed by a point needs its circle seen face on; one that names its face doesn't.
+  One that a break cuts is refused, as is an angle across a break. Numbers have a decimal point in German too. An automatic
+  diameter on a tapped hole is the drill's, not the thread's. Text is the reader's sans serif in SVG, PDF and DXF, so its width is only estimated for
   centering, from the built-in Noto Sans's; the PNG draws it with Noto Sans itself.
+- **Threads** are drawn from what hole features say, for views that look along the hole or square to it. At a slant and in iso
+  views there's none, nor for a thread that came with a STEP file.
 - **The PDF and DXF** are the simplest that work: PDF 1.4 with Helvetica, every reader's, in WinAnsi, so characters
   outside Latin-1 become question marks, and R12 DXF, lines as LINEs, no polylines or blocks, with × written x and other
   characters by their code, `\U+00FC`. Opened on 2026-12-23: the PDF in Poppler, MuPDF and Ghostscript, without a complaint, and

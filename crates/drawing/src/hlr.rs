@@ -84,6 +84,13 @@ impl Circle {
     }
 }
 
+/// What's in front of what in a view: its mesh, and how much farther forward something has to be to hide a point.
+#[derive(Debug)]
+struct Sight {
+    screen: Screen,
+    margin: f64,
+}
+
 /// What a view shows, in the model's units, in the view's plane.
 #[derive(Clone, Debug, Default)]
 pub struct ViewLines {
@@ -93,17 +100,78 @@ pub struct ViewLines {
     pub tangent: Vec<Vec<Vec2>>,
     /// The cut faces of a section, as triangles, for hatching.
     pub cut: Vec<[Vec2; 3]>,
+    /// How each of those triangles is hatched, under `HATCHINGS`: parts beside each other differently.
+    pub hatching: Vec<u8>,
     pub circles: Vec<Circle>,
     /// Axes of round faces seen side on, from end to end.
     pub axes: Vec<(Vec2, Vec2)>,
     pub lo: Vec2,
     pub hi: Vec2,
+    sight: Option<std::rc::Rc<Sight>>,
+}
+
+impl ViewLines {
+    /// Whether something is in front of a point of the view, which is as far along `toward` as `depth`.
+    pub fn covered(&self, at: Vec2, depth: f64) -> bool {
+        self.sight.as_ref().is_some_and(|s| s.screen.covered(at, depth, s.margin))
+    }
 }
 
 /// The faces a section's cut made, by the tag the cut gives them.
 pub const CUT_FEATURE: u32 = u32::MAX - 31;
 
+/// How many kinds of hatching there are: up to the right, up to the left, and each of them with its lines halfway between.
+pub const HATCHINGS: u8 = 4;
+
+/// Points along an edge: its ends if it's straight, and otherwise enough that it turns little from one to the next.
+pub(crate) fn along_edge(body: &Body, e: usize) -> Vec<Vec3> {
+    let edge = &body.edges[e];
+    let n = if matches!(edge.curve, Curve::Line { .. }) { 1 } else { 96 };
+    (0..=n).map(|k| edge.curve.eval(edge.t0 + (edge.t1 - edge.t0) * k as f64 / n as f64)).collect()
+}
+
+/// How far round an axis some faces go, in radians: as far as their edges do, as a face reaches all the way round between
+/// them.
+pub(crate) fn turn(body: &Body, faces: &[usize], axis: &Frame) -> f64 {
+    let mut there = [false; 360];
+    for c in faces.iter().flat_map(|f| body.faces[*f].loops.iter().flatten()) {
+        // A straight line on a cylinder or a cone is at one angle.
+        if matches!(body.edges[c.edge].curve, Curve::Line { .. }) {
+            continue;
+        }
+        let angles: Vec<f64> = along_edge(body, c.edge).iter().map(|p| axis.to_local(*p)).map(|q| q.y.atan2(q.x).to_degrees()).collect();
+        for w in angles.windows(2) {
+            let step = (w[1] - w[0] + 540.0).rem_euclid(360.0) - 180.0;
+            let (from, to) = (w[0].min(w[0] + step), w[0].max(w[0] + step));
+            for k in (from + 0.5).floor() as i64..=(to - 0.5).floor() as i64 {
+                there[k.rem_euclid(360) as usize] = true;
+            }
+        }
+    }
+    (there.iter().filter(|x| **x).count() as f64).to_radians()
+}
+
+/// Whether that's half a turn or more, as a hole's or a slot's end is, and a fillet between two faces isn't.
+pub(crate) const HALF_TURN: f64 = 177.0 * PI / 180.0;
+
+/// The axes of the cylinders and cones that go at least half round: a point on each and its direction. The rest are fillets
+/// and rounded corners, which get no center lines.
+pub(crate) fn round_axes(body: &Body) -> Vec<(Vec3, Vec3)> {
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for (f, face) in body.faces.iter().enumerate() {
+        if matches!(face.surface, Surface::Cylinder { .. } | Surface::Cone { .. }) {
+            match groups.iter_mut().find(|g| same_surface(&body.faces[g[0]].surface, &face.surface)) {
+                Some(g) => g.push(f),
+                None => groups.push(vec![f]),
+            }
+        }
+    }
+    let of = |g: &Vec<usize>| *body.faces[g[0]].surface.frame();
+    groups.iter().filter(|g| turn(body, g, &of(g)) >= HALF_TURN).map(|g| (of(g).origin, of(g).z)).collect()
+}
+
 /// Triangles in the view's plane, bucketed in a grid, with the depth of each corner.
+#[derive(Debug)]
 struct Screen {
     tris: Vec<([Vec2; 3], [f64; 3])>,
     lo: Vec2,
@@ -187,7 +255,7 @@ impl Screen {
 }
 
 /// Whether two faces' surfaces are the same, so that an edge between them is only where a round face was cut in two.
-fn same_surface(a: &Surface, b: &Surface) -> bool {
+pub(crate) fn same_surface(a: &Surface, b: &Surface) -> bool {
     let near = |x: f64, y: f64| (x - y).abs() <= 1e-9 * x.abs().max(y.abs()).max(1.0);
     let frames = |f: &Frame, g: &Frame| f.origin.dist(g.origin) <= 1e-9 * f.origin.norm().max(1.0) && f.z.cross(g.z).norm() < 1e-9;
     match (a, b) {
@@ -333,6 +401,12 @@ pub fn mesh_chord(body: &Body, finest: f64) -> f64 {
 /// A body as a view shows it. `chord` is how far the mesh used for what hides what may be from the surfaces; `hidden`
 /// says whether to keep hidden lines at all.
 pub fn project(body: &Body, view: &ViewFrame, chord: f64, hidden: bool) -> coreshape::Result<ViewLines> {
+    project_with(body, view, chord, hidden, &round_axes(body))
+}
+
+/// The same, given the axes that are drawn where they're seen side on. A section's are its whole body's, as what's left of a
+/// hole cut lengthwise may be less than half round.
+pub(crate) fn project_with(body: &Body, view: &ViewFrame, chord: f64, hidden: bool, round: &[(Vec3, Vec3)]) -> coreshape::Result<ViewLines> {
     let mesh = tessellate(body, &TessParams { chord, angle: 8f64.to_radians() })?;
     let screen = Screen::new(&mesh, view);
     let size = body.aabb().diagonal().max(1e-9);
@@ -494,20 +568,27 @@ pub fn project(body: &Body, view: &ViewFrame, chord: f64, hidden: bool) -> cores
         }
     }
     // Axes of round faces seen side on, from end to end of the face.
-    for (f, face) in body.faces.iter().enumerate() {
+    for face in &body.faces {
         let (Surface::Cylinder { frame, .. } | Surface::Cone { frame, .. }) = &face.surface else { continue };
         if frame.z.dot(view.toward).abs() > 1e-9 {
             continue;
         }
-        let (mut t0, mut t1) = (f64::INFINITY, f64::NEG_INFINITY);
+        let on_axis = |(o, z): &(Vec3, Vec3)| z.cross(frame.z).norm() < 1e-9 && (frame.origin - *o).cross(*z).norm() < 1e-9 * size;
+        if !round.iter().any(on_axis) {
+            continue;
+        }
+        // Where hidden lines aren't drawn, a face that's hidden doesn't get one either.
+        let (mut t0, mut t1, mut seen) = (f64::INFINITY, f64::NEG_INFINITY, hidden);
         for c in face.loops.iter().flatten() {
             for k in 0..=8 {
-                let t = (body.coedge_point(*c, k as f64 / 8.0) - frame.origin).dot(frame.z);
+                let q = body.coedge_point(*c, k as f64 / 8.0);
+                let t = (q - frame.origin).dot(frame.z);
                 t0 = t0.min(t);
                 t1 = t1.max(t);
+                seen = seen || !screen.covered(view.flat(q), view.depth(q), margin);
             }
         }
-        if !(t1 > t0) {
+        if !(t1 > t0) || !seen {
             continue;
         }
         let (a, b) = (view.flat(frame.origin + frame.z * t0), view.flat(frame.origin + frame.z * t1));
@@ -515,20 +596,26 @@ pub fn project(body: &Body, view: &ViewFrame, chord: f64, hidden: bool) -> cores
         if !out.axes.iter().any(fits) {
             out.axes.push((a, b));
         }
-        let _ = f;
     }
     // The cut faces of a section, as the mesh has them.
+    let mut solid: Vec<u32> = Vec::new();
     for (t, tri) in mesh.triangles.iter().enumerate() {
         let face = mesh.face_of_triangle[t] as usize;
         if body.faces[face].tag.feature == CUT_FEATURE {
             out.cut.push([view.flat(mesh.positions[tri[0] as usize]), view.flat(mesh.positions[tri[1] as usize]), view.flat(mesh.positions[tri[2] as usize])]);
+            solid.push(body.faces[face].tag.slot);
         }
     }
+    out.hatching = hatching(&out.cut, &solid, 1e-6 * size);
+    out.sight = Some(std::rc::Rc::new(Sight { screen, margin }));
     Ok(out)
 }
 
 /// A body cut by a plane through `point`, the half `normal` points to taken away, for a section seen looking back along
-/// `normal`. The faces the cut makes carry `CUT_FEATURE` in their tags, to be hatched.
+/// `normal`. The faces the cut makes carry `CUT_FEATURE` in their tags, to be hatched, and which solid they're of in `slot`.
+///
+/// Each solid of the body is cut by itself, as an assembly's parts touch or overlap, which one Boolean of them all can't
+/// tell from a body that doesn't close. A sheet among them is trimmed, and has no cut face. One wholly on one side of the plane is kept or left out as it is.
 pub fn section(body: &Body, point: Vec3, normal: Vec3) -> coreshape::Result<Body> {
     let n = normal.normalized();
     let size = body.aabb().diagonal().max(1.0) * 4.0;
@@ -537,5 +624,81 @@ pub fn section(body: &Body, point: Vec3, normal: Vec3) -> coreshape::Result<Body
     let along = center - n * (center - point).dot(n);
     let frame = Frame::new(along - n.any_perpendicular() * size - n.cross(n.any_perpendicular()) * size, n, n.any_perpendicular());
     let block = coreshape::box_solid(&frame, 2.0 * size, 2.0 * size, size, CUT_FEATURE)?;
-    coreshape::boolean::subtract(body, &block)
+    let solids = apart(body);
+    if solids.len() < 2 {
+        return coreshape::boolean::subtract(body, &block);
+    }
+    let near = 1e-9 * size;
+    let mut kept: Vec<Body> = Vec::new();
+    for (i, solid) in solids.iter().enumerate() {
+        let b = solid.aabb();
+        // How far the box round it reaches along the normal, either side of its middle.
+        let half = (b.max - b.min) * 0.5;
+        let (at, reach) = ((b.center() - point).dot(n), half.x * n.x.abs() + half.y * n.y.abs() + half.z * n.z.abs());
+        if at - reach >= -near {
+            continue;
+        }
+        if at + reach <= near {
+            kept.push(solid.clone());
+            continue;
+        }
+        let cut = if solid.sheet { coreshape::boolean::trim_sheet(solid, &block, coreshape::boolean::Keep::Outside) } else { coreshape::boolean::subtract(solid, &block) };
+        let mut cut = cut.map_err(|e| {
+            let (c, why) = (b.center(), match e {
+                coreshape::Error::InvalidInput(what) => what,
+                other => other.to_string(),
+            });
+            let at = [c.x, c.y, c.z].map(crate::format_length).join(", ");
+            coreshape::Error::InvalidInput(format!("{} {} of {}, the one about ({at}), can't be cut: {why}", if solid.sheet { "sheet" } else { "solid" }, i + 1, solids.len()))
+        })?;
+        for face in cut.faces.iter_mut().filter(|f| f.tag.feature == CUT_FEATURE) {
+            face.tag.slot = i as u32;
+        }
+        kept.push(cut);
+    }
+    Ok(Body::side_by_side(&kept.iter().collect::<Vec<_>>()))
+}
+
+/// A body's solids, and its sheets. A body with a sheet among its parts counts as one all through, so the shells that close
+/// are put back together as solids, each with its hollows.
+fn apart(body: &Body) -> Vec<Body> {
+    let pieces = body.solids();
+    if !body.sheet || pieces.len() < 2 {
+        return pieces;
+    }
+    let (closed, open): (Vec<Body>, Vec<Body>) = pieces.into_iter().partition(|p| p.edge_uses().iter().all(|u| u.len() == 2));
+    if closed.is_empty() || open.is_empty() {
+        return closed.into_iter().chain(open).collect();
+    }
+    let mut solid = Body::side_by_side(&closed.iter().collect::<Vec<_>>());
+    solid.sheet = false;
+    solid.solids().into_iter().chain(open).collect()
+}
+
+/// Which of a few kinds of hatching each solid of a section gets, by the solid's number on each triangle: ones beside each
+/// other get different ones as far as there are any, and the first gets the plain one.
+fn hatching(cut: &[[Vec2; 3]], of: &[u32], tol: f64) -> Vec<u8> {
+    let mut boxes: Vec<(u32, Vec2, Vec2)> = Vec::new();
+    for (t, solid) in cut.iter().zip(of) {
+        let k = boxes.iter().position(|b| b.0 == *solid).unwrap_or_else(|| {
+            boxes.push((*solid, t[0], t[0]));
+            boxes.len() - 1
+        });
+        for q in t {
+            let b = &mut boxes[k];
+            (b.1, b.2) = (v2(b.1.x.min(q.x), b.1.y.min(q.y)), v2(b.2.x.max(q.x), b.2.y.max(q.y)));
+        }
+    }
+    let mut kinds: Vec<u8> = Vec::with_capacity(boxes.len());
+    for (i, a) in boxes.iter().enumerate() {
+        let beside = |b: &(u32, Vec2, Vec2)| a.1.x <= b.2.x + tol && b.1.x <= a.2.x + tol && a.1.y <= b.2.y + tol && b.1.y <= a.2.y + tol;
+        let mut uses = [0; HATCHINGS as usize];
+        for (b, kind) in boxes[..i].iter().zip(&kinds) {
+            if beside(b) {
+                uses[*kind as usize] += 1;
+            }
+        }
+        kinds.push((0..HATCHINGS).min_by_key(|k| uses[*k as usize]).unwrap_or(0));
+    }
+    of.iter().map(|s| kinds[boxes.iter().position(|b| b.0 == *s).expect("it's there")]).collect()
 }

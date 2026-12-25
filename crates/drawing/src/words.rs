@@ -1,0 +1,81 @@
+//! The words a drawing writes itself, in its language.
+
+use coreshape::error::{Error, Result};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Language {
+    #[default]
+    English,
+    German,
+}
+
+/// A view's kind of label, and the title block's fields.
+pub(crate) struct Words {
+    pub section: &'static str,
+    pub detail: &'static str,
+    pub view: &'static str,
+    pub drawn_by: &'static str,
+    pub date: &'static str,
+    pub sheet: &'static str,
+    pub revision: &'static str,
+    pub part: &'static str,
+    pub material: &'static str,
+    pub scale: &'static str,
+    pub units: &'static str,
+    pub number: &'static str,
+    pub company: &'static str,
+}
+
+impl Language {
+    /// `en` or `de`.
+    pub fn parse(code: &str) -> Result<Language> {
+        match code {
+            "en" => Ok(Language::English),
+            "de" => Ok(Language::German),
+            other => Err(Error::InvalidInput(format!("unknown language \"{other}\"; expected en or de"))),
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Language::English => "en",
+            Language::German => "de",
+        }
+    }
+
+    pub(crate) fn words(self) -> Words {
+        match self {
+            Language::English => Words {
+                section: "SECTION",
+                detail: "DETAIL",
+                view: "VIEW",
+                drawn_by: "DRAWN BY",
+                date: "DATE",
+                sheet: "SHEET",
+                revision: "REVISION",
+                part: "PART",
+                material: "MATERIAL",
+                scale: "SCALE",
+                units: "UNITS",
+                number: "DRAWING NUMBER",
+                company: "COMPANY",
+            },
+            // A sheet's size is its Format, and a scale in capitals has SS for ß.
+            Language::German => Words {
+                section: "SCHNITT",
+                detail: "EINZELHEIT",
+                view: "ANSICHT",
+                drawn_by: "GEZEICHNET",
+                date: "DATUM",
+                sheet: "FORMAT",
+                revision: "REVISION",
+                part: "TEIL",
+                material: "WERKSTOFF",
+                scale: "MASSSTAB",
+                units: "EINHEIT",
+                number: "ZEICHNUNGSNUMMER",
+                company: "FIRMA",
+            },
+        }
+    }
+}
