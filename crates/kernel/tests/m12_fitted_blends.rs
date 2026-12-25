@@ -310,15 +310,20 @@ fn a_rim_passing_creased_rails_meets_itself_in_mitres() {
     let at = |z: f64| Frame::translation(v3(0.0, 0.0, z));
     let square = Profile::new(Wire::polygon(&[v2(-10.0, -10.0), v2(10.0, -10.0), v2(10.0, 10.0), v2(-10.0, 10.0)]));
     let circle = Profile::new(Wire::circle(v2(0.0, 0.0), 7.0));
-    for (turn, occt) in [(0.0, 4867.852371914), (0.3, 5166.087385778)] {
-        let top = Frame::new(v3(0.0, 0.0, 20.0), Vec3::Z, v3(f64::cos(turn), f64::sin(turn), 0.0));
-        let b = loft(&[(&square, at(0.0)), (&circle, top)], 1).unwrap();
+    // OpenCASCADE's parts have the square's corner at 45 degrees go to the circle at 0 and at 0.3 radians, so the starts say
+    // so here. Without them the rails go straight out, and there's only the rails' ends to check.
+    for (turn, occt) in [(Some(0.0), Some(4867.852371914)), (Some(0.3), Some(5166.087385778)), (None, None)] {
+        let starts = turn.map_or(Vec::new(), |t| vec![Some(v3(10.0, 10.0, 0.0)), Some(v3(7.0 * f64::cos(t), 7.0 * f64::sin(t), 20.0))]);
+        let b = loft_through(&[Section::Outline(&square, at(0.0)), Section::Outline(&circle, at(20.0))], &LoftOptions { starts, ..Default::default() }, 1).unwrap();
         let before = volume(&b);
         let r = fillet(&b, &edges_where(&b, at_height(20.0)), 1.0, 2).unwrap();
         let got = check(&r);
         assert_eq!(r.faces.len(), 10);
-        // A thousandth of what it takes away.
-        assert!((got - occt).abs() < 1e-3 * (before - occt), "turned {turn}: {got} against OpenCASCADE's {occt}");
+        assert!(got < before);
+        if let Some(occt) = occt {
+            // A thousandth of what it takes away.
+            assert!((got - occt).abs() < 1e-3 * (before - occt), "turned {turn:?}: {got} against OpenCASCADE's {occt}");
+        }
         // Each rail, a line from a corner of the square, now ends where the deeper of the two balls beside it touches it.
         let uses = b.edge_uses();
         let rails: Vec<usize> = (0..b.edges.len()).filter(|&e| matches!(b.edges[e].curve, Curve::Line { .. }) && b.edges[e].curve.eval(b.edges[e].t0).z.min(b.edges[e].curve.eval(b.edges[e].t1).z).abs() < 1e-9 && b.edges[e].curve.eval(b.edges[e].t0).z.max(b.edges[e].curve.eval(b.edges[e].t1).z) > 19.0).collect();
@@ -327,7 +332,7 @@ fn a_rim_passing_creased_rails_meets_itself_in_mitres() {
             let deeper = uses[g].iter().map(|u| ball_on_rail(&b, g, u.0, 20.0, 1.0)).min_by(|p, q| p.z.total_cmp(&q.z)).unwrap();
             let ends: Vec<Vec3> = r.edges.iter().filter(|e| matches!(e.curve, Curve::Line { .. })).flat_map(|e| [e.curve.eval(e.t0), e.curve.eval(e.t1)]).filter(|p| p.z > 1.0).collect();
             let nearest = ends.iter().map(|p| p.dist(deeper)).fold(f64::INFINITY, f64::min);
-            assert!(nearest < 1e-6, "turned {turn}: rail {g} ends {nearest} from where the ball touches it");
+            assert!(nearest < 1e-6, "turned {turn:?}: rail {g} ends {nearest} from where the ball touches it");
         }
     }
 }
@@ -341,7 +346,10 @@ fn a_rim_passing_rails_that_hardly_bend_inwards_is_refused_with_why() {
     let rect = Profile::new(Wire::rect(-30.0, -22.5, 60.0, 45.0));
     let circle = Profile::new(Wire::circle(v2(0.0, 0.0), 14.0));
     let last = Profile::new(PathBuilder::new(v2(22.0, 0.0)).spline_to(Spline::ellipse_arc(Vec3::ZERO, Vec3::X, Vec3::Y, 22.0, 15.4, 0.0, 2.0 * PI).unwrap()).close());
-    let b = loft(&[(&rect, at(0.0)), (&circle, at(44.0)), (&last, at(80.0))], 1).unwrap();
+    // With a corner taken round to where the circle and the ellipse are drawn from, which is what bends the rails so.
+    let starts = vec![Some(v3(30.0, 22.5, 0.0)), Some(v3(14.0, 0.0, 44.0)), Some(v3(22.0, 0.0, 80.0))];
+    let sections = [Section::Outline(&rect, at(0.0)), Section::Outline(&circle, at(44.0)), Section::Outline(&last, at(80.0))];
+    let b = loft_through(&sections, &LoftOptions { starts, ..Default::default() }, 1).unwrap();
     for radius in [0.5, 2.0] {
         let why = fillet(&b, &edges_where(&b, at_height(80.0)), radius, 2).unwrap_err().to_string();
         assert!(why.contains("almost side by side") && !why.contains("internal"), "{radius}: {why}");

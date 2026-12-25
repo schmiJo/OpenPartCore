@@ -1,16 +1,23 @@
 //! Flanges on a square-to-round duct whose holes nearly follow its opening: ones that cross it at a slant of a thousandth go
 //! on, and ones drawn at the wall's thickness, which touch it at a tangency, are refused saying where and why.
 
-use coreshape::profile::{Profile, Wire};
+use coreshape::profile::{PathBuilder, Profile, Wire};
 use coreshape::*;
 
 fn at(z: f64) -> Frame {
     Frame { origin: v3(0.0, 0.0, z), ..Frame::WORLD }
 }
 
+/// A circle drawn as four quarter arcs, whose joints the loft's corners go to: at 0, 90, 180 and 270 degrees, where these
+/// tests need the walls to stand upright. A whole circle is met straight out from the corners instead.
+fn quartered(r: f64) -> Profile {
+    let (o, places) = (v2(0.0, 0.0), [v2(0.0, r), v2(-r, 0.0), v2(0.0, -r), v2(r, 0.0)]);
+    Profile::new(places.into_iter().fold(PathBuilder::new(v2(r, 0.0)), |path, p| path.arc_to(p, o, true)).close())
+}
+
 fn duct(height: f64, wall: f64) -> Body {
     let square = Profile::new(Wire::rect_centered(120.0, 80.0));
-    let round = Profile::new(Wire::circle(v2(0.0, 0.0), 40.0));
+    let round = quartered(40.0);
     let solid = loft(&[(&square, at(0.0)), (&round, at(height))], 1).unwrap();
     let caps: Vec<usize> = (0..solid.faces.len()).filter(|&f| solid.faces[f].tag.slot < 2).collect();
     coreshape::tweak::shell(&solid, &caps, wall, 2).unwrap()
