@@ -21,7 +21,7 @@ These are missing, not failing. [PLAN.md](PLAN.md) has the order.
 - **A draft that changes the topology,** other than taking a fillet off and putting it back, and a draft of a face that meets one that isn't drafted smoothly along a curve. Draft on spline, turned and free-form faces is built: see [below](#offset-shell-and-draft).
 - **Sheets:** a fillet between sheets that aren't joined, a free-form patch carried on with its curvature (it goes straight on along its tangents), a union of a sheet with a solid, and three faces on an edge. Extending, trimming by each other, Booleans, offset, delete face, fillet, chamfer and draft are built since 2026-12-23: see [below](#sheet-bodies).
 - **Sheet metal:** forming tools; and refused, each saying why: a round hole drilled through a bend laid flat, closed corners other than between flanges of 90 degrees on edges meeting square, rips along curves, and turning a round face with something cut into it into sheet metal. See [below](#sheet-metal).
-- **Holes and drawings:** Rc, NPTF and UNEF threads and the sizes no source was found for, and moving dimensions off each other within one view. See [Holes](#holes) and [Drawings](#drawings).
+- **Holes and drawings:** Rc, NPTF and UNEF threads and the sizes no source was found for, and moving dimensions that were placed by hand off each other. See [Holes](#holes) and [Drawings](#drawings).
 - **More kinds of blend.** There's no vertex blend, only mitres, where a blend passes a vertex where an edge it doesn't blend turns sharp: see [below](#fillets-and-chamfers). Corners for fitted blends are built since 2026-11-30: three chains meeting in a ball, two in a mitre, three chamfers at a point, ends that narrow to nothing, and ends at a reflex corner. Since 2026-12-02: a chain passing a vertex where an edge it doesn't blend is sharp, or turns sharp a little way along, as at the start of a loft's rail, is split there and its halves meet in a mitre; four or more fillets at a corner; a second fillet of a smaller radius running on between the first ones; a convex fillet and a concave one at a corner with the third edge sharp; and a radius varying along a chain meets ball corners, passes creases and runs into edges with radii of their own. Since 2026-12-04: corners of any number of edges, some left sharp, convex mixed with concave, chamfered, or come to with different radii. The mitre is refused where that edge hardly bends near the blend and bends inwards, as the rails of a loft that narrows and widens again can (a 60 by 45 rectangle, a circle of 14 and an ellipse of 22 by 15.4, filleted at the ellipse by 0.2 or more): the two halves are within thousandths of a millimetre of each other for a millimetre, and what belongs there is a piece where the ball rolls round the edge. A radius so small that the ball never comes to where the edge bends works.
 - **Sweeps:** rounding a corner in place of mitring it, more than one guide, and a twist or guide round a corner. Spline paths, corners, keeping the orientation, twist, a guide and keeping to a face are built since 2026-12-23: see [below](#sweeps).
 - **A split of a solid by a free-form face that doesn't reach across it.** The face can be extended as a sheet first, and the solid split by that.
@@ -212,7 +212,8 @@ A Part Studio with several parts, as in Onshape: a body is one connected solid, 
 - **A body's name can move between pieces,** if a change makes a different piece of a split the larger one. Anything naming it then acts on the other piece. Onshape has this problem too, in its way.
 - **A sketch on a face follows its plane only.** Onshape's does too, as a sketch plane is just a plane. Its position within the plane stays as it was, so a face moved sideways leaves the sketch behind.
 - **A reversed revolve axis with part of a turn** swaps which end is called the start cap, as it's built from the far end. The shape is right.
-- **A Part Studio's STEP export is one product with many solids.** Every body comes back as its own solid in the same place, in this kernel and in OpenCASCADE, but nor is it known that two bolts are the same bolt: an [assembly](#assemblies) is what says that, and its export does. OpenCASCADE reads all 100 exports with the same solids and the same volume. It calls one of them invalid, `daratech`, for wires it finds crossing themselves, and it says the same about that file's original.
+- **A color in a STEP file belongs to a part,** not to one use of it, so uses of one part in two colors have the part in the file twice. Colors are written and not read.
+- **`write_step_bodies` writes one product with many solids,** without names. With names, as MCP's `export` does since 2026-12-25, `write_step_parts` makes each a product of its own, as FreeCAD takes a part's name from there and not from its solid. Every body comes back as its own solid in the same place, in this kernel and in OpenCASCADE, but nor is it known that two bolts are the same bolt: an [assembly](#assemblies) is what says that, and its export does. OpenCASCADE reads all 100 exports with the same solids and the same volume. It calls one of them invalid, `daratech`, for wires it finds crossing themselves, and it says the same about that file's original.
 - **The page tints bodies by turns from 6 colours,** so an assembly of many has repeats, and it doesn't yet pick one out, list them, or say which one was tapped.
 
 ## Sheet bodies
@@ -294,7 +295,8 @@ Parts held by a fastened mate that's already met move as one and cost next to no
 - **A mate in a sub-assembly can't be given a value from above,** or a relation added on it there. It moves when it's dragged, and its relations go on working. Those are for the tab that has it.
 - **One mechanism is on the page,** a slider-crank. It's a model with an assembly step, moved by its sliders, and one step of a drag took 11 to 37 ms on this desktop, in a browser, with other work running. There's no dragging parts or building an assembly on the page: that's the tools', and an app's.
 - **A crank that can't go round stays on its side of the gap.** With the rod shorter than the crank, it can't cross the angles the rod can't reach, so which stop it comes to depends on where it came from, as with the real thing. It says which.
-- **Interference is by Boolean,** so what a Boolean refuses comes back in `couldnt_tell` rather than as an answer, and every pair whose boxes meet takes a Boolean. Parts that only touch don't count. It's only as fast as the Booleans: an assembly of many complicated parts close together will take a while.
+- **Interference is by Boolean,** so what a Boolean refuses can come back in `couldnt_tell` rather than as an answer, and every pair whose boxes meet takes a Boolean. It's only as fast as the Booleans: an assembly of many complicated parts close together will take a while.
+- **Parts that only touch don't overlap, and nor do parts that a move of 2e-6 mm would take out of each other.** A mate or a file only places a part to some rounding, up to 9e-7 mm off in the assemblies looked at, and a ring that far off in its seat is neither in line with it nor clearly out of line. So where a Boolean refuses, or finds next to nothing, one part is laid exactly on the other by the smallest move that does it, and asked about there. A part moved by `d` changes what it shares by no more than `d` times the smaller part's area, and an overlap found that way says so in `off_by`. A part is moved by up to 2e-5 mm, but past 2e-6 only to show that there's an overlap: parts that touch and are 3e-6 to 1e-5 mm off are often still in `couldnt_tell`, with the most they can share. Every kind of contact in `overlaps.rs` is told right to 1e-6 mm, nudged and tilted every way. What can't be laid on each other is swept and free-form faces, and two parts sunk into each other whose outlines nearly match in a plane without their sides doing so.
 - **Tangent mates** take flat, cylindrical and spherical faces, not cones, tori or free-form faces, and a cylinder against a ball or another cylinder only along their sides, not their ends' edges. Which side is fixed by the mate: outside a flat face, outside each other, or the other way with `flip`. Onshape picks by where things are; this doesn't, so a part can jump across when the mate is added, and then stays there. Started standing straight up on a plane, a cylinder still lies down: the equation turns its axis toward where its x points, as there's no other way it leans.
 - **Width mates** keep one origin on the other's plane: with both ends midway between two faces, the middles line up. Unlike Onshape's, they don't also keep the faces parallel, so a tab can turn in its slot; add a parallel mate for that.
 - **Pattern and replicate copies can't be mated,** and nothing solves them: they're placed afterwards, from where their instances end up. A replicate finds the same radius to a billionth, so a hole drawn 6 and one drawn 6.000001 aren't alike. Holes found from their other end are turned to point the connector's way.
@@ -361,6 +363,10 @@ A thin wall beside a large circle used to be refused here, because a chord of th
   tubes touch.
 - **Very small features:** intersection loops under roughly 1/100 of the smaller surface's radius,
   and edges within tolerance of each other.
+- **Faces of two parts nearly in line,** from 1e-7 to about 1e-5 mm apart. They're neither one surface nor clearly two. Since
+  2026-12-25 the refusal names the faces, where they are and how far apart, where it was often an internal error, and two
+  equal cylinders 1.6e-7 mm out of line no longer keep a Boolean busy for ever. `boolean::settle` gives the smallest move that
+  lays one part exactly on the other, for a caller that may move it. A Boolean never does so itself.
 - **Tiny differences:** the tolerance is 1e-7 mm, and nothing shorter than 1e-6 mm can be built.
 
 ## Fillets and chamfers
@@ -783,15 +789,17 @@ them out; OpenCASCADE reads it as valid and makes the volume 1.2e-6 more, off th
   over that within the top is cut to that height. A countersink carries on back as a cylinder at its widest, as a counterbore
   does; a real countersink cutter on a slanted face would cut a wider cone there.
 - **A thread isn't modelled,** as in Onshape: a tapped hole is drilled at the tap drill, and its thread is in the outcome's
-  `holes` and MCP's `holes_list`, for an app to draw as a cosmetic thread. Nothing draws it yet. A blind tapped hole is
+  `holes` and MCP's `holes_list`, for an app to draw as a cosmetic thread. [Drawings](#drawings) draw it; the 3D view doesn't. A blind tapped hole is
   threaded to its bottom by default, which a tap can't do: give the thread a depth.
+- **The list of holes** has every copy of one, where it is. A scaled body's holes leave it, as an M6 hole at twice the size
+  isn't one. A hole through two parts, of which one has moved, is in it twice, with one name.
 - **Through the first wall** is found by 49 rays, down the middle and in two rings of 24 round it, so a wall that ends between
   them is missed: a hole whose edge just clips a step can stop short of it there. It was 13 rays. Parts that touch count as one
   wall. A hole half over a step, whose edge meets the wall below before its middle leaves the wall above, is refused.
 - **A blind hole deeper than the part** goes through it, as asked, and now the feature notes it. One from a sketch inside a
   part that stops short of every face, which would leave a sealed hollow, is refused.
 - **Callouts are as made.** A later feature that moves the part, or fills the hole, doesn't change what `holes` says.
-- **Not built:** drawing a thread, holes placed by position on a face that's round but not a cylinder, and callouts in inches.
+- **Not built:** holes placed by position on a face that's round but not a cylinder, and callouts in inches.
 
 ## Sheet metal
 
@@ -1160,17 +1168,25 @@ and each format's structure.
   vertical cylinder's is from the front, the cut is drawn as its outline; anywhere else it isn't drawn at all.
 - **Layout** is a grid round the front view, with iso, sections, details and auxiliary views in the columns to its right. Views
   are 22 mm apart, or farther where their dimensions, marks and labels need it, by the text's estimated width, and the scale
-  is picked to fit all of that. Within a view, dimensions aren't moved off each other or off the part, apart from an ordinate
-  dimension's own numbers and diameters of circles round one center, which go out in four directions. A view placed by hand
+  is picked to fit all of that. Automatic dimensions go where their text is clear of other text in their view, if one of the
+  places tried is. They can still cross the part's lines, and dimensions added by hand stay where they're told, over each other if
+  need be, apart from an ordinate dimension's own numbers. Text of another view and the title block aren't looked at. A view placed by hand
   is put where it's told, over another if need be. An auxiliary view isn't lined up with the view it's folded off, but marked
   with an arrow and a letter.
 - **A view that can't be drawn** is left off with a note: a section that misses the part on either side or only touches it, a
   detail or auxiliary view whose view isn't there. The cutting line of a section isn't drawn on a view whose break leaves its
   place out, or that it would cross at a slant, and a detail's circle isn't where a break runs into it; each is said.
+- **A section cuts each solid by itself,** so parts can touch or overlap, and hatches parts beside each other differently: up to the
+  right, up to the left, and each with its lines halfway between. Where parts overlap, both hatchings are drawn. One solid that
+  can't be cut leaves the view off, and the note says which it is. A sheet beside solids is trimmed and drawn; a section of nothing
+  but one sheet is refused.
 - **Dimensions** measure what the view shows, so on a view that isn't square to it a length or an angle is foreshortened,
-  and nothing says so. A diameter or radius needs its circle seen face on, and one that a break cuts is refused, as is an
-  angle across a break. Text is the reader's sans serif in SVG, PDF and DXF, so its width is only estimated for
+  and nothing says so. A diameter or radius placed by a point needs its circle seen face on; one that names its face doesn't.
+  One that a break cuts is refused, as is an angle across a break. Numbers have a decimal point in German too. An automatic
+  diameter on a tapped hole is the drill's, not the thread's. Text is the reader's sans serif in SVG, PDF and DXF, so its width is only estimated for
   centering, from the built-in Noto Sans's; the PNG draws it with Noto Sans itself.
+- **Threads** are drawn from what hole features say, for views that look along the hole or square to it. At a slant and in iso
+  views there's none, nor for a thread that came with a STEP file.
 - **The PDF and DXF** are the simplest that work: PDF 1.4 with Helvetica, every reader's, in WinAnsi, so characters
   outside Latin-1 become question marks, and R12 DXF, lines as LINEs, no polylines or blocks, with × written x and other
   characters by their code, `\U+00FC`. Opened on 2026-12-23: the PDF in Poppler, MuPDF and Ghostscript, without a complaint, and

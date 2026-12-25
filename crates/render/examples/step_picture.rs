@@ -19,7 +19,7 @@ fn main() {
         (Some(azimuth), Some(elevation)) => View::Orbit { azimuth, elevation },
         _ => View::Iso,
     };
-    let options = Options { width: 1600, height: 1200, view, colors: Colors::ByGroup, highlight_faces: Vec::new(), highlight_edges: Vec::new(), face_names: Vec::new(), face_groups: groups };
+    let options = Options { width: 1600, height: 1200, view, colors: Colors::ByGroup, highlight_faces: Vec::new(), highlight_edges: Vec::new(), face_names: Vec::new(), face_groups: groups, ..Default::default() };
     let image = render(&all, &options).unwrap();
     std::fs::write(&args[2], image.to_png()).unwrap();
     println!("{} parts, {} bodies", read.parts.len(), placed.len());

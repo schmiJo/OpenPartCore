@@ -62,10 +62,11 @@ fn beside(a: &[Vec3], b: &Edge, chords: &[Vec3]) -> Option<Beside> {
     Some(Beside { at, gap, along })
 }
 
-/// The refusal, with its cause and its place if two outlines in a plane the bodies share nearly touch.
-pub(super) fn explained(a: &Body, b: &Body, why: Error) -> Error {
+/// The refusal, with its cause and its place if two outlines in a plane the bodies share nearly touch. As it was, as an
+/// error, if they don't.
+pub(super) fn explained(a: &Body, b: &Body, why: Error) -> Result<Error, Error> {
     if !matches!(why, Error::NearDegenerate(_) | Error::Internal(_) | Error::InvalidBody(_)) {
-        return why;
+        return Err(why);
     }
     let size = a.rough_size().max(b.rough_size());
     let mut found: Option<Beside> = None;
@@ -95,10 +96,10 @@ pub(super) fn explained(a: &Body, b: &Body, why: Error) -> Error {
             }
         }
     }
-    let Some(Beside { at, gap, along }) = found else { return why };
+    let Some(Beside { at, gap, along }) = found else { return Err(why) };
     let gap = if gap <= TOL { "They touch there".to_string() } else { format!("They're {gap:.1e} mm apart there") };
-    Error::NearDegenerate(format!(
+    Ok(Error::NearDegenerate(format!(
         "the outlines of the two parts nearly touch near ({:.4}, {:.4}, {:.4}), in the plane they share. {gap}, and stay within {NEAR} mm of each other for {along:.1} mm without being the same line, which is too close to tell them apart. Have one follow the other's edge exactly, or keep them clearly apart. What went wrong: {why}",
         at.x, at.y, at.z
-    ))
+    )))
 }

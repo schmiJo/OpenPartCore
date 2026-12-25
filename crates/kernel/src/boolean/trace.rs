@@ -212,6 +212,15 @@ pub fn trace_faces(
     let mut reach: HashMap<usize, f64> = HashMap::default();
     for &c in &half {
         let l = edge_length(&edges[c.edge]);
+        // Two vertices with nothing between them: both were taken to be on a curve, and are nearest to it at one place.
+        // There's no telling which way such an edge leaves either, and looking for how far out it does would never end.
+        if !(l > 0.0) {
+            let p = vertices[edges[c.edge].v0];
+            return Err(Error::NearDegenerate(format!(
+                "two points on the outlines of one {} are too close together to tell apart near ({:.4}, {:.4}, {:.4})",
+                fc.surface.name(), p.x, p.y, p.z
+            )));
+        }
         for v in [edges[c.edge].v0, edges[c.edge].v1] {
             let r = reach.entry(v).or_insert(f64::INFINITY);
             *r = r.min(l);

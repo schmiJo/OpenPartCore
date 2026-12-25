@@ -5,6 +5,7 @@
 //! All of it is plain data, and a `Project` holds the tabs: Part Studios, which are `Document`s, and assemblies.
 
 pub mod connector;
+pub mod overlap;
 pub mod project;
 pub mod solver;
 

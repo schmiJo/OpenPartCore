@@ -7,6 +7,7 @@ mod sheet;
 
 pub use mesh::{FlatMesh, InstanceMesh};
 
+use coreshape::export::step::{write_step_parts, StepPart};
 use coreshape::saved::{SavedError, SavedImport};
 use coreshape::{mass_properties, tessellate, validate, Body, Curve, Surface, TessParams};
 use coreshape_assembly::{Project, TabContent, TabId};
@@ -87,7 +88,7 @@ const TOOLS: &[(&str, &str, &str, &str)] = &[
     ("document_open", "Opens a .coreshape file under the server's root folder, or from text. A feature's text left out by document_show comes back through blobs.", r#"{"path": {"type": "string"}, "text": {"type": "string", "description": "The file's contents, in place of a path."}, "blobs": {"type": "object", "description": "Texts the file gives as {\"bytes\": n, \"sha256\": \"...\"}, each under its SHA-256 in hex."}}"#, "[]"),
     ("document_save", "Saves the document as a .coreshape file under the server's root folder.", r#"{"path": {"type": "string"}}"#, r#"["path"]"#),
     ("document_show", "The whole document as JSON, in the file format. With omit_texts_over, a feature's text longer than that many bytes, such as an imported STEP file's, is given as {\"bytes\": n, \"sha256\": \"...\"}, for document_open to take back through blobs.", r#"{"omit_texts_over": {"type": "integer", "description": "Bytes."}}"#, "[]"),
-    ("parameter_set", "Creates or changes a named parameter, then rebuilds. The value is a number or an expression over other parameters.", r#"{"name": {"type": "string"}, "value": {"type": ["number", "string"]}}"#, r#"["name", "value"]"#),
+    ("parameter_set", "Creates or changes a named parameter, then rebuilds. The value is a number or an expression over other parameters. Several go in values instead, all of them set or none, with one rebuild.", r#"{"name": {"type": "string"}, "value": {"type": ["number", "string"]}, "values": {"type": "object", "description": "Several, in place of name and value: {\"width\": 12, \"depth\": \"width * 2\"}. They can use each other, in any order."}}"#, "[]"),
     ("parameter_remove", "Removes a parameter nothing uses.", r#"{"name": {"type": "string"}}"#, r#"["name"]"#),
     ("feature_add", "Adds a feature, then rebuilds. Gives its permanent id and what the rebuild did. See format_guide for the fields. With several bodies it acts on all of them unless the feature lists \"bodies\", like [\"f3.2\"], and it leaves alone any it doesn't reach. The mode new_body makes bodies of their own, so that parts can touch or overlap. On sheets, open surfaces, extend moves boundary edges by a distance or up to a face or part, mutual_trim cuts two by each other and joins them, and delete_face takes leave_open.", r#"{"feature": {"type": "object", "description": "A feature, without id: {\"type\": \"extrude\", \"sketch\": 1, \"length\": 10}."}, "name": {"type": "string"}, "position": {"type": "integer", "description": "Where in the history. The end, if left out."}, "id": {"type": "integer", "description": "Puts a deleted feature back under the id it had, as an undo does, so that what names it still does. Refused if a feature has it. What the feature built comes back with it, if nothing it depends on has changed. A new id, if left out."}}"#, r#"["feature"]"#),
     ("feature_edit", "Replaces what a feature does, keeping its id, name and position, then rebuilds. It keeps the bodies it acts on unless the feature lists \"bodies\", and an empty list means all of them.", r#"{"id": {"type": "integer"}, "feature": {"type": "object"}}"#, r#"["id", "feature"]"#),
@@ -101,14 +102,14 @@ const TOOLS: &[(&str, &str, &str, &str)] = &[
     ("app_set", "Keeps data for an app with a feature, or with the document if no id is given. It's stored as it is and changes nothing in the model, so it's for things like where a dimension's label sits.", r#"{"id": {"type": "integer"}, "app": {"description": "Anything. Leave it out to clear what's there."}}"#, "[]"),
     ("faces_list", "The solid's faces with their stable names, surface type, area, center and outward normal, and the axis of a round one, a cylinder's with the direction holes on it count degrees from, zero. One name can cover several faces, such as a pattern's copies. Each face's key is its own, and an edge selection takes a key wherever it takes a face name.", r#"{"body": {"type": "string", "description": "One body, like f3 or f3.2. bodies_list gives the names. Leave it out for all of them."}}"#, "[]"),
     ("edges_list", "The solid's edges with their stable names, curve type, length and ends, a selection for each, ready to use in a fillet or chamfer, and each end named as an extrude's up_to_vertex takes it.", r#"{"body": {"type": "string", "description": "One body, like f3 or f3.2. bodies_list gives the names. Leave it out for all of them."}}"#, "[]"),
-    ("export", "Exports the solid. STEP and the native format can come back as text; STL needs a path. Paths are under the server's root folder.", r#"{"body": {"type": "string", "description": "One body, like f3 or f3.2. bodies_list gives the names. Leave it out for all of them."}, "format": {"type": "string", "enum": ["step", "stl", "coreshape"]}, "path": {"type": "string"}}"#, r#"["format"]"#),
-    ("render", "Draws the solid and returns a PNG. Views: iso, front, back, left, right, top, bottom or four (top, iso, front and right together), or an azimuth and elevation in degrees.", r#"{"explode": {"type": "object", "description": "With an assembly selected: an exploded view, {\"id\": n, \"amount\": 0 to 1}."}, "body": {"type": "string", "description": "One body, like f3 or f3.2. bodies_list gives the names. Leave it out for all of them."}, "view": {"type": "string"}, "azimuth": {"type": "number"}, "elevation": {"type": "number"}, "width": {"type": "integer"}, "height": {"type": "integer"}, "labels": {"type": "boolean", "description": "Write each visible face's name on it."}, "colors": {"type": "string", "enum": ["plain", "faces"], "description": "faces gives each face its own tint."}, "highlight_faces": {"type": "array", "items": {"type": "string"}, "description": "Face names to pick out."}, "highlight_edges": {"description": "An edge selection to pick out, as in a fillet."}, "path": {"type": "string", "description": "Also save the PNG here, under the server's root folder."}}"#, "[]"),
-    ("sketch_solve", "Solves a sketch without changing the document. Gives the solved sketch, remaining freedom, what's still free and what's redundant, or the constraints that can't all hold. With a context, projected entities are put where the parts put them first.", r#"{"sketch": {"type": "object", "description": "A sketch in the format in format_guide."}, "parameters": {"type": "object", "description": "Values for names used in its dimensions."}, "context": {"type": "object", "description": "Where the sketch is, for projected entities: {\"plane\": placement, \"position\": n}, n being where the sketch is or will go in the history. Their geometry is worked out from the parts the features before n make. plane defaults to XY and position to the end."}}"#, r#"["sketch"]"#),
+    ("export", "Exports the solid. STEP and the native format can come back as text; STL needs a path. Paths are under the server's root folder.", r##"{"body": {"type": "string", "description": "One body, like f3 or f3.2. bodies_list gives the names. Leave it out for all of them."}, "format": {"type": "string", "enum": ["step", "stl", "coreshape"]}, "part_colors": {"type": "object", "description": "A color for each part named, {\"f20\": \"#c04020\"}, by its body's name, or with an assembly selected its instance's name. For step."}, "path": {"type": "string"}}"##, r#"["format"]"#),
+    ("render", "Draws the solid and returns a PNG. Views: iso, front, back, left, right, top, bottom or four (top, iso, front and right together), or an azimuth and elevation in degrees.", r##"{"explode": {"type": "object", "description": "With an assembly selected: an exploded view, {\"id\": n, \"amount\": 0 to 1}."}, "body": {"type": "string", "description": "One body, like f3 or f3.2. bodies_list gives the names. Leave it out for all of them."}, "view": {"type": "string"}, "azimuth": {"type": "number"}, "elevation": {"type": "number"}, "width": {"type": "integer"}, "height": {"type": "integer"}, "labels": {"type": "boolean", "description": "Write each visible face's name on it."}, "colors": {"type": "string", "enum": ["plain", "faces", "bodies"], "description": "faces gives each face its own tint, and bodies each part, as it is anyway when there are several."}, "part_colors": {"type": "object", "description": "A color for each part named, {\"f20\": \"#c04020\"}, by its body's name, or with an assembly selected its instance's name. The others keep their tints. Not together with colors."}, "highlight_faces": {"type": "array", "items": {"type": "string"}, "description": "Face names to pick out."}, "highlight_edges": {"description": "An edge selection to pick out, as in a fillet."}, "path": {"type": "string", "description": "Also save the PNG here, under the server's root folder."}}"##, "[]"),
+    ("sketch_solve", "Solves a sketch without changing the document. Gives the solved sketch, remaining freedom, what's still free and what's redundant, or the constraints that can't all hold. With a context, projected entities are put where the parts put them first.", r#"{"sketch": {"type": "object", "description": "A sketch in the format in format_guide."}, "parameters": {"type": "object", "description": "Values for names used in its dimensions, besides the open document's parameters, or in place of those with the same name."}, "context": {"type": "object", "description": "Where the sketch is, for projected entities: {\"plane\": placement, \"position\": n}, n being where the sketch is or will go in the history. Their geometry is worked out from the parts the features before n make. plane defaults to XY and position to the end."}}"#, r#"["sketch"]"#),
     ("sketch_drag", "Moves a point or edge of a sketch toward a target, disturbing the rest as little as possible, and gives the new sketch.", r#"{"sketch": {"type": "object"}, "grab": {"description": "A point, such as \"7.end\", or an edge and where it was grabbed: {\"edge\": 7, \"at\": [x, y]}."}, "to": {"type": "array", "items": {"type": "number"}}, "parameters": {"type": "object"}, "context": {"type": "object", "description": "Where the sketch is, for projected entities: {\"plane\": placement, \"position\": n}, n being where the sketch is or will go in the history. Their geometry is worked out from the parts the features before n make. plane defaults to XY and position to the end."}}"#, r#"["sketch", "grab", "to"]"#),
     ("sketch_regions", "The closed regions a sketch would use: those picked, or by default every other level of nesting, so a loop in a loop is a hole. Says which entity leaves a gap if there aren't any.", r#"{"sketch": {"type": "object"}, "context": {"type": "object", "description": "Where the sketch is, for projected entities: {\"plane\": placement, \"position\": n}, n being where the sketch is or will go in the history. Their geometry is worked out from the parts the features before n make. plane defaults to XY and position to the end."}}"#, r#"["sketch"]"#),
     ("sketch_arrangement", "Every closed region a sketch's curves make, split at crossings and T-junctions, each with a stable id, plus the curves that make none and why.", r#"{"sketch": {"type": "object"}, "context": {"type": "object", "description": "Where the sketch is, for projected entities: {\"plane\": placement, \"position\": n}, n being where the sketch is or will go in the history. Their geometry is worked out from the parts the features before n make. plane defaults to XY and position to the end."}}"#, r#"["sketch"]"#),
     ("planes_list", "Where each plane is: Top, Front and Right, then each plane feature and each sketch, in history order, with its position, origin, normal, and x and y directions, or why it didn't build. With upto, as the history stood after that position, for rolling back past them.", r#"{"upto": {"type": "integer", "description": "As after the feature at this position."}}"#, "[]"),
-    ("holes_list", "Each hole that hole features made, in history order: its feature and number, where it starts on its axis, the way it goes in, what a drawing would say (\"M6 clearance, ⌀6.6 through, counterbore ⌀11 6 deep\"), its bore face's name, and for a tapped hole its thread, which isn't modelled: size, major diameter, pitch, whether it's tapered, and depth from the start, or through. With upto, as the history stood after that position.", r#"{"upto": {"type": "integer", "description": "As after the feature at this position."}}"#, "[]"),
+    ("holes_list", "Each hole that hole features made, and each copy of one, where it is now and in history order: its feature and number, where it starts on its axis, the way it goes in, what a drawing would say (\"M6 clearance, ⌀6.6 through, counterbore ⌀11 6 deep\"), its bore face's key, as f9:bore.0, or f9:bore.0@f11.2 for a copy that f11 made, and for a tapped hole its thread, which isn't modelled: size, major diameter, pitch, whether it's tapered, and depth from the start, or through. With upto, as the history stood after that position.", r#"{"upto": {"type": "integer", "description": "As after the feature at this position."}}"#, "[]"),
     ("flat_pattern", "A sheet metal part laid out flat, unfolded from its first wall's face on its sketch's side, which stays where it is: the frame it lies in (z into the sheet), its outline and holes as lines and arcs in that frame's x and y, each bend's middle line there with its name, angle, inner radius, whether what's beyond it goes up (toward +z), how wide its strip is and its k-factor, its size, thickness and k-factor. With path, it's also written as a DXF in millimetres, with the outline, the holes, and the lines of bends that go up and down on layers of their own: OUTLINE, HOLES, BEND_UP and BEND_DOWN. With body, that part, and without, the only sheet metal part. With upto, as the history stood after that position.", r#"{"body": {"type": "string", "description": "One body, like f3 or f3.2. bodies_list gives the names."}, "upto": {"type": "integer", "description": "As after the feature at this position."}, "path": {"type": "string", "description": "A .dxf file to write it to, under the server's root folder."}}"#, "[]"),
     ("vertices_list", "The solid's corners: where each is, the edges that meet there, and the vertex that picks it, {\"faces\": [...], \"near\": [x, y, z]}, as an extrude's up_to_vertex and a sketch's projected vertex take it.", r#"{"body": {"type": "string", "description": "One body, like f3 or f3.2. bodies_list gives the names. Leave it out for all of them."}}"#, "[]"),
 ];
@@ -160,13 +161,63 @@ fn text(t: impl Into<String>) -> Value {
     Value::obj(vec![("type", Value::str("text")), ("text", Value::str(t.into()))])
 }
 
+/// A size, place or direction, as it is. What's read here gets put back in, as where a mate goes, and parts placed a
+/// nanometre off no longer touch where they should. Only what's within the last digits of a short number is given as that.
 fn num(v: f64) -> Value {
-    // Rounded to a nanometre: enough for any decision, and far shorter to read.
+    let short = (v * 1e6).round() / 1e6;
+    Value::Num(if (short - v).abs() <= 1e-12 { short } else { v })
+}
+
+/// A volume, an area or a box, which is only for reading: to six places.
+fn brief(v: f64) -> Value {
     Value::Num((v * 1e6).round() / 1e6)
+}
+
+fn brief3(p: coreshape::Vec3) -> Value {
+    Value::Arr(vec![brief(p.x), brief(p.y), brief(p.z)])
 }
 
 fn point2(p: coreshape::Vec2) -> Value {
     Value::Arr(vec![Value::Num(p.x), Value::Num(p.y)])
+}
+
+/// Refuses a field the tool doesn't have, which would otherwise be left out without a word: a misspelt "view" drew the
+/// usual one.
+fn known_fields(name: &str, args: &Value) -> R<()> {
+    let (Value::Obj(given), Some(tool)) = (args, TOOLS.iter().chain(assembly::TOOLS).chain(drawing::TOOLS).chain(sheet::TOOLS).find(|t| t.0 == name)) else {
+        return Ok(());
+    };
+    let Ok(Value::Obj(fields)) = json::parse(tool.2) else { return Err(format!("the fields of {name} can't be read, which is a bug")) };
+    match given.iter().find(|(k, _)| !fields.iter().any(|(f, _)| f == k)) {
+        None => Ok(()),
+        Some((k, _)) if fields.is_empty() => Err(format!("{name} has no field \"{k}\": it takes none")),
+        Some((k, _)) => Err(format!("{name} has no field \"{k}\"; it takes {}", fields.iter().map(|f| f.0.as_str()).collect::<Vec<_>>().join(", "))),
+    }
+}
+
+/// The colors asked for, by part.
+fn part_colors(args: &Value) -> R<Vec<(String, [u8; 3])>> {
+    let Some(v) = args.get("part_colors") else { return Ok(Vec::new()) };
+    let form = "\"part_colors\" is an object of colors by part, like {\"f20\": \"#c04020\"}";
+    let Value::Obj(items) = v else { return Err(form.to_string()) };
+    let read = |t: &str| {
+        let hex = t.strip_prefix('#').filter(|h| h.len() == 6 && h.bytes().all(|b| b.is_ascii_hexdigit()))?;
+        let part = |k: usize| u8::from_str_radix(&hex[k..k + 2], 16).ok();
+        Some([part(0)?, part(2)?, part(4)?])
+    };
+    items.iter().map(|(name, c)| c.as_str().and_then(read).map(|c| (name.clone(), c)).ok_or_else(|| format!("{form}, and the color for \"{name}\" isn't one"))).collect()
+}
+
+/// Refuses a color for a part there isn't.
+fn colors_match(colors: &[(String, [u8; 3])], names: &[String]) -> R<()> {
+    match colors.iter().find(|(c, _)| !names.contains(c)) {
+        None => Ok(()),
+        Some((c, _)) => {
+            let mut there: Vec<&str> = names.iter().map(String::as_str).collect();
+            there.dedup();
+            Err(format!("\"part_colors\" names \"{c}\", and there is no such part: there's {}", there.join(", ")))
+        }
+    }
 }
 
 /// The holes a rebuild made, for `holes_list`.
@@ -174,14 +225,15 @@ fn holes_value(o: &Outcome) -> Value {
     Value::Arr(
         o.holes
             .iter()
-            .map(|h| {
+            .zip(o.hole_keys())
+            .map(|(h, bore)| {
                 let mut items = vec![
                     ("feature", Value::Num(h.feature.0 as f64)),
                     ("number", Value::Num(h.number as f64)),
                     ("start", vec3(h.start)),
                     ("direction", vec3(h.direction)),
                     ("callout", Value::str(&h.text)),
-                    ("bore", Value::str(h.feature.hole_face(h.number, coreshape_document::HoleFace::Bore).name())),
+                    ("bore", Value::str(bore.text())),
                 ];
                 if let Some(t) = &h.thread {
                     items.push((
@@ -397,6 +449,7 @@ impl Session {
     }
 
     fn call(&mut self, name: &str, args: &Value) -> R<Vec<Value>> {
+        known_fields(name, args)?;
         let e = |x: coreshape::Error| x.to_string();
         match name {
             "format_guide" => Ok(vec![text(GUIDE)]),
@@ -439,12 +492,20 @@ impl Session {
                 Some(_) => Err("\"omit_texts_over\" must be a number of bytes".to_string()),
             },
             "parameter_set" => {
-                let value = match args.get("value") {
-                    Some(Value::Num(n)) => Expr::number(*n),
-                    Some(Value::Str(s)) => Expr::parse(s)?,
-                    _ => return Err("\"value\" must be a number or an expression".to_string()),
+                let read = |v: Option<&Value>, what: &str| match v {
+                    Some(Value::Num(n)) => Ok(Expr::number(*n)),
+                    Some(Value::Str(s)) => Expr::parse(s).map_err(|why| format!("{what}: {why}")),
+                    _ => Err(format!("{what} must be a number or an expression")),
                 };
-                self.doc.set_parameter(string_arg(args, "name")?, value).map_err(e)?;
+                match args.get("values") {
+                    None => self.doc.set_parameter(string_arg(args, "name")?, read(args.get("value"), "\"value\"")?).map_err(e)?,
+                    Some(_) if args.get("name").is_some() || args.get("value").is_some() => return Err("give name and value, or values, not both".to_string()),
+                    Some(Value::Obj(items)) if !items.is_empty() => {
+                        let list = items.iter().map(|(k, v)| Ok((k.clone(), read(Some(v), &format!("parameter \"{k}\""))?))).collect::<R<Vec<_>>>()?;
+                        self.doc.set_parameters(list).map_err(e)?;
+                    }
+                    Some(_) => return Err("\"values\" is an object of parameters, like {\"width\": 12, \"depth\": \"width * 2\"}".to_string()),
+                }
                 self.rebuilt(None)
             }
             "parameter_remove" => {
@@ -573,7 +634,7 @@ impl Session {
             "render" => self.render(args),
             "sketch_solve" => {
                 let sketch = self.sketch_arg(args)?;
-                let env = read_env(args)?;
+                let env = self.sketch_env(args)?;
                 match sketch.solve_with(&env) {
                     Ok(solved) => Ok(vec![text(solved.to_json().to_text())]),
                     Err(why) => Err(why.to_json().to_text()),
@@ -581,7 +642,7 @@ impl Session {
             }
             "sketch_drag" => {
                 let sketch = self.sketch_arg(args)?;
-                let env = read_env(args)?;
+                let env = self.sketch_env(args)?;
                 let grab = read_grab(args.get("grab").ok_or("\"grab\" is needed")?)?;
                 let to = read_point(args.get("to").ok_or("\"to\" is needed")?)?;
                 match sketch.drag_with(grab, to, &env) {
@@ -603,6 +664,11 @@ impl Session {
             "sketch_arrangement" => Ok(vec![text(self.sketch_arg(args)?.arrangement().to_json().to_text())]),
             other => self.call_assembly(other, args).or_else(|| self.call_drawing(other, args)).or_else(|| self.call_sheet(other, args)).unwrap_or_else(|| Err(format!("there is no tool named \"{other}\""))),
         }
+    }
+
+    /// What names in a sketch's dimensions stand for: the open document's parameters, and over them the call's own.
+    fn sketch_env(&self, args: &Value) -> R<Env> {
+        read_env(args, self.doc.environment().map_err(|x| x.to_string())?)
     }
 
     /// The sketch a sketch tool is given, with its projected entities placed if there's a context.
@@ -644,10 +710,11 @@ impl Session {
                 let there: Vec<String> = o.bodies.iter().map(|b| b.id.text()).collect();
                 return Err(format!("there is no body {name}: there's {}", there.join(", ")));
             };
-            return Ok(Scope { body: part.body.clone(), of_face: vec![name.to_string(); part.body.faces.len()], of_edge: vec![name.to_string(); part.body.edges.len()] });
+            return Ok(Scope { body: part.body.clone(), of_face: vec![name.to_string(); part.body.faces.len()], of_edge: vec![name.to_string(); part.body.edges.len()], called: vec![(name.to_string(), name.to_string())] });
         }
         if o.bodies.len() < 2 {
-            return Ok(Scope { body: whole, of_face: Vec::new(), of_edge: Vec::new() });
+            let called = o.bodies.iter().map(|b| (String::new(), b.id.text())).collect();
+            return Ok(Scope { body: whole, of_face: Vec::new(), of_edge: Vec::new(), called });
         }
         let (mut of_face, mut of_edge) = (Vec::with_capacity(whole.faces.len()), Vec::with_capacity(whole.edges.len()));
         for b in &o.bodies {
@@ -655,7 +722,8 @@ impl Session {
             of_face.extend(std::iter::repeat_n(name.clone(), b.body.faces.len()));
             of_edge.extend(std::iter::repeat_n(name, b.body.edges.len()));
         }
-        Ok(Scope { body: whole, of_face, of_edge })
+        let called = o.bodies.iter().map(|b| (b.id.text(), b.id.text())).collect();
+        Ok(Scope { body: whole, of_face, of_edge, called })
     }
 
     /// Where each plane is, and each sketch's plane, as a rebuild left them.
@@ -794,11 +862,11 @@ impl Session {
                     }
                     items.extend([
                         ("made_by", Value::str(maker)),
-                        ("volume", num(props.volume)),
-                        ("area", num(props.area)),
+                        ("volume", brief(props.volume)),
+                        ("area", brief(props.area)),
                         ("faces", Value::Num(b.body.faces.len() as f64)),
-                        ("box_min", vec3(bounds.min)),
-                        ("box_max", vec3(bounds.max)),
+                        ("box_min", brief3(bounds.min)),
+                        ("box_max", brief3(bounds.max)),
                     ]);
                     if b.body.sheet {
                         items.push(("sheet", Value::Bool(true)));
@@ -872,7 +940,8 @@ impl Session {
                     }
                 }
                 // A curve that closes nothing no longer stops a sketch, so say which ones those were.
-                for s in o.steps.iter().filter(|s| s.kind == "constrained_sketch") {
+                // Unless they're there to be used open, as a rib's line is.
+                for s in o.steps.iter().filter(|s| s.kind == "constrained_sketch" && !self.doc.open_curves_used(s.id)) {
                     if let Ok(found) = self.doc.sketch_arrangement(s.id) {
                         // A text's missing characters are the sketch step's own note.
                         let mut who: Vec<u32> = found.ignored.iter().filter(|i| !matches!(i.why, sk::WhyIgnored::NotInFont { .. } | sk::WhyIgnored::UnknownFont)).map(|i| i.entity.0).collect();
@@ -915,10 +984,10 @@ impl Session {
                     }
                 }
                 let mut solid = vec![
-                    ("volume", num(volume)),
-                    ("area", num(area)),
-                    ("bounds_min", vec3(bounds.min)),
-                    ("bounds_max", vec3(bounds.max)),
+                    ("volume", brief(volume)),
+                    ("area", brief(area)),
+                    ("bounds_min", brief3(bounds.min)),
+                    ("bounds_max", brief3(bounds.max)),
                     ("faces", Value::Num(body.faces.len() as f64)),
                     ("edges", Value::Num(body.edges.len() as f64)),
                 ];
@@ -990,19 +1059,43 @@ impl Session {
     fn export(&mut self, args: &Value) -> R<Vec<Value>> {
         let format = string_arg(args, "format")?;
         let path = args.get("path").and_then(Value::as_str);
+        let colors = part_colors(args)?;
+        if !colors.is_empty() && format != "step" {
+            return Err(format!("\"part_colors\" is for step: {format} has no colors"));
+        }
+        let color_of = |name: &str| colors.iter().find(|c| c.0 == name).map(|c| c.1);
         let (bytes, kinds): (Vec<u8>, &[&str]) = match format {
             "coreshape" => (self.with_project(|p| p.save_text()).into_bytes(), &["coreshape", "json"]),
             "step" if args.get("body").is_none() && self.active_assembly().is_some() => {
                 let tab = self.active;
                 let label = self.project.tab(tab).map_or_else(|_| "model".to_string(), |t| t.name.clone());
-                let text = self.with_project(|p| p.step_text(tab, &label)).map_err(|x| x.to_string())?;
+                if !colors.is_empty() {
+                    colors_match(&colors, &self.solved()?.placed.iter().map(|p| p.name.clone()).collect::<Vec<_>>())?;
+                }
+                let text = self.with_project(|p| p.step_text_colored(tab, &label, &color_of)).map_err(|x| x.to_string())?;
                 (text.into_bytes(), &["step", "stp"])
             }
             "step" => {
                 let scope = self.scope(args)?;
                 // Each body as its own solids, unless one was asked for.
-                let all = self.outcome.as_ref().filter(|_| args.get("body").is_none()).and_then(|o| o.step_text("model"));
-                let text = all.unwrap_or_else(|| coreshape::export::step::write_step(&scope.body, "model"));
+                colors_match(&colors, &scope.called.iter().map(|c| c.1.clone()).collect::<Vec<_>>())?;
+                let asked = args.get("body").and_then(Value::as_str);
+                let bodies = self.outcome.as_ref().map_or(&[][..], |o| &o.bodies);
+                // Each with its own name, or the name of the feature that made it.
+                let named: Vec<(String, String, Arc<Body>)> = bodies
+                    .iter()
+                    .filter(|b| asked.is_none_or(|a| a == b.id.text()))
+                    .map(|b| {
+                        let made_by = || match self.doc.feature(b.id.feature) {
+                            Some(f) if b.id.index == 0 => f.name.clone(),
+                            Some(f) => format!("{} ({})", f.name, b.id.index + 1),
+                            None => b.id.text(),
+                        };
+                        (b.id.text(), b.name.clone().unwrap_or_else(made_by), b.body.clone())
+                    })
+                    .collect();
+                let parts: Vec<StepPart> = named.iter().map(|(id, name, body)| StepPart { name, body, color: color_of(id) }).collect();
+                let text = write_step_parts(&parts, "model");
                 (text.into_bytes(), &["step", "stp"])
             }
             "stl" => {
@@ -1045,7 +1138,8 @@ impl Session {
             of_face.extend(std::iter::repeat_n(name.clone(), p.body.faces.len()));
             of_edge.extend(std::iter::repeat_n(name, p.body.edges.len()));
         }
-        Ok(Scope { body: Arc::new(whole), of_face, of_edge })
+        let called = solved.placed.iter().map(|p| (format!("{:?}", p.path), p.name.clone())).collect();
+        Ok(Scope { body: Arc::new(whole), of_face, of_edge, called })
     }
 
     fn render(&mut self, args: &Value) -> R<Vec<Value>> {
@@ -1107,8 +1201,24 @@ impl Session {
                 .collect()
         };
         let several = groups.iter().any(|g| *g > 0);
+        let asked = part_colors(args)?;
+        if !asked.is_empty() && args.get("colors").is_some() {
+            return Err("give colors or part_colors, not both".to_string());
+        }
+        colors_match(&asked, &scope.called.iter().map(|c| c.1.clone()).collect::<Vec<_>>())?;
+        // In the order of the groups, which is that of the first face of each part.
+        let mut group_colors: Vec<Option<[u8; 3]>> = Vec::new();
+        for (f, g) in groups.iter().enumerate() {
+            if *g as usize == group_colors.len() {
+                let called = scope.called.iter().find(|c| c.0 == scope.of_face[f]);
+                group_colors.push(called.and_then(|c| asked.iter().find(|a| a.0 == c.1)).map(|a| a.1));
+            }
+        }
+        if groups.is_empty() {
+            group_colors.extend(asked.first().map(|a| Some(a.1)));
+        }
         let colors = match args.get("colors").and_then(Value::as_str) {
-            None if several => Colors::ByGroup,
+            None if several || !asked.is_empty() => Colors::ByGroup,
             None | Some("plain") => Colors::Plain,
             Some("faces") => Colors::ByFace,
             Some("bodies") => Colors::ByGroup,
@@ -1123,6 +1233,7 @@ impl Session {
             highlight_edges,
             face_names: if labelled { names.clone() } else { Vec::new() },
             face_groups: groups,
+            group_colors,
         };
         let image = if four { render_four(&body, &options) } else { render(&body, &options) }.map_err(|x| x.to_string())?;
         let png = image.to_png();
@@ -1172,6 +1283,8 @@ struct Scope {
     body: Arc<Body>,
     of_face: Vec<String>,
     of_edge: Vec<String>,
+    /// What each part is called, for each name in `of_face`: an instance's name, where `of_face` has its path.
+    called: Vec<(String, String)>,
 }
 
 /// A round face's axis: a point on it, which is where its radius is measured, and which way it goes.
@@ -1235,7 +1348,7 @@ fn faces_value(body: &Body, of_face: &[String]) -> R<Value> {
             ("name", Value::str(name)),
             ("key", Value::str(keys[i].text())),
             ("surface", Value::str(surface_name(&face.surface))),
-            ("area", num(area[i])),
+            ("area", brief(area[i])),
             ("center", vec3(on)),
             ("normal", vec3(normal)),
         ];
@@ -1327,8 +1440,8 @@ fn read_sketch(args: &Value) -> R<sk::Sketch> {
     sk::Sketch::from_json(&with_header).map_err(|x| x.message)
 }
 
-fn read_env(args: &Value) -> R<Env> {
-    let mut env = Env::new();
+/// Adds a call's own parameters to these.
+fn read_env(args: &Value, mut env: Env) -> R<Env> {
     if let Some(Value::Obj(items)) = args.get("parameters") {
         for (k, v) in items {
             env.insert(k.clone(), v.as_f64().ok_or_else(|| format!("parameter \"{k}\" must be a number"))?);

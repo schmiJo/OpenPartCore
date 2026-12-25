@@ -85,6 +85,8 @@ pub struct Options {
     pub face_names: Vec<String>,
     /// The group of each face, for `Colors::ByGroup`.
     pub face_groups: Vec<u32>,
+    /// A color for each group, for `Colors::ByGroup`, red, green and blue. One without, or past the end, gets a tint.
+    pub group_colors: Vec<Option<[u8; 3]>>,
 }
 
 impl Default for Options {
@@ -98,6 +100,7 @@ impl Default for Options {
             highlight_edges: Vec::new(),
             face_names: Vec::new(),
             face_groups: Vec::new(),
+            group_colors: Vec::new(),
         }
     }
 }
@@ -464,7 +467,13 @@ fn render_mesh(body: &Body, mesh: &Mesh, bounds: &Aabb, options: &Options) -> Im
                 match options.colors {
                     Colors::Plain => BODY,
                     Colors::ByFace => tint(f),
-                    Colors::ByGroup => tint(options.face_groups.get(f).map_or(0, |g| *g as usize)),
+                    Colors::ByGroup => {
+                        let group = options.face_groups.get(f).map_or(0, |g| *g as usize);
+                        match options.group_colors.get(group) {
+                            Some(Some(c)) => c.map(|v| v as f64 / 255.0),
+                            _ => tint(group),
+                        }
+                    }
                 }
             }
         })

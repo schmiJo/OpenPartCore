@@ -919,7 +919,8 @@ made again from its source each time it's shown or written, so it follows the mo
 `source` is `{"tab": id}` for all of a Part Studio's parts, `{"tab": id, "body": "f2"}` for one, or `{"assembly": id}`.
 `sheet` is `A4` to `A0` or `ANSI A` to `ANSI E`, landscape; `projection` `first_angle`, as in Europe, with the top view below
 the front and the view from the right to its left, or `third_angle`, the other way round; `scale` is a number, 0.5 for
-1:2, or left out for the largest standard scale at which the views fit above the title block.
+1:2, or left out for the largest standard scale at which the views fit above the title block. `language` is `de` for `SCHNITT`,
+`EINZELHEIT`, `ANSICHT` and a title block in German; without it they're in English.
 
 | View `type` | Looks |
 |---|---|
@@ -927,7 +928,7 @@ the front and the view from the right to its left, or `third_angle`, the other w
 | `top`, `bottom` | Down, or up, y up or down |
 | `left`, `right` | From -x, or +x, z up |
 | `iso` | From (1, -1, 1), z up |
-| `section` | The part cut by the plane through `point` square to `normal`, the half `normal` points to taken away, seen from that side, its cut faces hatched at 45 degrees, labelled `SECTION A-A` by its `letter`, with its cutting line on a view that sees the plane edge on |
+| `section` | The part cut by the plane through `point` square to `normal`, the half `normal` points to taken away, seen from that side, its cut faces hatched at 45 degrees, parts beside each other leaning different ways, labelled `SECTION A-A` by its `letter`, with its cutting line on a view that sees the plane edge on |
 | `detail` | At what's within a circle on the view `of`, about the model point `center`, `radius` in the model's units, the way that view looks. Twice that view's scale unless it has its own. The circle and `letter` are drawn on that view |
 | `auxiliary` | Against `normal`, which the view `of` must see across the sheet, such as a slanted face's normal, so that the face shows its true shape. It's turned as if folded off that view, where an arrow and its `letter` show which way it looks |
 
@@ -936,20 +937,36 @@ A view can also have `at`, its middle on the sheet in millimetres from the botto
 `breaks` leaves stretches out of a long part's view: `[{"along": "horizontal", "from": [30, 0, 0], "to": [170, 0, 0]}]` takes out
 what's between those two model points as the view shows them, `horizontal` or `vertical`, and leaves a gap of 3 millimetres on the
 sheet with a zigzag line either side. A detail can't be broken. Seen edges are thick, hidden ones dashed, edges
-where faces meet smoothly thin, and circles seen face on get center marks and axes seen side on center lines.
+where faces meet smoothly thin, and circles seen face on get center marks and axes seen side on center lines, but for faces
+that go less than half round, such as fillets. A tapped hole that a hole feature made has its thread drawn, as ISO 6410 does: a thin
+three-quarter circle at the major diameter seen end on, thin lines seen side on or cut, with a line across where it stops, and
+dashed where it's hidden.
 
 | Dimension `type` | Measures |
 |---|---|
-| `distance` | Between `a` and `b`, `along` `horizontal`, `vertical` or `aligned` on the sheet, as the view shows them |
-| `diameter`, `radius` | The circle seen face on nearest `near` |
-| `angle` | Between the lines from `vertex` to `a` and to `b`, or the line through `a` and `a2` and the one through `b` and `b2`, on the side of where they cross that each reaches farther, as the view shows them. `offset` is how far its arc is past their near ends |
+| `distance` | Between `a` and `b`, `along` `horizontal`, `vertical` or `aligned` on the sheet, as the view shows them. To a face or an edge it's measured square to it |
+| `diameter`, `radius` | The round face or edge that `near` names, in any view, or the circle seen face on nearest the point `near` |
+| `angle` | Between the lines from `vertex` to `a` and to `b`, or the line through `a` and `a2` and the one through `b` and `b2`, on the side of where they cross that each reaches farther, as the view shows them. Or between the faces or edges `a` and `b`, without `vertex`. `offset` is how far its arc is past their near ends |
 | `chamfer` | A chamfer seen side on, from `a` to `b`, as `2 × 45°`: its length along the edge that ran into `a`, and its angle to it. `edge` is another point on that edge; without one it's across or up the view, whichever way the chamfer goes farther |
 | `ordinate` | How far each of `points` is from `origin`, `along` `horizontal` or `vertical`, all in one row with the origin's 0. Ones closer than 5 millimetres on the sheet are spread. A negative `offset` puts the row below, or to the right |
 
 A dimension across a break says the true length. A point is `[x, y, z]`, or, for a
 drawing of a part, anything a feature can name a point by (a corner as `vertices_list` gives it, or a sketch's point),
 which is looked up each time. `offset` is millimetres on the sheet from what's measured to the dimension line, 10 by
-default; `text` replaces the value, with `<>` in it standing for the value. A dimension that can't be drawn, as when its
+default; `text` replaces the value, with `<>` in it standing for the value.
+
+**Faces and edges by name** follow the model where a point given as numbers doesn't: `{"face": "f7:side.1"}`, by its key in
+`faces_list`, or `{"edge": {"between": ["f1:end", "f1:side.0"]}}`, as a feature picks one. A distance, an angle, an ordinate, a
+diameter and a radius take them; a chamfer takes points only. A flat face has to be seen edge on, and a round one stands for its axis.
+A diameter named and seen side on, as a bore is in a section along it, is a line across it, `offset` past its end above or to the
+right, or below or to the left if it's negative. In a drawing of an assembly, each name also says which instance it's on, with `"instance": 3`,
+or `[3, 5]` for one in a sub-assembly.
+
+**What's said of a dimension that's drawn.** A point given as numbers that's on nothing in its view any more, or partway along an
+edge that runs the way it's measured, is still drawn, with a note that names the dimension. So is a diameter from a file whose
+place fits several circles; a new one is refused, with the names to choose from. `Page::warnings` has these, and `Page::notes` what was left off.
+
+A dimension that can't be drawn, as when its
 point has gone, or is in what a break or a detail's circle leaves out, is left off, and said, and so is a view, such as a section
 whose plane misses the part on either side. `auto_dimensions` adds each of the six views' overall width and height, and each
 whole circle's diameter that isn't dimensioned already.

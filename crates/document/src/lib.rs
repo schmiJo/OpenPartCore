@@ -28,7 +28,7 @@ use coreshape::spline::Spline;
 use coreshape::surface::Surface;
 use coreshape::curve::Curve;
 use coreshape::saved::{SavedError, SavedImport};
-use coreshape::topo::{Body, FaceTag};
+use coreshape::topo::{Body, CopyStep, FaceTag};
 use coreshape::delete::delete_faces;
 use coreshape::helix::{helix, Helix};
 use coreshape::sheet_extend::{extend_sheet, extend_sheet_to};
@@ -67,6 +67,7 @@ pub use sheet_metal::{Alignment, BendPosition, Corner, CornerRelief, HemKind, Re
 pub use sheet_table::BendRow;
 pub use sweep::{SweepHow, SweepTurning};
 use sweep::{how_items, path_from_sketch, read_how, surface_to_keep_to, HOW_FIELDS};
+use hole::{holes_on, CopyMove, HoleId};
 use keys::Keys;
 pub use file_text::FileText;
 pub use rib::RibDirection;
@@ -1939,6 +1940,18 @@ impl Outcome {
         self.bodies.iter().find(|b| b.id == id)
     }
 
+    /// The key of each hole's bore, in the order of `holes`, picking out that one's alone: with copies there, the hole they
+    /// were copied from is `f9:bore.0@f11.0`. Where a bore has gone and only what's round it is left, the key it would have.
+    pub fn hole_keys(&self) -> Vec<FaceKey> {
+        let Some(whole) = self.body.as_ref().filter(|_| !self.holes.is_empty()) else { return Vec::new() };
+        let keys = face_keys(whole);
+        let mut of: HashMap<(FaceTag, &[CopyStep]), &FaceKey> = HashMap::new();
+        for (f, key) in whole.faces.iter().zip(&keys) {
+            of.entry((f.tag, &f.origin.copies)).or_insert(key);
+        }
+        self.holes.iter().map(|h| of.get(&(h.feature.hole_face(h.number, HoleFace::Bore).tag(), &h.copies[..])).map_or_else(|| h.bore(), |k| (*k).clone())).collect()
+    }
+
     /// Every body in one STEP file, each as its own solids.
     pub fn step_text(&self, name: &str) -> Option<String> {
         if self.bodies.is_empty() {
@@ -1981,6 +1994,7 @@ struct Cached {
     plane: Option<Frame>,
     /// A hole feature's holes.
     holes: Vec<HoleCallout>,
+    holes_gone: Vec<HoleId>,
     /// What an import brought in, for saving it.
     import: Option<Arc<Imported>>,
 }
@@ -2011,7 +2025,10 @@ struct RunResult {
     sketch: Option<SketchOutput>,
     tools: Tools,
     plane: Option<Frame>,
+    /// The holes it made or copied, and those it moved, where they are now.
     holes: Vec<HoleCallout>,
+    /// The holes that aren't where they were, or what they were, by now.
+    holes_gone: Vec<HoleId>,
     /// What it has to say about what it did, such as what it left out of a file.
     notes: Vec<String>,
     /// Names for the bodies it added, from a file, by their place in `added`.
@@ -2054,6 +2071,27 @@ fn take_result(held: &mut Vec<Held>, feature: FeatureId, key: u64, changed: &[(B
             name: names.get(k).cloned().flatten(),
             copy_of: copies.get(k).cloned().flatten(),
         });
+    }
+}
+
+/// Takes up what a feature did to the holes. One it moved keeps its place in the list, which is in history order.
+fn take_holes(holes: &mut Vec<HoleCallout>, gone: &[HoleId], new: &[HoleCallout]) {
+    let mut gone = gone.to_vec();
+    for h in new {
+        let id = h.id();
+        match gone.iter().position(|g| *g == id) {
+            Some(k) => {
+                gone.swap_remove(k);
+                match holes.iter_mut().find(|old| old.id() == id) {
+                    Some(old) => *old = h.clone(),
+                    None => holes.push(h.clone()),
+                }
+            }
+            None => holes.push(h.clone()),
+        }
+    }
+    if !gone.is_empty() {
+        holes.retain(|h| !gone.contains(&h.id()));
     }
 }
 
@@ -2795,7 +2833,12 @@ fn revolve_frame((point, along): (Vec2, Vec2), frame: &Frame, list: &[Profile], 
 /// The bodies side by side, as the last rebuild put them together, and which bodies they were.
 type Whole = Option<(Vec<Arc<Body>>, Arc<Body>)>;
 
-fn finished(steps: Vec<Step>, held: &[Held], failed: Option<usize>, planes: Vec<PlaneAt>, holes: Vec<HoleCallout>, whole: &mut Whole) -> Outcome {
+fn finished(steps: Vec<Step>, held: &[Held], failed: Option<usize>, planes: Vec<PlaneAt>, mut holes: Vec<HoleCallout>, whole: &mut Whole) -> Outcome {
+    // A hole there's nothing left of isn't one: on a body that was deleted, drilled out wider, or copied to where nothing is.
+    if !holes.is_empty() {
+        let there: HashSet<HoleId> = held.iter().flat_map(|h| holes_on(&h.body)).collect();
+        holes.retain(|h| there.contains(&h.id()));
+    }
     let (mut first_face, mut first_edge) = (0, 0);
     let bodies: Vec<NamedBody> = held
         .iter()
@@ -3228,6 +3271,31 @@ impl Document {
             return Err(e);
         }
         Ok(())
+    }
+
+    /// Creates or changes several parameters at once, all or none. They can use each other, in any order.
+    pub fn set_parameters(&mut self, values: Vec<(String, Expr)>) -> Result<()> {
+        let previous = self.params.clone();
+        for (name, value) in values {
+            if !valid_name(&name) {
+                self.params = previous;
+                return Err(Error::InvalidInput(format!("\"{name}\" can't be a parameter name: use letters, digits and _")));
+            }
+            match self.params.iter_mut().find(|p| p.name == name) {
+                Some(p) => p.value = value,
+                None => self.params.push(Parameter { name, value }),
+            }
+        }
+        if let Err(e) = self.environment() {
+            self.params = previous;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Whether a feature uses a sketch's open curves, as a rib, a sweep along them or a thin extrude does.
+    pub fn open_curves_used(&self, sketch: FeatureId) -> bool {
+        self.features.iter().any(|f| !f.suppressed && f.op.uses_open_curves_of(sketch))
     }
 
     /// Removes a parameter. Refused while another parameter uses it.
@@ -3803,13 +3871,13 @@ impl Document {
                 if let Some(frame) = c.plane {
                     planes.push(PlaneAt { id: feature.id, frame });
                 }
-                holes.extend(c.holes.iter().cloned());
+                take_holes(&mut holes, &c.holes_gone, &c.holes);
                 steps.push(Step { notes: c.notes.clone(), ..step(StepState::Reused) });
                 continue;
             }
             coreshape::progress::feature(Some(feature.id.0));
             coreshape::progress::report("rebuild", i, last);
-            let ran = self.run(&feature, &env, &scope, &held);
+            let ran = self.run(&feature, &env, &scope, &held, &holes);
             coreshape::progress::feature(None);
             match ran {
                 Ok(result) => {
@@ -3820,7 +3888,7 @@ impl Document {
                     if let Some(frame) = result.plane {
                         planes.push(PlaneAt { id: feature.id, frame });
                     }
-                    holes.extend(result.holes.iter().cloned());
+                    take_holes(&mut holes, &result.holes_gone, &result.holes);
                     let notes = result.notes.clone();
                     self.cache.insert(
                         feature.id,
@@ -3836,6 +3904,7 @@ impl Document {
                             tools: result.tools,
                             plane: result.plane,
                             holes: result.holes,
+                            holes_gone: result.holes_gone,
                             import: result.import,
                         },
                     );
@@ -3866,7 +3935,7 @@ impl Document {
         Ok(text)
     }
 
-    fn run(&self, feature: &Feature, env: &Env, scope: &[(BodyId, Arc<Body>)], all: &[Held]) -> Result<RunResult> {
+    fn run(&self, feature: &Feature, env: &Env, scope: &[(BodyId, Arc<Body>)], all: &[Held], holes: &[HoleCallout]) -> Result<RunResult> {
         let tag = feature.id.0;
         let sketched = |output: SketchOutput| RunResult { sketch: Some(output), ..RunResult::default() };
         let applied = |tools: Vec<Body>, mode: Mode| -> Result<RunResult> {
@@ -4488,13 +4557,12 @@ impl Document {
                 applied(tools, *mode)
             }
             Op::Pattern { of, along } => {
-                let moves = pattern_moves(along, env, &look)?;
-                self.copied(scope, of, tag, |b| moves.iter().map(|m| b.transformed(m)).collect())
+                let moves: Vec<CopyMove> = pattern_moves(along, env, &look)?.into_iter().map(CopyMove::Moved).collect();
+                self.copied(scope, of, tag, &moves, holes)
             }
             Op::Mirror { of, plane } => {
                 let f = look.plane(plane)?;
-                let m = Mirror::new(f.origin, f.z);
-                self.copied(scope, of, tag, |b| vec![b.mirrored(&m)])
+                self.copied(scope, of, tag, &[CopyMove::Mirrored(Mirror::new(f.origin, f.z))], holes)
             }
             Op::ImportStep { text, mode: Mode::Surface } => sheets(coreshape::import::step::read_step_sheets(text, tag)?),
             Op::ImportStep { text, mode } => {
@@ -4696,7 +4764,12 @@ impl Document {
                             _ => unreachable!("a scale or a stretch"),
                         };
                         let mut out = Changes::default();
+                        // A hole scaled isn't the one its callout describes.
+                        let mut gone: Vec<HoleId> = Vec::new();
                         for (n, (id, body)) in scope.iter().enumerate() {
+                            if !*copy {
+                                gone.extend(holes_on(body));
+                            }
                             let mut scaled = resize(body).map_err(|e| on_body(e, *id, scope.len() > 1))?;
                             if *copy {
                                 scaled.mark_copy(tag, n as u32 + 1);
@@ -4705,20 +4778,39 @@ impl Document {
                                 out.changed.push((*id, Some(Arc::new(scaled))));
                             }
                         }
-                        return Ok(out.done(None));
+                        return Ok(RunResult { holes_gone: gone, ..out.done(None) });
                     }
                 };
                 let mut out = Changes::default();
+                let place = CopyMove::Moved(m);
+                let (mut moved_holes, mut gone): (Vec<HoleCallout>, Vec<HoleId>) = (Vec::new(), Vec::new());
                 for (k, (id, body)) in scope.iter().enumerate() {
-                    let mut moved = body.transformed(&m);
+                    let mut moved = place.body(body);
+                    let on = holes_on(body);
+                    let step = copy.then_some(CopyStep { feature: tag, index: k as u32 + 1 });
+                    moved_holes.extend(holes.iter().filter(|h| on.contains(&h.id())).map(|h| h.placed(&place, step)));
                     if *copy {
                         moved.mark_copy(tag, k as u32 + 1);
                         out.added.push(Arc::new(moved));
                     } else {
                         out.changed.push((*id, Some(Arc::new(moved))));
+                        gone.extend(on);
                     }
                 }
-                Ok(out.done(None))
+                // A hole through several parts that all moved is still one hole, and through one that stayed, it's in both places.
+                let mut once: Vec<HoleCallout> = Vec::new();
+                for h in moved_holes {
+                    if *copy || !once.iter().any(|o| o.id() == h.id()) {
+                        once.push(h);
+                    }
+                }
+                if !*copy {
+                    let stayed: HashSet<HoleId> = all.iter().filter(|h| !scope.iter().any(|(id, _)| *id == h.id)).flat_map(|h| holes_on(&h.body)).collect();
+                    gone.retain(|id| !stayed.contains(id));
+                    gone.sort();
+                    gone.dedup();
+                }
+                Ok(RunResult { holes: once, holes_gone: gone, ..out.done(None) })
             }
             Op::DeleteBodies => {
                 if feature.scope.is_empty() {
@@ -5062,7 +5154,7 @@ impl Document {
 
     /// Copies added: of listed features' solids, applied as they were, or of each body acted on if none are listed.
     /// `copies` makes the images of one solid. A copy that doesn't touch what it was copied from is a body of its own.
-    fn copied(&self, scope: &[(BodyId, Arc<Body>)], of: &[FeatureId], feature: u32, copies: impl Fn(&Body) -> Vec<Body>) -> Result<RunResult> {
+    fn copied(&self, scope: &[(BodyId, Arc<Body>)], of: &[FeatureId], feature: u32, places: &[CopyMove], holes: &[HoleCallout]) -> Result<RunResult> {
         // Copies of sheets come out as sheets, whatever else is there or isn't.
         let only_sheets = !of.is_empty() && of.iter().all(|id| self.cache.get(id).and_then(|c| c.tools.as_ref()).is_some_and(|(tools, _)| tools.iter().all(|b| b.sheet)));
         if scope.is_empty() && !only_sheets {
@@ -5070,19 +5162,27 @@ impl Document {
         }
         // Numbered from 1, since the original is copy 0 and has no mark.
         let copies = |b: &Body| -> Vec<Body> {
-            let mut made = copies(b);
+            let mut made: Vec<Body> = places.iter().map(|p| p.body(b)).collect();
             for (k, copy) in made.iter_mut().enumerate() {
                 copy.mark_copy(feature, k as u32 + 1);
             }
             made
         };
+        // What was copied brings its holes along.
+        let holes_of = |list: &[HoleCallout]| -> Vec<HoleCallout> {
+            places.iter().enumerate().flat_map(|(k, p)| list.iter().map(move |h| h.placed(p, Some(CopyStep { feature, index: k as u32 + 1 })))).collect()
+        };
         let mut out = Changes::default();
         if of.is_empty() {
+            let mut copied = Vec::new();
             for (id, body) in scope {
                 out.settle(*id, boolean_many(body, &copies(body), BoolOp::Union)?, feature);
+                let on = holes_on(body);
+                copied.extend(holes_of(&holes.iter().filter(|h| on.contains(&h.id())).cloned().collect::<Vec<_>>()));
             }
-            return Ok(out.done(None));
+            return Ok(RunResult { holes: copied, ..out.done(None) });
         }
+        let mut copied = Vec::new();
         // What each body is by now, as one listed feature's copies can land on what another's did.
         let mut current: Vec<(BodyId, Arc<Body>)> = scope.to_vec();
         let mut gone: Vec<BodyId> = Vec::new();
@@ -5098,6 +5198,7 @@ impl Document {
                 .and_then(|c| c.tools.clone())
                 .ok_or_else(|| Error::InvalidInput(format!("f{} makes no solid to copy: it must be an extrude, revolve, sweep, solid, or a pattern or mirror of those", id.0)))?;
             let made: Vec<Arc<Body>> = tools.iter().flat_map(|b| copies(b)).map(Arc::new).collect();
+            copied.extend(holes_of(self.cache.get(id).map_or(&[][..], |c| &c.holes)));
             // Another pattern can copy these in turn, each doing what the feature it came from did.
             if modes.iter().all(|m| *m == mode) {
                 modes.push(mode);
@@ -5136,7 +5237,7 @@ impl Document {
         out.changed.extend(gone.into_iter().map(|id| (id, None)));
         // Patterns of a cut and an add together can't be copied as one, and that's refused when something tries.
         let tools = modes.first().filter(|_| !mixed).map(|mode| (Arc::new(all_made), *mode));
-        Ok(out.done(tools))
+        Ok(RunResult { holes: copied, ..out.done(tools) })
     }
 
     // ----- Saving and loading -----

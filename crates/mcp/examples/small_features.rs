@@ -99,7 +99,7 @@ fn main() {
     let list: Vec<&Body> = placed.iter().collect();
     let all = Body::side_by_side(&list);
     let arg = |k: usize, default: f64| std::env::args().nth(k).and_then(|a| a.parse().ok()).unwrap_or(default);
-    let options = Options { width: 1600, height: 900, view: View::Orbit { azimuth: arg(2, 30.0), elevation: arg(3, 30.0) }, colors: Colors::ByGroup, highlight_faces: Vec::new(), highlight_edges: Vec::new(), face_names: Vec::new(), face_groups: groups };
+    let options = Options { width: 1600, height: 900, view: View::Orbit { azimuth: arg(2, 30.0), elevation: arg(3, 30.0) }, colors: Colors::ByGroup, highlight_faces: Vec::new(), highlight_edges: Vec::new(), face_names: Vec::new(), face_groups: groups, ..Default::default() };
     std::fs::write(&out, render(&all, &options).unwrap().to_png()).unwrap();
     println!("wrote {out}");
 }

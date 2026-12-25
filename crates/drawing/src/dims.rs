@@ -1,22 +1,14 @@
-//! Dimensions: distances, diameters, radii, angles, chamfers and ordinate dimensions, and the automatic ones.
+//! Dimensions as they're drawn: distances, diameters, radii, angles, chamfers and ordinate dimensions, and the automatic ones.
+//! What each measures is worked out in `measure`.
 
+use crate::measure::Measure;
 use crate::place::Placed;
-use crate::{format_length, out, Align, Along, DimKind, Dimension, Page, Pen, Spot};
+use crate::{format_length, out, Align, Along, Dimension, Page, Pen};
 use coreshape::error::{Error, Result};
 use coreshape::math::*;
-use coreshape_document::json::Value;
-
-type Locate<'a> = &'a dyn Fn(&Value) -> Result<Vec3>;
 
 fn wrong(why: &str) -> Error {
     Error::InvalidInput(why.into())
-}
-
-fn spot(s: &Spot, locate: Locate) -> Result<Vec3> {
-    match s {
-        Spot::At(p) => Ok(*p),
-        Spot::Ref(v) => locate(v),
-    }
 }
 
 fn shown(text: &Option<String>, value: String) -> String {
@@ -27,46 +19,17 @@ fn shown(text: &Option<String>, value: String) -> String {
 }
 
 /// Draws a dimension, giving the circle it's on, if it's a diameter or radius.
-pub(crate) fn dimension(page: &mut Page, p: &Placed, d: &Dimension, locate: Locate) -> Result<Option<(Vec2, f64)>> {
-    // A point in the view's plane, one the view shows.
-    let flat = |s: &Spot| -> Result<Vec2> {
-        let q = p.frame.flat(spot(s, locate)?);
-        p.shows(q)?;
-        Ok(q)
-    };
-    match &d.kind {
-        DimKind::Distance { a, b, along } => {
-            let (fa, fb) = (flat(a)?, flat(b)?);
-            let (sa, sb) = (p.sheet(fa), p.sheet(fb));
-            // What it measures is in the model, and which way its line runs is on the sheet: across a break they differ.
-            let (value, dir) = match along {
-                Along::Horizontal => ((fb.x - fa.x).abs(), v2(1.0, 0.0)),
-                Along::Vertical => ((fb.y - fa.y).abs(), v2(0.0, 1.0)),
-                Along::Aligned => {
-                    if fa.dist(fb) < 1e-12 {
-                        return Err(wrong("its two points are at one place in this view"));
-                    }
-                    (fa.dist(fb), (sb - sa).normalized())
-                }
-            };
-            linear(page, sa, sb, dir, d.offset, &shown(&d.text, format_length(value)));
+pub(crate) fn dimension(page: &mut Page, p: &Placed, d: &Dimension, m: &Measure) -> Result<Option<(Vec2, f64)>> {
+    match m {
+        Measure::Linear { a, b, dir, value } => {
+            let (sa, sb) = (p.sheet(*a), p.sheet(*b));
+            linear(page, sa, sb, dir.unwrap_or_else(|| (sb - sa).normalized()), d.offset, &shown(&d.text, value.clone()));
             Ok(None)
         }
-        DimKind::Diameter { near } | DimKind::Radius { near } => {
-            let at = p.frame.flat(spot(near, locate)?);
-            let circle = p
-                .lines
-                .circles
-                .iter()
-                .min_by(|x, y| (x.center.dist(at) - x.radius).abs().min(x.center.dist(at)).total_cmp(&(y.center.dist(at) - y.radius).abs().min(y.center.dist(at))))
-                .ok_or_else(|| wrong("this view sees no circle face on"))?;
-            if !p.shows_circle(circle) {
-                return Err(wrong(if p.circle.is_some() { "its circle is outside the detail" } else { "its circle is cut by the view's break" }));
-            }
-            let diameter = matches!(d.kind, DimKind::Diameter { .. });
-            let value = if diameter { format!("\u{D8}{}", format_length(2.0 * circle.radius)) } else { format!("R{}", format_length(circle.radius)) };
-            // Where on the rim it points: up right if there's a rim there, or where an arc is, the way of `near` first.
-            let toward = at - circle.center;
+        Measure::Circle { circle, toward, diameter } => {
+            let value = if *diameter { format!("\u{D8}{}", format_length(2.0 * circle.radius)) } else { format!("R{}", format_length(circle.radius)) };
+            // Where on the rim it points: up right if there's a rim there, or where an arc is, the way of the place it was given
+            // by first.
             let there = |t: f64| {
                 let q = circle.center + v2(t.cos(), t.sin()) * circle.radius;
                 circle.has(t) && p.circle.map_or(true, |(o, r)| q.dist(o) <= r)
@@ -80,17 +43,22 @@ pub(crate) fn dimension(page: &mut Page, p: &Placed, d: &Dimension, locate: Loca
             ways.extend((1..64).map(|k| PI / 4.0 + k as f64 * TAU / 64.0));
             let way = ways.into_iter().find(|t| there(*t)).ok_or_else(|| wrong("the detail shows too little of its circle"))?;
             // All the way across only where both ends are on the rim.
-            let across = diameter && there(way + PI);
+            let across = *diameter && there(way + PI);
             leader(page, p.sheet(circle.center), circle.radius * p.scale, d.offset.max(4.0), across, p.circle.is_some(), &shown(&d.text, value), way.to_degrees());
             Ok(Some((circle.center, circle.radius)))
         }
-        DimKind::Angle { a, b } => {
-            let lines = [[flat(&a[0])?, flat(&a[1])?], [flat(&b[0])?, flat(&b[1])?]];
-            angle(page, p, lines, d)?;
+        Measure::Leader { tip, value } => {
+            let (tip, way) = (p.sheet(*tip), v2(1.0, 1.0).normalized());
+            page.arrow(tip, -way);
+            shelf(page, vec![tip], tip + way * d.offset.abs().max(4.0), false, &shown(&d.text, value.clone()));
             Ok(None)
         }
-        DimKind::Chamfer { a, b, edge } => {
-            let (fa, fb) = (flat(a)?, flat(b)?);
+        Measure::Angle { lines } => {
+            angle(page, p, *lines, d)?;
+            Ok(None)
+        }
+        Measure::Chamfer { a, b, from } => {
+            let (fa, fb) = (*a, *b);
             if fa.dist(fb) < 1e-12 {
                 return Err(wrong("the chamfer's two ends are at one place in this view"));
             }
@@ -99,13 +67,12 @@ pub(crate) fn dimension(page: &mut Page, p: &Placed, d: &Dimension, locate: Loca
             }
             let slope = fb - fa;
             // The way the chamfered edge ran, going into the corner that's gone.
-            let into = match edge {
-                Some(e) => {
-                    let from = p.frame.flat(spot(e, locate)?);
+            let into = match from {
+                Some(from) => {
                     if from.dist(fa) < 1e-12 {
                         return Err(wrong("\"edge\" is at the chamfer's end \"a\" in this view"));
                     }
-                    (fa - from).normalized()
+                    (fa - *from).normalized()
                 }
                 None if slope.x.abs() >= slope.y.abs() => v2(slope.x.signum(), 0.0),
                 None => v2(0.0, slope.y.signum()),
@@ -125,10 +92,8 @@ pub(crate) fn dimension(page: &mut Page, p: &Placed, d: &Dimension, locate: Loca
             shelf(page, vec![middle], end, away.x < -1e-9, &shown(&d.text, value));
             Ok(None)
         }
-        DimKind::Ordinate { origin, points, along } => {
-            let o = flat(origin)?;
-            let marks = points.iter().map(&flat).collect::<Result<Vec<_>>>()?;
-            ordinate(page, p, o, marks, *along, d)?;
+        Measure::Ordinate { origin, points, along } => {
+            ordinate(page, p, *origin, points, *along, d)?;
             Ok(None)
         }
     }
@@ -275,7 +240,7 @@ fn angle(page: &mut Page, p: &Placed, lines: [[Vec2; 2]; 2], d: &Dimension) -> R
 
 /// Distances from an origin, each at the end of a line from its point, all in one row: above the points, or below with a
 /// negative offset, or to their left, or right. Ones too close together are spread, their lines bent.
-fn ordinate(page: &mut Page, p: &Placed, origin: Vec2, points: Vec<Vec2>, along: Along, d: &Dimension) -> Result<()> {
+fn ordinate(page: &mut Page, p: &Placed, origin: Vec2, points: &[Vec2], along: Along, d: &Dimension) -> Result<()> {
     let up = match along {
         Along::Horizontal => true,
         Along::Vertical => false,
@@ -285,7 +250,7 @@ fn ordinate(page: &mut Page, p: &Placed, origin: Vec2, points: Vec<Vec2>, along:
     let size = (p.lines.hi - p.lines.lo).norm();
     // The origin's own zero, and one for each place along that's different.
     let mut marks: Vec<(f64, Vec2)> = Vec::new();
-    for q in std::iter::once(origin).chain(points) {
+    for q in std::iter::once(origin).chain(points.iter().copied()) {
         let value = key(q) - key(origin);
         if !marks.iter().any(|m| (m.0 - value).abs() < 1e-9 * size) {
             marks.push((value, q));
@@ -338,20 +303,116 @@ fn ordinate(page: &mut Page, p: &Placed, origin: Vec2, points: Vec<Vec2>, along:
     Ok(())
 }
 
-/// A view's overall width below it and height to its right, and each circle's diameter once.
+/// A text's box: its middle, and half its width and height along and across it.
+struct TextBox {
+    middle: Vec2,
+    along: Vec2,
+    half: Vec2,
+}
+
+impl TextBox {
+    fn of(t: &crate::Text) -> TextBox {
+        let along = v2(t.angle.to_radians().cos(), t.angle.to_radians().sin());
+        let w = out::text_width(&t.text, t.height);
+        let from = match t.align {
+            Align::Left => w / 2.0,
+            Align::Center => 0.0,
+            Align::Right => -w / 2.0,
+        };
+        TextBox { middle: t.at + along * from + v2(-along.y, along.x) * (t.height / 2.0), along, half: v2(w / 2.0, t.height / 2.0) }
+    }
+
+    fn local(&self, q: Vec2) -> Vec2 {
+        let d = q - self.middle;
+        v2(d.dot(self.along), d.cross(self.along) * -1.0)
+    }
+
+    /// Whether a line goes through it, or within a gap of it.
+    fn crossed(&self, a: Vec2, b: Vec2, gap: f64) -> bool {
+        let (a, b) = (self.local(a), self.local(b));
+        let (mut t0, mut t1) = (0.0f64, 1.0f64);
+        for (p, q, h) in [(a.x, b.x, self.half.x + gap), (a.y, b.y, self.half.y + gap)] {
+            let d = q - p;
+            if d.abs() < 1e-12 {
+                if p.abs() > h {
+                    return false;
+                }
+                continue;
+            }
+            let (u, v) = ((-h - p) / d, (h - p) / d);
+            (t0, t1) = (t0.max(u.min(v)), t1.min(u.max(v)));
+        }
+        t1 > t0
+    }
+
+    /// Whether two are over each other, or closer than a gap: apart, one of their four sides has the other beyond it.
+    fn over(&self, o: &TextBox, gap: f64) -> bool {
+        let d = o.middle - self.middle;
+        [self, o].iter().all(|b| {
+            [b.along, v2(-b.along.y, b.along.x)].iter().all(|n| {
+                let wide = |x: &TextBox| x.half.x * x.along.dot(*n).abs() + x.half.y * x.along.cross(*n).abs();
+                d.dot(*n).abs() < wide(self) + wide(o) + gap
+            })
+        })
+    }
+}
+
+/// How often what's on one page runs into the text on the other: texts over each other, and lines and arrows through text.
+fn clashes(on: &Page, new: &Page) -> usize {
+    let texts = |p: &Page| p.texts.iter().map(TextBox::of).collect::<Vec<_>>();
+    let (old, fresh) = (texts(on), texts(new));
+    let through = |t: &TextBox, p: &Page| {
+        let lines = p.lines.iter().flat_map(|l| l.1.windows(2)).filter(|w| t.crossed(w[0], w[1], 0.3)).count();
+        let fills = p.fills.iter().filter(|f| f.windows(2).any(|w| t.crossed(w[0], w[1], 0.3))).count();
+        lines + fills
+    };
+    let both = old.iter().map(|a| fresh.iter().filter(|b| a.over(b, 0.8)).count()).sum::<usize>();
+    both + old.iter().map(|t| through(t, new)).sum::<usize>() + fresh.iter().map(|t| through(t, on)).sum::<usize>()
+}
+
+/// Puts the first of several ways to draw something on the page that runs into no text, or the one that runs into least.
+fn clearest(page: &mut Page, ways: impl Iterator<Item = Page>) {
+    let mut best: Option<(usize, Page)> = None;
+    for way in ways {
+        let n = clashes(page, &way);
+        if best.as_ref().is_none_or(|b| n < b.0) {
+            best = Some((n, way));
+        }
+        if n == 0 {
+            break;
+        }
+    }
+    if let Some((_, way)) = best {
+        page.lines.extend(way.lines);
+        page.fills.extend(way.fills);
+        page.texts.extend(way.texts);
+    }
+}
+
+/// A view's overall width below it and height to its right, and each circle's diameter once, each where it's clear of the
+/// text that's there already.
 pub(crate) fn automatic(page: &mut Page, p: &Placed, mut done: Vec<(Vec2, f64)>) {
     let (lo, hi) = (p.lines.lo, p.lines.hi);
     let (a, b) = p.bounds();
+    let made = |draw: &dyn Fn(&mut Page)| {
+        let mut page = Page::default();
+        draw(&mut page);
+        page
+    };
     if b.x - a.x > 2.0 {
-        linear(page, a, v2(b.x, a.y), v2(1.0, 0.0), -8.0, &format_length(hi.x - lo.x));
+        let text = format_length(hi.x - lo.x);
+        clearest(page, (0..8).map(|k| made(&|to| linear(to, a, v2(b.x, a.y), v2(1.0, 0.0), -8.0 - 7.0 * k as f64, &text))));
     }
     if b.y - a.y > 2.0 {
         // To the right, measured along y, with the line off to the right: left of a downward direction. Out past where
         // a section's cutting line ends.
-        linear(page, b, v2(b.x, a.y), v2(0.0, -1.0), 12.0, &format_length(hi.y - lo.y));
+        let text = format_length(hi.y - lo.y);
+        clearest(page, (0..8).map(|k| made(&|to| linear(to, b, v2(b.x, a.y), v2(0.0, -1.0), 12.0 + 7.0 * k as f64, &text))));
     }
-    // Circles round one center each get a leader going a different way: up right, up left, down left, down right.
+    // Circles round one center each get a leader going a different way: up right, up left, down left, down right. Where that runs
+    // into some text, another of those, or one between them, or farther out.
     let ways = [45.0, 135.0, 225.0, 315.0];
+    let between = [30.0, 60.0, 120.0, 150.0, 210.0, 240.0, 300.0, 330.0];
     let tol = 1e-9 * (hi - lo).norm().max(1.0);
     for c in &p.lines.circles {
         if !c.whole() || !p.shows_circle(c) || done.iter().any(|(o, r)| o.dist(c.center) < tol && (r - c.radius).abs() < tol) {
@@ -360,7 +421,10 @@ pub(crate) fn automatic(page: &mut Page, p: &Placed, mut done: Vec<(Vec2, f64)>)
         let around = done.iter().filter(|(o, _)| o.dist(c.center) < tol).count();
         done.push((c.center, c.radius));
         if c.radius * p.scale >= 1.5 {
-            leader(page, p.sheet(c.center), c.radius * p.scale, 5.0, true, false, &format!("\u{D8}{}", format_length(2.0 * c.radius)), ways[around % 4]);
+            let (center, radius, text) = (p.sheet(c.center), c.radius * p.scale, format!("\u{D8}{}", format_length(2.0 * c.radius)));
+            let angles = (0..4).map(|k| ways[(around + k) % 4]).chain(between);
+            let tries = [5.0, 10.0, 16.0, 24.0, 34.0].into_iter().flat_map(|out| angles.clone().map(move |way| (out, way)));
+            clearest(page, tries.map(|(out, way)| made(&|to| leader(to, center, radius, out, true, false, &text, way))));
         }
     }
 }
