@@ -133,9 +133,53 @@ pub(crate) struct Placed<'a> {
     pub circle: Option<(Vec2, f64)>,
     pub at: Vec2,
     pub scale: f64,
+    /// Where a section's plane is, along the frame's `toward`: what's in front of it is taken away.
+    pub cut: Option<f64>,
+    /// How far a curve's drawn line may be from it, in the model's units.
+    pub chord: f64,
+    /// Whether it has hidden lines.
+    pub hidden: bool,
 }
 
 impl Placed<'_> {
+    /// What a section leaves of a line in the model, in the view's plane.
+    pub fn kept(&self, line: &[Vec3]) -> Vec<Vec<Vec2>> {
+        let flat = |p: Vec3| self.frame.flat(p);
+        let Some(plane) = self.cut else { return vec![line.iter().map(|p| flat(*p)).collect()] };
+        // Right on the plane counts as left.
+        let tol = 1e-9 * plane.abs().max((self.lines.hi - self.lines.lo).norm());
+        let behind = |p: Vec3| plane - p.dot(self.frame.toward) + tol;
+        let mut out: Vec<Vec<Vec2>> = Vec::new();
+        let mut run: Vec<Vec2> = Vec::new();
+        for (i, &p) in line.iter().enumerate() {
+            let here = behind(p);
+            if i > 0 {
+                let before = behind(line[i - 1]);
+                if (before >= 0.0) != (here >= 0.0) {
+                    run.push(flat(line[i - 1].lerp(p, before / (before - here))));
+                    if here < 0.0 {
+                        out.push(std::mem::take(&mut run));
+                    }
+                }
+            }
+            if here >= 0.0 {
+                run.push(flat(p));
+            }
+        }
+        if !run.is_empty() {
+            out.push(run);
+        }
+        out
+    }
+
+    /// The stretch of a line in the view that a detail's circle keeps, or all of it.
+    pub fn in_detail(&self, a: Vec2, b: Vec2) -> Option<(Vec2, Vec2)> {
+        match self.circle {
+            None => Some((a, b)),
+            Some((o, r)) => in_circle(a, b, o, r).map(|(s, t)| (a.lerp(b, s), a.lerp(b, t))),
+        }
+    }
+
     pub fn sheet(&self, q: Vec2) -> Vec2 {
         self.at + v2(self.across.out(q.x, self.scale), self.upward.out(q.y, self.scale))
     }
@@ -178,6 +222,14 @@ impl Placed<'_> {
             _ => false,
         };
         whole && self.circle.map_or(true, |(o, far)| (c.center.dist(o) - c.radius).abs() < far)
+    }
+
+    /// Refuses a circle that isn't drawn as one.
+    pub fn shows_round(&self, c: &Circle) -> Result<()> {
+        if self.shows_circle(c) {
+            return Ok(());
+        }
+        Err(Error::InvalidInput(if self.circle.is_some() { "its circle is outside the detail" } else { "its circle is cut by the view's break" }.into()))
     }
 
     /// The stretches of the view between breaks, as boxes in its plane.

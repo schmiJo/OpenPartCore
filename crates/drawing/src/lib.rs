@@ -9,17 +9,25 @@
 mod dims;
 pub mod flat_dxf;
 pub mod hlr;
+mod measure;
+mod named;
 pub mod out;
 mod place;
+mod threads;
+mod words;
 
 use coreshape::error::{Error, Result};
 use coreshape::math::*;
 use coreshape::Body;
 use coreshape_document::json::Value;
+use coreshape_document::{read_edge_select, read_point_ref, FaceKey};
 use hlr::{ViewFrame, ViewLines};
 use place::{Overhang, Placed};
+pub use named::{find_on, Found, Names, Shown, Thing};
 pub use place::{Axis, PlacedView, BREAK_GAP};
 use std::rc::Rc;
+pub use threads::{threads_of, Thread};
+pub use words::Language;
 
 /// Standard sheets, landscape, in millimetres.
 pub const SHEETS: &[(&str, f64, f64)] = &[
@@ -163,8 +171,8 @@ impl View {
     }
 }
 
-/// A point a dimension measures from: a place in the model, or something the caller looks up, such as a sketch's point
-/// or a part's corner, kept as it was given so that it's looked up again each time.
+/// What a dimension measures from: a place in the model, or something that's looked up, such as a face, an edge, a part's
+/// corner or a sketch's point, kept as it was given so that it's looked up again each time.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Spot {
     At(Vec3),
@@ -183,11 +191,12 @@ pub enum Along {
 pub enum DimKind {
     /// Between two points, as the view shows them.
     Distance { a: Spot, b: Spot, along: Along },
-    /// A circle seen face on in the view, the one whose rim or center is nearest the point.
+    /// The circle seen face on in the view that a point is on or nearest to, or a round face or circular edge that's named,
+    /// however the view sees it.
     Diameter { near: Spot },
     Radius { near: Spot },
     /// Between two lines, each through two points, on the side of where they cross that they reach farther. The offset
-    /// is how far past their near ends its arc is.
+    /// is how far past their near ends its arc is. A line that's one face or edge is that same spot twice.
     Angle { a: [Spot; 2], b: [Spot; 2] },
     /// A chamfer seen side on, from `a` to `b`: how far it goes along the edge that ran into `a`, and its angle to it.
     /// `edge` is another point on that edge; without one, it's the longer way across or up the view.
@@ -233,12 +242,14 @@ pub struct Drawing {
     /// Each of the six views gets its overall width and height dimensioned, and each circle seen face on its diameter.
     pub auto_dimensions: bool,
     pub title: Title,
+    /// What its labels and title block are written in.
+    pub language: Language,
     pub next_id: u32,
 }
 
 impl Default for Drawing {
     fn default() -> Drawing {
-        Drawing { sheet: "A3".into(), projection: Projection::FirstAngle, scale: None, views: Vec::new(), dimensions: Vec::new(), auto_dimensions: true, title: Title::default(), next_id: 1 }
+        Drawing { sheet: "A3".into(), projection: Projection::FirstAngle, scale: None, views: Vec::new(), dimensions: Vec::new(), auto_dimensions: true, title: Title::default(), language: Language::English, next_id: 1 }
     }
 }
 
@@ -377,13 +388,30 @@ pub struct Page {
     pub texts: Vec<Text>,
     /// What couldn't be drawn, and why, such as a dimension whose point has gone.
     pub notes: Vec<String>,
+    /// What was drawn and may still be wrong, such as a dimension from a place where there's nothing any more.
+    pub warnings: Vec<Warning>,
     /// The scale the sheet is at.
     pub scale: f64,
     /// Where each view went, for the ones that could be drawn.
     pub views: Vec<PlacedView>,
 }
 
+/// Something to say about a dimension that's drawn.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Warning {
+    pub dimension: u32,
+    /// Whether it's that its place fits several circles, so that a new dimension there should be refused.
+    pub unclear: bool,
+    /// What to say, beginning with `dimension 7: `, as a note does.
+    pub text: String,
+}
+
 impl Page {
+    /// The notes and then the warnings, for showing.
+    pub fn said(&self) -> Vec<String> {
+        self.notes.iter().chain(self.warnings.iter().map(|w| &w.text)).cloned().collect()
+    }
+
     fn line(&mut self, pen: Pen, points: Vec<Vec2>) {
         if points.len() >= 2 {
             self.lines.push((pen, points));
@@ -445,18 +473,22 @@ struct Seen<'a> {
     circle: Option<(Vec2, f64)>,
     /// Its scale, times the sheet's.
     ratio: f64,
+    /// Where a section's plane is, along the frame's `toward`.
+    cut: Option<f64>,
+    /// The axes center lines are drawn along.
+    round: Rc<Vec<(Vec3, Vec3)>>,
 }
 
 impl Seen<'_> {
     fn again(&mut self, chord: f64, hidden: bool) -> Result<()> {
-        self.lines = Rc::new(hlr::project(&self.body, &self.frame, chord, hidden)?);
+        self.lines = Rc::new(hlr::project_with(&self.body, &self.frame, chord, hidden, &self.round)?);
         (self.chord, self.hidden) = (chord, hidden);
         Ok(())
     }
 }
 
 /// What a view shows, or why it can't be drawn. A view taken from another needs that one to be in `done`.
-fn see<'a>(v: &View, body: &'a Body, chord: f64, done: &[(u32, Seen<'a>)]) -> Result<Seen<'a>> {
+fn see<'a>(v: &View, body: &'a Body, chord: f64, round: &Rc<Vec<(Vec3, Vec3)>>, done: &[(u32, Seen<'a>)]) -> Result<Seen<'a>> {
     let parent = |of: u32| done.iter().find(|d| d.0 == of).map(|d| &d.1).ok_or_else(|| Error::InvalidInput(format!("the view it's taken from, {of}, isn't drawn")));
     if let Some(s) = v.scale {
         if !(s.is_finite() && s > 0.0) {
@@ -465,9 +497,9 @@ fn see<'a>(v: &View, body: &'a Body, chord: f64, done: &[(u32, Seen<'a>)]) -> Re
     }
     let hidden = v.shows_hidden();
     let make = |body: std::borrow::Cow<'a, Body>, frame: ViewFrame, depth: Option<f64>| -> Result<Seen<'a>> {
-        let lines = Rc::new(hlr::project(&body, &frame, chord, hidden)?);
+        let lines = Rc::new(hlr::project_with(&body, &frame, chord, hidden, round)?);
         let depth = depth.unwrap_or_else(|| body.aabb().center().dot(frame.toward));
-        Ok(Seen { body, frame, lines, chord, hidden, depth, circle: None, ratio: v.scale.unwrap_or(1.0) })
+        Ok(Seen { body, frame, lines, chord, hidden, depth, circle: None, ratio: v.scale.unwrap_or(1.0), cut: None, round: round.clone() })
     };
     let whole = std::borrow::Cow::Borrowed(body);
     match &v.kind {
@@ -478,7 +510,8 @@ fn see<'a>(v: &View, body: &'a Body, chord: f64, done: &[(u32, Seen<'a>)]) -> Re
                 return Err(Error::InvalidInput(format!("section {letter}'s plane misses the part")));
             }
             let frame = v.kind.frame();
-            make(std::borrow::Cow::Owned(cut), frame, Some(point.dot(frame.toward)))
+            let plane = point.dot(frame.toward);
+            Ok(Seen { cut: Some(plane), ..make(std::borrow::Cow::Owned(cut), frame, Some(plane))? })
         }
         ViewKind::Detail { of, center, radius, .. } => {
             let mut seen = parent(*of)?.clone();
@@ -565,9 +598,18 @@ fn read_out(v: &View, seen: &Seen, notes: &mut Vec<String>) -> (Axis, Axis) {
     (across, upward)
 }
 
-/// Lays a drawing out on its sheet, from the body it shows. `locate` looks up a dimension's points given as references.
-/// A view that can't be drawn, such as a section that misses the part, is left off with a note, and so is a dimension.
+/// Lays a drawing out on its sheet, from the body it shows. `locate` looks up a dimension's points given as references, and
+/// faces and edges are found on the body itself. A view that can't be drawn, such as a section that misses the part, is left
+/// off with a note, and so is a dimension.
 pub fn page(drawing: &Drawing, body: &Body, locate: &dyn Fn(&Value) -> Result<Vec3>) -> Result<Page> {
+    let names = Names::of(body);
+    let find = |v: &Value| find_on(body, v, &Default::default()).unwrap_or_else(|| locate(v).map(Found::Point));
+    page_of(drawing, &Shown { body, find: &find, name: &|t| names.name(t), threads: &[] })
+}
+
+/// The same, given how to look up everything a dimension can name, and the threads to draw.
+pub fn page_of(drawing: &Drawing, shown: &Shown) -> Result<Page> {
+    let body = shown.body;
     let (w, h) = drawing.size()?;
     let mut page = Page { width: w, height: h, ..Page::default() };
     if drawing.views.is_empty() {
@@ -581,6 +623,7 @@ pub fn page(drawing: &Drawing, body: &Body, locate: &dyn Fn(&Value) -> Result<Ve
     // Fine enough for the largest scale it might be drawn at: a twentieth of a millimetre on the sheet.
     let largest = drawing.scale.unwrap_or(SCALES[0]).max(drawing.views.iter().filter_map(|v| v.scale).fold(0.0, f64::max));
     let chord = hlr::mesh_chord(body, 0.05 / largest.max(1e-9)).min(size * 2e-3);
+    let round = Rc::new(hlr::round_axes(body));
     // Views taken from others come after them, whichever order they're listed in.
     let mut seen: Vec<(u32, Seen)> = Vec::with_capacity(drawing.views.len());
     let mut waiting: Vec<&View> = drawing.views.iter().collect();
@@ -591,7 +634,7 @@ pub fn page(drawing: &Drawing, body: &Body, locate: &dyn Fn(&Value) -> Result<Ve
             if v.kind.of().is_some_and(|of| still.contains(&of)) {
                 return true;
             }
-            match see(v, body, chord, &seen) {
+            match see(v, body, chord, &round, &seen) {
                 Ok(s) => seen.push((v.id, s)),
                 Err(why) => page.notes.push(format!("view {}: {}", v.id, plainly(&why))),
             }
@@ -609,19 +652,16 @@ pub fn page(drawing: &Drawing, body: &Body, locate: &dyn Fn(&Value) -> Result<Ve
             let (across, upward) = read_out(v, s, &mut page.notes);
             let middle = v2(across.lo + across.hi, upward.lo + upward.hi) * 0.5;
             let center = s.frame.right * middle.x + s.frame.up * middle.y + s.frame.toward * s.depth;
-            placed.push(Placed { view: v, frame: s.frame, lines: s.lines.clone(), center, across, upward, circle: s.circle, at: v2(0.0, 0.0), scale: s.ratio });
+            placed.push(Placed { view: v, frame: s.frame, lines: s.lines.clone(), center, across, upward, circle: s.circle, at: v2(0.0, 0.0), scale: s.ratio, cut: s.cut, chord: s.chord, hidden: s.hidden });
         }
     }
-    // A dimension's points are looked up once.
-    let looked: std::cell::RefCell<Vec<(Value, Result<Vec3>)>> = Default::default();
-    let locate = |v: &Value| -> Result<Vec3> {
-        if let Some((_, r)) = looked.borrow().iter().find(|x| x.0 == *v) {
-            return r.clone();
+    // What each dimension measures doesn't depend on the scale, so it's worked out once.
+    let mut ready: Vec<(&Dimension, Result<measure::Ready>)> = Vec::with_capacity(drawing.dimensions.len());
+    for d in &drawing.dimensions {
+        if let Some(p) = placed.iter().find(|p| p.view.id == d.view) {
+            ready.push((d, measure::measure(p, d, shown)));
         }
-        let r = locate(v);
-        looked.borrow_mut().push((v.clone(), r.clone()));
-        r
-    };
+    }
     // The scale: the largest standard one at which the layout fits the space above the title block, or as given.
     let area = (v2(LEFT, EDGE + BLOCK_H), v2(w - EDGE, h - EDGE));
     let cells = layout_cells(&placed, drawing.projection);
@@ -631,7 +671,7 @@ pub fn page(drawing: &Drawing, body: &Body, locate: &dyn Fn(&Value) -> Result<Ve
         for (p, r) in placed.iter_mut().zip(&ratios) {
             p.scale = s * r;
         }
-        let over: Vec<Overhang> = (0..placed.len()).map(|i| overhang(&marks(drawing, &placed, i, &locate), &placed[i])).collect();
+        let over: Vec<Overhang> = (0..placed.len()).map(|i| overhang(&marks(drawing, &placed, i, &ready), &placed[i])).collect();
         place::grid(&placed.iter().map(Placed::half).collect::<Vec<_>>(), &over, &cells)
     };
     let fits = |size: Vec2| size.x <= area.1.x - area.0.x && size.y <= area.1.y - area.0.y;
@@ -669,11 +709,17 @@ pub fn page(drawing: &Drawing, body: &Body, locate: &dyn Fn(&Value) -> Result<Ve
     }
     for i in 0..placed.len() {
         draw_view(&mut page, &placed[i]);
-        let on = marks(drawing, &placed, i, &locate);
+        threads::draw(&mut page, &placed[i], shown.threads);
+        let on = marks(drawing, &placed, i, &ready);
         page.lines.extend(on.lines);
         page.fills.extend(on.fills);
         page.texts.extend(on.texts);
         page.notes.extend(on.notes);
+    }
+    for (d, r) in &ready {
+        for (unclear, text) in r.iter().flat_map(|r| &r.warnings) {
+            page.warnings.push(Warning { dimension: d.id, unclear: *unclear, text: format!("dimension {}: {text}", d.id) });
+        }
     }
     for d in &drawing.dimensions {
         if !placed.iter().any(|p| p.view.id == d.view) {
@@ -839,7 +885,7 @@ fn break_lines(page: &mut Page, p: &Placed) {
 
 /// Everything drawn round a view: its dimensions, the marks on it of the views taken from it, and its label. By itself,
 /// so that the layout can tell how much room it takes. Notes say what couldn't be drawn.
-fn marks(drawing: &Drawing, placed: &[Placed], i: usize, locate: &dyn Fn(&Value) -> Result<Vec3>) -> Page {
+fn marks(drawing: &Drawing, placed: &[Placed], i: usize, ready: &[(&Dimension, Result<measure::Ready>)]) -> Page {
     let (mut page, p) = (Page::default(), &placed[i]);
     for q in placed {
         match &q.view.kind {
@@ -879,8 +925,9 @@ fn marks(drawing: &Drawing, placed: &[Placed], i: usize, locate: &dyn Fn(&Value)
     }
     // Dimensions. A circle given one here isn't given another automatically.
     let mut circles_done: Vec<(Vec2, f64)> = Vec::new();
-    for d in drawing.dimensions.iter().filter(|d| d.view == p.view.id) {
-        match dims::dimension(&mut page, p, d, locate) {
+    for (d, ready) in ready.iter().filter(|d| d.0.view == p.view.id) {
+        let drawn = ready.as_ref().map_err(Error::clone).and_then(|r| dims::dimension(&mut page, p, d, &r.measure));
+        match drawn {
             Ok(on) => circles_done.extend(on),
             Err(why) => page.notes.push(format!("dimension {}: {}", d.id, plainly(&why))),
         }
@@ -889,12 +936,13 @@ fn marks(drawing: &Drawing, placed: &[Placed], i: usize, locate: &dyn Fn(&Value)
         dims::automatic(&mut page, p, circles_done);
     }
     // Its label, under all that.
+    let words = drawing.language.words();
     let label = match &p.view.kind {
-        ViewKind::Section { letter, .. } if p.view.scale.is_some_and(|s| s != 1.0) => format!("SECTION {letter}-{letter} ({})", format_scale(p.scale)),
-        ViewKind::Section { letter, .. } => format!("SECTION {letter}-{letter}"),
-        ViewKind::Detail { letter, .. } => format!("DETAIL {letter} ({})", format_scale(p.scale)),
-        ViewKind::Auxiliary { letter, .. } if p.view.scale.is_some_and(|s| s != 1.0) => format!("VIEW {letter} ({})", format_scale(p.scale)),
-        ViewKind::Auxiliary { letter, .. } => format!("VIEW {letter}"),
+        ViewKind::Section { letter, .. } if p.view.scale.is_some_and(|s| s != 1.0) => format!("{} {letter}-{letter} ({})", words.section, format_scale(p.scale)),
+        ViewKind::Section { letter, .. } => format!("{} {letter}-{letter}", words.section),
+        ViewKind::Detail { letter, .. } => format!("{} {letter} ({})", words.detail, format_scale(p.scale)),
+        ViewKind::Auxiliary { letter, .. } if p.view.scale.is_some_and(|s| s != 1.0) => format!("{} {letter} ({})", words.view, format_scale(p.scale)),
+        ViewKind::Auxiliary { letter, .. } => format!("{} {letter}", words.view),
         _ => return page,
     };
     let under = p.bounds().0.y - 10.0;
@@ -1014,17 +1062,17 @@ fn border_and_title(page: &mut Page, drawing: &Drawing, scale: f64) {
         page.text(v2(x0 + cx + 1.5, y + 7.0), 1.8, label, Align::Left, 0.0);
         page.text(v2(x0 + cx + 1.5, y + 1.8), 3.0, value, Align::Left, 0.0);
     };
-    let sheet = drawing.sheet.to_ascii_uppercase();
-    field(page, 0.0, 0, "DRAWN BY", &t.author);
-    field(page, 45.0, 0, "DATE", &t.date);
-    field(page, 90.0, 0, "SHEET", &sheet);
-    field(page, 135.0, 0, "REVISION", &t.revision);
-    field(page, 0.0, 1, "PART", &t.part);
-    field(page, 45.0, 1, "MATERIAL", &t.material);
-    field(page, 90.0, 1, "SCALE", &format_scale(scale));
-    field(page, 135.0, 1, "UNITS", "mm");
-    field(page, 0.0, 2, "DRAWING NUMBER", &t.number);
-    field(page, 90.0, 2, "COMPANY", &t.company);
+    let (sheet, words) = (drawing.sheet.to_ascii_uppercase(), drawing.language.words());
+    field(page, 0.0, 0, words.drawn_by, &t.author);
+    field(page, 45.0, 0, words.date, &t.date);
+    field(page, 90.0, 0, words.sheet, &sheet);
+    field(page, 135.0, 0, words.revision, &t.revision);
+    field(page, 0.0, 1, words.part, &t.part);
+    field(page, 45.0, 1, words.material, &t.material);
+    field(page, 90.0, 1, words.scale, &format_scale(scale));
+    field(page, 135.0, 1, words.units, "mm");
+    field(page, 0.0, 2, words.number, &t.number);
+    field(page, 90.0, 2, words.company, &t.company);
     page.text(v2(x0 + 3.0, y0 + 32.5), 5.0, if t.title.is_empty() { &t.part } else { &t.title }, Align::Left, 0.0);
     // The projection symbol, right of the title: a cone's side seen as a trapezoid, its narrow end left, and its end seen as
     // two circles, to the right of it in first angle and to the left in third.
@@ -1069,16 +1117,88 @@ fn spot_value(s: &Spot) -> Value {
     }
 }
 
-/// A point as three numbers, or anything else to be looked up.
-pub fn read_spot(v: &Value) -> Result<Spot> {
-    match v.as_array() {
-        Some(list) if list.len() == 3 && list.iter().all(|x| x.as_f64().is_some()) => Ok(Spot::At(read_vec3(v)?)),
-        _ => Ok(Spot::Ref(v.clone())),
+/// What a dimension names: a point as three numbers, or `{"face": ...}`, `{"edge": ...}`, a corner `{"faces": [...]}`, a sketch's
+/// point, `{"point": [x, y, z]}` or `"origin"`, which are looked up each time. `key` is the field it's in, for what's wrong.
+pub fn read_spot(v: &Value, key: &str) -> Result<Spot> {
+    let no = |why: String| Err(Error::InvalidInput(why));
+    if let Some(list) = v.as_array() {
+        if list.len() == 3 && list.iter().all(|x| x.as_f64().is_some_and(f64::is_finite)) {
+            return Ok(Spot::At(read_vec3(v)?));
+        }
+    }
+    let forms = "it's [x, y, z], a face {\"face\": \"f7:side.1\"}, an edge {\"edge\": {\"between\": [\"f1:end\", \"f1:side.0\"]}}, a corner {\"faces\": [...], \"near\": [x, y, z]} or a sketch's point {\"sketch\": 4, \"point\": \"7\"}";
+    if let Some(text) = v.as_str().filter(|t| *t != "origin") {
+        if FaceKey::parse(text).is_ok() {
+            return no(format!("\"{key}\" is \"{text}\", which isn't a point: a face is written {{\"face\": \"{text}\"}}. Otherwise {forms}"));
+        }
+    }
+    let Value::Obj(items) = v else {
+        return if v.as_str() == Some("origin") { Ok(Spot::Ref(v.clone())) } else { no(format!("\"{key}\" is {}, which isn't a point: {forms}", v.to_text())) };
+    };
+    // The instance it's on, in an assembly.
+    if let Some(i) = v.get("instance") {
+        let id = |x: &Value| x.as_f64().is_some_and(|n| n.fract() == 0.0 && (0.0..4e9).contains(&n));
+        if !(id(i) || i.as_array().is_some_and(|l| !l.is_empty() && l.iter().all(id))) {
+            return no(format!("\"instance\" in \"{key}\" is an instance's id, or a list of ids down into a sub-assembly, not {}", i.to_text()));
+        }
+    }
+    let allowed: &[&str] = match () {
+        _ if v.get("face").is_some() => &["face"],
+        _ if v.get("edge").is_some() => &["edge"],
+        _ if v.get("faces").is_some() => &["faces", "near"],
+        _ if v.get("sketch").is_some() => &["sketch", "point"],
+        _ if v.get("point").is_some() => &["point"],
+        _ => return no(format!("\"{key}\" is {}, which isn't a point: {forms}", v.to_text())),
+    };
+    if let Some((k, _)) = items.iter().find(|(k, _)| k != "instance" && !allowed.contains(&k.as_str())) {
+        return no(format!("unknown field \"{k}\" in \"{key}\"; it takes {}, and in an assembly instance", allowed.join(", ")));
+    }
+    // Each read as it will be when it's looked up.
+    let inside = |e: Error| Error::InvalidInput(format!("\"{key}\": {}", plainly(&e)));
+    match allowed[0] {
+        "face" => match v.get("face").and_then(Value::as_str) {
+            Some(text) => FaceKey::parse(text).map(|_| ()).map_err(inside)?,
+            None => return no(format!("\"{key}\": \"face\" is a face's key, as in {{\"face\": \"f7:side.1\"}}")),
+        },
+        "edge" => read_edge_select(v.get("edge").expect("it's there")).map(|_| ()).map_err(inside)?,
+        _ => {
+            let bare = Value::Obj(items.iter().filter(|(k, _)| k != "instance").cloned().collect());
+            read_point_ref(&bare).map(|_| ()).map_err(inside)?;
+        }
+    }
+    Ok(Spot::Ref(v.clone()))
+}
+
+/// Refuses a field that isn't one of these, saying what's taken.
+pub fn known_fields(v: &Value, allowed: &[&str], what: &str) -> Result<()> {
+    let Value::Obj(items) = v else {
+        return Err(Error::InvalidInput(format!("{what} is an object with any of {}, not {}", allowed.join(", "), v.to_text())));
+    };
+    match items.iter().find(|(k, _)| !allowed.contains(&k.as_str())) {
+        Some((k, _)) => Err(Error::InvalidInput(format!("unknown field \"{k}\" in {what}; it takes {}", allowed.join(", ")))),
+        None => Ok(()),
     }
 }
 
 /// A view's breaks, `[{"along": "horizontal", "from": [x, y, z], "to": [x, y, z]}]`.
 pub fn read_breaks(v: &Value) -> Result<Vec<Break>> {
+    for b in v.as_array().unwrap_or(&[]) {
+        known_fields(b, &["along", "from", "to"], "a break")?;
+        text_field(b, "along")?;
+    }
+    breaks_in_file(v)
+}
+
+/// A field that has to be text, if it's there.
+fn text_field(v: &Value, key: &str) -> Result<()> {
+    match v.get(key) {
+        Some(x) if x.as_str().is_none() => Err(Error::InvalidInput(format!("\"{key}\" must be text, not {}", x.to_text()))),
+        _ => Ok(()),
+    }
+}
+
+/// The same as a file has it, where a field this doesn't know is left alone.
+fn breaks_in_file(v: &Value) -> Result<Vec<Break>> {
     let list = v.as_array().ok_or_else(|| Error::InvalidInput("\"breaks\" must be a list".into()))?;
     list.iter()
         .map(|b| {
@@ -1109,7 +1229,29 @@ fn read_id(v: &Value, key: &str) -> Option<u32> {
     v.get(key).and_then(Value::as_f64).filter(|n| n.fract() == 0.0 && *n >= 1.0 && *n < 4e9).map(|n| n as u32)
 }
 
+/// What a view looks at, refusing what isn't a field of that kind of view.
 pub fn read_view_kind(v: &Value) -> Result<ViewKind> {
+    let kind = view_kind_in_file(v)?;
+    text_field(v, "letter")?;
+    let own: &[&str] = match kind {
+        ViewKind::Section { .. } => &["point", "normal", "letter"],
+        ViewKind::Detail { .. } => &["of", "center", "radius", "letter"],
+        ViewKind::Auxiliary { .. } => &["of", "normal", "letter"],
+        _ => &[],
+    };
+    let what = format!("{} {} view", if matches!(kind, ViewKind::Iso | ViewKind::Auxiliary { .. }) { "an" } else { "a" }, kind.name());
+    only_fields(v, &["id", "tab", "type"], &[own, &["at", "scale", "hidden", "breaks"]].concat(), &what)?;
+    Ok(kind)
+}
+
+/// Refuses a field that's in neither list, naming only those of the second as what's taken.
+fn only_fields(v: &Value, also: &[&str], takes: &[&str], what: &str) -> Result<()> {
+    let Value::Obj(items) = v else { return known_fields(v, takes, what) };
+    let rest = items.iter().filter(|(k, _)| !also.contains(&k.as_str())).cloned().collect();
+    known_fields(&Value::Obj(rest), takes, what)
+}
+
+fn view_kind_in_file(v: &Value) -> Result<ViewKind> {
     let name = v.get("type").and_then(Value::as_str).ok_or_else(|| bad("view type"))?;
     let letter = || v.get("letter").and_then(Value::as_str).unwrap_or("A").to_string();
     let normal = || -> Result<Vec3> {
@@ -1156,27 +1298,73 @@ fn view_kind_items(kind: &ViewKind) -> Vec<(&'static str, Value)> {
     items
 }
 
+/// What a dimension measures, refusing what isn't a field of that kind of dimension, and a point that isn't in a form that
+/// can be looked up.
 pub fn read_dim_kind(v: &Value) -> Result<DimKind> {
+    text_field(v, "type")?;
+    text_field(v, "along")?;
+    let kind = dim_kind(v, &read_spot)?;
+    let (what, own): (&str, &[&str]) = match &kind {
+        DimKind::Distance { .. } => ("a distance dimension", &["a", "b", "along"]),
+        DimKind::Diameter { .. } => ("a diameter dimension", &["near"]),
+        DimKind::Radius { .. } => ("a radius dimension", &["near"]),
+        DimKind::Angle { .. } => ("an angle dimension", &["vertex", "a", "a2", "b", "b2"]),
+        DimKind::Chamfer { .. } => ("a chamfer dimension", &["a", "b", "edge"]),
+        DimKind::Ordinate { .. } => ("an ordinate dimension", &["origin", "points", "along"]),
+    };
+    only_fields(v, &["id", "tab", "view", "type"], &[own, &["offset", "text"]].concat(), what)?;
+    let points: Vec<(&Spot, &str)> = match &kind {
+        DimKind::Chamfer { a, b, edge } => [(a, "a chamfer's \"a\""), (b, "a chamfer's \"b\"")].into_iter().chain(edge.iter().map(|e| (e, "a chamfer's \"edge\""))).collect(),
+        DimKind::Angle { a, b } => [(a, "an angle's \"a\" with another point"), (b, "an angle's \"b\" with another point")].into_iter().filter(|(l, _)| l[0] != l[1]).flat_map(|(l, what)| [(&l[0], what), (&l[1], what)]).collect(),
+        _ => Vec::new(),
+    };
+    match points.into_iter().find(|(s, _)| is_line(s)) {
+        Some((_, what)) => Err(Error::InvalidInput(measure::only_points(what))),
+        None => Ok(kind),
+    }
+}
+
+/// Whether a dimension's end names a face or an edge, which can stand for a whole line.
+fn is_line(s: &Spot) -> bool {
+    matches!(s, Spot::Ref(v) if v.get("face").is_some() || v.get("edge").is_some())
+}
+
+/// A dimension's point as a file has it: one that's in no form this knows is kept, and said when it can't be looked up.
+fn spot_in_file(v: &Value, _: &str) -> Result<Spot> {
+    match v.as_array() {
+        Some(list) if list.len() == 3 && list.iter().all(|x| x.as_f64().is_some()) => Ok(Spot::At(read_vec3(v)?)),
+        _ => Ok(Spot::Ref(v.clone())),
+    }
+}
+
+fn dim_kind(v: &Value, spot: &dyn Fn(&Value, &str) -> Result<Spot>) -> Result<DimKind> {
     let name = v.get("type").and_then(Value::as_str).unwrap_or("distance");
     let need = |key: &str| v.get(key).ok_or_else(|| Error::InvalidInput(format!("the {name} dimension needs \"{key}\"")));
+    let at = |key: &str| spot(need(key)?, key);
     Ok(match name {
         "distance" => {
             let along = read_along(v, "aligned", true)?;
-            DimKind::Distance { a: read_spot(need("a")?)?, b: read_spot(need("b")?)?, along }
+            DimKind::Distance { a: at("a")?, b: at("b")?, along }
         }
-        "diameter" => DimKind::Diameter { near: read_spot(need("near")?)? },
-        "radius" => DimKind::Radius { near: read_spot(need("near")?)? },
+        "diameter" => DimKind::Diameter { near: at("near")? },
+        "radius" => DimKind::Radius { near: at("near")? },
         "angle" => match v.get("vertex") {
-            Some(o) => DimKind::Angle { a: [read_spot(o)?, read_spot(need("a")?)?], b: [read_spot(o)?, read_spot(need("b")?)?] },
-            None => DimKind::Angle { a: [read_spot(need("a")?)?, read_spot(need("a2")?)?], b: [read_spot(need("b")?)?, read_spot(need("b2")?)?] },
+            Some(_) => DimKind::Angle { a: [at("vertex")?, at("a")?], b: [at("vertex")?, at("b")?] },
+            None => {
+                let line = |one: &str, two: &str| -> Result<[Spot; 2]> {
+                    let first = at(one)?;
+                    Ok(if is_line(&first) && v.get(two).is_none() { [first.clone(), first] } else { [first, at(two)?] })
+                };
+                DimKind::Angle { a: line("a", "a2")?, b: line("b", "b2")? }
+            }
         },
-        "chamfer" => DimKind::Chamfer { a: read_spot(need("a")?)?, b: read_spot(need("b")?)?, edge: v.get("edge").map(read_spot).transpose()? },
+        "chamfer" => DimKind::Chamfer { a: at("a")?, b: at("b")?, edge: v.get("edge").map(|e| spot(e, "edge")).transpose()? },
         "ordinate" => {
             let points = need("points")?.as_array().ok_or_else(|| Error::InvalidInput("an ordinate dimension's \"points\" must be a list".into()))?;
             if points.is_empty() {
                 return Err(Error::InvalidInput("an ordinate dimension needs a point".into()));
             }
-            DimKind::Ordinate { origin: read_spot(need("origin")?)?, points: points.iter().map(read_spot).collect::<Result<_>>()?, along: read_along(v, "horizontal", false)? }
+            DimKind::Ordinate { origin: at("origin")?, points: points.iter().map(|p| spot(p, "points")).collect::<Result<_>>()?, along: read_along(v, "horizontal", false)? }
         }
         other => return Err(Error::InvalidInput(format!("unknown dimension \"{other}\"; expected distance, diameter, radius, angle, chamfer or ordinate"))),
     })
@@ -1242,6 +1430,15 @@ impl Drawing {
                 }
                 DimKind::Diameter { near } => items.extend([("type", Value::str("diameter")), ("near", spot_value(near))]),
                 DimKind::Radius { near } => items.extend([("type", Value::str("radius")), ("near", spot_value(near))]),
+                DimKind::Angle { a, b } if [a, b].iter().any(|l| l[0] == l[1] && is_line(&l[0])) => {
+                    items.push(("type", Value::str("angle")));
+                    for (l, one, two) in [(a, "a", "a2"), (b, "b", "b2")] {
+                        items.push((one, spot_value(&l[0])));
+                        if l[0] != l[1] || !is_line(&l[0]) {
+                            items.push((two, spot_value(&l[1])));
+                        }
+                    }
+                }
                 DimKind::Angle { a, b } if a[0] == b[0] => {
                     items.extend([("type", Value::str("angle")), ("vertex", spot_value(&a[0])), ("a", spot_value(&a[1])), ("b", spot_value(&b[1]))]);
                 }
@@ -1283,6 +1480,9 @@ impl Drawing {
         if let Some(s) = self.scale {
             items.push(("scale", num(s)));
         }
+        if self.language != Language::English {
+            items.push(("language", Value::str(self.language.code())));
+        }
         Value::obj(items)
     }
 
@@ -1295,6 +1495,9 @@ impl Drawing {
             other => return Err(Error::InvalidInput(format!("unknown projection \"{other}\"; expected first_angle or third_angle"))),
         };
         d.scale = v.get("scale").and_then(Value::as_f64);
+        if let Some(l) = v.get("language") {
+            d.language = Language::parse(l.as_str().ok_or_else(|| bad("language"))?)?;
+        }
         d.auto_dimensions = v.get("auto_dimensions").and_then(Value::as_bool).unwrap_or(true);
         let id_of = |x: &Value, what: &str| x.get("id").and_then(Value::as_f64).filter(|n| n.fract() == 0.0 && *n >= 1.0 && *n < 4e9).map(|n| n as u32).ok_or_else(|| bad(what));
         for x in v.get("views").and_then(Value::as_array).unwrap_or(&[]) {
@@ -1303,14 +1506,14 @@ impl Drawing {
                 Some(_) => return Err(bad("view place")),
                 None => None,
             };
-            d.views.push(View { id: id_of(x, "view id")?, kind: read_view_kind(x)?, at, scale: x.get("scale").and_then(Value::as_f64), hidden: x.get("hidden").and_then(Value::as_bool), breaks: x.get("breaks").map_or(Ok(Vec::new()), read_breaks)? });
+            d.views.push(View { id: id_of(x, "view id")?, kind: view_kind_in_file(x)?, at, scale: x.get("scale").and_then(Value::as_f64), hidden: x.get("hidden").and_then(Value::as_bool), breaks: x.get("breaks").map_or(Ok(Vec::new()), breaks_in_file)? });
         }
         for x in v.get("dimensions").and_then(Value::as_array).unwrap_or(&[]) {
             let view = x.get("view").and_then(Value::as_f64).filter(|n| n.fract() == 0.0 && *n >= 1.0).ok_or_else(|| bad("dimension's view"))? as u32;
             d.dimensions.push(Dimension {
                 id: id_of(x, "dimension id")?,
                 view,
-                kind: read_dim_kind(x)?,
+                kind: dim_kind(x, &spot_in_file)?,
                 offset: x.get("offset").and_then(Value::as_f64).unwrap_or(10.0),
                 text: x.get("text").and_then(Value::as_str).map(str::to_string),
             });

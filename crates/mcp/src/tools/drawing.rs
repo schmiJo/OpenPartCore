@@ -3,21 +3,26 @@
 
 use super::*;
 use coreshape_assembly::DrawingSource;
-use coreshape_drawing::{out, read_breaks, read_dim_kind, read_view_kind, Drawing, Page, Projection, Title, View, ViewKind};
+use coreshape_drawing::{known_fields, out, read_breaks, read_dim_kind, read_view_kind, Drawing, Language, Page, Projection, Title, View, ViewKind};
 
 pub(super) const TOOLS: &[(&str, &str, &str, &str)] = &[
-    ("drawing_new", "Adds a drawing tab, an engineering drawing of the Part Studio being worked on, one of its parts, or an assembly, and selects it. By default the front, top and right views and an iso one, laid out by first-angle projection as in Europe, on an A3 sheet at the largest standard scale that fits, with overall sizes and hole diameters dimensioned. Answers with a picture of it. It follows the model: change the part and draw it again.", r#"{"name": {"type": "string"}, "part": {"type": "string", "description": "One part, like f3, from bodies_list. Leave out for all of the Part Studio's parts."}, "assembly": {"type": "integer", "description": "An assembly tab to draw, instead."}, "sheet": {"type": "string", "enum": ["A4", "A3", "A2", "A1", "A0", "ANSI A", "ANSI B", "ANSI C", "ANSI D", "ANSI E"]}, "projection": {"type": "string", "enum": ["first_angle", "third_angle"]}, "scale": {"type": "number", "description": "0.5 for 1:2. Leave out to fit."}, "views": {"type": "array", "description": "Each {type: front, back, top, bottom, left, right, iso, section, detail or auxiliary}, with the arguments drawing_view_add takes. Views are numbered from 1 in this order, for a detail's or auxiliary view's of."}, "auto_dimensions": {"type": "boolean"}, "title": {"type": "object", "description": "title, number, part, material, author, date, company, revision."}}"#, "[]"),
+    ("drawing_new", "Adds a drawing tab, an engineering drawing of the Part Studio being worked on, one of its parts, or an assembly, and selects it. By default the front, top and right views and an iso one, laid out by first-angle projection as in Europe, on an A3 sheet at the largest standard scale that fits, with overall sizes and hole diameters dimensioned and tapped holes' threads drawn. Answers with a picture of it. It follows the model: change the part and draw it again.", r#"{"name": {"type": "string"}, "part": {"type": "string", "description": "One part, like f3, from bodies_list. Leave out for all of the Part Studio's parts."}, "assembly": {"type": "integer", "description": "An assembly tab to draw, instead."}, "sheet": {"type": "string", "enum": ["A4", "A3", "A2", "A1", "A0", "ANSI A", "ANSI B", "ANSI C", "ANSI D", "ANSI E"]}, "projection": {"type": "string", "enum": ["first_angle", "third_angle"]}, "scale": {"type": "number", "description": "0.5 for 1:2. Leave out to fit."}, "views": {"type": "array", "description": "Each {type: front, back, top, bottom, left, right, iso, section, detail or auxiliary}, with the arguments drawing_view_add takes. Views are numbered from 1 in this order, for a detail's or auxiliary view's of."}, "auto_dimensions": {"type": "boolean"}, "language": {"type": "string", "enum": ["en", "de"], "description": "What SECTION and the title block's fields are written in: English by default, or German."}, "title": {"type": "object", "description": "title, number, part, material, author, date, company, revision."}}"#, "[]"),
     ("drawing_view_add", "Adds a view to the selected drawing: front, back, top, bottom, left, right, iso, or a section, cut by the plane through point square to normal with the half normal points to taken away, seen from that side, hatched where it's cut and labelled with its letter, with its cutting line drawn on a view that sees the plane edge on. detail: what's within a circle of radius, in the model's units, about the model point center on the view of, drawn larger. auxiliary: the part seen from normal, such as a slanted face's, which the view of must see across the sheet, so that the face shows its true shape. breaks leaves stretches out of a long part's view, whose dimensions still say the true length. One that can't be drawn, such as a section that misses the part, is refused. Answers with a picture, and where each view went: at, its middle on the sheet; scale, sheet millimetres to a model one; center, the model point there; and right, up and toward, its directions in the model.", r#"{"tab": {"type": "integer"}, "type": {"type": "string", "enum": ["front", "back", "top", "bottom", "left", "right", "iso", "section", "detail", "auxiliary"]}, "point": {"type": "array"}, "normal": {"type": "array"}, "of": {"type": "integer", "description": "The view a detail or auxiliary view is taken from."}, "center": {"type": "array"}, "radius": {"type": "number"}, "letter": {"type": "string", "description": "The next free one by default."}, "breaks": {"type": "array", "description": "Each {along: horizontal or vertical, from: [x, y, z], to: [x, y, z]}: what's between those two model points, as the view shows them, is left out."}, "at": {"type": "array", "description": "Its middle on the sheet, [x, y] in millimetres from the bottom left. Leave out for the layout."}, "scale": {"type": "number", "description": "Times the sheet's scale. A detail is twice the view it's of by default."}, "hidden": {"type": "boolean", "description": "Hidden lines, dashed: on for the six views by default."}}"#, r#"["type"]"#),
-    ("drawing_dimension_add", "Adds a dimension to a view of the selected drawing. distance: between points a and b, horizontal, vertical or aligned on the sheet, as the view shows them. diameter or radius: of the circle seen face on in the view nearest the point near. angle: between the lines from vertex to a and to b, or between the line through a and a2 and the one through b and b2, the offset being how far out its arc is. chamfer: a chamfer seen side on from a to b, like 2 × 45°, measured along the edge that runs into a, which edge, another point on it, says if it isn't horizontal or vertical. ordinate: how far each of points is from origin, horizontal or vertical, in one row. A point is [x, y, z], or for a drawing of a part, a corner {\"faces\": [...], \"near\": [...]} from vertices_list or a sketch's point {\"sketch\": 4, \"point\": \"7\"}, which follow the part. Answers with a picture.", r#"{"tab": {"type": "integer"}, "view": {"type": "integer"}, "type": {"type": "string", "enum": ["distance", "diameter", "radius", "angle", "chamfer", "ordinate"]}, "a": {}, "b": {}, "near": {}, "vertex": {}, "a2": {}, "b2": {}, "edge": {}, "origin": {}, "points": {"type": "array"}, "along": {"type": "string", "enum": ["horizontal", "vertical", "aligned"]}, "offset": {"type": "number", "description": "Millimetres on the sheet from what it measures to its line, 10 by default."}, "text": {"type": "string", "description": "Text in place of the value; <> in it stands for the value."}}"#, r#"["view", "type"]"#),
-    ("drawing_edit", "Changes the selected drawing: its sheet, projection, scale (null to fit), automatic dimensions, title block, views or dimensions to take out by id, and where a view goes, its scale, hidden lines and breaks. A view taken out takes its dimensions, details and auxiliary views with it. Answers with a picture.", r#"{"tab": {"type": "integer"}, "sheet": {"type": "string"}, "projection": {"type": "string", "enum": ["first_angle", "third_angle"]}, "scale": {}, "auto_dimensions": {"type": "boolean"}, "title": {"type": "object"}, "remove": {"type": "array", "description": "Ids of views or dimensions."}, "views": {"type": "array", "description": "Each {id, and any of at: [x, y] or null for the layout, scale, hidden, breaks}: views to change."}}"#, "[]"),
+    ("drawing_dimension_add", "Adds a dimension to a view of the selected drawing. distance: between points a and b, horizontal, vertical or aligned on the sheet, as the view shows them. diameter or radius: of near, best a round face, {\"face\": \"f7:side.1\"} with its key from faces_list, which works in every view, sections too. As a point, it's the circle seen face on that the point is on, and refused with the choices if it could be several. angle: between a and b, each a flat face or a straight edge, or between the lines from vertex to a and to b, or between the line through a and a2 and the one through b and b2, the offset being how far out its arc is. chamfer: a chamfer seen side on from a to b, like 2 × 45°, measured along the edge that runs into a, which edge, another point on it, says if it isn't horizontal or vertical. ordinate: how far each of points is from origin, horizontal or vertical, in one row. Where it takes a point, a name follows the model and is better than numbers: a face {\"face\": key} from faces_list, which is its plane seen edge on, or a round one's axis; an edge {\"edge\": select} from edges_list; a corner {\"faces\": [...], \"near\": [...]} from vertices_list; or a sketch's point {\"sketch\": 4, \"point\": \"7\"}. In a drawing of an assembly each also has the instance it's on: {\"face\": key, \"instance\": 3}, or a list of ids into a sub-assembly. Or [x, y, z], which doesn't follow, and gets a note once there's nothing there. A chamfer takes only points. Answers with a picture.", r#"{"tab": {"type": "integer"}, "view": {"type": "integer"}, "type": {"type": "string", "enum": ["distance", "diameter", "radius", "angle", "chamfer", "ordinate"]}, "a": {}, "b": {}, "near": {}, "vertex": {}, "a2": {}, "b2": {}, "edge": {}, "origin": {}, "points": {"type": "array"}, "along": {"type": "string", "enum": ["horizontal", "vertical", "aligned"]}, "offset": {"type": "number", "description": "Millimetres on the sheet from what it measures to its line, 10 by default. A diameter seen side on goes past the face's end above or to the right, or with a negative offset, below or to the left."}, "text": {"type": "string", "description": "Text in place of the value; <> in it stands for the value."}}"#, r#"["view", "type"]"#),
+    ("drawing_edit", "Changes the selected drawing: its sheet, projection, scale (null to fit), automatic dimensions, language, title block, views or dimensions to take out by id, and where a view goes, its scale, hidden lines and breaks. A view taken out takes its dimensions, details and auxiliary views with it. Answers with a picture.", r#"{"tab": {"type": "integer"}, "sheet": {"type": "string"}, "projection": {"type": "string", "enum": ["first_angle", "third_angle"]}, "scale": {}, "auto_dimensions": {"type": "boolean"}, "language": {"type": "string", "enum": ["en", "de"], "description": "What SECTION and the title block's fields are written in: English by default, or German."}, "title": {"type": "object"}, "remove": {"type": "array", "description": "Ids of views or dimensions."}, "views": {"type": "array", "description": "Each {id, and any of at: [x, y] or null for the layout, scale, hidden, breaks}: views to change."}}"#, "[]"),
     ("drawing_export", "Writes the selected drawing as svg, pdf or dxf, or draws it as png. With a path, to that file; without, the SVG or DXF text, or the PNG as a picture.", r#"{"tab": {"type": "integer"}, "format": {"type": "string", "enum": ["svg", "pdf", "dxf", "png"]}, "path": {"type": "string"}, "dpi": {"type": "number", "description": "For a PNG: dots per inch, 100 by default."}}"#, r#"["format"]"#),
 ];
 
+/// What's wrong, in the words that say it, without what sort of error it is.
 fn e(x: coreshape::Error) -> String {
-    x.to_string()
+    match x {
+        coreshape::Error::InvalidInput(why) => why,
+        other => other.to_string(),
+    }
 }
 
 fn read_title(v: &Value, into: &mut Title) -> R<()> {
+    known_fields(v, &["title", "number", "part", "material", "author", "date", "company", "revision"], "\"title\"").map_err(e)?;
     let set = |key: &str, slot: &mut String| -> R<()> {
         if let Some(x) = v.get(key) {
             *slot = x.as_str().ok_or_else(|| format!("the title's \"{key}\" must be text"))?.to_string();
@@ -61,6 +66,20 @@ fn read_view_settings(v: &Value, view: &mut View) -> R<()> {
     Ok(())
 }
 
+fn read_language(v: &Value) -> R<Language> {
+    Language::parse(v.as_str().ok_or_else(|| format!("\"language\" is en or de, not {}", v.to_text()))?).map_err(e)
+}
+
+/// A field that has to be a number, if it's there.
+fn number(args: &Value, key: &str) -> R<Option<f64>> {
+    args.get(key).map(|v| v.as_f64().filter(|n| n.is_finite()).ok_or_else(|| format!("\"{key}\" must be a number, not {}", v.to_text()))).transpose()
+}
+
+/// A field that has to be text, if it's there.
+fn words<'a>(args: &'a Value, key: &str) -> R<Option<&'a str>> {
+    args.get(key).map(|v| v.as_str().ok_or_else(|| format!("\"{key}\" must be text, not {}", v.to_text()))).transpose()
+}
+
 /// Adds a view as a tool gives it, with the next free letter if it has none.
 fn add_view(d: &mut Drawing, v: &Value) -> R<u32> {
     let mut kind = read_view_kind(v).map_err(e)?;
@@ -75,9 +94,9 @@ fn add_view(d: &mut Drawing, v: &Value) -> R<u32> {
     Ok(id)
 }
 
-/// Why a view or dimension couldn't be drawn, if it couldn't.
+/// Why a view or dimension couldn't be drawn, if it couldn't, or why it isn't clear what a dimension is of.
 fn why_not(page: &Page, what: &str, id: u32) -> Option<String> {
-    page.notes.iter().find(|n| n.starts_with(&format!("{what} {id}:"))).cloned()
+    page.notes.iter().find(|n| n.starts_with(&format!("{what} {id}:"))).cloned().or_else(|| page.warnings.iter().find(|w| what == "dimension" && w.dimension == id && w.unclear).map(|w| w.text.clone()))
 }
 
 fn read_projection(v: &Value) -> R<Projection> {
@@ -117,8 +136,9 @@ impl Session {
         items.push(("tab", Value::Num(tab.0 as f64)));
         items.push(("scale", Value::str(coreshape_drawing::format_scale(page.scale))));
         items.push(("views", page.views_json()));
-        if !page.notes.is_empty() {
-            items.push(("notes", Value::Arr(page.notes.iter().map(Value::str).collect())));
+        let said = page.said();
+        if !said.is_empty() {
+            items.push(("notes", Value::Arr(said.iter().map(Value::str).collect())));
         }
         // A page's width at 100 dots per inch is under 1700 pixels even for A3.
         let png = out::png(&page, 100.0 / 25.4);
@@ -155,6 +175,9 @@ impl Session {
                 if let Some(a) = args.get("auto_dimensions") {
                     drawing.auto_dimensions = a.as_bool().ok_or("\"auto_dimensions\" is true or false")?;
                 }
+                if let Some(l) = args.get("language") {
+                    drawing.language = read_language(l)?;
+                }
                 if let Some(t) = args.get("title") {
                     read_title(t, &mut drawing.title)?;
                 }
@@ -165,7 +188,7 @@ impl Session {
                     };
                 }
                 let count = self.project.tabs.len() + 1;
-                let given = args.get("name").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| format!("Drawing {count}"));
+                let given = words(args, "name")?.map(str::to_string).unwrap_or_else(|| format!("Drawing {count}"));
                 let tab = self.project.add_drawing(&given, source, drawing).map_err(e)?;
                 self.active = tab;
                 match self.drawing_answer(tab, Vec::new()) {
@@ -197,19 +220,21 @@ impl Session {
             }
             "drawing_dimension_add" => {
                 let tab = self.drawing_tab(args)?;
-                let view = args.get("view").and_then(Value::as_f64).filter(|n| n.fract() == 0.0 && *n >= 1.0).ok_or("\"view\" must be a view's id")? as u32;
+                let view = args.get("view").and_then(Value::as_f64).filter(|n| n.fract() == 0.0 && *n >= 1.0 && *n < 4e9).ok_or("\"view\" must be a view's id")? as u32;
                 let kind = read_dim_kind(args).map_err(e)?;
-                let offset = args.get("offset").and_then(Value::as_f64).filter(|x| x.is_finite()).unwrap_or(10.0);
-                let label = args.get("text").map(|t| t.as_str().map(str::to_string).ok_or("\"text\" must be text")).transpose()?;
+                let offset = number(args, "offset")?.unwrap_or(10.0);
+                let label = words(args, "text")?.map(str::to_string);
                 let id = self.project.drawing_mut(tab).map_err(e)?.drawing.add_dimension(view, kind, offset, label).map_err(e)?;
-                let answer = self.drawing_answer(tab, vec![("id", Value::Num(id as f64))])?;
-                // A dimension that can't be drawn says why, and isn't kept.
-                let page = self.drawing_page(tab)?;
-                if let Some(why) = why_not(&page, "dimension", id) {
+                // A dimension that can't be drawn, or could be of several things, says why, and isn't kept.
+                let why = match self.drawing_page(tab) {
+                    Ok(page) => why_not(&page, "dimension", id),
+                    Err(why) => Some(why),
+                };
+                if let Some(why) = why {
                     self.project.drawing_mut(tab).map_err(e)?.drawing.dimensions.retain(|d| d.id != id);
                     return Err(why);
                 }
-                Ok(answer)
+                self.drawing_answer(tab, vec![("id", Value::Num(id as f64))])
             }
             "drawing_edit" => {
                 let tab = self.drawing_tab(args)?;
@@ -229,10 +254,14 @@ impl Session {
                 if let Some(a) = args.get("auto_dimensions") {
                     d.auto_dimensions = a.as_bool().ok_or("\"auto_dimensions\" is true or false")?;
                 }
+                if let Some(l) = args.get("language") {
+                    d.language = read_language(l)?;
+                }
                 if let Some(t) = args.get("title") {
                     read_title(t, &mut d.title)?;
                 }
                 for v in args.get("views").map(|l| l.as_array().ok_or("\"views\" must be a list")).transpose()?.unwrap_or(&[]) {
+                    known_fields(v, &["id", "at", "scale", "hidden", "breaks"], "a view to change").map_err(e)?;
                     let id = v.get("id").and_then(Value::as_f64).ok_or("each of \"views\" needs a view's \"id\"")?;
                     let view = d.views.iter_mut().find(|x| x.id as f64 == id).ok_or_else(|| format!("this drawing has no view {id}"))?;
                     read_view_settings(v, view)?;
@@ -255,7 +284,10 @@ impl Session {
                 let tab = self.drawing_tab(args)?;
                 let format = string_arg(args, "format")?;
                 let page = self.drawing_page(tab)?;
-                let dpi = args.get("dpi").and_then(Value::as_f64).filter(|d| (10.0..=1200.0).contains(d)).unwrap_or(100.0);
+                let dpi = number(args, "dpi")?.unwrap_or(100.0);
+                if !(10.0..=1200.0).contains(&dpi) {
+                    return Err(format!("\"dpi\" is from 10 to 1200, not {dpi}"));
+                }
                 let (bytes, kinds): (Vec<u8>, &[&str]) = match format {
                     "svg" => (out::svg(&page).into_bytes(), &["svg"]),
                     "pdf" => (out::pdf(&page), &["pdf"]),
@@ -263,7 +295,7 @@ impl Session {
                     "png" => (out::png(&page, dpi / 25.4), &["png"]),
                     other => return Err(format!("unknown format \"{other}\"; expected svg, pdf, dxf or png")),
                 };
-                match args.get("path").and_then(Value::as_str) {
+                match words(args, "path")? {
                     Some(p) => {
                         let target = self.writable(p, kinds)?;
                         std::fs::write(&target, &bytes).map_err(|why| format!("can't write {}: {why}", target.display()))?;

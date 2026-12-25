@@ -7,6 +7,7 @@ use coreshape::math::*;
 use coreshape::topo::Body;
 use coreshape_document::json::{self, Value};
 use coreshape_document::{BodyId, Document, Op};
+use coreshape_drawing::{Found, Shown, Thing};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -94,6 +95,70 @@ impl Solved {
         let list: Vec<&Body> = moved.iter().collect();
         Some(Body::side_by_side(&list))
     }
+}
+
+/// A part of a drawing's body, for finding on it what a dimension names.
+struct DrawnPart {
+    /// The instances down to it, in an assembly.
+    path: Vec<u32>,
+    studio: TabId,
+    /// Which of the Part Studio's parts, or all of them.
+    part: Option<BodyId>,
+    outcome: Arc<coreshape_document::Outcome>,
+    at: Frame,
+    /// Its first face and edge in the drawing's body.
+    first: (usize, usize),
+}
+
+impl DrawnPart {
+    fn body(&self) -> Option<&Body> {
+        match self.part {
+            Some(b) => self.outcome.find_body(b).map(|b| b.body.as_ref()),
+            None => self.outcome.body.as_deref(),
+        }
+    }
+
+    /// Its first face and edge among all of its Part Studio's.
+    fn whole(&self) -> (usize, usize) {
+        self.part.and_then(|b| self.outcome.find_body(b)).map_or((0, 0), |b| (b.first_face, b.first_edge))
+    }
+
+    /// The face or edge a reference names, by its number in the drawing's body. Names are looked up among all of the Part Studio's
+    /// parts first, as `faces_list` gives them, and then on this part alone, as a plain name can fit several parts.
+    fn find(&self, v: &Value, env: &coreshape_document::Env) -> Result<Found> {
+        let gone = || Error::InvalidInput("its part isn't there now".into());
+        let (body, first) = (self.body().ok_or_else(gone)?, self.whole());
+        let all = coreshape_drawing::find_on(self.outcome.body.as_deref().ok_or_else(gone)?, v, env);
+        let here = |list: &[usize], first: usize, n: usize, to: usize| -> Vec<usize> { list.iter().filter(|i| (first..first + n).contains(i)).map(|i| i - first + to).collect() };
+        let found = match &all {
+            Some(Ok(Found::Faces(list))) => Found::Faces(here(list, first.0, body.faces.len(), self.first.0)),
+            Some(Ok(Found::Edges(list))) => Found::Edges(here(list, first.1, body.edges.len(), self.first.1)),
+            _ => Found::Faces(Vec::new()),
+        };
+        if !matches!(&found, Found::Faces(l) | Found::Edges(l) if l.is_empty()) {
+            return Ok(found);
+        }
+        let alone = coreshape_drawing::find_on(body, v, env).ok_or_else(gone)?;
+        if let (Err(_), Some(Ok(_))) = (&alone, &all) {
+            let name = v.get("face").or(v.get("edge")).map(Value::to_text).unwrap_or_default();
+            return Err(Error::InvalidInput(format!("{name} isn't on the part that's drawn, but on another of its Part Studio's")));
+        }
+        match alone? {
+            Found::Faces(list) => Ok(Found::Faces(list.iter().map(|f| f + self.first.0).collect())),
+            Found::Edges(list) => Ok(Found::Edges(list.iter().map(|e| e + self.first.1).collect())),
+            point => Ok(point),
+        }
+    }
+}
+
+/// An instance's id, or a list of them down into a sub-assembly.
+fn read_path(v: &Value) -> Result<Vec<u32>> {
+    let id = |x: &Value| x.as_f64().filter(|n| n.fract() == 0.0 && *n >= 0.0 && *n < 4e9).map(|n| n as u32);
+    let path = match v {
+        Value::Arr(list) if !list.is_empty() => list.iter().map(id).collect(),
+        one => id(one).map(|i| vec![i]),
+    };
+    path.ok_or_else(|| Error::InvalidInput("\"instance\" is an instance's id, or a list of ids down into a sub-assembly".into()))
 }
 
 /// Two parts in the same place.
@@ -329,24 +394,95 @@ impl Project {
         }
     }
 
-    /// A drawing laid out on its sheet, from its source as it is now. A dimension's point given as a reference is looked up
-    /// in its Part Studio; a drawing of an assembly takes only places.
+    /// A drawing laid out on its sheet, from its source as it is now. What a dimension names is looked up in its Part Studio,
+    /// or in an assembly's drawing, in that of the instance it says it's on. Tapped holes get their threads drawn.
     pub fn drawing_page(&mut self, id: TabId) -> Result<coreshape_drawing::Page> {
-        let body = self.drawing_body(id)?;
         let tab = self.drawing(id)?.clone();
-        let studio = match tab.source {
-            DrawingSource::Part { studio, .. } => Some(studio),
-            DrawingSource::Assembly { .. } => None,
-        };
+        let body = self.drawing_body(id)?;
+        // The parts that are drawn, and where each one's faces and edges are in the body.
+        let mut parts: Vec<DrawnPart> = Vec::new();
+        match &tab.source {
+            DrawingSource::Part { studio, body } => {
+                let outcome = Arc::new(self.studio_mut(*studio)?.rebuild(None));
+                parts.push(DrawnPart { path: Vec::new(), studio: *studio, part: *body, outcome, at: Frame::WORLD, first: (0, 0) });
+            }
+            DrawingSource::Assembly { tab } => {
+                let mut outcomes: BTreeMap<TabId, Arc<coreshape_document::Outcome>> = BTreeMap::new();
+                let mut first = (0, 0);
+                for p in self.solve(*tab)?.placed {
+                    if !outcomes.contains_key(&p.studio) {
+                        outcomes.insert(p.studio, Arc::new(self.studio_mut(p.studio)?.rebuild(None)));
+                    }
+                    let next = (first.0 + p.body.faces.len(), first.1 + p.body.edges.len());
+                    parts.push(DrawnPart { path: p.path, studio: p.studio, part: Some(p.part), outcome: outcomes[&p.studio].clone(), at: p.at, first });
+                    first = next;
+                }
+            }
+        }
+        let assembly = matches!(tab.source, DrawingSource::Assembly { .. });
+        let threads: Vec<coreshape_drawing::Thread> = parts
+            .iter()
+            .filter(|p| p.outcome.holes.iter().any(|h| h.thread.is_some()))
+            .filter_map(|p| Some(coreshape_drawing::threads_of(p.body()?, &p.outcome.holes).iter().map(|t| t.moved(&p.at)).collect::<Vec<_>>()))
+            .flatten()
+            .collect();
         let cell = std::cell::RefCell::new(&mut *self);
-        let locate = |v: &Value| -> Result<Vec3> {
-            let Some(studio) = studio else {
-                return Err(Error::InvalidInput("a drawing of an assembly takes its dimensions' points as places, [x, y, z]".into()));
+        let find = |v: &Value| -> Result<Found> {
+            let (part, bare) = if assembly {
+                let on = v.get("instance").ok_or_else(|| {
+                    let mut with = v.clone();
+                    if let Value::Obj(items) = &mut with {
+                        items.push(("instance".into(), Value::Num(3.0)));
+                    }
+                    Error::InvalidInput(format!("in a drawing of an assembly, say which instance it's on, as in {}", with.to_text()))
+                })?;
+                let path = read_path(on)?;
+                let part = match parts.iter().find(|p| p.path == path) {
+                    Some(p) => p,
+                    None if parts.iter().any(|p| p.path.starts_with(&path)) => return Err(Error::InvalidInput(format!("instance {} is an assembly: give a list of ids down to the part it's on, as in [{}, 1]", on.to_text(), path[0]))),
+                    None => return Err(Error::InvalidInput(format!("there's no part at instance {} in the assembly now", on.to_text()))),
+                };
+                let Value::Obj(items) = v else { return Err(Error::InvalidInput("a name on an instance is an object".into())) };
+                (part, Value::Obj(items.iter().filter(|(k, _)| k != "instance").cloned().collect()))
+            } else {
+                if v.get("instance").is_some() {
+                    return Err(Error::InvalidInput("\"instance\" is only for a drawing of an assembly".into()));
+                }
+                (&parts[0], v.clone())
             };
-            let r = coreshape_document::read_point_ref(v)?;
-            cell.borrow_mut().studio_mut(studio)?.locate_point(&r)
+            if bare.get("face").is_some() || bare.get("edge").is_some() {
+                let env = cell.borrow().studio(part.studio)?.environment()?;
+                return part.find(&bare, &env);
+            }
+            let r = coreshape_document::read_point_ref(&bare)?;
+            Ok(Found::Point(part.at.to_world(cell.borrow_mut().studio_mut(part.studio)?.locate_point(&r)?)))
         };
-        coreshape_drawing::page(&tab.drawing, &body, &locate)
+        // Names as faces_list and edges_list give them, for all of the Part Studio's parts.
+        let mut names: BTreeMap<TabId, coreshape_drawing::Names> = BTreeMap::new();
+        for p in &parts {
+            if let Some(whole) = &p.outcome.body {
+                names.entry(p.studio).or_insert_with(|| coreshape_drawing::Names::of(whole));
+            }
+        }
+        let name = |thing: Thing| -> Option<Value> {
+            let after = |p: &DrawnPart| match thing {
+                Thing::Face(f) => f >= p.first.0,
+                Thing::Edge(e) => e >= p.first.1,
+            };
+            let part = parts.iter().rev().find(|p| after(p))?;
+            let whole = part.whole();
+            let there = match thing {
+                Thing::Face(f) => Thing::Face(f - part.first.0 + whole.0),
+                Thing::Edge(e) => Thing::Edge(e - part.first.1 + whole.1),
+            };
+            let mut value = names.get(&part.studio)?.name(there)?;
+            if let (true, Value::Obj(items)) = (assembly, &mut value) {
+                let ids: Vec<Value> = part.path.iter().map(|i| Value::Num(*i as f64)).collect();
+                items.push(("instance".into(), if let [one] = ids.as_slice() { one.clone() } else { Value::Arr(ids) }));
+            }
+            Some(value)
+        };
+        coreshape_drawing::page_of(&tab.drawing, &Shown { body: &body, find: &find, name: &name, threads: &threads })
     }
 
     pub fn add_studio(&mut self, name: &str) -> TabId {
