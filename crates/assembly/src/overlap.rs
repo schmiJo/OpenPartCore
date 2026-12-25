@@ -11,8 +11,8 @@
 use coreshape::boolean::{intersect, settle};
 use coreshape::{mass_properties, Body, Error};
 
-/// Parts that a move this small, in millimetres, takes out of each other only touch. A mate's place is good to about a
-/// tenth of this.
+/// Parts that a move this small, in millimetres, takes out of each other only touch. It's how far a corner of the box
+/// around the part goes. The mates in the assemblies looked at were off by up to half of this.
 pub const SLACK: f64 = 2e-6;
 
 /// The furthest a part is moved to lay it on another. Past [`SLACK`] that can still show that parts overlap, but not that they don't.

@@ -121,3 +121,13 @@ fn what_touches_along_a_line_is_left_with_the_gap_asked_for() {
     let by = settle(&bore, &pin, 1e-5, 5e-7).unwrap().by;
     assert!((by.to_world(v3(2.0 + 3e-7, 0.0, 0.0)).x - (2.0 - 5e-7)).abs() < 1e-12);
 }
+
+#[test]
+fn a_tilt_counts_as_how_far_it_takes_the_part() {
+    // Turned about the long way of the block, its corners go less than two thirds of what its half diagonal would.
+    let plate = box_solid(&Frame::translation(v3(-20.0, -15.0, 0.0)), 40.0, 30.0, 6.0, 1).unwrap();
+    let block = box_solid(&Frame::translation(v3(-20.0, -15.0, 6.0)), 40.0, 30.0, 5.0, 2).unwrap();
+    let (tilted, far) = nudged(&block, &Frame::rotation(v3(0.0, 0.0, 8.5), Vec3::X, 1.2e-7));
+    let to = settle(&plate, &tilted, 2e-6, 0.0).unwrap();
+    assert!((to.moved - far).abs() < 1e-3 * far, "{} for {far}", to.moved);
+}

@@ -112,16 +112,19 @@ fn nudges(size: f64) -> Vec<Frame> {
     out
 }
 
-/// Every so many of the nudges are tried, so that a test run stays short. `ALL=1` tries them all, in some minutes.
+/// Every so many of the nudges are tried, so that a test run stays short. `ALL=` tries them all, in a quarter of an hour,
+/// and `ALL=ball` those of the cases with that in their name.
 const EVERY: usize = 23;
 
 #[test]
 fn parts_nudged_by_rounding_are_told_as_if_they_were_not() {
     let turned = Frame::new(v3(3.0, 34.0, -8.0), v3(0.3, -0.8, 0.52), v3(1.0, 0.2, 0.0));
-    let every = if std::env::var("ALL").is_ok() { 1 } else { EVERY };
+    let all = std::env::var("ALL").ok();
+    let every = if all.is_some() { 1 } else { EVERY };
+    let only = all.unwrap_or_default();
     let mut wrong: Vec<String> = Vec::new();
     let mut turn = 0;
-    for case in cases() {
+    for case in cases().into_iter().filter(|c| c.name.contains(&only)) {
         let clock = std::time::Instant::now();
         let area = mass_properties(&case.a).area.min(mass_properties(&case.b).area);
         for (world, at) in [("upright", Frame::WORLD), ("turned", turned)] {
@@ -148,7 +151,9 @@ fn parts_nudged_by_rounding_are_told_as_if_they_were_not() {
                             if (found.volume - case.shared).abs() > far * area + found.off_by + 1e-7 * area || found.off_by > 2.1e-5 * area {
                                 wrong.push(format!("{} {world} {size:e}: {found:?} against {}", case.name, case.shared));
                             }
-                            if case.shared == 0.0 && far <= SLACK {
+                            // What's told for sure goes by the corners of an upright box around the part, wherever it's turned to.
+                            let in_world = furthest(&case.b.transformed(&at), &at.compose(&by).compose(&at.inverse()));
+                            if case.shared == 0.0 && in_world <= SLACK {
                                 wrong.push(format!("{} {world} {size:e}: an overlap of {found:?} made up", case.name));
                             }
                         }

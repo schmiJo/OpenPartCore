@@ -192,6 +192,18 @@ pub fn settle(a: &Body, b: &Body, most: f64, gap: f64) -> Option<Settled> {
         _ => 0.0,
     };
     let everywhere = bounds.inflated(2.0 * most);
+    // Whether two faces alone could be laid on each other by going no further than this. How far off a direction is counts
+    // at the reach of the body, which can be many times what turning it right takes any of the body. Faces square to each
+    // other are ruled out first, as there a small turn seems to make no difference.
+    let half = (bounds.max - bounds.min) / 2.0;
+    let within = |rows: Vec<Row>| {
+        worst(&rows) <= 1e3 * most && step(&rows, reach).is_some_and(|(along, turn)| {
+            // Opposite corners go as far as each other, but for the translation.
+            [v3(half.x, half.y, half.z), v3(-half.x, half.y, half.z), v3(half.x, -half.y, half.z), v3(half.x, half.y, -half.z)]
+                .iter()
+                .all(|&c| (along + turn.cross(c)).norm().max((along - turn.cross(c)).norm()) <= most)
+        })
+    };
     let mut pairs: Vec<(usize, usize, Place, bool)> = Vec::new();
     for (i, x) in of_a.iter().enumerate().filter(|(_, x)| x.overlaps(&everywhere)) {
         let room = x.inflated(2.0 * most);
@@ -199,9 +211,9 @@ pub fn settle(a: &Body, b: &Body, most: f64, gap: f64) -> Option<Settled> {
             let near = (room.min.max(y.min) + room.max.min(y.max)) / 2.0;
             let place = Place { centre, reach, near };
             let (f, g) = (&a.faces[i].surface, &b.faces[j].surface);
-            if place.same(f, g, ahead(i, j)).is_some_and(|rows| worst(&rows) <= most) {
+            if place.same(f, g, ahead(i, j)).is_some_and(within) {
                 pairs.push((i, j, place, false));
-            } else if place.tangent(f, g, gap).is_some_and(|rows| worst(&rows) <= most) {
+            } else if place.tangent(f, g, gap).is_some_and(within) {
                 pairs.push((i, j, place, true));
             }
         }
