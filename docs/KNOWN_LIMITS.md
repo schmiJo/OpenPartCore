@@ -529,19 +529,8 @@ These move a body's surfaces, so they are exact.
 - **Past the distance of a concave edge moving in, or a convex one moving out, edges stay sharp,** meeting further along. There are no rounded joins, so the result isn't the set of points at that distance, only what's inside the moved faces.
 - **A free-form or swept spline face moves exactly.** Its offset isn't a spline, so it isn't stored as one: the surface is the patch plus a distance, and the distance to it is the distance to the patch less that one. Checked on a vase, by a one-dimensional integral from its own profile, at offsets from 0.25 to 3: 6152.276608 against 6152.276661 at 0.75, and 12447.1833 against 12447.1844 at 3. On a spline sphere, 5575.279763 against 5575.279763.
 - **Past the end of a free-form face, a moved surface carries on along its tangent.** An outward offset of a part with caps needs that, as a side has to reach a cap that has moved away from it, and the true offset of the side isn't defined there. The extended part is a ruled surface and not a continuation of the curvature.
-- **A fillet that narrows to nothing is moved by rounding its edge again, since 2026-12-25.** An offset or shell of a loft
-  from a rectangle to a circle with a side edge rounded was refused wherever the radius was above the wall's thickness, with
-  "a face only partly gives way". Moved in, the two walls run smooth into each other lower down than before, so what's left
-  of the fillet ends partway along an edge, where moving faces can't follow it. Now such a fillet is taken off, the part
-  moved without it, and the edge rounded by the radius that's left (`reblend.rs`). Only a fillet between two walls that move
-  as it does, with one radius all along, is taken this way, and only where moving the faces fails. All 81 combinations tried
-  work: three sizes, radii 1, 2 and 4, walls of 1, 1.5 and 3, and neither, one or both ends open. The walls' thickness was
-  checked with a test's own distances to the outside's mesh. Still refused:
-  - **Opening a face whose rim is rounded.** The face runs smoothly into the fillet, which leaves no edge for the wall to end
-    at. The refusal says to shell first and round the edge afterwards, by less than the wall's thickness. That worked in all
-    24 cases tried with a wall of 3 and radii of 1 and 2, and it can't with a radius above the wall's thickness.
-  - **Some closed shells with the round end's rim filleted,** 16 of the 27 tried: the fillet there is four faces in a ring,
-    which are given up together or not at all.
+- **A shell or offset of such a loft with a side edge rounded is refused where the fillet's radius is above the wall's
+  thickness,** with "a face only partly gives way". What's left of the fillet would end partway along an edge.
 - **An offset or shell of a loft whose side edges go from sharp to smooth is right, since 2026-12-23.** The `nozzle` demo's
   loft, rectangle through circle to ellipse, taken out 0.25, used to come out with a volume of 84101.7, 1% high, and
   shelling a square-to-round duct was refused. Toward the round end the moved side faces come near tangent, and a point on

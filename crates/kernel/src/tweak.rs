@@ -1072,12 +1072,6 @@ fn offset_within(body: &Body, distances: &[f64], depth: usize) -> Result<Body> {
             // each side would fail the same way, after all that work.
             // A round neck's own wall shrinks away before anything crosses.
             let crossing = ["walls cross", "shrinks a curved face away"].iter().any(|s| why.to_string().contains(s));
-            // Nor does taking a part apart help a fillet that has run out of walls to join.
-            if !crossing {
-                if let Ok(done) = rounded_again(body, distances, depth) {
-                    return Ok(done);
-                }
-            }
             if let Ok(done) = taken_apart(body, distances, depth) {
                 return Ok(done);
             }
@@ -1108,15 +1102,6 @@ fn offset_within(body: &Body, distances: &[f64], depth: usize) -> Result<Body> {
 /// How a refusal that names a neck starts.
 const AT_A_NECK: &str = "the neck near ";
 
-/// Moves a part without one of its fillets, and rounds that edge again: see `reblend`.
-fn rounded_again(body: &Body, distances: &[f64], depth: usize) -> Result<Body> {
-    let done = crate::reblend::offset(body, distances, &|plain, moves| offset_within(plain, moves, depth + 1))?;
-    validate(&done).map_err(|defects| refuse(format!("the result isn't a valid solid: {}", defects.join("; "))))?;
-    meshes_closed(&done)?;
-    just_as_far(body, &done, distances)?;
-    Ok(done)
-}
-
 /// Moves a part turned about one axis by moving its outline, which gets it past where its walls cross at the axis.
 fn by_its_outline(body: &Body, distances: &[f64]) -> Result<Body> {
     let done = crate::turned::offset(body, distances)?;
@@ -1133,21 +1118,18 @@ fn just_as_far(base: &Body, result: &Body, distances: &[f64]) -> Result<()> {
     let index = Index::new(base);
     let boxes: Vec<Aabb> = (0..base.faces.len()).map(|f| base.face_aabb(f)).collect();
     let moves_out = |q: Vec3| (0..base.faces.len()).any(|h| distances[h] > 0.0 && (base.faces[h].surface.sdf(q).abs() - distances[h]).abs() < near);
-    let moves_in = |q: Vec3| (0..base.faces.len()).any(|h| distances[h] < 0.0 && (base.faces[h].surface.sdf(q).abs() + distances[h]).abs() < near);
     let one_way = !both_ways(distances);
-    let too_near_any = |q: Vec3, but: usize, least: f64, only_in: bool| {
+    let too_near = |q: Vec3, but: usize, least: f64| {
         (0..base.faces.len()).any(|g| {
             let s = &base.faces[g].surface;
-            g != but && !(only_in && distances[g] > 0.0) && distances[g] != 0.0 && base.faces[g].tag.feature != necks::CUT && boxes[g].inflated(distances[g].abs()).contains(q) && s.sdf(q).abs() < distances[g].abs() - least && index.locate_on_face(g, s.project(q), 1e-6) == FaceLoc::Inside
+            g != but && distances[g] != 0.0 && base.faces[g].tag.feature != necks::CUT && boxes[g].inflated(distances[g].abs()).contains(q) && s.sdf(q).abs() < distances[g].abs() - least && index.locate_on_face(g, s.project(q), 1e-6) == FaceLoc::Inside
         })
     };
-    let too_near = |q: Vec3, but: usize, least: f64| too_near_any(q, but, least, false);
     let mesh = crate::tess::tessellate(result, &crate::tess::TessParams::draft_for_size(result.aabb().diagonal()))?;
     let stride = (mesh.positions.len() / 400).max(1);
     for q in mesh.positions.iter().step_by(stride) {
-        // A wall moving in passes one moving out quite properly, as a cavity's walls pass the face it opens through. So a
-        // place on one that moved in still has to be far enough from all the others that did, but not from one moving out.
-        if too_near(*q, usize::MAX, near) && (one_way || !(moves_out(*q) || (moves_in(*q) && !too_near_any(*q, usize::MAX, near, true)))) {
+        // A wall moving in passes one moving out quite properly.
+        if too_near(*q, usize::MAX, near) && (one_way || !moves_out(*q)) {
             return Err(refuse(format!("part of the result came out too near ({:.3}, {:.3}, {:.3})", q.x, q.y, q.z)));
         }
     }
@@ -1718,17 +1700,6 @@ pub fn offset(body: &Body, distance: f64) -> Result<Body> {
     offset_faces(body, &vec![distance; body.faces.len()])
 }
 
-/// Where an open face runs smoothly into one that stays, as a flat face does into a fillet along its rim.
-fn rounded_into_open(body: &Body, open: &[usize]) -> Option<Vec3> {
-    let uses = body.edge_uses();
-    (0..body.edges.len()).find_map(|e| {
-        let [a, b] = uses[e].as_slice() else { return None };
-        let p = body.edges[e].eval_mid();
-        let (m, n) = (body.faces[a.0].outward_normal(p), body.faces[b.0].outward_normal(p));
-        (open.contains(&a.0) != open.contains(&b.0) && m.dot(n) > 0.0 && m.cross(n).norm() < 1e-4).then_some(p)
-    })
-}
-
 /// Hollows a body to walls of `thickness`, inward from every face, leaving the listed faces open.
 /// Inner faces are named for feature `feature`, with the slot of the face they follow.
 pub fn shell(body: &Body, open: &[usize], thickness: f64, feature: u32) -> Result<Body> {
@@ -1741,13 +1712,7 @@ pub fn shell(body: &Body, open: &[usize], thickness: f64, feature: u32) -> Resul
     }
     // Open faces move out, so that the cavity passes cleanly through them.
     let distances: Vec<f64> = (0..body.faces.len()).map(|f| if open.contains(&f) { thickness } else { -thickness }).collect();
-    let mut inner = offset_faces(body, &distances).map_err(|why| match (why, rounded_into_open(body, open)) {
-        (Error::InvalidInput(why), Some(p)) => Error::InvalidInput(format!(
-            "{why}. The open face runs smoothly into a rounded one near ({:.3}, {:.3}, {:.3}), which leaves no edge for the wall to end at: shell the part first, and round that edge afterwards, by less than the wall's thickness",
-            p.x, p.y, p.z
-        )),
-        (why, _) => why,
-    })?;
+    let mut inner = offset_faces(body, &distances)?;
     // The cavity has to be inside the part wherever it's closed. Faces can have gone along the way, so it's by name.
     let open_names: Vec<FaceTag> = open.iter().map(|&f| body.faces[f].tag).collect();
     let index = Index::new(body);
