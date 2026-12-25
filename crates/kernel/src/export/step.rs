@@ -32,17 +32,26 @@ fn real(x: f64) -> String {
     }
 }
 
+/// A string as ISO 10303-21 writes it: plain ASCII, with anything else by its UTF-16 code, as in `\X2\00E4\X0\`.
 fn quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
+    let mut coded = false;
     out.push('\'');
     for c in s.chars() {
-        if c == '\'' {
-            out.push_str("''");
-        } else if c.is_ascii() && !c.is_ascii_control() {
-            out.push(c);
-        } else {
-            out.push('_');
+        let plain = c.is_ascii() && !c.is_ascii_control();
+        if plain == coded {
+            out.push_str(if coded { r"\X0\" } else { r"\X2\" });
+            coded = !coded;
         }
+        match c {
+            '\'' => out.push_str("''"),
+            '\\' => out.push_str(r"\\"),
+            c if plain => out.push(c),
+            c => c.encode_utf16(&mut [0; 2]).iter().for_each(|u| out.push_str(&format!("{u:04X}"))),
+        }
+    }
+    if coded {
+        out.push_str(r"\X0\");
     }
     out.push('\'');
     out

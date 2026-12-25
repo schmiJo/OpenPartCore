@@ -297,12 +297,12 @@ fn onto_outline(surface: &Surface, p: Vec3, toward: Vec3) -> Vec3 {
     }
 }
 
-/// Splits a run of points along a curve into what's seen and what's hidden, adding each piece to `seen` or `hidden`.
+/// Splits a run of points along a curve into what's seen and what's hidden: each piece, and whether it's hidden.
 /// Between samples whose answers differ, the change is found by halving. Points closer together than `step` in the
 /// view aren't sampled further. `off` moves each point to where it's looked at from, if that isn't where it is.
-fn split_by_sight(points: &[Vec3], off: &[Vec3], view: &ViewFrame, screen: &Screen, margin: f64, step: f64, seen: &mut Vec<Vec<Vec2>>, hidden: Option<&mut Vec<Vec<Vec2>>>) {
+fn split_by_sight(points: &[Vec3], off: &[Vec3], view: &ViewFrame, screen: &Screen, margin: f64, step: f64) -> Vec<(bool, Vec<Vec2>)> {
     if points.len() < 2 {
-        return;
+        return Vec::new();
     }
     let hidden_at = |(p, o): (Vec3, Vec3)| screen.covered(view.flat(p + o), view.depth(p + o), margin);
     let off_at = |i: usize| off.get(i).copied().unwrap_or(Vec3::ZERO);
@@ -343,26 +343,13 @@ fn split_by_sight(points: &[Vec3], off: &[Vec3], view: &ViewFrame, screen: &Scre
         state = states[i];
     }
     runs.push((state, current));
-    let mut hidden = hidden;
-    for (is_hidden, run) in runs {
-        // Too short to draw.
-        let length: f64 = run.windows(2).map(|w| (w[1] - w[0]).norm()).sum();
-        if run.len() < 2 || length < step * 0.05 {
-            continue;
-        }
-        if is_hidden {
-            if let Some(h) = hidden.as_deref_mut() {
-                h.push(run);
-            }
-        } else {
-            seen.push(run);
-        }
-    }
+    // Not the ones too short to draw.
+    runs.retain(|(_, run)| run.len() >= 2 && run.windows(2).map(|w| (w[1] - w[0]).norm()).sum::<f64>() >= step * 0.05);
+    runs
 }
 
 /// The pieces of the lines kept so far, bucketed in a grid, to find what's under a point without looking at all of them.
 struct Kept {
-    lines: Vec<Vec<Vec2>>,
     tol: f64,
     cell: f64,
     cells: HashMap<(i64, i64), Vec<(Vec2, Vec2)>>,
@@ -371,10 +358,10 @@ struct Kept {
 impl Kept {
     /// `cell` is about as long as the pieces are.
     fn new(tol: f64, cell: f64) -> Kept {
-        Kept { lines: Vec::new(), tol, cell: cell.max(4.0 * tol), cells: HashMap::new() }
+        Kept { tol, cell: cell.max(4.0 * tol), cells: HashMap::new() }
     }
 
-    fn add(&mut self, run: Vec<Vec2>) {
+    fn add(&mut self, run: &[Vec2]) {
         // A little more than the distance that counts, so that rounding can't put a point in a cell its piece isn't in.
         let room = 1.5 * self.tol;
         let at = |x: f64| (x / self.cell).floor() as i64;
@@ -386,7 +373,6 @@ impl Kept {
                 }
             }
         }
-        self.lines.push(run);
     }
 
     fn near(&self, p: Vec2) -> bool {
@@ -403,6 +389,144 @@ impl Kept {
     fn has(&self, run: &[Vec2]) -> bool {
         run.iter().all(|p| self.near(*p)) && run.windows(2).all(|w| self.near((w[0] + w[1]) * 0.5))
     }
+}
+
+/// What a piece of a line in the view is, as far as it can be said exactly.
+enum Shape {
+    Straight(Vec2, Vec2),
+    /// On a circle: from an angle, counterclockwise for `sweep`.
+    Arc { center: Vec2, radius: f64, from: f64, sweep: f64 },
+    Other,
+}
+
+/// A piece of a line the view has: its points, close together, and what it is.
+struct Piece {
+    points: Vec<Vec2>,
+    shape: Shape,
+}
+
+impl Piece {
+    /// `on` is the circle it's on, if it's on one.
+    fn new(points: Vec<Vec2>, on: Option<(Vec2, f64)>, straight: f64) -> Piece {
+        let shape = if let Some((center, radius)) = on {
+            let angle = |p: Vec2| (p.y - center.y).atan2(p.x - center.x);
+            let sweep: f64 = points.windows(2).map(|w| (w[0] - center).cross(w[1] - center).atan2((w[0] - center).dot(w[1] - center))).sum();
+            let from = if sweep >= 0.0 { angle(points[0]) } else { angle(points[points.len() - 1]) };
+            Shape::Arc { center, radius, from, sweep: sweep.abs().min(TAU) }
+        } else {
+            let mut ends = points.clone();
+            straighten(&mut ends, straight);
+            if ends.len() == 2 { Shape::Straight(ends[0], ends[1]) } else { Shape::Other }
+        };
+        Piece { points, shape }
+    }
+}
+
+/// The stretches some spans cover, and `without` don't: joined where they lie over each other, and with `join` where they only
+/// meet too. Ones shorter than `least` are left out.
+fn covered_by(spans: &[(f64, f64)], without: &[(f64, f64)], join: bool, least: f64) -> Vec<(f64, f64)> {
+    let mut at: Vec<f64> = spans.iter().chain(without).flat_map(|s| [s.0, s.1]).collect();
+    at.sort_by(f64::total_cmp);
+    at.dedup_by(|b, a| *b - *a <= least);
+    let over = |list: &[(f64, f64)], x: f64| list.iter().any(|s| s.0 < x && x < s.1);
+    // Where something begins or ends, only one that goes well past it on both sides holds it together.
+    let through = |x: f64| join || spans.iter().any(|s| s.0 < x - least && x + least < s.1);
+    let mut out: Vec<(f64, f64)> = Vec::new();
+    for w in at.windows(2) {
+        let middle = 0.5 * (w[0] + w[1]);
+        if !over(spans, middle) || over(without, middle) {
+            continue;
+        }
+        match out.last_mut() {
+            Some(last) if last.1 == w[0] && through(w[0]) => last.1 = w[1],
+            _ => out.push((w[0], w[1])),
+        }
+    }
+    out
+}
+
+/// Pieces that lie over each other made one, and with what's under one of `above` taken away: so that dashes don't fill
+/// each other's gaps, and a circle made of two halves is a circle.
+fn merged(pieces: &[Piece], above: &[Piece], tol: f64) -> Vec<Vec<Vec2>> {
+    // In the order the pieces came, each by the first one on its line or circle.
+    let mut out: Vec<(usize, Vec<Vec2>)> = Vec::new();
+    // Straight ones, by the line they're on, longest first, as that says best which way the line goes.
+    struct Along {
+        origin: Vec2,
+        dir: Vec2,
+        first: usize,
+        spans: [Vec<(f64, f64)>; 2],
+    }
+    let mut ends: Vec<(usize, Vec2, Vec2, usize)> = Vec::new();
+    for (k, list) in [pieces, above].into_iter().enumerate() {
+        ends.extend(list.iter().enumerate().filter_map(|(n, p)| if let Shape::Straight(a, b) = p.shape { Some((k, a, b, n)) } else { None }));
+    }
+    ends.sort_by(|a, b| b.1.dist(b.2).total_cmp(&a.1.dist(a.2)));
+    let mut lines: Vec<Along> = Vec::new();
+    // By their direction, in whole degrees, so that only ones that go nearly the same way are compared.
+    let mut by_way: Vec<Vec<usize>> = vec![Vec::new(); 180];
+    for (k, a, b, n) in ends {
+        let d = (b - a).normalized();
+        let way = (d.y.atan2(d.x).to_degrees().rem_euclid(180.0) as usize).min(179);
+        let on = |l: &Along, p: Vec2| l.dir.cross(p - l.origin).abs() <= tol;
+        let found = [way, (way + 1) % 180, (way + 179) % 180].into_iter().flat_map(|w| by_way[w].iter().copied()).find(|&i| on(&lines[i], a) && on(&lines[i], b));
+        let i = found.unwrap_or_else(|| {
+            lines.push(Along { origin: a, dir: d, first: usize::MAX, spans: Default::default() });
+            by_way[way].push(lines.len() - 1);
+            lines.len() - 1
+        });
+        let l = &mut lines[i];
+        if k == 0 {
+            l.first = l.first.min(n);
+        }
+        let (s, t) = ((a - l.origin).dot(l.dir), (b - l.origin).dot(l.dir));
+        l.spans[k].push((s.min(t), s.max(t)));
+    }
+    for l in &lines {
+        out.extend(covered_by(&l.spans[0], &l.spans[1], false, tol).into_iter().map(|(s, t)| (l.first, vec![l.origin + l.dir * s, l.origin + l.dir * t])));
+    }
+    // Arcs, by their circle.
+    let mut circles: Vec<(Vec2, f64, [Vec<(f64, f64)>; 2], usize)> = Vec::new();
+    for (k, list) in [pieces, above].into_iter().enumerate() {
+        for (n, p) in list.iter().enumerate() {
+            let Shape::Arc { center, radius, from, sweep } = p.shape else { continue };
+            let i = circles.iter().position(|c| c.0.dist(center) <= tol && (c.1 - radius).abs() <= tol).unwrap_or_else(|| {
+                circles.push((center, radius, Default::default(), n));
+                circles.len() - 1
+            });
+            circles[i].2[k].push((from, sweep));
+        }
+    }
+    for (center, radius, spans, order) in &circles {
+        let Some(&(first, _)) = spans[0].first() else { continue };
+        let least = tol / radius;
+        // Unrolled from where the first one starts, those that go on past there in two.
+        let unrolled = |list: &[(f64, f64)]| -> Vec<(f64, f64)> {
+            list.iter()
+                .flat_map(|&(from, sweep)| {
+                    let a = (from - first).rem_euclid(TAU);
+                    let a = if TAU - a <= least { 0.0 } else { a };
+                    let b = a + sweep;
+                    if b > TAU + least { vec![(a, TAU), (0.0, b - TAU)] } else { vec![(a, if TAU - b <= least { TAU } else { b })] }
+                })
+                .collect()
+        };
+        let mut runs = covered_by(&unrolled(&spans[0]), &unrolled(&spans[1]), true, least);
+        // One that comes round to where the first starts goes on from there.
+        if runs.len() > 1 && runs[0].0 == 0.0 && runs[runs.len() - 1].1 == TAU {
+            let last = runs.pop().unwrap();
+            runs[0].0 = last.0 - TAU;
+        }
+        out.extend(runs.into_iter().map(|(a, b)| (*order, arc_points(*center, *radius, first + a, b - a))));
+    }
+    out.sort_by_key(|o| o.0);
+    out.into_iter().map(|o| o.1).collect()
+}
+
+/// Points round an arc, close enough together to be known for one again: every 2 degrees, and 8 pieces at least.
+pub(crate) fn arc_points(center: Vec2, radius: f64, from: f64, sweep: f64) -> Vec<Vec2> {
+    let n = (sweep.abs() / 2f64.to_radians()).ceil().max(8.0) as usize;
+    (0..=n).map(|k| from + sweep * k as f64 / n as f64).map(|t| center + v2(t.cos(), t.sin()) * radius).collect()
 }
 
 /// Leaves out the points of a run that lie straight between their neighbours, as the samples along a straight edge do.
@@ -450,6 +574,8 @@ pub(crate) fn project_with(body: &Body, view: &ViewFrame, chord: f64, hidden: bo
     out.lo = lo;
     out.hi = hi;
     let step = (hi - lo).norm().max(1e-9) / 600.0;
+    let straight = 1e-10 * size;
+    let (mut seen, mut unseen, mut smooth_ones): (Vec<Piece>, Vec<Piece>, Vec<Piece>) = Default::default();
     // The edges, each as the mesh traced it, which is on the edge itself.
     let uses = body.edge_uses();
     for (e, line) in mesh.edge_lines.iter().enumerate() {
@@ -479,10 +605,22 @@ pub(crate) fn project_with(body: &Body, view: &ViewFrame, chord: f64, hidden: bo
         if smooth && !outline && same_surface(&body.faces[faces[0]].surface, &body.faces[faces[1]].surface) {
             continue;
         }
-        if smooth && !outline {
-            split_by_sight(line, &[], view, &screen, margin, step, &mut out.tangent, None);
-        } else {
-            split_by_sight(line, &[], view, &screen, margin, step, &mut out.visible, hidden.then_some(&mut out.hidden));
+        let on = match &body.edges[e].curve {
+            Curve::Circle { frame, radius } if frame.z.dot(view.toward).abs() > 1.0 - 1e-9 => Some((view.flat(frame.origin), *radius)),
+            // Whatever runs round a cylinder seen end on is on its circle.
+            _ => faces.iter().find_map(|&f| match &body.faces[f].surface {
+                Surface::Cylinder { frame, radius } if frame.z.dot(view.toward).abs() > 1.0 - 1e-9 => Some((view.flat(frame.origin), *radius)),
+                _ => None,
+            }),
+        };
+        for (is_hidden, run) in split_by_sight(line, &[], view, &screen, margin, step) {
+            let piece = Piece::new(run, on, straight);
+            match (is_hidden, smooth && !outline) {
+                (false, true) => smooth_ones.push(piece),
+                (false, false) => seen.push(piece),
+                (true, false) if hidden => unseen.push(piece),
+                _ => {}
+            }
         }
         // A circle seen face on.
         if let Curve::Circle { frame, radius } = &body.edges[e].curve {
@@ -572,30 +710,43 @@ pub(crate) fn project_with(body: &Body, view: &ViewFrame, chord: f64, hidden: bo
                 if flat.norm() > 0.5 { flat.normalized() * margin } else { Vec3::ZERO }
             })
             .collect();
-        split_by_sight(&points, &off, view, &screen, margin, step, &mut out.visible, hidden.then_some(&mut out.hidden));
+        // A ball's outline is a circle.
+        let on = if let Surface::Sphere { frame, radius } = surface { Some((view.flat(frame.origin), *radius)) } else { None };
+        for (is_hidden, run) in split_by_sight(&points, &off, view, &screen, margin, step) {
+            if !is_hidden {
+                seen.push(Piece::new(run, on, straight));
+            } else if hidden {
+                unseen.push(Piece::new(run, on, straight));
+            }
+        }
     }
-    // A line drawn twice, or a hidden one lying under one that's seen, as a back face's edge behind its front's, is drawn
-    // once, as seen.
+    // Lines over one another, as a back face's edge behind its front's, are drawn once, as seen if one of them is. Straight ones
+    // and arcs are joined up exactly; of the others, one that lies on what's drawn already is left out.
     let tol = 1e-6 * size;
+    let exact = |p: &Piece| !matches!(p.shape, Shape::Other);
     let mut kept = Kept::new(tol, step);
-    for run in std::mem::take(&mut out.visible) {
-        if !kept.has(&run) {
-            kept.add(run);
+    let others = |list: &[Piece], over: Option<&Kept>, kept: &mut Kept| -> Vec<Vec<Vec2>> {
+        list.iter().filter(|p| exact(p) && !over.is_some_and(|o| o.has(&p.points))).for_each(|p| kept.add(&p.points));
+        let mut out = Vec::new();
+        for p in list.iter().filter(|p| !exact(p)) {
+            if !kept.has(&p.points) && !over.is_some_and(|o| o.has(&p.points)) {
+                kept.add(&p.points);
+                let mut run = p.points.clone();
+                straighten(&mut run, straight);
+                out.push(run);
+            }
         }
-    }
-    let mut under = Kept::new(tol, step);
-    for run in std::mem::take(&mut out.hidden) {
-        if !kept.has(&run) && !under.has(&run) {
-            under.add(run);
-        }
-    }
-    out.visible = kept.lines;
-    out.hidden = under.lines;
-    for runs in [&mut out.visible, &mut out.hidden, &mut out.tangent] {
-        for run in runs.iter_mut() {
-            straighten(run, 1e-10 * size);
-        }
-    }
+        out
+    };
+    let curved = others(&seen, None, &mut kept);
+    out.visible = merged(&seen, &[], tol);
+    out.visible.extend(curved);
+    unseen.retain(|p| !kept.has(&p.points));
+    let curved = others(&unseen, Some(&kept), &mut Kept::new(tol, step));
+    out.hidden = merged(&unseen, &seen, tol);
+    out.hidden.extend(curved);
+    out.tangent = merged(&smooth_ones, &[], tol);
+    out.tangent.extend(others(&smooth_ones, None, &mut Kept::new(tol, step)));
     // Axes of round faces seen side on, from end to end of the face.
     for face in &body.faces {
         let (Surface::Cylinder { frame, .. } | Surface::Cone { frame, .. }) = &face.surface else { continue };

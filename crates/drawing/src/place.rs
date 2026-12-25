@@ -308,6 +308,15 @@ fn clip(points: &[Vec2], inside: impl Fn(Vec2, Vec2) -> Option<(f64, f64)>) -> V
         }
         open = t1 >= 1.0;
     }
+    // A closed line's last piece goes on into its first, where neither is cut off there.
+    let ends = (points.first(), points.last());
+    if let (Some(a), Some(b), true) = (ends.0, ends.1, out.len() > 1) {
+        if a.dist(*b) < 1e-9 && out[0][0] == *a && open {
+            let mut last = out.pop().unwrap();
+            last.extend(out[0].drain(1..));
+            out[0] = last;
+        }
+    }
     out
 }
 

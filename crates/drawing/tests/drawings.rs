@@ -155,9 +155,12 @@ fn every_format_is_well_formed() {
     d.title.material = "\u{D8} 6 \u{B1}0.1".into();
     let made = page(&d, &body, &no_refs).unwrap();
     assert!(made.texts.iter().any(|t| t.text == "SECTION B-B"));
-    // SVG: one polyline for each line, and the special characters escaped.
+    // SVG: one shape for each line, a true circle or arc where it's round, and the special characters escaped.
     let svg = out::svg(&made);
-    assert_eq!(svg.matches("<polyline").count(), made.lines.len());
+    let arcs: Vec<bool> = made.lines.iter().filter_map(|(_, p)| out::arc_of(p)).map(|a| a.whole()).collect();
+    let (whole, part) = (arcs.iter().filter(|w| **w).count(), arcs.iter().filter(|w| !**w).count());
+    assert!(whole > 0);
+    assert_eq!((svg.matches("<polyline").count(), svg.matches("<circle").count(), svg.matches("<path").count()), (made.lines.len() - whole - part, whole, part));
     assert!(svg.starts_with("<svg") && svg.trim_end().ends_with("</svg>"));
     // PDF: each object where the cross-reference table says it is.
     let pdf = out::pdf(&made);
@@ -176,8 +179,8 @@ fn every_format_is_well_formed() {
     assert!(text.contains("\\330 6 \\2610.1"), "WinAnsi codes for the diameter and plus-minus signs");
     // DXF: a LINE for each piece of each line, ending properly, with its own codes for the special signs.
     let dxf = out::dxf(&made);
-    let pieces: usize = made.lines.iter().map(|(_, p)| p.len() - 1).sum();
-    assert_eq!(dxf.matches("\nLINE\n").count(), pieces);
+    let pieces: usize = made.lines.iter().filter(|(_, p)| out::arc_of(p).is_none()).map(|(_, p)| p.len() - 1).sum();
+    assert_eq!((dxf.matches("\nLINE\n").count(), dxf.matches("\nCIRCLE\n").count(), dxf.matches("\nARC\n").count()), (pieces, whole, part));
     assert!(dxf.ends_with("0\nEOF\n"));
     assert!(dxf.contains("%%c 6 %%p0.1"));
     // PNG: the right size for the sheet.

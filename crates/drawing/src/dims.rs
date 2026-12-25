@@ -221,7 +221,7 @@ fn angle(page: &mut Page, p: &Placed, lines: [[Vec2; 2]; 2], d: &Dimension) -> R
     let turn = if rays[0].0.cross(rays[1].0) >= 0.0 { value } else { -value };
     let at = |t: f64| o + v2(t.cos(), t.sin()) * r;
     let arc = |a: f64, b: f64| {
-        let n = ((b - a).abs() / 3f64.to_radians()).ceil().max(1.0) as usize;
+        let n = ((b - a).abs() / 3f64.to_radians()).ceil().max(4.0) as usize;
         (0..=n).map(|k| at(a + (b - a) * k as f64 / n as f64)).collect::<Vec<_>>()
     };
     page.line(Pen::Thin, arc(from, from + turn));
