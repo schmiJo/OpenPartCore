@@ -360,20 +360,49 @@ fn split_by_sight(points: &[Vec3], off: &[Vec3], view: &ViewFrame, screen: &Scre
     }
 }
 
-/// Whether every point of a run, and the middle of each of its pieces, is within `tol` of one of these lines.
-fn lies_on(run: &[Vec2], lines: &[Vec<Vec2>], tol: f64) -> bool {
-    let near = |p: Vec2| {
-        lines.iter().any(|l| {
-            l.windows(2).any(|w| {
-                let (a, b) = (w[0], w[1]);
-                let d = b - a;
-                let len2 = d.dot(d);
-                let t = if len2 > 0.0 { ((p - a).dot(d) / len2).clamp(0.0, 1.0) } else { 0.0 };
-                p.dist(a + d * t) <= tol
-            })
+/// The pieces of the lines kept so far, bucketed in a grid, to find what's under a point without looking at all of them.
+struct Kept {
+    lines: Vec<Vec<Vec2>>,
+    tol: f64,
+    cell: f64,
+    cells: HashMap<(i64, i64), Vec<(Vec2, Vec2)>>,
+}
+
+impl Kept {
+    /// `cell` is about as long as the pieces are.
+    fn new(tol: f64, cell: f64) -> Kept {
+        Kept { lines: Vec::new(), tol, cell: cell.max(4.0 * tol), cells: HashMap::new() }
+    }
+
+    fn add(&mut self, run: Vec<Vec2>) {
+        // A little more than the distance that counts, so that rounding can't put a point in a cell its piece isn't in.
+        let room = 1.5 * self.tol;
+        let at = |x: f64| (x / self.cell).floor() as i64;
+        for w in run.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            for x in at(a.x.min(b.x) - room)..=at(a.x.max(b.x) + room) {
+                for y in at(a.y.min(b.y) - room)..=at(a.y.max(b.y) + room) {
+                    self.cells.entry((x, y)).or_default().push((a, b));
+                }
+            }
+        }
+        self.lines.push(run);
+    }
+
+    fn near(&self, p: Vec2) -> bool {
+        let Some(list) = self.cells.get(&((p.x / self.cell).floor() as i64, (p.y / self.cell).floor() as i64)) else { return false };
+        list.iter().any(|&(a, b)| {
+            let d = b - a;
+            let len2 = d.dot(d);
+            let t = if len2 > 0.0 { ((p - a).dot(d) / len2).clamp(0.0, 1.0) } else { 0.0 };
+            p.dist(a + d * t) <= self.tol
         })
-    };
-    run.iter().all(|p| near(*p)) && run.windows(2).all(|w| near((w[0] + w[1]) * 0.5))
+    }
+
+    /// Whether every point of a run, and the middle of each of its pieces, is on one of these lines.
+    fn has(&self, run: &[Vec2]) -> bool {
+        run.iter().all(|p| self.near(*p)) && run.windows(2).all(|w| self.near((w[0] + w[1]) * 0.5))
+    }
 }
 
 /// Leaves out the points of a run that lie straight between their neighbours, as the samples along a straight edge do.
@@ -548,20 +577,20 @@ pub(crate) fn project_with(body: &Body, view: &ViewFrame, chord: f64, hidden: bo
     // A line drawn twice, or a hidden one lying under one that's seen, as a back face's edge behind its front's, is drawn
     // once, as seen.
     let tol = 1e-6 * size;
-    let mut kept: Vec<Vec<Vec2>> = Vec::new();
+    let mut kept = Kept::new(tol, step);
     for run in std::mem::take(&mut out.visible) {
-        if !lies_on(&run, &kept, tol) {
-            kept.push(run);
+        if !kept.has(&run) {
+            kept.add(run);
         }
     }
-    out.visible = kept;
-    let mut kept_hidden: Vec<Vec<Vec2>> = Vec::new();
+    let mut under = Kept::new(tol, step);
     for run in std::mem::take(&mut out.hidden) {
-        if !lies_on(&run, &out.visible, tol) && !lies_on(&run, &kept_hidden, tol) {
-            kept_hidden.push(run);
+        if !kept.has(&run) && !under.has(&run) {
+            under.add(run);
         }
     }
-    out.hidden = kept_hidden;
+    out.visible = kept.lines;
+    out.hidden = under.lines;
     for runs in [&mut out.visible, &mut out.hidden, &mut out.tangent] {
         for run in runs.iter_mut() {
             straighten(run, 1e-10 * size);

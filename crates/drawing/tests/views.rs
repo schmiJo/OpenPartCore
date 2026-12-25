@@ -733,3 +733,19 @@ fn notes_are_in_plain_words_and_the_models_own_numbers() {
     let page = made(&d, &bar());
     assert!(!page.notes.is_empty() && page.notes.iter().all(|n| !n.contains("invalid input")), "{:?}", page.notes);
 }
+
+/// A row of teeth seen from above: each edge underneath lies under one on top, and is drawn once, as seen.
+#[test]
+fn many_lines_under_one_another_are_drawn_once() {
+    use coreshape::profile::{Profile, Wire};
+    let n = 60;
+    let mut p = vec![v2(0.0, -5.0), v2(2.0 * n as f64, -5.0)];
+    for k in (0..n).rev() {
+        p.extend([v2(2.0 * k as f64 + 2.0, 0.0), v2(2.0 * k as f64 + 1.5, 2.0), v2(2.0 * k as f64 + 0.5, 2.0), v2(2.0 * k as f64, 0.0)]);
+    }
+    p.dedup_by(|a, b| a.dist(*b) < 1e-9);
+    let comb = coreshape::extrude(&Profile::new(Wire::polygon(&p)), &Frame::WORLD, 10.0, 1).unwrap();
+    let view = hlr::ViewFrame::looking(v3(0.0, 0.0, 1.0), v3(0.0, 1.0, 0.0));
+    let l = hlr::project(&comb, &view, 0.01, true).unwrap();
+    assert_eq!((l.visible.len(), l.hidden.len()), (comb.edges.len() / 3, 0));
+}
