@@ -140,7 +140,7 @@ fn a_section_s_start_turns_the_loft_and_saves() {
 #[test]
 fn a_start_follows_a_sketch_s_point() {
     let mut doc = Document::new();
-    let a = doc.with(Op::sketch(Placement::xy(0.0), vec![Region::new(Shape::centered(40.0, 40.0))]));
+    let a = doc.with(Op::sketch(Placement::xy(0.0), vec![Region::new(Shape::centered("40", "40"))]));
     let mut round = Sketch::new();
     round.circle([0.0, 0.0], 15.0);
     let (s, c) = 60f64.to_radians().sin_cos();
@@ -162,7 +162,7 @@ fn a_start_follows_a_sketch_s_point() {
 #[test]
 fn starts_are_read_and_refused_with_a_reason() {
     let read = |text: &str| read_op(&json::parse(text).unwrap(), &[]);
-    let text = r#"{"type": "loft", "sections": [2, {"sketch": 3, "start": [1, 2, 3]}, {"sketch": 4}]}"#;
+    let text = r#"{"type": "loft", "sections": [2, {"sketch": 3, "start": [1, 2, 3]}, 4]}"#;
     let op = read(text).unwrap();
     let Op::Loft { sections, .. } = &op else { panic!() };
     assert_eq!(sections[1].start, Some(PointRef::At(point3(1.0, 2.0, 3.0))));

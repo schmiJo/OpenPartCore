@@ -7356,7 +7356,11 @@ fn read_plain_op(v: &Value, extra: &[&str]) -> Result<Op> {
                             None => None,
                             Some(r) => Some(coreshape_sketch::RegionId::parse(r.as_str().ok_or_else(bad)?).map_err(Error::InvalidInput)?),
                         };
-                        Ok(LoftSection { sketch: read_sketch_id(x)?, region, start: x.get("start").map(planes::read_point_ref).transpose()? })
+                        let start = x.get("start").map(planes::read_point_ref).transpose()?;
+                        if region.is_none() && start.is_none() {
+                            return Err(bad());
+                        }
+                        Ok(LoftSection { sketch: read_sketch_id(x)?, region, start })
                     }
                     None => Err(bad()),
                 })

@@ -206,7 +206,7 @@ fn a_square_to_round_duct_shells() {
     let part = duct();
     let open: Vec<usize> = (0..part.faces.len()).filter(|&f| matches!(part.faces[f].surface, Surface::Plane(_))).collect();
     let v = mass_properties(&part).volume;
-    for t in [1.0, 5.0] {
+    for t in [1.0, 3.0, 5.0] {
         let cavity = moved_volume(&part, -t, &[0.0, 100.0]);
         check(&shell(&part, &open, t, 7).unwrap(), v - cavity, &format!("duct open at both ends, {t}"));
         let closed = moved_volume(&part, -t, &[t, 100.0 - t]);
