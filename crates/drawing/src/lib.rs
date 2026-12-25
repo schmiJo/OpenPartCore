@@ -390,10 +390,22 @@ pub struct Page {
     pub notes: Vec<String>,
     /// What was drawn and may still be wrong, such as a dimension from a place where there's nothing any more.
     pub warnings: Vec<Warning>,
+    /// What each dimension that's drawn measures.
+    pub values: Vec<DimensionValue>,
+    /// The language it's in, which says how numbers are written.
+    pub language: Language,
     /// The scale the sheet is at.
     pub scale: f64,
     /// Where each view went, for the ones that could be drawn.
     pub views: Vec<PlacedView>,
+}
+
+/// What a dimension measures, as a number, whatever its text says: millimetres, or degrees for an angle. A chamfer has two, its
+/// length and its angle, and an ordinate one for each different distance from its origin, smallest first, with the origin's 0.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DimensionValue {
+    pub dimension: u32,
+    pub values: Vec<f64>,
 }
 
 /// Something to say about a dimension that's drawn.
@@ -616,7 +628,7 @@ pub fn page(drawing: &Drawing, body: &Body, locate: &dyn Fn(&Value) -> Result<Ve
 pub fn page_of(drawing: &Drawing, shown: &Shown) -> Result<Page> {
     let body = shown.body;
     let (w, h) = drawing.size()?;
-    let mut page = Page { width: w, height: h, ..Page::default() };
+    let mut page = Page { width: w, height: h, language: drawing.language, ..Page::default() };
     if drawing.views.is_empty() {
         return Err(Error::InvalidInput("a drawing needs a view".into()));
     }
@@ -720,6 +732,7 @@ pub fn page_of(drawing: &Drawing, shown: &Shown) -> Result<Page> {
         page.fills.extend(on.fills);
         page.texts.extend(on.texts);
         page.notes.extend(on.notes);
+        page.values.extend(on.values);
     }
     for (d, r) in &ready {
         for (unclear, text) in r.iter().flat_map(|r| &r.warnings) {
@@ -894,7 +907,7 @@ fn break_lines(page: &mut Page, p: &Placed) {
 /// Everything drawn round a view: its dimensions, the marks on it of the views taken from it, and its label. By itself,
 /// so that the layout can tell how much room it takes. Notes say what couldn't be drawn.
 fn marks(drawing: &Drawing, placed: &[Placed], i: usize, ready: &[(&Dimension, Result<measure::Ready>)]) -> Page {
-    let (mut page, p) = (Page::default(), &placed[i]);
+    let (mut page, p) = (Page { language: drawing.language, ..Page::default() }, &placed[i]);
     for q in placed {
         match &q.view.kind {
             // Where a section is cut: on the first of the six views that sees its plane edge on.
@@ -946,10 +959,10 @@ fn marks(drawing: &Drawing, placed: &[Placed], i: usize, ready: &[(&Dimension, R
     // Its label, under all that.
     let words = drawing.language.words();
     let label = match &p.view.kind {
-        ViewKind::Section { letter, .. } if p.view.scale.is_some_and(|s| s != 1.0) => format!("{} {letter}-{letter} ({})", words.section, format_scale(p.scale)),
+        ViewKind::Section { letter, .. } if p.view.scale.is_some_and(|s| s != 1.0) => format!("{} {letter}-{letter} ({})", words.section, drawing.language.number(format_scale(p.scale))),
         ViewKind::Section { letter, .. } => format!("{} {letter}-{letter}", words.section),
-        ViewKind::Detail { letter, .. } => format!("{} {letter} ({})", words.detail, format_scale(p.scale)),
-        ViewKind::Auxiliary { letter, .. } if p.view.scale.is_some_and(|s| s != 1.0) => format!("{} {letter} ({})", words.view, format_scale(p.scale)),
+        ViewKind::Detail { letter, .. } => format!("{} {letter} ({})", words.detail, drawing.language.number(format_scale(p.scale))),
+        ViewKind::Auxiliary { letter, .. } if p.view.scale.is_some_and(|s| s != 1.0) => format!("{} {letter} ({})", words.view, drawing.language.number(format_scale(p.scale))),
         ViewKind::Auxiliary { letter, .. } => format!("{} {letter}", words.view),
         _ => return page,
     };
@@ -1080,7 +1093,7 @@ fn border_and_title(page: &mut Page, drawing: &Drawing, scale: f64) {
     field(page, 135.0, 0, words.revision, &t.revision);
     field(page, 0.0, 1, words.part, &t.part);
     field(page, 45.0, 1, words.material, &t.material);
-    field(page, 90.0, 1, words.scale, &format_scale(scale));
+    field(page, 90.0, 1, words.scale, &drawing.language.number(format_scale(scale)));
     field(page, 135.0, 1, words.units, "mm");
     field(page, 0.0, 2, words.number, &t.number);
     field(page, 90.0, 2, words.company, &t.company);

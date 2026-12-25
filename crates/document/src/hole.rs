@@ -131,14 +131,31 @@ pub enum HoleEnd {
     UpTo(ExtrudeEnd),
 }
 
+/// A screw's or a pipe thread's size.
+#[derive(Clone, Debug, PartialEq)]
+pub enum HoleSize {
+    /// `M1.6` to `M36`, `#0` to `2` in inches, with a thread as `1/4-20 UNC` or `1/4-28 UNF`, or `1/4 NPT`, `G 1/4` or `Rp 1/4`.
+    Named(String),
+    /// A metric screw by its diameter, so that it can follow a parameter: 6 for M6. It has to come to one the tables have.
+    Metric(Expr),
+}
+
+impl HoleSize {
+    fn find(&self, env: &Env) -> Result<Option<hole_tables::Found>> {
+        match self {
+            HoleSize::Named(name) if name.trim().is_empty() => Ok(None),
+            HoleSize::Named(name) => hole_tables::find(name).map(Some),
+            HoleSize::Metric(e) => hole_tables::find_metric(num(e, env)?).map(Some),
+        }
+    }
+}
+
 /// What a hole is like. A `size` such as "M6" fills in the dimensions not given, from the tables below; without one,
 /// `diameter` and a counterbore's or countersink's dimensions have to be given.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HoleSpec {
     pub style: HoleStyle,
-    /// A screw's or a pipe thread's size: `M1.6` to `M36`, `#0` to `2` in inches, with a thread as `1/4-20 UNC` or
-    /// `1/4-28 UNF`, or `1/4 NPT`, `G 1/4` or `Rp 1/4`.
-    pub size: Option<String>,
+    pub size: Option<HoleSize>,
     /// For a clearance hole of a size, how loose.
     pub fit: Fit,
     pub tapped: Option<Tapped>,
@@ -162,7 +179,7 @@ impl HoleSpec {
     pub fn sized(style: HoleStyle, size: &str) -> HoleSpec {
         HoleSpec {
             style,
-            size: (!size.is_empty()).then(|| size.to_string()),
+            size: (!size.is_empty()).then(|| HoleSize::Named(size.to_string())),
             fit: Fit::Normal,
             tapped: None,
             diameter: None,
@@ -180,6 +197,9 @@ impl HoleSpec {
     }
 
     pub(crate) fn exprs<'a>(&'a self, out: &mut Vec<&'a Expr>) {
+        if let Some(HoleSize::Metric(e)) = &self.size {
+            out.push(e);
+        }
         out.extend(self.diameter.iter());
         out.extend(self.cbore_diameter.iter());
         out.extend(self.cbore_depth.iter());
@@ -366,7 +386,7 @@ fn angle(e: &Option<Expr>, default: f64, what: &str, top: f64, env: &Env) -> Res
 
 impl HoleSpec {
     fn dims(&self, env: &Env) -> Result<Dims> {
-        let size = self.size.as_deref().filter(|s| !s.trim().is_empty()).map(hole_tables::find).transpose()?;
+        let size = self.size.as_ref().map(|s| s.find(env)).transpose()?.flatten();
         let size = size.as_ref();
         if !matches!(self.style, HoleStyle::Counterbore | HoleStyle::SpotFace | HoleStyle::Counterdrill) && (self.cbore_diameter.is_some() || self.cbore_depth.is_some()) {
             return Err(Error::InvalidInput("cbore_diameter and cbore_depth are for a counterbored hole, a spot faced or a counterdrilled one".into()));

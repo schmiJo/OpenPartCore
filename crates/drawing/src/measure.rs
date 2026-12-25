@@ -11,13 +11,15 @@ use coreshape::{Curve, Surface};
 use coreshape_document::json::Value;
 
 /// A dimension ready to draw, in the view's plane and the model's units.
+///
+/// `value` is how what's measured is written, and `is` the number itself.
 pub(crate) enum Measure {
     /// Between two points, its line running along `dir`, or without one, from one to the other on the sheet.
-    Linear { a: Vec2, b: Vec2, dir: Option<Vec2>, value: String },
+    Linear { a: Vec2, b: Vec2, dir: Option<Vec2>, value: String, is: f64 },
     /// On a circle seen face on. `toward` is where from its center the place it was given by is.
     Circle { circle: Circle, toward: Vec2, diameter: bool },
     /// Text at the end of a line to a face or edge.
-    Leader { tip: Vec2, value: String },
+    Leader { tip: Vec2, value: String, is: f64 },
     Angle { lines: [[Vec2; 2]; 2] },
     /// `from` is another point on the edge that ran into `a`.
     Chamfer { a: Vec2, b: Vec2, from: Option<Vec2> },
@@ -387,7 +389,7 @@ fn distance(p: &Placed, shown: &Shown, ends: [&Spot; 2], along: Along, offset: f
             }
         };
         let way = dir.unwrap_or_else(|| (fb - fa).normalized());
-        return Ok((Measure::Linear { a: fa, b: fb, dir, value: format_length(value) }, way));
+        return Ok((Measure::Linear { a: fa, b: fb, dir, value: format_length(value), is: value }, way));
     };
     if [&ma, &mb].into_iter().filter_map(line).any(|d| d.cross(run).abs() > 1e-9) {
         return wrong("its two ends aren't parallel in this view, so there's no one distance between them: give an angle, or a corner for one of them");
@@ -414,7 +416,7 @@ fn distance(p: &Placed, shown: &Shown, ends: [&Spot; 2], along: Along, offset: f
     }
     let left = v2(-dir.y, dir.x);
     let away = if offset >= 0.0 { left } else { -left };
-    Ok((Measure::Linear { a: end_of(p, &ma, away)?, b: end_of(p, &mb, away)?, dir: Some(dir), value: format_length(value) }, dir))
+    Ok((Measure::Linear { a: end_of(p, &ma, away)?, b: end_of(p, &mb, away)?, dir: Some(dir), value: format_length(value), is: value }, dir))
 }
 
 /// The diameter or radius of a face or edge that's named, however the view sees it.
@@ -456,6 +458,7 @@ fn named_round(p: &Placed, shown: &Shown, found: Found, what: &str, diameter: bo
     let near = 1e-7 * body.rough_size();
     let slope = round.axis.map(|z| z.dot(p.frame.toward).abs());
     let value = round_text(diameter, round.axis.is_none() && !round.ring, round.radius);
+    let is = if diameter { 2.0 * round.radius } else { round.radius };
     if slope.is_some_and(|s| s > 1.0 - 1e-9) {
         if let Some(circle) = p.lines.circles.iter().find(|c| c.center.dist(center) < near && (c.radius - round.radius).abs() < near) {
             p.shows_round(circle)?;
@@ -479,7 +482,7 @@ fn named_round(p: &Placed, shown: &Shown, found: Found, what: &str, diameter: bo
         let (a, b) = (center - side * round.radius + along * at, center + side * round.radius + along * at);
         p.shows(a)?;
         p.shows(b)?;
-        return Ok(Measure::Linear { a, b, dir: Some(side), value });
+        return Ok(Measure::Linear { a, b, dir: Some(side), value, is });
     }
     // Otherwise a line to it: to where it's in sight, and there, up and to the right.
     let mut spots: Vec<Vec3> = match &found {
@@ -499,7 +502,7 @@ fn named_round(p: &Placed, shown: &Shown, found: Found, what: &str, diameter: bo
         list.max_by(|a, b| out(a).total_cmp(&out(b)))
     };
     match far(true).or_else(|| far(false)) {
-        Some(tip) => Ok(Measure::Leader { tip, value }),
+        Some(tip) => Ok(Measure::Leader { tip, value, is }),
         None => wrong(format!("this view doesn't show {what}")),
     }
 }

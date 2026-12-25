@@ -43,6 +43,14 @@ impl Language {
         }
     }
 
+    /// A number, or a text that is one but for its signs, with this language's decimal mark: a comma in German, as ISO 129 has it.
+    pub(crate) fn number(self, text: String) -> String {
+        match self {
+            Language::English => text,
+            Language::German => text.replace('.', ","),
+        }
+    }
+
     pub(crate) fn words(self) -> Words {
         match self {
             Language::English => Words {

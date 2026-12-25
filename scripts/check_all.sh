@@ -6,7 +6,7 @@ L=$1
 OUT=${2:-target/check}
 cd "$(dirname "$0")/.." || exit 1
 mkdir -p "$OUT"
-run() { nice taskset -c 0-2 "$@"; }
+run() { nice -n 19 taskset -c 0-2 "$@"; }
 run cargo test --workspace > $OUT/${L}_tests.txt 2>&1
 T=$?
 echo "tests exit=$T"

@@ -71,7 +71,7 @@ use hole::{holes_on, CopyMove, HoleId};
 use keys::Keys;
 pub use file_text::FileText;
 pub use rib::RibDirection;
-pub use hole::{on_cylinder, Fit, HoleAt, HoleCallout, HoleEnd, HoleFace, HoleSpec, HoleStyle, Tapped, ThreadCallout};
+pub use hole::{on_cylinder, Fit, HoleAt, HoleCallout, HoleEnd, HoleFace, HoleSize, HoleSpec, HoleStyle, Tapped, ThreadCallout};
 pub use planes::{default_x, line_ref_value, plane_ref_value, point_ref_value, read_line_ref, read_plane_ref, read_point_ref, AlongEdge, LineRef, PlaneDef, PlaneRef, PointRef, TangentAt};
 use planes::{Geo, Looker};
 pub use hole_tables::hole_sizes;
@@ -6620,7 +6620,13 @@ pub fn op_value(op: &Op) -> Value {
                 }),
             ));
             if let Some(size) = &spec.size {
-                items.push(("size", Value::str(size.clone())));
+                items.push((
+                    "size",
+                    match size {
+                        HoleSize::Named(name) => Value::str(name.clone()),
+                        HoleSize::Metric(e) => Value::obj(vec![("metric", expr_value(e))]),
+                    },
+                ));
             }
             if spec.fit != Fit::Normal {
                 items.push(("fit", Value::str(if spec.fit == Fit::Close { "close" } else { "loose" })));
@@ -7228,7 +7234,12 @@ fn read_plain_op(v: &Value, extra: &[&str]) -> Result<Op> {
             };
             let size = match v.get("size") {
                 None => None,
-                Some(s) => Some(s.as_str().ok_or_else(|| Error::InvalidInput("a hole's \"size\" is a name in quotes, like \"M6\", \"1/4-20 UNC\" or \"1/4 NPT\"".into()))?.to_string()),
+                Some(Value::Str(s)) => Some(HoleSize::Named(s.clone())),
+                Some(s) => {
+                    let metric = s.get("metric").ok_or_else(|| Error::InvalidInput("a hole's \"size\" is a name in quotes, like \"M6\", \"1/4-20 UNC\" or \"1/4 NPT\", or {\"metric\": \"screw_d\"}, a metric screw's diameter, which can be an expression".into()))?;
+                    known_keys(s, &["metric"])?;
+                    Some(HoleSize::Metric(read_expr(metric)?))
+                }
             };
             let spec = HoleSpec {
                 style,

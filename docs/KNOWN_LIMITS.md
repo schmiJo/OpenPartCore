@@ -1164,7 +1164,7 @@ and each format's structure.
   but one sheet is refused.
 - **Dimensions** measure what the view shows, so on a view that isn't square to it a length or an angle is foreshortened,
   and nothing says so. A diameter or radius placed by a point needs its circle seen face on; one that names its face doesn't.
-  One that a break cuts is refused, as is an angle across a break. Numbers have a decimal point in German too. An automatic
+  One that a break cuts is refused, as is an angle across a break. An automatic
   diameter on a tapped hole is the drill's, not the thread's. Text is the reader's sans serif in SVG, PDF and DXF, so its width is only estimated for
   centering, from the built-in Noto Sans's; the PNG draws it with Noto Sans itself.
 - **Threads** are drawn from what hole features say, for views that look along the hole or square to it. At a slant and in iso

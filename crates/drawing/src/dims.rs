@@ -3,7 +3,7 @@
 
 use crate::measure::Measure;
 use crate::place::Placed;
-use crate::{format_length, out, Align, Along, Dimension, Page, Pen};
+use crate::{format_length, out, Align, Along, Dimension, DimensionValue, Language, Page, Pen};
 use coreshape::error::{Error, Result};
 use coreshape::math::*;
 
@@ -11,7 +11,9 @@ fn wrong(why: &str) -> Error {
     Error::InvalidInput(why.into())
 }
 
-fn shown(text: &Option<String>, value: String) -> String {
+/// What a dimension says: its value with the language's decimal mark, or the text given with that in it.
+fn shown(text: &Option<String>, value: String, language: Language) -> String {
+    let value = language.number(value);
     match text {
         Some(t) => t.replace("<>", &value),
         None => value,
@@ -20,10 +22,12 @@ fn shown(text: &Option<String>, value: String) -> String {
 
 /// Draws a dimension, giving the circle it's on, if it's a diameter or radius.
 pub(crate) fn dimension(page: &mut Page, p: &Placed, d: &Dimension, m: &Measure) -> Result<Option<(Vec2, f64)>> {
+    let language = page.language;
     match m {
-        Measure::Linear { a, b, dir, value } => {
+        Measure::Linear { a, b, dir, value, is } => {
             let (sa, sb) = (p.sheet(*a), p.sheet(*b));
-            linear(page, sa, sb, dir.unwrap_or_else(|| (sb - sa).normalized()), d.offset, &shown(&d.text, value.clone()));
+            linear(page, sa, sb, dir.unwrap_or_else(|| (sb - sa).normalized()), d.offset, &shown(&d.text, value.clone(), language));
+            page.values.push(DimensionValue { dimension: d.id, values: vec![*is] });
             Ok(None)
         }
         Measure::Circle { circle, toward, diameter } => {
@@ -44,13 +48,15 @@ pub(crate) fn dimension(page: &mut Page, p: &Placed, d: &Dimension, m: &Measure)
             let way = ways.into_iter().find(|t| there(*t)).ok_or_else(|| wrong("the detail shows too little of its circle"))?;
             // All the way across only where both ends are on the rim.
             let across = *diameter && there(way + PI);
-            leader(page, p.sheet(circle.center), circle.radius * p.scale, d.offset.max(4.0), across, p.circle.is_some(), &shown(&d.text, value), way.to_degrees());
+            leader(page, p.sheet(circle.center), circle.radius * p.scale, d.offset.max(4.0), across, p.circle.is_some(), &shown(&d.text, value, language), way.to_degrees());
+            page.values.push(DimensionValue { dimension: d.id, values: vec![if *diameter { 2.0 * circle.radius } else { circle.radius }] });
             Ok(Some((circle.center, circle.radius)))
         }
-        Measure::Leader { tip, value } => {
+        Measure::Leader { tip, value, is } => {
             let (tip, way) = (p.sheet(*tip), v2(1.0, 1.0).normalized());
             page.arrow(tip, -way);
-            shelf(page, vec![tip], tip + way * d.offset.abs().max(4.0), false, &shown(&d.text, value.clone()));
+            shelf(page, vec![tip], tip + way * d.offset.abs().max(4.0), false, &shown(&d.text, value.clone(), language));
+            page.values.push(DimensionValue { dimension: d.id, values: vec![*is] });
             Ok(None)
         }
         Measure::Angle { lines } => {
@@ -89,7 +95,8 @@ pub(crate) fn dimension(page: &mut Page, p: &Placed, d: &Dimension, m: &Measure)
             }
             let end = middle + away * d.offset.abs().max(4.0);
             page.arrow(middle, -away);
-            shelf(page, vec![middle], end, away.x < -1e-9, &shown(&d.text, value));
+            shelf(page, vec![middle], end, away.x < -1e-9, &shown(&d.text, value, language));
+            page.values.push(DimensionValue { dimension: d.id, values: vec![leg, turn.atan2(leg).to_degrees()] });
             Ok(None)
         }
         Measure::Ordinate { origin, points, along } => {
@@ -230,11 +237,12 @@ fn angle(page: &mut Page, p: &Placed, lines: [[Vec2; 2]; 2], d: &Dimension) -> R
             page.line(Pen::Thin, arc(t, t + way * 6.0 / r));
         }
     }
-    let text = shown(&d.text, format!("{}\u{B0}", format_length(value.to_degrees())));
+    let text = shown(&d.text, format!("{}\u{B0}", format_length(value.to_degrees())), page.language);
     let mid = from + turn / 2.0;
     let m = v2(mid.cos(), mid.sin());
     let away = r + 1.5 + m.x.abs() * out::text_width(&text, 3.5) / 2.0 + m.y.abs() * 1.75;
     page.text(o + m * away - v2(0.0, 1.75), 3.5, text, Align::Center, 0.0);
+    page.values.push(DimensionValue { dimension: d.id, values: vec![value.to_degrees()] });
     Ok(())
 }
 
@@ -290,7 +298,7 @@ fn ordinate(page: &mut Page, p: &Placed, origin: Vec2, points: &[Vec2], along: A
         }
         run.push(end);
         page.line(Pen::Thin, run);
-        let text = shown(&d.text, format_length(mark.0));
+        let text = shown(&d.text, format_length(mark.0), page.language);
         // Along its line, its middle on the line.
         let (angle, align, drop) = match (up, side > 0.0) {
             (true, true) => (90.0, Align::Left, v2(1.75, 0.0)),
@@ -300,6 +308,7 @@ fn ordinate(page: &mut Page, p: &Placed, origin: Vec2, points: &[Vec2], along: A
         };
         page.text(end + away + drop, 3.5, text, align, angle);
     }
+    page.values.push(DimensionValue { dimension: d.id, values: marks.iter().map(|m| m.0).collect() });
     Ok(())
 }
 
@@ -400,13 +409,13 @@ pub(crate) fn automatic(page: &mut Page, p: &Placed, mut done: Vec<(Vec2, f64)>)
         page
     };
     if b.x - a.x > 2.0 {
-        let text = format_length(hi.x - lo.x);
+        let text = page.language.number(format_length(hi.x - lo.x));
         clearest(page, (0..8).map(|k| made(&|to| linear(to, a, v2(b.x, a.y), v2(1.0, 0.0), -8.0 - 7.0 * k as f64, &text))));
     }
     if b.y - a.y > 2.0 {
         // To the right, measured along y, with the line off to the right: left of a downward direction. Out past where
         // a section's cutting line ends.
-        let text = format_length(hi.y - lo.y);
+        let text = page.language.number(format_length(hi.y - lo.y));
         clearest(page, (0..8).map(|k| made(&|to| linear(to, b, v2(b.x, a.y), v2(0.0, -1.0), 12.0 + 7.0 * k as f64, &text))));
     }
     // Circles round one center each get a leader going a different way: up right, up left, down left, down right. Where that runs
@@ -421,7 +430,7 @@ pub(crate) fn automatic(page: &mut Page, p: &Placed, mut done: Vec<(Vec2, f64)>)
         let around = done.iter().filter(|(o, _)| o.dist(c.center) < tol).count();
         done.push((c.center, c.radius));
         if c.radius * p.scale >= 1.5 {
-            let (center, radius, text) = (p.sheet(c.center), c.radius * p.scale, format!("\u{D8}{}", format_length(2.0 * c.radius)));
+            let (center, radius, text) = (p.sheet(c.center), c.radius * p.scale, page.language.number(format!("\u{D8}{}", format_length(2.0 * c.radius))));
             let angles = (0..4).map(|k| ways[(around + k) % 4]).chain(between);
             let tries = [5.0, 10.0, 16.0, 24.0, 34.0].into_iter().flat_map(|out| angles.clone().map(move |way| (out, way)));
             clearest(page, tries.map(|(out, way)| made(&|to| leader(to, center, radius, out, true, false, &text, way))));

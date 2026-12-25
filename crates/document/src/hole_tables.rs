@@ -240,6 +240,21 @@ pub(super) fn find(name: &str) -> Result<Found> {
     })
 }
 
+/// The metric size of a screw this wide, in millimetres.
+pub(super) fn find_metric(diameter: f64) -> Result<Found> {
+    if let Some(s) = METRIC.iter().find(|s| (s.major - diameter).abs() < 1e-6) {
+        return find(s.name);
+    }
+    let below = METRIC.iter().rev().find(|s| s.major < diameter).map(|s| s.name);
+    let above = METRIC.iter().find(|s| s.major > diameter).map(|s| s.name);
+    let near = match (below, above) {
+        (Some(a), Some(b)) => format!("the nearest are {a} and {b}"),
+        (Some(a), None) => format!("the largest is {a}"),
+        (None, b) => format!("the smallest is {}", b.unwrap_or(METRIC[0].name)),
+    };
+    Err(Error::InvalidInput(format!("a hole's \"metric\" size comes to {}, and the tables have no M{}: {near}", up_to::short(diameter), up_to::short(diameter))))
+}
+
 fn find_in(name: &str) -> Option<Found> {
     let text = name.trim().to_ascii_uppercase();
     if let Some(s) = METRIC.iter().find(|s| s.name == text) {

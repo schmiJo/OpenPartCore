@@ -18,7 +18,7 @@ mkdir -p "$dir/schmishape/engine"
 cp -r "$from/src" "$from/Cargo.toml" "$from/Cargo.lock" "$dir/schmishape/engine/"
 verdict=ok
 for to in "" "--target wasm32-unknown-unknown"; do
-  (cd "$dir/schmishape/engine" && nice taskset -c 0-2 cargo build --release $to --target-dir "$target" 2>&1 | grep -E "^(error|warning: unused)|Finished" | head -20; exit "${PIPESTATUS[0]}") || verdict=fail
+  (cd "$dir/schmishape/engine" && nice -n 19 taskset -c 0-2 cargo build --release $to --target-dir "$target" 2>&1 | grep -E "^(error|warning: unused)|Finished" | head -20; exit "${PIPESTATUS[0]}") || verdict=fail
 done
 echo "schmishape=$verdict"
 [ $verdict = ok ]
