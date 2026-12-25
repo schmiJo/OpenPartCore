@@ -1150,6 +1150,10 @@ and each format's structure.
 - **A view that can't be drawn** is left off with a note: a section that misses the part on either side or only touches it, a
   detail or auxiliary view whose view isn't there. The cutting line of a section isn't drawn on a view whose break leaves its
   place out, or that it would cross at a slant, and a detail's circle isn't where a break runs into it; each is said.
+- **A section cuts each solid by itself,** so parts can touch or overlap, and hatches parts beside each other differently: up to the
+  right, up to the left, and each with its lines halfway between. Where parts overlap, both hatchings are drawn. One solid that
+  can't be cut leaves the view off, and the note says which it is. A sheet beside solids is trimmed and drawn; a section of nothing
+  but one sheet is refused.
 - **Dimensions** measure what the view shows, so on a view that isn't square to it a length or an angle is foreshortened,
   and nothing says so. A diameter or radius placed by a point needs its circle seen face on; one that names its face doesn't.
   One that a break cuts is refused, as is an angle across a break. Numbers have a decimal point in German too. An automatic

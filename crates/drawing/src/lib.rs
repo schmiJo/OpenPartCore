@@ -599,11 +599,16 @@ fn read_out(v: &View, seen: &Seen, notes: &mut Vec<String>) -> (Axis, Axis) {
 }
 
 /// Lays a drawing out on its sheet, from the body it shows. `locate` looks up a dimension's points given as references, and
-/// faces and edges are found on the body itself. A view that can't be drawn, such as a section that misses the part, is left
+/// faces and edges are found on the body itself, so a name with an `instance` is refused: that takes `page_of`. A view that can't be drawn, such as a section that misses the part, is left
 /// off with a note, and so is a dimension.
 pub fn page(drawing: &Drawing, body: &Body, locate: &dyn Fn(&Value) -> Result<Vec3>) -> Result<Page> {
     let names = Names::of(body);
-    let find = |v: &Value| find_on(body, v, &Default::default()).unwrap_or_else(|| locate(v).map(Found::Point));
+    let find = |v: &Value| {
+        if v.get("instance").is_some() {
+            return Err(Error::InvalidInput("\"instance\" can't be looked up here, on one body: an assembly's drawing is laid out by page_of, which is told how to find its parts".into()));
+        }
+        find_on(body, v, &Default::default()).unwrap_or_else(|| locate(v).map(Found::Point))
+    };
     page_of(drawing, &Shown { body, find: &find, name: &|t| names.name(t), threads: &[] })
 }
 
@@ -828,11 +833,14 @@ fn draw_view(page: &mut Page, p: &Placed) {
             page.line(Pen::Center, piece);
         }
     }
-    // Hatching on cut faces: thin lines at 45 degrees, 3 apart.
-    let tris = p.cut();
-    if !tris.is_empty() {
+    // Hatching on cut faces: thin lines at 45 degrees, 3 apart, leaning the other way on a part beside another.
+    for kind in 0..hlr::HATCHINGS {
+        let tris = p.cut(kind);
+        if tris.is_empty() {
+            continue;
+        }
         let mut lines = Page::default();
-        hatch(&mut lines, &tris, 3.0);
+        hatch(&mut lines, &tris, 3.0, kind);
         for (pen, line) in lines.lines {
             for piece in p.keep(line) {
                 page.line(pen, piece);
@@ -951,10 +959,13 @@ fn marks(drawing: &Drawing, placed: &[Placed], i: usize, ready: &[(&Dimension, R
     page
 }
 
-/// Hatches the area the triangles cover, with lines at 45 degrees `spacing` apart.
-fn hatch(page: &mut Page, tris: &[[Vec2; 3]], spacing: f64) {
-    // Along u = (1, 1) / sqrt 2, lines at v = (-1, 1) / sqrt 2 steps.
+/// Hatches the area the triangles cover, with lines at 45 degrees `spacing` apart: up to the right for the kinds 0 and 2, up
+/// to the left for 1 and 3, and halfway between the lines of the first two for the last two.
+fn hatch(page: &mut Page, tris: &[[Vec2; 3]], spacing: f64, kind: u8) {
+    // Along u = (1, 1) / sqrt 2, lines at v = (-1, 1) / sqrt 2 steps, or a quarter turn on.
     let (u, v) = (v2(1.0, 1.0) * std::f64::consts::FRAC_1_SQRT_2, v2(-1.0, 1.0) * std::f64::consts::FRAC_1_SQRT_2);
+    let (u, v) = if kind % 2 == 1 { (v, -u) } else { (u, v) };
+    let phase = if kind >= 2 { 0.5 } else { 0.0 };
     let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
     for t in tris {
         for p in t {
@@ -962,7 +973,7 @@ fn hatch(page: &mut Page, tris: &[[Vec2; 3]], spacing: f64) {
             hi = hi.max(p.dot(v));
         }
     }
-    let mut k = (lo / spacing).ceil();
+    let mut k = (lo / spacing - phase).ceil() + phase;
     while k * spacing <= hi {
         let at = k * spacing;
         // Where the line crosses each triangle, as a stretch along u, joined where they touch.

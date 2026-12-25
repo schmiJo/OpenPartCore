@@ -907,7 +907,7 @@ the front and the view from the right to its left, or `third_angle`, the other w
 | `top`, `bottom` | Down, or up, y up or down |
 | `left`, `right` | From -x, or +x, z up |
 | `iso` | From (1, -1, 1), z up |
-| `section` | The part cut by the plane through `point` square to `normal`, the half `normal` points to taken away, seen from that side, its cut faces hatched at 45 degrees, labelled `SECTION A-A` by its `letter`, with its cutting line on a view that sees the plane edge on |
+| `section` | The part cut by the plane through `point` square to `normal`, the half `normal` points to taken away, seen from that side, its cut faces hatched at 45 degrees, parts beside each other leaning different ways, labelled `SECTION A-A` by its `letter`, with its cutting line on a view that sees the plane edge on |
 | `detail` | At what's within a circle on the view `of`, about the model point `center`, `radius` in the model's units, the way that view looks. Twice that view's scale unless it has its own. The circle and `letter` are drawn on that view |
 | `auxiliary` | Against `normal`, which the view `of` must see across the sheet, such as a slanted face's normal, so that the face shows its true shape. It's turned as if folded off that view, where an arrow and its `letter` show which way it looks |
 

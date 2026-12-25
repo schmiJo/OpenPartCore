@@ -255,15 +255,16 @@ impl Placed<'_> {
         }
     }
 
-    /// The cut faces' triangles on the sheet, split where breaks take something out.
-    pub fn cut(&self) -> Vec<[Vec2; 3]> {
+    /// The cut faces' triangles on the sheet that get this kind of hatching, split where breaks take something out.
+    pub fn cut(&self, kind: u8) -> Vec<[Vec2; 3]> {
+        let ours = || self.lines.cut.iter().zip(&self.lines.hatching).filter(move |(_, k)| **k == kind).map(|(t, _)| t);
         let map = |t: [Vec2; 3]| [self.sheet(t[0]), self.sheet(t[1]), self.sheet(t[2])];
         if !self.broken() {
-            return self.lines.cut.iter().map(|t| map(*t)).collect();
+            return ours().map(|t| map(*t)).collect();
         }
         let mut out = Vec::new();
         for (lo, hi) in self.boxes() {
-            for t in &self.lines.cut {
+            for t in ours() {
                 let p = polygon_in_box(t, lo, hi);
                 for k in 2..p.len() {
                     out.push(map([p[0], p[k - 1], p[k]]));
