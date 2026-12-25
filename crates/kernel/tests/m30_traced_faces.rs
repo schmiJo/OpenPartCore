@@ -3,13 +3,20 @@
 //! them, or in closed form.
 
 use coreshape::boolean::boolean;
-use coreshape::profile::{Profile, SegGeom, Wire};
+use coreshape::profile::{PathBuilder, Profile, SegGeom, Wire};
 use coreshape::*;
 
 const T: f64 = 3.0;
 
 fn at(z: f64) -> Frame {
     Frame { origin: v3(0.0, 0.0, z), ..Frame::WORLD }
+}
+
+/// A circle drawn as four quarter arcs, whose joints the loft's corners go to: at 0, 90, 180 and 270 degrees, where these
+/// tests need the walls to stand upright. A whole circle is met straight out from the corners instead.
+fn quartered(r: f64) -> Profile {
+    let (o, places) = (v2(0.0, 0.0), [v2(0.0, r), v2(-r, 0.0), v2(0.0, -r), v2(r, 0.0)]);
+    Profile::new(places.into_iter().fold(PathBuilder::new(v2(r, 0.0)), |path, p| path.arc_to(p, o, true)).close())
 }
 
 /// A duct from 120 by 80 to a circle of radius 40, 100 up, before and after it's hollowed.
@@ -19,7 +26,7 @@ fn duct(place: &Frame) -> (Body, Body) {
 
 fn duct_of(across: [f64; 2], radius: f64, height: f64, wall: f64, place: &Frame) -> (Body, Body) {
     let square = Profile::new(Wire::rect_centered(across[0], across[1]));
-    let round = Profile::new(Wire::circle(v2(0.0, 0.0), radius));
+    let round = quartered(radius);
     let solid = loft(&[(&square, place.compose(&at(0.0))), (&round, place.compose(&at(height)))], 1).unwrap();
     let caps: Vec<usize> = (0..solid.faces.len()).filter(|&f| solid.faces[f].tag.slot < 2).collect();
     let hollow = coreshape::tweak::shell(&solid, &caps, wall, 2).unwrap();

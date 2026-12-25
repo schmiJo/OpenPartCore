@@ -18,6 +18,7 @@ use crate::topo::{Body, Coedge, FaceTag};
 use crate::validate::validate;
 use std::sync::Arc;
 
+use crate::loft_match::{cut_at, even_up, line_up, twist_of, Asked, Course};
 pub use crate::loft_tip::{loft_walls_to_point, WallSection};
 pub use crate::loft_sheet::{guide_misses, loft_open, loft_open_through, OpenSection};
 
@@ -111,6 +112,12 @@ impl Chain {
 
     pub(crate) fn start(&self) -> Vec3 {
         self.spans[0][0].point()
+    }
+
+    /// The point at a parameter.
+    pub(crate) fn at(&self, x: f64) -> Vec3 {
+        let k = self.breaks.partition_point(|b| *b <= x).clamp(1, self.spans.len()) - 1;
+        bezier_at(&self.spans[k], (x - self.breaks[k]) / (self.breaks[k + 1] - self.breaks[k])).point()
     }
 
     pub(crate) fn degree(&self) -> usize {
@@ -241,7 +248,7 @@ pub(crate) fn hm(a: Hom, b: Hom) -> Hom {
     Hom { a: a.a - b.a, w: a.w - b.w }
 }
 
-fn wire_centroid(chains: &[Chain]) -> Vec3 {
+pub(crate) fn wire_centroid(chains: &[Chain]) -> Vec3 {
     let mut sum = Vec3::ZERO;
     for c in chains {
         sum += c.start();
@@ -333,6 +340,60 @@ pub struct LoftOptions<'a> {
     pub guides: Vec<(&'a Wire, Frame)>,
     pub start: LoftEnd,
     pub end: LoftEnd,
+    /// Where each section's outline starts, one for each section, or none at all. The starts given lie on one line of the
+    /// loft, so that an edge runs from each to the next, and the rest of each outline follows round from there. A section
+    /// without one takes the place that turns least from its neighbours'. Not along guides, which say that already.
+    pub starts: Vec<Option<Vec3>>,
+}
+
+/// Which way a chain sets off, or comes in at its end.
+pub(crate) fn heading(c: &Chain, start: bool) -> Vec3 {
+    let h = if start { &c.spans[0] } else { &c.spans[c.spans.len() - 1] };
+    let (i, j) = if start { (0, 1) } else { (h.len() - 2, h.len() - 1) };
+    h[j].point() - h[i].point()
+}
+
+/// Which way, and how far, a place a set distance to the left of a line is from a place on it, for a distance of 1: at a
+/// corner, along the corner's own direction, as far as that takes to stay as far from both its sides.
+pub(crate) fn beside_line(line: &[Chain], p: Vec3, z: Vec3, tol: f64) -> Vec3 {
+    let (c, (x, _, _)) = line.iter().map(|c| c.closest(p)).enumerate().min_by(|a, b| a.1 .2.total_cmp(&b.1 .2)).unwrap();
+    let left = |c: &Chain, start: bool| z.cross(heading(c, start).normalized());
+    let round = line[line.len() - 1].start().dist(line[0].start()) > 0.0 && line[line.len() - 1].closest(line[0].start()).2 <= tol;
+    let near_start = x <= 1e-9 || line[c].start().dist(p) <= tol;
+    let end = line[c].closest(p).0 >= 1.0 - 1e-9;
+    let (a, b) = if near_start {
+        let last = if c > 0 { Some(c - 1) } else { round.then(|| line.len() - 1) };
+        (last.map(|l| left(&line[l], false)), Some(left(&line[c], true)))
+    } else if end {
+        let next = if c + 1 < line.len() { Some(c + 1) } else { round.then_some(0) };
+        (Some(left(&line[c], false)), next.map(|l| left(&line[l], true)))
+    } else {
+        let (_, after) = line[c].split_at(x);
+        (Some(left(&after, true)), None)
+    };
+    match (a, b) {
+        (Some(a), Some(b)) => (a + b) * (1.0 / (1.0 + a.dot(b))),
+        (Some(a), None) | (None, Some(a)) => a,
+        (None, None) => unreachable!("one is always there"),
+    }
+}
+
+/// The place on an outline a start was given at: the nearest, or a corner if there's one as near. It has to be on the
+/// outline to a thousandth of its size.
+pub(crate) fn start_on(line: &[Chain], p: Vec3, k: usize) -> std::result::Result<Vec3, String> {
+    if !p.is_finite() {
+        return Err(format!("section {k}'s start isn't a point"));
+    }
+    let points = || line.iter().flat_map(|c| c.spans.iter().flatten().map(|q| q.point()));
+    let (lo, hi) = points().fold((line[0].start(), line[0].start()), |(lo, hi), q| (lo.min(q), hi.max(q)));
+    let near = 1e-3 * lo.dist(hi);
+    let (_, on, off) = line.iter().map(|c| c.closest(p)).min_by(|a, b| a.2.total_cmp(&b.2)).unwrap();
+    if off > near {
+        return Err(format!("section {k}'s start has to be on its outline, and ({:.4}, {:.4}, {:.4}) is {off:.4} off it", p.x, p.y, p.z));
+    }
+    let n = line.len();
+    let corner = (0..n).filter(|&i| turns(heading(&line[(i + n - 1) % n], false), heading(&line[i], true))).map(|i| line[i].start()).filter(|c| c.dist(p) <= near);
+    Ok(corner.min_by(|a, b| a.dist(p).total_cmp(&b.dist(p))).unwrap_or(on))
 }
 
 /// Lofts through sections in order: each a profile on a frame's XY plane, each with the same number of holes.
@@ -1257,12 +1318,19 @@ pub(crate) fn loft_with(sections: &[Section], options: &LoftOptions, walls: Opti
     }
     // Each section's wires, as chains. A point's are made once it's known how many pieces the others have.
     let mut wires: Vec<Vec<Vec<Chain>>> = Vec::with_capacity(n);
+    // The same as they're drawn, with no long curve cut for the sake of its faces: each hole's or outline's, by section.
+    let mut whole: Vec<Vec<Vec<Chain>>> = vec![Vec::with_capacity(n); holes + 1];
     for s in sections {
         let mut list = Vec::with_capacity(holes + 1);
         if let Section::Outline(p, f) = s {
             for w in p.wires_for_faces() {
                 list.push(w.segs.iter().map(|s| Chain::of(s, f)).collect::<Result<Vec<_>>>()?);
             }
+            for (w, wire) in std::iter::once(&p.outer).chain(&p.holes).enumerate() {
+                whole[w].push(wire.segs.iter().map(|s| Chain::of(s, f)).collect::<Result<Vec<_>>>()?);
+            }
+        } else {
+            whole.iter_mut().for_each(|w| w.push(Vec::new()));
         }
         wires.push(list);
     }
@@ -1306,7 +1374,7 @@ pub(crate) fn loft_with(sections: &[Section], options: &LoftOptions, walls: Opti
             continue;
         }
         if area_vector(&section[0]).dot(direction(k)) < 0.0 {
-            for wire in section.iter_mut() {
+            for wire in section.iter_mut().chain(whole.iter_mut().map(|w| &mut w[k])) {
                 wire.reverse();
                 for c in wire.iter_mut() {
                     *c = c.reversed();
@@ -1314,6 +1382,7 @@ pub(crate) fn loft_with(sections: &[Section], options: &LoftOptions, walls: Opti
             }
         }
     }
+    let normals: Vec<Vec3> = wires.iter().map(|w| w.first().map_or(Vec3::ZERO, |w| area_vector(w).normalized())).collect();
 
     sections_keep_apart(&wires, closed)?;
 
@@ -1334,6 +1403,38 @@ pub(crate) fn loft_with(sections: &[Section], options: &LoftOptions, walls: Opti
         Some(w) => w.drawn.iter().map(|(wire, f)| wire.segs.iter().map(|s| Chain::of(s, f)).collect::<Result<Vec<_>>>()).collect::<Result<_>>()?,
         None => Vec::new(),
     };
+    // Where each outline starts, if that was given: for a wall, beside the place on what was drawn.
+    let mut starts: Vec<Option<Vec3>> = vec![None; n];
+    if options.starts.iter().any(|s| s.is_some()) {
+        if options.starts.len() != n {
+            return bad(format!("it has {n} sections and starts for {}", options.starts.len()));
+        }
+        if guided {
+            return bad("its sections' starts can't be given along with guides, which already say what goes with what".into());
+        }
+        for (k, p) in options.starts.iter().enumerate() {
+            let Some(p) = *p else { continue };
+            if is_point[k] {
+                return bad(format!("section {k} is a point, which has no outline to start on"));
+            }
+            let line = drawn.get(k).unwrap_or(&whole[0][k]);
+            let on = match start_on(line, p, k) {
+                Ok(on) => on,
+                Err(why) => return bad(why),
+            };
+            starts[k] = Some(match walls {
+                None => on,
+                Some(w) => {
+                    let m = beside_line(line, on, w.drawn[k].1.z, tol);
+                    let off = |q: Vec3| wires[k][0].iter().map(|c| c.closest(q).2).fold(f64::INFINITY, f64::min);
+                    match [on + m * w.left, on - m * w.right].into_iter().find(|q| off(*q) <= 2.0 * tol) {
+                        Some(q) => q,
+                        None => return bad(format!("section {k}'s start is where the wall's side doesn't run beside the outline, as at a corner cut away")),
+                    }
+                }
+            });
+        }
+    }
     // Each wire's own guides, and the piece of it each starts.
     let mut guides_of: Vec<Vec<Guide>> = vec![Vec::new(); holes + 1];
     let mut starts_of: Vec<Vec<usize>> = vec![Vec::new(); holes + 1];
@@ -1361,32 +1462,7 @@ pub(crate) fn loft_with(sections: &[Section], options: &LoftOptions, walls: Opti
                     let mut beside: Vec<[Vec3; 2]> = Vec::with_capacity(n);
                     for k in 0..n {
                         let p = guide.point(guide.at[k]);
-                        let z = w.drawn[k].1.z;
-                        let line = &drawn[k];
-                        let (c, (x, _, _)) = line.iter().map(|c| c.closest(p)).enumerate().min_by(|a, b| a.1 .2.total_cmp(&b.1 .2)).unwrap();
-                        let left = |c: &Chain, start: bool| {
-                            let h = if start { &c.spans[0] } else { &c.spans[c.spans.len() - 1] };
-                            let (i, j) = if start { (0, 1) } else { (h.len() - 2, h.len() - 1) };
-                            z.cross((h[j].point() - h[i].point()).normalized())
-                        };
-                        let round = line[line.len() - 1].start().dist(line[0].start()) > 0.0 && line[line.len() - 1].closest(line[0].start()).2 <= tol;
-                        let near_start = x <= 1e-9 || line[c].start().dist(p) <= tol;
-                        let end = line[c].closest(p).0 >= 1.0 - 1e-9;
-                        let (a, b) = if near_start {
-                            let last = if c > 0 { Some(c - 1) } else { round.then(|| line.len() - 1) };
-                            (last.map(|l| left(&line[l], false)), Some(left(&line[c], true)))
-                        } else if end {
-                            let next = if c + 1 < line.len() { Some(c + 1) } else { round.then_some(0) };
-                            (Some(left(&line[c], false)), next.map(|l| left(&line[l], true)))
-                        } else {
-                            let (_, after) = line[c].split_at(x);
-                            (Some(left(&after, true)), None)
-                        };
-                        let m = match (a, b) {
-                            (Some(a), Some(b)) => (a + b) * (1.0 / (1.0 + a.dot(b))),
-                            (Some(a), None) | (None, Some(a)) => a,
-                            (None, None) => unreachable!("one is always there"),
-                        };
+                        let m = beside_line(&drawn[k], p, w.drawn[k].1.z, tol);
                         beside.push([m * w.left, m * -w.right]);
                     }
                     for side in 0..2 {
@@ -1429,65 +1505,29 @@ pub(crate) fn loft_with(sections: &[Section], options: &LoftOptions, walls: Opti
             continue;
         }
         // Each outline cut where the guides meet it, unless that's a corner already.
+        let meets: Vec<Vec<Vec3>> = (0..n).map(|k| if is_point[k] { Vec::new() } else { guides.iter().map(|g| g.meets(k)).collect() }).collect();
+        let before: Vec<Vec<Chain>> = (0..n).map(|k| wires[k].get(w).cloned().unwrap_or_default()).collect();
+        let mut cuts = Vec::with_capacity(outlines.len());
         for &k in &outlines {
-            let wire = &mut wires[k][w];
-            let mut corners = Vec::with_capacity(guides.len());
-            for g in guides {
-                let p = g.meets(k);
-                let (c, (x, q, _)) = wire.iter().map(|c| c.closest(p)).enumerate().min_by(|a, b| a.1 .2.total_cmp(&b.1 .2)).unwrap();
-                let len = wire.len();
-                if q.dist(wire[c].start()) <= tol || x <= 1e-9 {
-                    corners.push(wire[c].start());
-                } else if q.dist(wire[(c + 1) % len].start()) <= tol || x >= 1.0 - 1e-9 {
-                    corners.push(wire[(c + 1) % len].start());
-                } else {
-                    let (a, b) = wire[c].split_at(x);
-                    corners.push(b.start());
-                    wire[c] = a;
-                    wire.insert(c + 1, b);
-                }
-            }
-            let index = |wire: &[Chain], p: Vec3| (0..wire.len()).min_by(|&a, &b| wire[a].start().dist(p).total_cmp(&wire[b].start().dist(p))).unwrap();
-            let first = index(wire, corners[0]);
-            wire.rotate_left(first);
-            let at: Vec<usize> = corners.iter().map(|c| index(wire, *c)).collect();
-            if at.windows(2).any(|w| w[1] <= w[0]) {
+            let mut wire = std::mem::take(&mut wires[k][w]);
+            let Some(at) = cut_at(&mut wire, &meets[k], tol) else {
                 return bad(format!("the guides meet section {k}'s outline in a different order from the first's, or two meet it at one place"));
-            }
+            };
+            cuts.push((wire, at));
         }
         // Between each two guides, the same number of pieces in every section, by cutting the longest.
-        let gcount = guides.len();
-        let groups_of = |wire: &[Chain], at: &[usize]| -> Vec<Vec<Chain>> {
-            (0..at.len()).map(|g| wire[at[g]..if g + 1 < at.len() { at[g + 1] } else { wire.len() }].to_vec()).collect()
-        };
-        let mut split: Vec<Option<Vec<Vec<Chain>>>> = vec![None; n];
-        for &k in &outlines {
-            let wire = &wires[k][w];
-            let corners: Vec<Vec3> = guides.iter().map(|g| g.meets(k)).collect();
-            let at: Vec<usize> = corners
-                .iter()
-                .map(|p| (0..wire.len()).min_by(|&a, &b| wire[a].start().dist(*p).total_cmp(&wire[b].start().dist(*p))).unwrap())
-                .collect();
-            split[k] = Some(groups_of(wire, &at));
+        let mut guide_at = even_up(&mut cuts);
+        let mut plain = vec![Vec::new(); n];
+        for (&k, (wire, _)) in outlines.iter().zip(cuts) {
+            plain[k] = wire;
         }
-        let mut guide_at = Vec::with_capacity(gcount);
-        let mut start = 0;
-        for g in 0..gcount {
-            let count = outlines.iter().map(|&k| split[k].as_ref().unwrap()[g].len()).max().unwrap_or(1);
-            for &k in &outlines {
-                let group = &mut split[k].as_mut().unwrap()[g];
-                while group.len() < count {
-                    let longest = (0..group.len()).max_by(|&a, &b| group[a].length().total_cmp(&group[b].length())).unwrap();
-                    let (a, b) = group[longest].halves();
-                    group[longest] = a;
-                    group.insert(longest + 1, b);
-                }
-            }
-            guide_at.push(start);
-            start += count;
+        let course = Course { outlines: &outlines, normals: &normals, centers: &centers, params: &params, closed, tol };
+        let asked = Asked { wires: &before, whole: &whole[w], places: Some(&meets), plain: Some((&plain, &guide_at)), follow: None };
+        if let Some(better) = course.matched(&asked) {
+            (plain, guide_at) = (better.wires, better.marks);
         }
         for &k in &outlines {
-            wires[k][w] = split[k].take().unwrap().into_iter().flatten().collect();
+            wires[k][w] = std::mem::take(&mut plain[k]);
         }
         starts_of[w] = guide_at;
     }
@@ -1502,18 +1542,8 @@ pub(crate) fn loft_with(sections: &[Section], options: &LoftOptions, walls: Opti
     let mut all_patches: Vec<Vec<Vec<Arc<Patch>>>> = vec![Vec::with_capacity(holes + 1); bands.len()];
     // How far the outline turns from each section to the one before it, which its holes follow.
     let mut twists = vec![0.0; wires.len()];
-    let twist_of = |last: &[Chain], this: &[Chain], axis: Vec3, r: usize| -> f64 {
-        let count = last.len();
-        let (ca, cb) = (wire_centroid(last), wire_centroid(this));
-        let flat = |v: Vec3| v - axis * v.dot(axis);
-        let sum: f64 = (0..count)
-            .map(|i| {
-                let (a, b) = (flat(last[i].start() - ca), flat(this[(i + r) % count].start() - cb));
-                axis.dot(a.cross(b)).atan2(a.dot(b))
-            })
-            .sum();
-        sum / count as f64
-    };
+    // How far each section was made to turn from the first by the starts it was given, which its holes follow too.
+    let mut made_to = vec![0.0; n];
     let legs = params.len() - 1;
     for w in 0..=holes {
         let (guides, guide_at) = (&guides_of[w], &starts_of[w]);
@@ -1526,49 +1556,51 @@ pub(crate) fn loft_with(sections: &[Section], options: &LoftOptions, walls: Opti
                 }
             }
         } else {
-            // The same number of pieces in every section, by cutting the longest.
-            let count = outlines.iter().map(|&k| wires[k][w].len()).max().unwrap_or(0);
-            for &k in &outlines {
-                let wire = &mut wires[k][w];
-                while wire.len() < count {
-                    let longest = (0..wire.len()).max_by(|&a, &b| wire[a].length().total_cmp(&wire[b].length())).unwrap();
-                    let (a, b) = wire[longest].halves();
-                    wire[longest] = a;
-                    wire.insert(longest + 1, b);
+            let before: Vec<Vec<Chain>> = (0..n).map(|k| wires[k].get(w).cloned().unwrap_or_default()).collect();
+            let mut own: Vec<Vec<Chain>> = outlines.iter().map(|&k| before[k].clone()).collect();
+            let places: Vec<Vec3> = outlines.iter().map(|&k| centers[k]).collect();
+            let follow: Vec<f64> = outlines.iter().map(|&k| twists[k]).collect();
+            let turned = line_up(&mut own, &places, (w > 0).then_some(&follow));
+            if w == 0 {
+                outlines.iter().zip(turned).for_each(|(&k, t)| twists[k] = t);
+            }
+            let mut plain = vec![Vec::new(); n];
+            for (&k, wire) in outlines.iter().zip(own) {
+                plain[k] = wire;
+            }
+            let course = Course { outlines: &outlines, normals: &normals, centers: &centers, params: &params, closed, tol };
+            let mut changed = false;
+            {
+                let outer: Vec<Vec<Chain>> = if w > 0 { wires.iter().map(|s| s.first().cloned().unwrap_or_default()).collect() } else { Vec::new() };
+                let follow = (w > 0).then_some((&twists[..], &made_to[..], [&outer[..], &whole[0][..]]));
+                let asked = Asked { wires: &before, whole: &whole[w], places: None, plain: Some((&plain, &[0])), follow };
+                if let Some(better) = course.matched(&asked) {
+                    plain = better.wires;
+                    changed = true;
                 }
             }
-            // Each section starts at the piece closest to where the last one started, so the sides don't twist.
-            for k in 1..n {
-                if is_point[k] || is_point[k - 1] {
-                    continue;
+            if w == 0 && starts.iter().any(|s| s.is_some()) {
+                // The starts given, unless an edge runs through them all as it is.
+                let through = (0..plain[outlines[0]].len()).any(|i| outlines.iter().all(|&k| starts[k].is_none_or(|p| plain[k][i].start().dist(p) <= tol)));
+                if !through {
+                    let (places, turned) = course.starts(&whole[0], &starts);
+                    let asked = Asked { wires: &before, whole: &whole[0], places: Some(&places), plain: None, follow: None };
+                    let Some(better) = course.matched(&asked) else {
+                        return bad("its sections can't be matched from the starts they were given".into());
+                    };
+                    plain = better.wires;
+                    made_to = turned;
+                    changed = true;
                 }
-                let axis = (centers[k] - centers[k - 1]).normalized();
-                let (before, after) = wires.split_at_mut(k);
-                let (last, this) = (&before[k - 1][w], &mut after[0][w]);
-                let (ca, cb) = (wire_centroid(last), wire_centroid(this));
-                let cost = |r: usize| -> f64 { (0..count).map(|i| ((this[(i + r) % count].start() - cb) - (last[i].start() - ca)).norm2()).sum() };
-                let costs: Vec<f64> = (0..count).map(cost).collect();
-                let turns: Vec<f64> = (0..count).map(|r| twist_of(last, this, axis, r)).collect();
-                // The smaller twist, or the clockwise one where they're the same size, as a square's going to a circle are. Either
-                // would do; clockwise is what rounding happened to choose for the lofts this kernel's demos and tests have.
-                let by_twist = |a: f64, b: f64| if (a.abs() - b.abs()).abs() <= 1e-9 { a.total_cmp(&b) } else { a.abs().total_cmp(&b.abs()) };
-                let best = if w == 0 {
-                    // Starts that fit as well as each other, as a rectangle's corners do a circle's, can't be told apart by how well
-                    // they fit, and rounding would choose. They go by their twist, so that outlines lofted side by side, as a thin
-                    // loft's are, twist alike.
-                    let least = costs.iter().copied().fold(f64::INFINITY, f64::min);
-                    let scale = costs.iter().copied().fold(0.0, f64::max);
-                    (0..count).filter(|&r| costs[r] <= least + 1e-9 * scale).min_by(|&a, &b| by_twist(turns[a], turns[b])).unwrap_or(0)
-                } else {
-                    // A hole twists as the outline does, so that the wall between them doesn't.
-                    (0..count)
-                        .min_by(|&a, &b| by_twist(turns[a] - twists[k], turns[b] - twists[k]).then(costs[a].total_cmp(&costs[b])))
-                        .unwrap_or(0)
-                };
-                if w == 0 {
-                    twists[k] = turns[best];
+            }
+            if changed && w == 0 {
+                for pair in outlines.windows(2) {
+                    let (j, k) = (pair[0], pair[1]);
+                    twists[k] = twist_of(&plain[j], &plain[k], (centers[k] - centers[j]).normalized(), 0);
                 }
-                this.rotate_left(best);
+            }
+            for &k in &outlines {
+                wires[k][w] = std::mem::take(&mut plain[k]);
             }
         }
         let count = wires[outlines[0]][w].len();

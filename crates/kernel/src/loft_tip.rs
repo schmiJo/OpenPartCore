@@ -192,15 +192,39 @@ pub fn loft_walls_to_point(sections: &[WallSection], from: Option<Vec3>, to: Opt
     if let Some(k) = sections.iter().position(|s| s.ring.holes.len() != 1) {
         return bad(format!("a wall along an open curve can't go to a point, as it's as thick there as anywhere: section {k} is one"));
     }
-    let through = |outline: &dyn Fn(&WallSection) -> Profile, tips: [Option<Vec3>; 2]| -> Result<(Body, Vec<Arc<Patch>>)> {
+    if !options.starts.is_empty() && options.starts.len() != sections.len() {
+        return bad(format!("it has {} sections and starts for {}", sections.len(), options.starts.len()));
+    }
+    // Where each outline starts, if that was given, on the side of the wall that's `by` inside what's drawn.
+    let starts = |by: f64| -> Result<Vec<Option<Vec3>>> {
+        if options.starts.iter().all(|s| s.is_none()) {
+            return Ok(Vec::new());
+        }
+        let mut list = vec![None; usize::from(from.is_some())];
+        for (k, (s, p)) in sections.iter().zip(&options.starts).enumerate() {
+            let Some(p) = *p else {
+                list.push(None);
+                continue;
+            };
+            let line = s.drawn.segs.iter().map(|x| Chain::of(x, &s.frame)).collect::<Result<Vec<_>>>()?;
+            let on = start_on(&line, p, k).or_else(bad)?;
+            let inward = if s.drawn.signed_area() < 0.0 { -by } else { by };
+            let size = line.iter().map(|c| c.length()).sum::<f64>().max(1.0);
+            list.push(Some(on + beside_line(&line, on, s.frame.z, 1e-6 * size) * inward));
+        }
+        list.extend(to.map(|_| None));
+        Ok(list)
+    };
+    let through = |outline: &dyn Fn(&WallSection) -> Profile, tips: [Option<Vec3>; 2], by: f64| -> Result<(Body, Vec<Arc<Patch>>)> {
+        let options = LoftOptions { starts: starts(by)?, ..options.clone() };
         let outlines: Vec<Profile> = sections.iter().map(outline).collect();
         let mut list: Vec<Section> = tips[0].iter().map(|p| Section::Point(*p)).collect();
         list.extend(outlines.iter().zip(sections).map(|(p, s)| Section::Outline(p, s.frame)));
         list.extend(tips[1].iter().map(|p| Section::Point(*p)));
-        loft_with(&list, options, None, feature)
+        loft_with(&list, &options, None, feature)
     };
     let tips = [from, to];
-    let (_, drawn) = through(&|s| Profile::new(s.drawn.clone()), tips)?;
+    let (_, drawn) = through(&|s| Profile::new(s.drawn.clone()), tips, 0.0)?;
     // Each side's own points, `by` inside what's drawn, or outside it if that's negative.
     let own = |by: f64| -> Result<[Option<Vec3>; 2]> {
         let mut out = [None, None];
@@ -229,8 +253,8 @@ pub fn loft_walls_to_point(sections: &[WallSection], from: Option<Vec3>, to: Opt
         }
         Ok(out)
     };
-    let (inner, inner_sides) = through(&|s| Profile::new(s.ring.holes[0].reversed()), own(inside)?)?;
-    let (outer, _) = through(&|s| Profile::new(s.ring.outer.clone()), own(-outside)?)?;
+    let (inner, inner_sides) = through(&|s| Profile::new(s.ring.holes[0].reversed()), own(inside)?, inside)?;
+    let (outer, _) = through(&|s| Profile::new(s.ring.outer.clone()), own(-outside)?, -outside)?;
     stays_inside(sections, &inner_sides, &outer)?;
 
     // The outer solid with the inner one turned inside out in it. Where both have a cap they have it on one plane, and it's

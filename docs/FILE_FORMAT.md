@@ -84,7 +84,7 @@ Common fields: `id`, `name`, `suppressed` (default false), `bodies` (default all
 | `join` | `edges`, one at the end of each of two sheet metal walls, `bend_radius` (default the part's) and `bends`. See [Sheet metal](#sheet-metal) |
 | `rip` | `sketch`, holding lines on the plane of a sheet metal wall, and `gap` (default the part's minimal gap). See [Sheet metal](#sheet-metal) |
 | `extrude` | `sketch`, `length`, `start` (default 0), `mode` (default `add`), and optionally `regions`, `faces`, `end`, `opposite` and `thin`: see [below](#extrude-regions-and-ends) and [Thin walls](#thin-walls) |
-| `loft` | `sections`, in order, each a sketch id, for a sketch holding one outline, or a region `{"sketch": 2, "region": "r..."}`, so that one sketch with several outlines can feed it, and `mode`. Straight between two, and a smooth cubic through three or more. A region that has gone fails the feature, saying what's there. Optionally `thin`: see [Thin walls](#thin-walls), and the options in [Lofts](#lofts) below: to a point, round in a ring, along guides, and square or rounded ends |
+| `loft` | `sections`, in order, each a sketch id, for a sketch holding one outline, or a region `{"sketch": 2, "region": "r..."}`, so that one sketch with several outlines can feed it, and `mode`. Either form can say where the section [starts](#lofts): `{"sketch": 2, "start": [15, 0, 40]}`. Straight between two, and a smooth cubic through three or more. A region that has gone fails the feature, saying what's there. Optionally `thin`: see [Thin walls](#thin-walls), and the options in [Lofts](#lofts) below: to a point, round in a ring, along guides, and square or rounded ends |
 | `revolve` | `sketch`, `degrees` (default 360), `mode`, and `axis`: `{"point": [x, y], "direction": [dx, dy]}`, a line in the sketch's plane, in its coordinates, to turn around as drawn, right-handed around its direction, or any [line](#planes) lying in the sketch's plane, which the revolve then follows: `{"sketch": 3, "line": 7}` for a line of its sketch, or a straight edge. One out of the plane is refused, saying how far off it is. Without an `axis`, profile x is the distance from the sketch's Z axis, and profile y the height along it. Optionally `regions`, as an extrude has them: see [below](#extrude-regions-and-ends), and `thin`: see [Thin walls](#thin-walls) |
 | `sweep` | `sketch`, `path`, `mode`, and optionally `thin`: see [Thin walls](#thin-walls). `path` is a list of steps, `{"sketch": 5}` or `{"edges": selection}`, and one of `orientation`, `twist_degrees`, `twist_turns`, `guide` or `keep_to_face` can say how the profile turns along it: see below |
 | `helix` | `sketch`, `pitch` (how far along the axis one turn goes), `turns`, `point` (default origin) and `axis` (default +z) for the axis, or `axis` alone naming any [line](#planes), which it then follows, `left_handed` (default false), `mode`. The sketch can hold the axis, for a spring or a thread, or lie across it, for a twisted bar |
@@ -522,6 +522,27 @@ Besides `sections`, a loft can take:
 { "id": 10, "type": "loft", "sections": [5, 6, 7, 8], "closed": true }
 { "id": 11, "type": "loft", "sections": [5, 6], "guides": [12], "start": {"normal": 1.5} }
 ```
+
+**What goes with what.** A loft matches its sections by itself. Corners go to corners, by the turn that fits best. To a circle
+or an ellipse they go straight out: to the place at the angle the corner is at round its own section's middle, so a square to
+a circle has no twist, whichever way either was drawn. To another smooth outline, such as a rounded rectangle, they do too,
+and its own joints go straight out to the sides of the outline with corners, so a rectangle to a rounded rectangle has twelve
+sides. A smooth outline with exactly as many joints as the other has corners is matched to it one to one.
+
+To turn a loft from there, give a section a `start`: a point on its outer outline, written as `from` and `to` are.
+
+```json
+{ "id": 14, "type": "loft", "sections": [5, {"sketch": 6, "start": [15, 0, 40]}] }
+{ "id": 15, "type": "loft", "sections": [{"sketch": 5, "start": {"faces": ["f2:side.0", "f2:side.1", "f2:end"]}}, {"sketch": 6, "region": "r...", "start": {"sketch": 6, "point": "7"}}] }
+```
+
+An edge of the loft runs from each start to the next section's, and the rest of each outline, and its holes, follow round from
+there. The point has to be on the outline to a thousandth of the outline's size. The nearest place on it is taken, or a corner
+that's that near. One section's is enough: a section without one takes its corner that turns least from its neighbours', or if
+it's smooth, the place that does. So a square to a circle is turned by the circle's `start` alone, and a `start` where the loft
+goes anyway changes nothing. A thin loft takes starts on what's drawn, and turns both sides of its wall. They're refused along
+with `guides`, which already say what goes with what, between open curves, which are matched by their ends, and on a thin loft
+through several outlines a section or along open curves.
 
 The sections are still gone through exactly: guides bend what's between them, and set ends only change how it leaves
 them. A loft leaves an end the way its guides do, so with a `normal` end every guide has to leave that section square, and

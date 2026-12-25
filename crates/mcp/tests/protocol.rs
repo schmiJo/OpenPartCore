@@ -1537,7 +1537,7 @@ fn a_nozzle_taken_out_a_quarter_is_measured_closely() {
     assert!(!lofted.contains("only good to within"), "{lofted}");
     let moved = c.ok("feature_add", r#"{"feature":{"type":"offset","distance":0.25}}"#);
     assert!(!moved.contains("only good to within"), "{moved}");
-    assert!((volume(&moved) - 83201.6473).abs() < 0.01, "{moved}");
+    assert!((volume(&moved) - 85681.7275).abs() < 0.01, "{moved}");
     let mut c = Client::start(&folder("certain"));
     c.ok("feature_add", r#"{"feature":{"type":"solid","shape":"box","dx":40,"dy":30,"dz":12}}"#);
     let moved = c.ok("feature_add", r#"{"feature":{"type":"offset","distance":0.25}}"#);

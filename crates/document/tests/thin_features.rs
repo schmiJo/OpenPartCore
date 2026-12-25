@@ -300,6 +300,14 @@ fn a_constrained_sketchs_curves_drive_a_thin_revolve_sweep_and_loft() {
     near(vol(&ok(&mut doc)), (25.0 + 30.0) * 1.0 * 10.0, "a lofted wall, thinner");
 }
 
+/// A circle drawn as four quarter arcs, whose joints the loft's corners go to, at 0, 90, 180 and 270 degrees. A whole circle
+/// is met straight out from the corners instead.
+fn quartered(r: f64) -> Shape {
+    let at = |x: f64, y: f64| [x.into(), y.into()];
+    let arc = |x: f64, y: f64| Move::Arc { to: at(x, y), center: at(0.0, 0.0), ccw: true };
+    Shape::Path { start: at(r, 0.0), moves: vec![arc(0.0, r), arc(-r, 0.0), arc(0.0, -r), arc(r, 0.0)] }
+}
+
 #[test]
 fn a_thin_loft_from_a_rectangle_to_a_circle_twists_both_its_sides_alike() {
     // A rectangle's corners fit a circle's quarters as well one way round as the other, so a loft twists one way or the other
@@ -312,10 +320,11 @@ fn a_thin_loft_from_a_rectangle_to_a_circle_twists_both_its_sides_alike() {
         feature(&mut doc, &format!(r#"{{"type": "loft", "sections": [{}, {}]{thin}}}"#, a.0, b.0));
         vol(&ok(&mut doc))
     };
+    // The circle is drawn as quarters, which is what the corners go to.
     for t in [1.5, 0.2] {
-        let wall = loft(Shape::rect(-20.0, -12.0, 40.0, 24.0), Shape::circle(0.0, 0.0, 10.0), &format!(r#", "thin": {{"thickness": {t}}}"#));
-        let outside = loft(Shape::rect(-20.0, -12.0, 40.0, 24.0), Shape::circle(0.0, 0.0, 10.0), "");
-        let inside = loft(Shape::rect(-20.0 + t, -12.0 + t, 40.0 - 2.0 * t, 24.0 - 2.0 * t), Shape::circle(0.0, 0.0, 10.0 - t), "");
+        let wall = loft(Shape::rect(-20.0, -12.0, 40.0, 24.0), quartered(10.0), &format!(r#", "thin": {{"thickness": {t}}}"#));
+        let outside = loft(Shape::rect(-20.0, -12.0, 40.0, 24.0), quartered(10.0), "");
+        let inside = loft(Shape::rect(-20.0 + t, -12.0 + t, 40.0 - 2.0 * t, 24.0 - 2.0 * t), quartered(10.0 - t), "");
         near(wall, outside - inside, &format!("a duct {t} thick"));
     }
 }

@@ -362,10 +362,25 @@ fn a_ray_just_grazing_a_face_is_found_however_the_search_splits() {
     // found depended on where the range happened to be halved: it was missed for some ranges and found for others, and
     // missing it puts a point on the wrong side of the part.
     use coreshape::boolean::roots::{curve_surface_contact, Contact};
-    let (a, _, _) = fuzz::make_pair(fuzz::Category::Lofts, 535);
-    let a = a.unwrap();
-    let side = &a.faces[2].surface;
-    assert!(matches!(side, Surface::Free { .. }));
+    // The side as it was then, written out: that loft's sections are matched another way since.
+    let points = vec![
+        v3(-3.915445439910414, -0.9701453041523455, -3.1133705396795412),
+        v3(2.2628815506292925, -2.8643878658669335, -2.4440050142749494),
+        v3(-0.805589095919539, -6.023526591490861, -4.337828929386802),
+        v3(0.37734598194688684, -8.958191164074854, -4.1246082219122036),
+        v3(-0.894180548271871, -0.32200279381974306, -2.591025185555325),
+        v3(8.78419753486729, -4.092723745690264, -1.7595933129981285),
+        v3(1.9452830587740133, -5.042846355188208, -3.6301925777041673),
+        v3(3.545924975775556, -8.317978775396298, -3.646328177404561),
+        v3(2.1270843433666724, 0.3261397165128592, -2.0686798314311092),
+        v3(-0.377894337070418, -3.869310512912961, 3.073476094987534),
+        v3(4.062481858968624, -5.745213088894251, -3.082481966042647),
+        v3(3.086545849900001, -8.35557154401608, -0.5526460937814188),
+    ];
+    let weights = vec![1.0, 1.0000000000000007, 0.9999999999999997, 1.0, 1.0, 0.357448845280615, 0.859894140133706, 0.7071067811865476, 1.0, 1.0000000000000007, 0.9999999999999997, 1.0];
+    let knots = (vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]);
+    let patch = coreshape::patch::Patch::new((2, 3), knots, (3, 4), points, weights).unwrap();
+    let side = &Surface::Free { frame: Frame::WORLD, patch: std::sync::Arc::new(patch) };
     let p = v3(0.8812852273679779, -1.028045287957955, -3.2238168405652745);
     let d = v3(0.18768005948148636, -0.1436767815181769, 0.9716651572046844);
     let ray = Curve::Line { origin: p, dir: d };
@@ -417,7 +432,9 @@ fn a_ray_solved_for_agrees_with_one_traced() {
 fn cuts_along_a_lofts_sides_ends_come_through() {
     // Two of the loft fuzz's cases, refused for an outline crossing itself while an unmoved patch carried on past its side
     // another way than its own slopes go, which put a kink in its chart right where the loft's ends run along it.
-    for (seed, volumes) in [(152, [120.75691390, 109.68895175, 0.46023481]), (369, [209.22902141, 86.65052953, 31.32452842])] {
+    for (seed, volumes) in [(152, [121.98568599, 110.91772383, 0.51736325]), (369, [207.63723134, 85.05873946, 31.62663546])] {
+        // The volumes are from after the sections were matched straight out from their corners, on 2026-12-25, which changed
+        // both lofts by about a percent. 2,000 points tried against each came out on the right side.
         let (a, b, _) = coreshape::fuzz::make_pair(coreshape::fuzz::Category::Lofts, seed);
         let (a, b) = (a.unwrap(), b.unwrap());
         let made = [union(&a, &b), subtract(&a, &b), intersect(&a, &b)].map(|r| mass_properties(&r.unwrap_or_else(|e| panic!("{seed}: {e}"))).volume);
