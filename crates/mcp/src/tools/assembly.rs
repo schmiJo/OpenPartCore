@@ -31,7 +31,7 @@ pub(super) const TOOLS: &[(&str, &str, &str, &str)] = &[
     ("relation_delete", "Deletes a relation. Then solves.", r#"{"id": {"type": "integer"}}"#, r#"["id"]"#),
     ("assembly_solve", "Solves the selected assembly, or another by its tab, and gives where every part is, how many ways it can still move, each mate's values, and which mates can't be met and why. A part that has changed brings what's mated to it along.", r#"{"tab": {"type": "integer"}}"#, "[]"),
     ("assembly_drag", "Moves an instance toward where it's wanted, as far as its mates let it. Either a point on it, in its part's coordinates, to a place in the assembly, or its whole pose.", r#"{"instance": {"description": "An instance's id, or a list of ids to reach into a sub-assembly."}, "point": {"type": "array"}, "to": {"type": "array"}, "pose": {"type": "object"}}"#, r#"["instance"]"#),
-    ("interference_check", "Which parts in the assembly are in the same place as each other, with the volume they share, and any pair it couldn't tell about. Parts that only touch don't count.", r#"{"tab": {"type": "integer"}}"#, "[]"),
+    ("interference_check", "Which parts in the assembly are in the same place as each other, with the volume they share, and any pair it couldn't tell about. Parts that only touch don't count, nor do parts that a move of 0.000002 mm would take out of each other. Where a part had to be moved slightly to tell, \"off_by\" is the most the volume can be off by.", r#"{"tab": {"type": "integer"}}"#, "[]"),
     ("bom", "A bill of materials: each part, how many times it's used however deep, and its volume and area.", r#"{"tab": {"type": "integer"}}"#, "[]"),
     ("pattern_add", "Copies instances in a row or round an axis, as Onshape's assembly pattern does: linear, spacing apart along the axis, or circular, degrees apart round it, count in all with the instances themselves the first. The axis is {\"point\": [x, y, z], \"direction\": [x, y, z]} in the assembly, or {\"connector\": id}, whose z axis follows its part. The copies follow the instances wherever they're mated, and can't be mated themselves. Then solves.", r#"{"of": {"type": "array", "description": "Top-level instance ids."}, "type": {"type": "string", "enum": ["linear", "circular"]}, "axis": {"type": "object"}, "spacing": {"type": "number"}, "degrees": {"type": "number"}, "count": {"type": "integer"}}"#, r#"["of", "type", "axis", "count"]"#),
     ("replicate_add", "Puts a copy of instances at each more place like the connector they're mated at, as Onshape's replicate puts a bolt in every hole of one size. By default the places are every other face of the connector's instance like the connector's face: a cylinder of the same radius and the same way, a ball of the same radius, or a flat face facing the same way. Or give them in \"at\", each an \"on\" as connector_add takes. The copies follow that part. Then solves.", r#"{"of": {"type": "array", "description": "Top-level instance ids."}, "connector": {"type": "integer"}, "at": {"type": "array"}}"#, r#"["of", "connector"]"#),
@@ -654,7 +654,15 @@ impl Session {
                 let tab = self.tab_arg(args)?;
                 let (found, unknown) = self.with_project(|p| p.interferences(tab)).map_err(e)?;
                 let path = |p: &[u32]| Value::Arr(p.iter().map(|i| Value::Num(*i as f64)).collect());
-                let list = found.iter().map(|f| Value::obj(vec![("a", path(&f.a)), ("b", path(&f.b)), ("volume", num(f.volume))])).collect();
+                let list = found.iter().map(|f| {
+                    let mut items = vec![("a", path(&f.a)), ("b", path(&f.b)), ("volume", num(f.volume))];
+                    // Only said where it isn't nothing.
+                    if f.off_by > 0.0 {
+                        items.push(("off_by", Value::Num(f.off_by)));
+                    }
+                    Value::obj(items)
+                });
+                let list = list.collect();
                 let unknown = unknown.iter().map(Value::str).collect();
                 Ok(vec![text(Value::obj(vec![("interferences", Value::Arr(list)), ("couldnt_tell", Value::Arr(unknown))]).to_pretty())])
             }

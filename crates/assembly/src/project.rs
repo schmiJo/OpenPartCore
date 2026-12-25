@@ -1,6 +1,7 @@
 //! A project: tabs of Part Studios and assemblies, as an Onshape document has. This is where an assembly meets its parts.
 
 use crate::solver::{self, Contact, Coupling, Dof, Drive, Goal, Joint, Limit, MateKind, Problem, Report, Touching};
+use crate::overlap::{overlap, Overlap};
 use crate::{Anchor, Assembly, Connector, Mate, PatternAxis, PatternKind, Position, RelationKind, Source};
 use coreshape::error::{Error, Result};
 use coreshape::math::*;
@@ -102,6 +103,9 @@ pub struct Interference {
     pub a: Vec<u32>,
     pub b: Vec<u32>,
     pub volume: f64,
+    /// The most that `volume` can be off by, where a part had to be moved by a few rounding errors to work it out. Zero if
+    /// none was.
+    pub off_by: f64,
 }
 
 /// One line of a bill of materials.
@@ -933,7 +937,8 @@ impl Project {
         Ok(())
     }
 
-    /// Which parts are in the same place as each other, and any pairs it couldn't tell about. Parts that only touch don't count.
+    /// Which parts are in the same place as each other, and any pairs it couldn't tell about. Parts that only touch don't count,
+    /// and nor do parts that would only touch if one moved by less than [`crate::overlap::SLACK`].
     pub fn interferences(&mut self, id: TabId) -> Result<(Vec<Interference>, Vec<String>)> {
         let solved = self.solve(id)?;
         let bodies: Vec<Body> = solved.placed.iter().map(|p| p.body.transformed(&p.at)).collect();
@@ -946,13 +951,9 @@ impl Project {
                 if !meet(&boxes[i], &boxes[j]) || bodies[i].sheet || bodies[j].sheet {
                     continue;
                 }
-                match coreshape::boolean::intersect(&bodies[i], &bodies[j]) {
-                    Ok(common) => {
-                        let volume = if common.faces.is_empty() { 0.0 } else { coreshape::mass_properties(&common).volume };
-                        if volume > 1e-9 {
-                            found.push(Interference { a: solved.placed[i].path.clone(), b: solved.placed[j].path.clone(), volume });
-                        }
-                    }
+                match overlap(&bodies[i], &bodies[j]) {
+                    Ok(None) => {}
+                    Ok(Some(Overlap { volume, off_by })) => found.push(Interference { a: solved.placed[i].path.clone(), b: solved.placed[j].path.clone(), volume, off_by }),
                     Err(why) => unknown.push(format!("\"{}\" and \"{}\": {why}", solved.placed[i].name, solved.placed[j].name)),
                 }
             }

@@ -64,6 +64,7 @@ progress happens on the `next` branch in `.worktrees/next`, so the main working 
 
 | Commit | Change | What to do |
 |---|---|---|
+| Interference of parts nearly touching | Nothing breaking in the format. `Interference` has a new field, `off_by`, and `interference_check` gives it where it isn't zero. Overlaps that a move of 2e-6 mm would undo no longer count, and pairs a few rounding errors out of line get an answer. A Boolean on such parts says which faces are nearly in line, in place of an internal error. The kernel gained `boolean::settle`, and the assembly crate `overlap` | Code that builds an `Interference` itself needs the field |
 | Saved imports | Nothing breaking, and nothing in the file format. The kernel gained `coreshape::saved`, and a `Session` `saved_import`, `offer_saved_import` and `import_sources`: a built STEP import as bytes, for opening the document again without reading the file. Change what importing, naming, measuring or meshing gives, and `saved::VERSION` has to go up: `m33_saved.rs` fails until it does | Nothing. An app that keeps the bytes has to do the import again when they're refused |
 | Loft sheets and thin tips | Nothing breaking. The kernel gained `loft_open_through`, `OpenSection`, `loft_walls_to_point`, `WallSection` and `guide_misses`. Refusals of a guide that misses now say where | Nothing |
 | Necks of any shape | Nothing breaking. Offsets and shells part a flared, lofted or extruded neck, inward and outward (`necks.rs`), where they were refused | Nothing |

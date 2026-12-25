@@ -20,6 +20,7 @@
 pub mod classify;
 mod near_touch;
 pub mod roots;
+mod settle;
 mod sheets;
 pub mod simplify;
 pub mod ssi;
@@ -35,6 +36,7 @@ use classify::{BodyLoc, FaceLoc, Index};
 use roots::Contact;
 use ssi::{Ssi, SsiCurve};
 use crate::hash::{HashMap, HashSet};
+pub use settle::{settle, Settled};
 pub use sheets::{mutual_trim, overlap_of_sheets, subtract_sheet, unite_sheets};
 use trace::{interior_points, trace_faces, FaceChart};
 
@@ -150,7 +152,7 @@ pub fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Body> {
 pub fn boolean_with(a: &Body, b: &Body, op: BoolOp, checks: Checks) -> Result<Body> {
     a.needs_solid("a Boolean")?;
     b.needs_solid("a Boolean")?;
-    run(a, b, Plan::Solids(op, checks)).map_err(|why| near_touch::explained(a, b, why))
+    run(a, b, Plan::Solids(op, checks)).map_err(|why| near_touch::explained(a, b, why).unwrap_or_else(|why| settle::explained(a, b, why)))
 }
 
 /// Which part of a sheet a trim keeps.
