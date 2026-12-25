@@ -96,7 +96,7 @@ fn main() {
         }
         let list: Vec<&Body> = placed.iter().collect();
         let all = Body::side_by_side(&list);
-        let options = Options { width: 1200, height: 1300, view: View::Orbit { azimuth: arg(3, 20.0), elevation: arg(4, 15.0) }, colors: Colors::ByGroup, highlight_faces: Vec::new(), highlight_edges: Vec::new(), face_names: Vec::new(), face_groups: groups };
+        let options = Options { width: 1200, height: 1300, view: View::Orbit { azimuth: arg(3, 20.0), elevation: arg(4, 15.0) }, colors: Colors::ByGroup, highlight_faces: Vec::new(), highlight_edges: Vec::new(), face_names: Vec::new(), face_groups: groups, ..Default::default() };
         std::fs::write(&out, render(&all, &options).unwrap().to_png()).unwrap();
         println!("wrote {out}");
         return;
@@ -118,7 +118,7 @@ fn main() {
     let all = Body::side_by_side(&list);
     let (azimuth, elevation) = if cut { (0.0, 10.0) } else { (-60.0, 40.0) };
     let (width, height) = if cut { (1200, 1100) } else { (1600, 1000) };
-    let options = Options { width, height, view: View::Orbit { azimuth: arg(3, azimuth), elevation: arg(4, elevation) }, colors: Colors::ByGroup, highlight_faces: Vec::new(), highlight_edges: Vec::new(), face_names: Vec::new(), face_groups: groups };
+    let options = Options { width, height, view: View::Orbit { azimuth: arg(3, azimuth), elevation: arg(4, elevation) }, colors: Colors::ByGroup, highlight_faces: Vec::new(), highlight_edges: Vec::new(), face_names: Vec::new(), face_groups: groups, ..Default::default() };
     std::fs::write(&out, render(&all, &options).unwrap().to_png()).unwrap();
     println!("wrote {out}");
 }

@@ -212,7 +212,8 @@ A Part Studio with several parts, as in Onshape: a body is one connected solid, 
 - **A body's name can move between pieces,** if a change makes a different piece of a split the larger one. Anything naming it then acts on the other piece. Onshape has this problem too, in its way.
 - **A sketch on a face follows its plane only.** Onshape's does too, as a sketch plane is just a plane. Its position within the plane stays as it was, so a face moved sideways leaves the sketch behind.
 - **A reversed revolve axis with part of a turn** swaps which end is called the start cap, as it's built from the far end. The shape is right.
-- **A Part Studio's STEP export is one product with many solids.** Every body comes back as its own solid in the same place, in this kernel and in OpenCASCADE, but nor is it known that two bolts are the same bolt: an [assembly](#assemblies) is what says that, and its export does. OpenCASCADE reads all 100 exports with the same solids and the same volume. It calls one of them invalid, `daratech`, for wires it finds crossing themselves, and it says the same about that file's original.
+- **A color in a STEP file belongs to a part,** not to one use of it, so uses of one part in two colors have the part in the file twice. Colors are written and not read.
+- **`write_step_bodies` writes one product with many solids,** without names. With names, as MCP's `export` does since 2026-12-25, `write_step_parts` makes each a product of its own, as FreeCAD takes a part's name from there and not from its solid. Every body comes back as its own solid in the same place, in this kernel and in OpenCASCADE, but nor is it known that two bolts are the same bolt: an [assembly](#assemblies) is what says that, and its export does. OpenCASCADE reads all 100 exports with the same solids and the same volume. It calls one of them invalid, `daratech`, for wires it finds crossing themselves, and it says the same about that file's original.
 - **The page tints bodies by turns from 6 colours,** so an assembly of many has repeats, and it doesn't yet pick one out, list them, or say which one was tapped.
 
 ## Sheet bodies
@@ -767,6 +768,8 @@ them out; OpenCASCADE reads it as valid and makes the volume 1.2e-6 more, off th
 - **A thread isn't modelled,** as in Onshape: a tapped hole is drilled at the tap drill, and its thread is in the outcome's
   `holes` and MCP's `holes_list`, for an app to draw as a cosmetic thread. Nothing draws it yet. A blind tapped hole is
   threaded to its bottom by default, which a tap can't do: give the thread a depth.
+- **The list of holes** has every copy of one, where it is. A scaled body's holes leave it, as an M6 hole at twice the size
+  isn't one. A hole through two parts, of which one has moved, is in it twice, with one name.
 - **Through the first wall** is found by 49 rays, down the middle and in two rings of 24 round it, so a wall that ends between
   them is missed: a hole whose edge just clips a step can stop short of it there. It was 13 rays. Parts that touch count as one
   wall. A hole half over a step, whose edge meets the wall below before its middle leaves the wall above, is refused.

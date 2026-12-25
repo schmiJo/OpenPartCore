@@ -526,6 +526,28 @@ fn connected_order(body: &Body, shell: &[usize], uses: &[Vec<(usize, usize, usiz
     order
 }
 
+impl Writer {
+    /// Gives each of these solids or sheets a color, and returns what says so, for `presentation`.
+    fn styled(&mut self, items: &[String], color: [u8; 3]) -> Vec<String> {
+        let [r, g, b] = color.map(|c| real(c as f64 / 255.0));
+        let rgb = self.entity(&format!("COLOUR_RGB('',{r},{g},{b})"));
+        let fill = self.entity(&format!("FILL_AREA_STYLE_COLOUR('',#{rgb})"));
+        let area = self.entity(&format!("FILL_AREA_STYLE('',(#{fill}))"));
+        let surface = self.entity(&format!("SURFACE_STYLE_FILL_AREA(#{area})"));
+        let side = self.entity(&format!("SURFACE_SIDE_STYLE('',(#{surface}))"));
+        let usage = self.entity(&format!("SURFACE_STYLE_USAGE(.BOTH.,#{side})"));
+        let style = self.entity(&format!("PRESENTATION_STYLE_ASSIGNMENT((#{usage}))"));
+        items.iter().map(|item| format!("#{}", self.entity(&format!("STYLED_ITEM('color',(#{style}),{item})")))).collect()
+    }
+
+    /// Lists what has a color, which is where readers look for it. Nothing if nothing has.
+    fn presentation(&mut self, styled: &[String], ctx: usize) {
+        if !styled.is_empty() {
+            self.entity(&format!("MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION('',({}),#{ctx})", styled.join(",")));
+        }
+    }
+}
+
 /// Writes a body as a STEP file. Dimensions are in millimetres.
 pub fn write_step(body: &Body, name: &str) -> String {
     write_step_bodies(&[body], name)
@@ -534,6 +556,29 @@ pub fn write_step(body: &Body, name: &str) -> String {
 /// Writes several bodies as one STEP file, each as its own solids where it already is, whether they touch or not. There's
 /// no assembly in it: one product holding them all, which any reader comes back from with the same solids in the same places.
 pub fn write_step_bodies(bodies: &[&Body], name: &str) -> String {
+    write_one_product(&bodies.iter().map(|&body| StepPart { name: "", body, color: None }).collect::<Vec<_>>(), name)
+}
+
+/// A part to write, with what it's called and its color, if it has one.
+#[derive(Clone, Copy, Debug)]
+pub struct StepPart<'a> {
+    pub name: &'a str,
+    pub body: &'a Body,
+    /// Red, green and blue as a screen has them, sRGB.
+    pub color: Option<[u8; 3]>,
+}
+
+/// Writes several parts where they are, each with its name and color. Each is a product of its own under one for the file,
+/// as that's where other systems take a part's name from. One alone is just itself.
+pub fn write_step_parts(parts: &[StepPart], name: &str) -> String {
+    match parts {
+        [only] => write_one_product(parts, if only.name.is_empty() { name } else { only.name }),
+        many => write_step_assembly_parts(many, &many.iter().enumerate().map(|(k, p)| (k, p.name, Frame::WORLD)).collect::<Vec<_>>(), name),
+    }
+}
+
+/// Several bodies as one product, with each one's name on its solids.
+fn write_one_product(parts: &[StepPart], name: &str) -> String {
     let mut w = Writer { out: String::new(), next: 1 };
     let product = quote(name);
 
@@ -563,8 +608,12 @@ pub fn write_step_bodies(bodies: &[&Body], name: &str) -> String {
     // Geometry and topology.
     let mut solids = Vec::new();
     let mut sheets = Vec::new();
-    for body in bodies {
-        let written = write_solids(&mut w, body);
+    let mut styled = Vec::new();
+    for StepPart { name, body, color } in parts {
+        let written = write_solids(&mut w, body, name);
+        if let Some(color) = color {
+            styled.extend(w.styled(&written, *color));
+        }
         if body.sheet {
             sheets.extend(written);
         } else {
@@ -587,6 +636,7 @@ pub fn write_step_bodies(bodies: &[&Body], name: &str) -> String {
             w.entity(&format!("SHAPE_REPRESENTATION_RELATIONSHIP('','',#{rep},#{surfaces})"));
         }
     }
+    w.presentation(&styled, ctx);
 
     format!(
         "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('CoreShape model'),'2;1');\nFILE_NAME({product},'2026-01-01T00:00:00',(''),(''),'CoreShape','CoreShape','');\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN {{ 1 0 10303 214 1 1 1 1 }}'));\nENDSEC;\nDATA;\n{}ENDSEC;\nEND-ISO-10303-21;\n",
@@ -598,6 +648,11 @@ pub fn write_step_bodies(bodies: &[&Body], name: &str) -> String {
 /// where it goes. `uses` says which part by its place in `parts`. Other systems read this as an assembly of the parts, and
 /// sub-assemblies come flattened into it.
 pub fn write_step_assembly(parts: &[(&str, &Body)], uses: &[(usize, &str, Frame)], name: &str) -> String {
+    write_step_assembly_parts(&parts.iter().map(|&(name, body)| StepPart { name, body, color: None }).collect::<Vec<_>>(), uses, name)
+}
+
+/// Writes an assembly as `write_step_assembly` does, with each part's color, which all of its uses have.
+pub fn write_step_assembly_parts(parts: &[StepPart], uses: &[(usize, &str, Frame)], name: &str) -> String {
     let mut w = Writer { out: String::new(), next: 1 };
     let app = w.entity("APPLICATION_CONTEXT('automotive design')");
     w.entity(&format!("APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2001,#{app})"));
@@ -623,9 +678,13 @@ pub fn write_step_assembly(parts: &[(&str, &Body)], uses: &[(usize, &str, Frame)
 
     // Each part, with the placement a use of it is measured from.
     let mut written = Vec::with_capacity(parts.len());
-    for (label, body) in parts {
+    let mut styled = Vec::new();
+    for StepPart { name: label, body, color } in parts {
         let (def, shape) = definition(&mut w, label);
-        let solids = write_solids(&mut w, body);
+        let solids = write_solids(&mut w, body, "");
+        if let Some(color) = color {
+            styled.extend(w.styled(&solids, *color));
+        }
         let origin = w.axis(&Frame::WORLD);
         let kind = if body.sheet { "MANIFOLD_SURFACE_SHAPE_REPRESENTATION" } else { "ADVANCED_BREP_SHAPE_REPRESENTATION" };
         let rep = w.entity(&format!("{kind}({},(#{origin},{}),#{ctx})", quote(label), solids.join(",")));
@@ -649,6 +708,7 @@ pub fn write_step_assembly(parts: &[(&str, &Body)], uses: &[(usize, &str, Frame)
         let shape = w.entity(&format!("PRODUCT_DEFINITION_SHAPE('','',#{usage})"));
         w.entity(&format!("CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#{relation},#{shape})"));
     }
+    w.presentation(&styled, ctx);
 
     let product = quote(name);
     format!(
@@ -659,7 +719,8 @@ pub fn write_step_assembly(parts: &[(&str, &Body)], uses: &[(usize, &str, Frame)
 
 /// A body's solids: each of its outer shells, with the voids inside it. Or a sheet's surface model, holding its shells, which
 /// are open unless they happen to close. Returns their references.
-fn write_solids(w: &mut Writer, body: &Body) -> Vec<String> {
+fn write_solids(w: &mut Writer, body: &Body, name: &str) -> Vec<String> {
+    let label = quote(name);
     let vertex_ids: Vec<usize> = body
         .vertices
         .iter()
@@ -725,7 +786,7 @@ fn write_solids(w: &mut Writer, body: &Body) -> Vec<String> {
 
     if body.sheet {
         let shells: Vec<String> = (0..body.shells.len()).map(|s| format!("#{}", write_shell(w, s, false))).collect();
-        return vec![format!("#{}", w.entity(&format!("SHELL_BASED_SURFACE_MODEL('',({}))", shells.join(","))))];
+        return vec![format!("#{}", w.entity(&format!("SHELL_BASED_SURFACE_MODEL({label},({}))", shells.join(","))))];
     }
 
     // Attach each void to the outer shell containing it. With one outer shell, which
@@ -751,7 +812,7 @@ fn write_solids(w: &mut Writer, body: &Body) -> Vec<String> {
             .collect();
         let shell = write_shell(w, outer, false);
         if voids.is_empty() {
-            solids.push(format!("#{}", w.entity(&format!("MANIFOLD_SOLID_BREP('',#{shell})"))));
+            solids.push(format!("#{}", w.entity(&format!("MANIFOLD_SOLID_BREP({label},#{shell})"))));
         } else {
             let oriented: Vec<String> = voids
                 .iter()
@@ -760,7 +821,7 @@ fn write_solids(w: &mut Writer, body: &Body) -> Vec<String> {
                     format!("#{}", w.entity(&format!("ORIENTED_CLOSED_SHELL('',*,#{s},.F.)")))
                 })
                 .collect();
-            solids.push(format!("#{}", w.entity(&format!("BREP_WITH_VOIDS('',#{shell},({}))", oriented.join(",")))));
+            solids.push(format!("#{}", w.entity(&format!("BREP_WITH_VOIDS({label},#{shell},({}))", oriented.join(",")))));
         }
     }
     solids

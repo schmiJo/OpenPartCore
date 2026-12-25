@@ -223,6 +223,69 @@ pub struct HoleCallout {
     /// What a drawing would say, such as `⌀6.6 through, counterbore ⌀11 6 deep`.
     pub text: String,
     pub thread: Option<ThreadCallout>,
+    /// The patterns, mirrors and copies this hole was copied by, oldest first, as its faces' keys have them. Empty for a
+    /// hole its feature made.
+    pub copies: Vec<CopyStep>,
+}
+
+/// Which hole: its feature, its number there, and which copy.
+pub(crate) type HoleId = (u32, u32, Vec<CopyStep>);
+
+impl HoleCallout {
+    /// The name of its bore's face, such as `f9:bore.0@f11.2` for a copy. For a hole that was copied it covers the copies
+    /// too, and `Outcome::hole_keys` gives a key that doesn't.
+    pub fn bore(&self) -> FaceKey {
+        FaceKey::copy(self.feature.hole_face(self.number, HoleFace::Bore), self.copies.clone())
+    }
+
+    pub(crate) fn id(&self) -> HoleId {
+        (self.feature.0, self.number, self.copies.clone())
+    }
+
+    /// The same hole on a body that was moved, and which copy that is, if it's a copy.
+    pub(crate) fn placed(&self, by: &CopyMove, copy: Option<CopyStep>) -> HoleCallout {
+        let mut out = HoleCallout { start: by.point(self.start), direction: by.dir(self.direction), ..self.clone() };
+        out.copies.extend(copy);
+        out
+    }
+}
+
+/// A way of putting a copy of something somewhere, at its own size.
+pub(crate) enum CopyMove {
+    Moved(Frame),
+    Mirrored(Mirror),
+}
+
+impl CopyMove {
+    pub(crate) fn body(&self, b: &Body) -> Body {
+        match self {
+            CopyMove::Moved(m) => b.transformed(m),
+            CopyMove::Mirrored(m) => b.mirrored(m),
+        }
+    }
+
+    fn point(&self, p: Vec3) -> Vec3 {
+        match self {
+            CopyMove::Moved(m) => m.point(p.x, p.y, p.z),
+            CopyMove::Mirrored(m) => m.of_point(p),
+        }
+    }
+
+    fn dir(&self, d: Vec3) -> Vec3 {
+        match self {
+            CopyMove::Moved(m) => m.dir_to_world(d),
+            CopyMove::Mirrored(m) => m.of_dir(d),
+        }
+    }
+}
+
+/// The holes that have a face on a body. What's left of one can be its counterbore alone, so any of its faces will do.
+pub(crate) fn holes_on(body: &Body) -> HashSet<HoleId> {
+    body.faces
+        .iter()
+        .filter(|f| f.tag.slot >= SLOT_HOLE_BASE)
+        .map(|f| (f.tag.feature, (f.tag.slot - SLOT_HOLE_BASE) / HOLE_PARTS, f.origin.copies.clone()))
+        .collect()
 }
 
 /// What's at a hole's top, worked out.
@@ -697,7 +760,7 @@ pub(super) fn drill(
             }
         };
         out.tools.push(tool);
-        out.callouts.push(HoleCallout { feature, number: n, start: s, direction: d, text: callout(&dims, top, depth, &bottom), thread });
+        out.callouts.push(HoleCallout { feature, number: n, start: s, direction: d, text: callout(&dims, top, depth, &bottom), thread, copies: Vec::new() });
     }
     Ok(out)
 }

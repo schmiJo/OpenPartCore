@@ -1,5 +1,6 @@
 //! A project: tabs of Part Studios and assemblies, as an Onshape document has. This is where an assembly meets its parts.
 
+use coreshape::export::step::StepPart;
 use crate::solver::{self, Contact, Coupling, Dof, Drive, Goal, Joint, Limit, MateKind, Problem, Report, Touching};
 use crate::{Anchor, Assembly, Connector, Mate, PatternAxis, PatternKind, Position, RelationKind, Source};
 use coreshape::error::{Error, Result};
@@ -978,22 +979,29 @@ impl Project {
 
     /// The assembly as a STEP assembly: each distinct part once, with a use of it for each instance.
     pub fn step_text(&mut self, id: TabId, name: &str) -> Result<String> {
+        self.step_text_colored(id, name, &|_| None)
+    }
+
+    /// The same, with a color for each instance by its name. Uses that share a part but not a color each get the part in
+    /// their own, as a color belongs to the part in the file.
+    pub fn step_text_colored(&mut self, id: TabId, name: &str, color: &dyn Fn(&str) -> Option<[u8; 3]>) -> Result<String> {
         let solved = self.solve(id)?;
-        let mut parts: Vec<(TabId, BodyId, String, Arc<Body>)> = Vec::new();
+        let mut parts: Vec<(TabId, BodyId, String, Arc<Body>, Option<[u8; 3]>)> = Vec::new();
         let mut uses: Vec<(usize, String, Frame)> = Vec::new();
         for p in &solved.placed {
-            let at = match parts.iter().position(|q| q.0 == p.studio && q.1 == p.part) {
+            let shade = color(&p.name);
+            let at = match parts.iter().position(|q| q.0 == p.studio && q.1 == p.part && q.4 == shade) {
                 Some(at) => at,
                 None => {
-                    parts.push((p.studio, p.part, p.name.split(" <").next().unwrap_or(&p.name).to_string(), p.body.clone()));
+                    parts.push((p.studio, p.part, p.name.split(" <").next().unwrap_or(&p.name).to_string(), p.body.clone(), shade));
                     parts.len() - 1
                 }
             };
             uses.push((at, p.name.clone(), p.at));
         }
-        let list: Vec<(&str, &Body)> = parts.iter().map(|q| (q.2.as_str(), q.3.as_ref())).collect();
+        let list: Vec<StepPart> = parts.iter().map(|q| StepPart { name: &q.2, body: &q.3, color: q.4 }).collect();
         let instances: Vec<(usize, &str, Frame)> = uses.iter().map(|u| (u.0, u.1.as_str(), u.2)).collect();
-        Ok(coreshape::export::step::write_step_assembly(&list, &instances, name))
+        Ok(coreshape::export::step::write_step_assembly_parts(&list, &instances, name))
     }
 
     /// Brings a STEP file in as a Part Studio of its distinct parts and an assembly of their uses, each held where the

@@ -52,7 +52,7 @@ fn main() {
     }
     let list: Vec<&Body> = placed.iter().collect();
     let all = Body::side_by_side(&list);
-    let options = Options { width: 1200, height: 1400, view: View::Orbit { azimuth: arg(2, -20.0), elevation: arg(3, 55.0) }, colors: Colors::ByGroup, highlight_faces: Vec::new(), highlight_edges: Vec::new(), face_names: Vec::new(), face_groups: groups };
+    let options = Options { width: 1200, height: 1400, view: View::Orbit { azimuth: arg(2, -20.0), elevation: arg(3, 55.0) }, colors: Colors::ByGroup, highlight_faces: Vec::new(), highlight_edges: Vec::new(), face_names: Vec::new(), face_groups: groups, ..Default::default() };
     std::fs::write(&out, render(&all, &options).unwrap().to_png()).unwrap();
     println!("wrote {out}");
 }
