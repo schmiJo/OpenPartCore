@@ -113,6 +113,9 @@ pub fn loft_open_through(sections: &[OpenSection], options: &LoftOptions, featur
     if n < 2 {
         return bad(format!("it takes at least two curves, not {n}"));
     }
+    if options.starts.iter().any(|s| s.is_some()) {
+        return bad("open curves are matched by their ends, so its sections' starts can't be given".into());
+    }
     let point_of = |k: usize| match sections[k] {
         OpenSection::Point(p) => Some(p),
         OpenSection::Curve(..) => None,

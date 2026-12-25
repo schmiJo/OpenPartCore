@@ -33,6 +33,14 @@ fn names(b: &Body) -> Vec<String> {
     all
 }
 
+/// A circle drawn as four quarter arcs, whose joints the loft's corners go to, at 0, 90, 180 and 270 degrees. A whole circle
+/// is met straight out from the corners instead.
+fn quartered(r: f64) -> Shape {
+    let at = |x: f64, y: f64| [x.into(), y.into()];
+    let arc = |x: f64, y: f64| Move::Arc { to: at(x, y), center: at(0.0, 0.0), ccw: true };
+    Shape::Path { start: at(r, 0.0), moves: vec![arc(0.0, r), arc(-r, 0.0), arc(0.0, -r), arc(r, 0.0)] }
+}
+
 /// `f3` is the loft and `f4` the shell, open at both ends.
 fn duct() -> Document {
     let mut doc = Document::new();
@@ -40,7 +48,7 @@ fn duct() -> Document {
     doc.set_parameter("t", 3.0).unwrap();
     let square = doc.add(Op::sketch(Placement::xy(0.0), vec![Region::new(Shape::Rect { x: (-60.0).into(), y: (-40.0).into(), w: 120.0.into(), h: 80.0.into() })])).unwrap();
     let up = Placement { origin: [0.0.into(), 0.0.into(), "H".into()], ..Placement::xy(0.0) };
-    let round = doc.add(Op::sketch(up, vec![Region::new(Shape::Circle { cx: 0.0.into(), cy: 0.0.into(), r: 40.0.into() })])).unwrap();
+    let round = doc.add(Op::sketch(up, vec![Region::new(quartered(40.0))])).unwrap();
     doc.add(Op::Loft { sections: vec![square.into(), round.into()], mode: Mode::Add, thin: None, shape: LoftShape::default() }).unwrap();
     doc.add(Op::Shell { open: vec![key("f3:start").face, key("f3:end").face], thickness: "t".into() }).unwrap();
     doc

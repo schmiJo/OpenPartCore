@@ -764,7 +764,10 @@ fn a_radius_varying_along_a_rim_passes_a_lofts_creased_rails() {
     // the whole rim: held at one radius it's the plain fillet exactly, and going up and down it comes out between.
     let square = Profile::new(Wire::polygon(&[v2(-10.0, -10.0), v2(10.0, -10.0), v2(10.0, 10.0), v2(-10.0, 10.0)]));
     let circle = Profile::new(Wire::circle(v2(0.0, 0.0), 7.0));
-    let lofted = loft(&[(&square, Frame::translation(Vec3::ZERO)), (&circle, Frame::translation(v3(0.0, 0.0, 20.0)))], 1).unwrap();
+    // The rails run from the square's corners an eighth of the way round, to the circle at 0, 90, 180 and 270 degrees.
+    let sections = [Section::Outline(&square, Frame::translation(Vec3::ZERO)), Section::Outline(&circle, Frame::translation(v3(0.0, 0.0, 20.0)))];
+    let starts = vec![Some(v3(10.0, 10.0, 0.0)), Some(v3(7.0, 0.0, 20.0))];
+    let lofted = loft_through(&sections, &LoftOptions { starts, ..Default::default() }, 1).unwrap();
     let rim = edges_where(&lofted, |m| (m.z - 20.0).abs() < 1e-9);
     let at = |r: f64| check(&fillet(&lofted, &rim, r, 2).unwrap());
     let held = fillet_radii(&lofted, &[(rim.clone(), Radius::Along { stations: vec![(0.0, 1.0), (1.0, 1.0)], start: None })], 2).unwrap();

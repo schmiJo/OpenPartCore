@@ -1227,21 +1227,33 @@ pub enum LoftEndSpec {
 
 /// One section of a loft: a sketch, which has to hold one outline, or one region of a constrained sketch, so that a sketch
 /// with several outlines can feed it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// `start` is a point on its outline that goes with the other sections' starts: an edge of the loft runs from each to the
+/// next. A section without one takes the corner, or on a smooth outline the place, that turns least from its neighbours'. With
+/// none at all, the loft matches its sections by itself.
+#[derive(Clone, Debug, PartialEq)]
 pub struct LoftSection {
     pub sketch: FeatureId,
     pub region: Option<coreshape_sketch::RegionId>,
+    pub start: Option<PointRef>,
+}
+
+impl LoftSection {
+    /// The section, starting at a point on its outline.
+    pub fn starting_at(self, start: PointRef) -> LoftSection {
+        LoftSection { start: Some(start), ..self }
+    }
 }
 
 impl From<FeatureId> for LoftSection {
     fn from(sketch: FeatureId) -> LoftSection {
-        LoftSection { sketch, region: None }
+        LoftSection { sketch, region: None, start: None }
     }
 }
 
 impl From<RegionPick> for LoftSection {
     fn from(pick: RegionPick) -> LoftSection {
-        LoftSection { sketch: pick.sketch, region: Some(pick.region) }
+        LoftSection { sketch: pick.sketch, region: Some(pick.region), start: None }
     }
 }
 
@@ -1432,7 +1444,7 @@ impl Op {
             Op::Pattern { along: PatternPath::Linear { direction: line, .. } | PatternPath::Circular { axis: line, .. }, .. } => vec![Geo::Line(line)],
             Op::Helix { axis: line, .. } | Op::Transform { motion: Motion::Rotate { axis: line, .. }, .. } | Op::Revolve { axis: Some(RevolveAxis::Line(line)), .. } => vec![Geo::Line(line)],
             Op::Transform { motion: Motion::Scale { point, .. }, .. } => vec![Geo::Point(point)],
-            Op::Loft { shape, .. } => shape.from.iter().chain(shape.to.iter()).map(Geo::Point).collect(),
+            Op::Loft { sections, shape, .. } => shape.from.iter().chain(shape.to.iter()).chain(sections.iter().filter_map(|s| s.start.as_ref())).map(Geo::Point).collect(),
             Op::Transform { motion: Motion::Stretch { axis: line, .. }, .. } => vec![Geo::Line(line)],
             _ => Vec::new(),
         }
@@ -4189,7 +4201,9 @@ impl Document {
                 }
                 let guide_wires = shape.guides.iter().map(|id| Ok((guide_curves(*id, &sketch_output(id)?, shape.closed)?, sketch_output(id)?.frame))).collect::<Result<Vec<_>>>()?;
                 let guides: Vec<(&Wire, Frame)> = guide_wires.iter().flat_map(|(wires, frame)| wires.iter().map(move |w| (w, *frame))).collect();
-                let options = coreshape::LoftOptions { closed: shape.closed, guides, start: loft_end(&shape.start, env)?, end: loft_end(&shape.end, env)? };
+                let starts = loft_starts(sections, &look)?;
+                let options = coreshape::LoftOptions { closed: shape.closed, guides, start: loft_end(&shape.start, env)?, end: loft_end(&shape.end, env)?, starts };
+                let started = !options.starts.is_empty();
                 let (left, right) = t.sides(env)?;
                 // Each section's walls, in its own plane: the rings round its outlines and the strips along its open curves.
                 let mut walls: Vec<(Vec<(Profile, u32)>, Frame)> = Vec::with_capacity(sections.len());
@@ -4212,6 +4226,9 @@ impl Document {
                         first.join(", ")
                     )));
                 }
+                if started && (first.len() > 1 || first[0] == "an open curve") {
+                    return Err(Error::InvalidInput("a thin loft's sections can only say where they start with one outline each, and no open curves".into()));
+                }
                 if shape.from.is_some() || shape.to.is_some() {
                     if first.len() > 1 {
                         return Err(Error::InvalidInput(format!("a thin loft to a point goes through one outline, and its sections have {}", first.len())));
@@ -4229,7 +4246,7 @@ impl Document {
                     let guides = options.guides.iter().zip(&own).filter(|(_, o)| **o == i).map(|(g, _)| *g).collect();
                     let options = coreshape::LoftOptions { guides, ..options.clone() };
                     let through: Vec<coreshape::Section> = walls.iter().map(|(list, frame)| coreshape::Section::Outline(&list[i].0, *frame)).collect();
-                    let made = if options.guides.is_empty() {
+                    let made = if options.guides.is_empty() && !started {
                         coreshape::loft::loft_through(&through, &options, tag)
                     } else {
                         let along = coreshape::Walls { drawn: drawn.iter().zip(&walls).map(|(d, w)| (&d[i], w.1)).collect(), left, right };
@@ -4257,6 +4274,9 @@ impl Document {
                         if curves.len() < sections.len() {
                             return Err(Error::InvalidInput("a loft's sections are all open curves or all outlines, and these are some of each".into()));
                         }
+                        if sections.iter().any(|s| s.start.is_some()) {
+                            return Err(Error::InvalidInput("a loft between open curves matches them by their ends, so its sections can't say where they start".into()));
+                        }
                         let count = curves[0].0.len();
                         if let Some(k) = curves.iter().position(|c| c.0.len() != count) {
                             return Err(Error::InvalidInput(format!("a loft's section f{} has {} open curves and the first has {count}: each needs the same", sections[k].sketch.0, curves[k].0.len())));
@@ -4280,6 +4300,7 @@ impl Document {
                                 guides: guides.iter().zip(&own).filter(|(_, o)| **o == i).map(|((w, f), _)| (w, *f)).collect(),
                                 start: loft_end(&shape.start, env)?,
                                 end: loft_end(&shape.end, env)?,
+                                starts: Vec::new(),
                             };
                             made.push(coreshape::loft_open_through(&through, &options, tag)?);
                         }
@@ -4313,6 +4334,11 @@ impl Document {
                     let out = sketch_output(id)?;
                     guide_wires.push((guide_curves(*id, &out, shape.closed)?, out.frame));
                 }
+                let mut starts = loft_starts(sections, &look)?;
+                if !starts.is_empty() {
+                    from.iter().for_each(|_| starts.insert(0, None));
+                    to.iter().for_each(|_| starts.push(None));
+                }
                 let mut through: Vec<coreshape::Section> = Vec::with_capacity(list.len() + 2);
                 through.extend(from.map(coreshape::Section::Point));
                 through.extend(list.iter().map(|(p, f)| coreshape::Section::Outline(p, *f)));
@@ -4322,6 +4348,7 @@ impl Document {
                     guides: guide_wires.iter().flat_map(|(wires, frame)| wires.iter().map(move |w| (w, *frame))).collect(),
                     start: loft_end(&shape.start, env)?,
                     end: loft_end(&shape.end, env)?,
+                    starts,
                 };
                 applied(vec![coreshape::loft::loft_through(&through, &options, tag)?], *mode)
             }
@@ -6317,6 +6344,14 @@ fn mode_value(m: Mode) -> Value {
     })
 }
 
+/// Where a loft's sections start, one for each, or none at all if none says.
+fn loft_starts(sections: &[LoftSection], look: &Looker) -> Result<Vec<Option<Vec3>>> {
+    if sections.iter().all(|s| s.start.is_none()) {
+        return Ok(Vec::new());
+    }
+    sections.iter().map(|s| s.start.as_ref().map(|p| look.point(p)).transpose()).collect()
+}
+
 /// How a loft leaves or comes into an end, with its pull worked out.
 fn loft_end(end: &LoftEndSpec, env: &Env) -> Result<coreshape::LoftEnd> {
     Ok(match end {
@@ -6744,9 +6779,14 @@ pub fn op_value(op: &Op) -> Value {
                     Value::Arr(
                         sections
                             .iter()
-                            .map(|s| match s.region {
-                                None => Value::Num(s.sketch.0 as f64),
-                                Some(region) => Value::obj(vec![("sketch", Value::Num(s.sketch.0 as f64)), ("region", Value::str(region.name()))]),
+                            .map(|s| {
+                                if s.region.is_none() && s.start.is_none() {
+                                    return Value::Num(s.sketch.0 as f64);
+                                }
+                                let mut items = vec![("sketch", Value::Num(s.sketch.0 as f64))];
+                                items.extend(s.region.map(|r| ("region", Value::str(r.name()))));
+                                items.extend(s.start.as_ref().map(|p| ("start", planes::point_ref_value(p))));
+                                Value::obj(items)
                             })
                             .collect(),
                     ),
@@ -7334,14 +7374,25 @@ fn read_plain_op(v: &Value, extra: &[&str]) -> Result<Op> {
         }
         "loft" => {
             with(&["type", "sections", "mode", "thin", "from", "to", "closed", "guides", "start", "end"])?;
-            let bad = || Error::InvalidInput("\"sections\" must be a list of sketch ids, or of {\"sketch\": 4, \"region\": \"r...\"}".into());
+            let bad = || Error::InvalidInput("\"sections\" must be a list of sketch ids, or of {\"sketch\": 4}, with a \"region\" of it, a \"start\" point on its outline, or both".into());
             let sections = field(v, "sections", "a loft")?
                 .as_array()
                 .ok_or_else(bad)?
                 .iter()
                 .map(|x| match x.as_f64() {
                     Some(n) => Some(n).filter(|n| n.fract() == 0.0 && *n >= 1.0 && *n < u32::MAX as f64).map(|n| LoftSection::from(FeatureId(n as u32))).ok_or_else(bad),
-                    None if x.get("region").is_some() => read_region_pick(x).map(LoftSection::from),
+                    None if x.get("sketch").is_some() => {
+                        known_keys(x, &["sketch", "region", "start"])?;
+                        let region = match x.get("region") {
+                            None => None,
+                            Some(r) => Some(coreshape_sketch::RegionId::parse(r.as_str().ok_or_else(bad)?).map_err(Error::InvalidInput)?),
+                        };
+                        let start = x.get("start").map(planes::read_point_ref).transpose()?;
+                        if region.is_none() && start.is_none() {
+                            return Err(bad());
+                        }
+                        Ok(LoftSection { sketch: read_sketch_id(x)?, region, start })
+                    }
                     None => Err(bad()),
                 })
                 .collect::<Result<Vec<_>>>()?;
