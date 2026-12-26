@@ -1,6 +1,7 @@
 //! Fillets where a pipe leaves another at a slant. In the sharp angle between the two the ball's centre hardly moves while
 //! its sides sweep round, so a fit needs its stations far closer there than anywhere else.
 
+use coreshape::blend::refused_edges;
 use coreshape::boolean::union;
 use coreshape::curve::SampledCurve;
 use coreshape::rolling::FIT;
@@ -96,7 +97,13 @@ fn where_the_true_surface_would_fold_over_it_is_refused() {
     // it sweeps runs back over itself. However close the stations, that isn't something to build.
     for (branch, degrees, r) in [(14.0, 40.0, 14.0), (14.0, 30.0, 18.0), (17.0, 50.0, 14.0)] {
         let (b, e) = slanted(branch, degrees);
-        let why = fillet(&b, &e, r, 3).expect_err("it folds").to_string();
+        let refused = fillet(&b, &e, r, 3).expect_err("it folds");
+        // It says where along the edges asked for, by the end of the saddle that's furthest over.
+        let tip = BARREL * degrees.to_radians().tan() + branch / degrees.to_radians().cos();
+        let at = refused.place().unwrap_or_else(|| panic!("no place: {refused}"));
+        assert!((at.x - tip).abs() < 1.5 && at.y.abs() < 8.0, "{refused}, by {tip}");
+        assert!(!refused_edges(&b, &e, &refused).is_empty(), "{refused}");
+        let why = refused.to_string();
         assert!(why.contains(&format!("a fillet of radius {r} doesn't fit on this edge")), "{why}");
     }
 }

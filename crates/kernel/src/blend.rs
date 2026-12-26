@@ -21,6 +21,7 @@ use crate::math::*;
 use crate::profile::{PathBuilder, Profile, Wire};
 use crate::surface::Surface;
 use crate::topo::{Body, Edge, FaceOrigin, FaceTag};
+use std::cell::Cell;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Kind {
@@ -98,6 +99,25 @@ pub struct BlendOptions {
     /// Follow tangent neighbours of the selected edges. Without this, a blend on one
     /// edge of a smooth chain stops flush at the end of that edge and leaves a step.
     pub propagate: bool,
+}
+
+/// Which edges of the body a fillet or chamfer refused is about, by the place its message names: those of `picked` through
+/// that place, or any others there, where it carried on along them. More than one where that's a corner, and none where it
+/// names no place or one that isn't on an edge.
+pub fn refused_edges(body: &Body, picked: &[usize], why: &Error) -> Vec<usize> {
+    // The place is written to four decimals.
+    const NEAR: f64 = 2e-4;
+    let Some(p) = why.place() else { return Vec::new() };
+    let there = |e: usize| {
+        let edge = &body.edges[e];
+        edge.curve.could_be_within(p, edge.t0, edge.t1, NEAR) && edge.curve.closest(p, edge.t0, edge.t1).1 <= NEAR
+    };
+    let found: Vec<usize> = picked.iter().copied().filter(|&e| e < body.edges.len() && there(e)).collect();
+    if found.is_empty() {
+        (0..body.edges.len()).filter(|&e| there(e)).collect()
+    } else {
+        found
+    }
 }
 
 /// Rounds the given edges to a radius, following them around tangent corners.
@@ -194,7 +214,7 @@ fn mixed_corners(body: &Body, selected: &[usize], radius: f64, feature: u32) -> 
         let from_start = match (touches(v0), touches(v1)) {
             (true, false) => true,
             (false, true) => false,
-            _ => return Err(Error::Unsupported("a convex blend running on round the end of a concave one meets it in a way this can't follow".into())),
+            _ => return Err(Error::Unsupported("a convex blend running on round the end of a concave one meets it in a way this can't follow".into()).at(done.edges[a].eval_mid())),
         };
         spans.push((a, if from_start { vec![(0.0, radius), (1.0, 0.0)] } else { vec![(0.0, 0.0), (1.0, radius)] }));
     }
@@ -1343,6 +1363,16 @@ fn mark_source(tool: &mut Body, body: &Body, faces: &[usize]) {
 
 /// `square_on_curves` stops a tool square at an end on a curved wall, where otherwise that's left to the fitted route.
 fn blend(body: &Body, edges: &[usize], kind: Kind, feature: u32, square_on_curves: bool) -> Result<Body> {
+    let working = Cell::new(None);
+    blend_runs(body, edges, kind, feature, square_on_curves, &working).map_err(|why| match working.get() {
+        Some(p) => why.at(p),
+        None => why,
+    })
+}
+
+/// `working` is a point on the edge being worked on, or the corner, while it's one of them alone, for a refusal to say
+/// where it is.
+fn blend_runs(body: &Body, edges: &[usize], kind: Kind, feature: u32, square_on_curves: bool, working: &Cell<Option<Vec3>>) -> Result<Body> {
     if edges.is_empty() {
         return Ok(body.clone());
     }
@@ -1352,6 +1382,8 @@ fn blend(body: &Body, edges: &[usize], kind: Kind, feature: u32, square_on_curve
 
     let mut cuts = Vec::new();
     let mut adds = Vec::new();
+    // Where each of those is, to say so if it's the one that fails.
+    let (mut cut_at, mut add_at): (Vec<Vec3>, Vec<Vec3>) = (Vec::new(), Vec::new());
     let mut corners: Vec<(usize, Vec<Vec2>, Corner, Section)> = Vec::new();
     // What each run's tool was made from, to make it again running further.
     let mut made: Vec<(Profile, [End; 2], f64)> = Vec::new();
@@ -1362,7 +1394,9 @@ fn blend(body: &Body, edges: &[usize], kind: Kind, feature: u32, square_on_curve
         Kind::Fillet(_) => "fillet",
         Kind::Chamfer(_) => "chamfer",
     };
+    let middle = |run: &Run| run.curve.eval((run.t0 + run.t1) / 2.0);
     for (i, run) in runs.iter().enumerate() {
+        working.set(Some(middle(run)));
         let section = section_of(run, size)?;
         let mut corner = corner_of(body, run, &section, size)?;
         let (mut profile, mut points) = profile_of(&corner, kind, section.circular, [None, None])?;
@@ -1502,13 +1536,22 @@ fn blend(body: &Body, edges: &[usize], kind: Kind, feature: u32, square_on_curve
         mark_source(&mut tool, body, &run.faces);
         if corner.convex {
             cuts.push(tool);
+            cut_at.push(middle(run));
         } else {
             adds.push(tool);
+            add_at.push(middle(run));
         }
         certain.push(stations.iter().map(|st| !short && (0..2).all(|s| far[s].is_some() || landed(s, points[s + 1], *st))).collect());
         made.push((profile, ends, reach_section));
         corners.push((i, points, corner, section));
     }
+
+    // What fails from here on is about all of them together, or a corner.
+    let alone = match runs.as_slice() {
+        [run] => Some(middle(run)),
+        _ => None,
+    };
+    working.set(alone);
 
     // Two blended edges that meet at an angle with their tools stopped short: in a reflex corner, say, where going on would
     // cut what the other doesn't. Where the tools would both have gone, they meet in a mitre.
@@ -1546,8 +1589,10 @@ fn blend(body: &Body, edges: &[usize], kind: Kind, feature: u32, square_on_curve
                 mark_source(&mut piece, body, &meeting);
                 if corners[*a].2.convex {
                     cuts.push(piece);
+                    cut_at.push(body.vertices[v]);
                 } else {
                     adds.push(piece);
+                    add_at.push(body.vertices[v]);
                 }
             }
         }
@@ -1572,6 +1617,9 @@ fn blend(body: &Body, edges: &[usize], kind: Kind, feature: u32, square_on_curve
             if here < sharp[v] {
                 continue;
             }
+            if here > 0 {
+                working.set(Some(body.vertices[v]));
+            }
             if here >= 4 {
                 return Err(Error::Unsupported("four or more fillets meeting at a corner go by the fitted route".into()));
             }
@@ -1582,8 +1630,10 @@ fn blend(body: &Body, edges: &[usize], kind: Kind, feature: u32, square_on_curve
                 mark_source(&mut tool, body, &meeting);
                 if convex {
                     cuts.push(tool);
+                    cut_at.push(body.vertices[v]);
                 } else {
                     adds.push(tool);
+                    add_at.push(body.vertices[v]);
                 }
             }
         }
@@ -1591,12 +1641,15 @@ fn blend(body: &Body, edges: &[usize], kind: Kind, feature: u32, square_on_curve
         // corners' blocks overlap.
         for run in &runs {
             if let (Curve::Line { origin, dir }, Some(a), Some(b)) = (&run.curve, centres[run.v0], centres[run.v1]) {
+                working.set(Some(middle(run)));
                 if (a - *origin).dot(*dir) >= (b - *origin).dot(*dir) {
                     return Err(Error::Unsupported("ball corners at both ends of an edge too short for them go by the fitted route".into()));
                 }
             }
         }
     }
+
+    working.set(alone);
 
     // Tools that don't touch can go in together, which is far cheaper than cutting a growing body again
     // for each. A blend's tools can meet each other at corners, so if that refuses, one at a time still
@@ -1613,13 +1666,15 @@ fn blend(body: &Body, edges: &[usize], kind: Kind, feature: u32, square_on_curve
             let total = cuts.len() + adds.len();
             let mut out = body.clone();
             let steps = cuts.iter().map(|t| (t, BoolOp::Subtract)).chain(adds.iter().map(|t| (t, BoolOp::Union)));
-            for (i, (tool, op)) in steps.enumerate() {
+            for ((i, (tool, op)), at) in steps.enumerate().zip(cut_at.iter().chain(&add_at)) {
+                working.set(Some(*at));
                 let checks = if i + 1 == total { Checks::Full } else { Checks::Interim };
                 out = boolean_with(&out, tool, op, checks)?;
             }
             out
         }
     };
+    working.set(alone);
     let mut along = Vec::new();
     for ((run, (_, _, corner, section)), sure) in runs.iter().zip(&corners).zip(&certain) {
         for (st, sure) in stations_of(run, section).into_iter().zip(sure) {

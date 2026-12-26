@@ -129,6 +129,22 @@ struct Chain {
     closed: bool,
 }
 
+impl Chain {
+    /// A point on it, to say where something is by: halfway along its middle edge.
+    fn middle(&self, body: &Body) -> Vec3 {
+        self.elements[self.elements.len() / 2].point(body, 0.5)
+    }
+
+    /// The nearest point on its edges.
+    fn nearest(&self, body: &Body, p: Vec3) -> Vec3 {
+        let on = |e: &Element| {
+            let edge = &body.edges[e.edge];
+            edge.curve.eval(edge.curve.closest(p, edge.t0, edge.t1).0)
+        };
+        self.elements.iter().map(on).min_by(|a, b| a.dist(p).total_cmp(&b.dist(p))).unwrap_or(p)
+    }
+}
+
 impl Element {
     fn point(&self, body: &Body, s: f64) -> Vec3 {
         let e = &body.edges[self.edge];
@@ -214,7 +230,8 @@ fn chains_of(body: &Body, selected: &[usize], uses: &[Vec<(usize, usize, usize, 
             return Err(Error::InvalidBody(vec![format!("edge {first} is not used by two faces")]));
         }
         if !is_sharp(body, uses, first) {
-            return Err(Error::InvalidInput("this edge is smooth, with its two faces tangent along it, so there's nothing to blend".into()));
+            let why = Error::InvalidInput("this edge is smooth, with its two faces tangent along it, so there's nothing to blend".into());
+            return Err(why.at(body.edges[first].eval_mid()));
         }
         // Back to where the chain starts, or all the way round to here.
         let (mut e, mut v) = (first, body.edges[first].v0);
@@ -304,7 +321,8 @@ fn side_of(body: &Body, chain: &Chain) -> Result<f64> {
         let turn = out_normal(&body.faces[e.left], p).cross(out_normal(&body.faces[e.right], p)).dot(t);
         let here = if turn > 0.0 { -1.0 } else { 1.0 };
         if side != 0.0 && here != side {
-            return Err(Error::Unsupported("a chain of edges that goes from convex to concave along its length needs a blend this kernel doesn't have".into()));
+            let why = Error::Unsupported("a chain of edges that goes from convex to concave along its length needs a blend this kernel doesn't have".into());
+            return Err(why.at(e.point(body, 0.0)));
         }
         side = here;
     }
@@ -1186,13 +1204,14 @@ struct End {
     third: usize,
 }
 
-fn end_at(at_vertex: &[Vec<usize>], uses: &[Vec<(usize, usize, usize, bool)>], vertex: usize, e: &Element) -> Result<End> {
+fn end_at(body: &Body, at_vertex: &[Vec<usize>], uses: &[Vec<(usize, usize, usize, bool)>], vertex: usize, e: &Element) -> Result<End> {
     let others: Vec<usize> = at_vertex[vertex].iter().copied().filter(|&g| g != e.edge).collect();
     let [x, y] = others.as_slice() else {
         return Err(Error::Unsupported(format!(
             "a blended edge ending where {} edges meet needs a corner blend, which isn't available on these edges yet",
             others.len() + 1
-        )));
+        ))
+        .at(body.vertices[vertex]));
     };
     let touches = |g: usize, f: usize| uses[g].iter().any(|u| u.0 == f);
     let (left_edge, right_edge) = if touches(*x, e.left) && touches(*y, e.right) {
@@ -1200,11 +1219,11 @@ fn end_at(at_vertex: &[Vec<usize>], uses: &[Vec<(usize, usize, usize, bool)>], v
     } else if touches(*y, e.left) && touches(*x, e.right) {
         (*y, *x)
     } else {
-        return Err(Error::Unsupported("a blended edge's end doesn't have one edge on each side, so it needs a corner blend".into()));
+        return Err(Error::Unsupported("a blended edge's end doesn't have one edge on each side, so it needs a corner blend".into()).at(body.vertices[vertex]));
     };
     let third = uses[left_edge].iter().map(|u| u.0).find(|&f| f != e.left).ok_or_else(|| Error::Internal("an edge with one face".into()))?;
     if !touches(right_edge, third) {
-        return Err(Error::Unsupported("a blended edge's end has more than one face beyond it, so it needs a corner blend".into()));
+        return Err(Error::Unsupported("a blended edge's end has more than one face beyond it, so it needs a corner blend".into()).at(body.vertices[vertex]));
     }
     Ok(End { vertex, left_edge, right_edge, third })
 }
@@ -1253,7 +1272,7 @@ fn trim_edge(body: &mut Body, original: &Body, edge: usize, at: usize, new_verte
             // traced curve.
             None => {
                 let curve = traced_on(original, edge, &o, at_start, p).ok_or_else(|| {
-                    Error::InvalidInput(format!("a blend's side ends {off:.1e} past where a neighbouring edge does, which would take reshaping the neighbours"))
+                    Error::InvalidInput(format!("a blend's side ends {off:.1e} past where a neighbouring edge does, which would take reshaping the neighbours")).at(original.vertices[at])
                 })?;
                 let (t0, t1) = match &curve {
                     Curve::Sampled(c) => (0.0, (c.points.len() - 1) as f64),
@@ -1281,7 +1300,7 @@ fn trim_edge(body: &mut Body, original: &Body, edge: usize, at: usize, new_verte
         e.v1 = new_vertex;
     }
     if !(e.t1 > e.t0) {
-        return Err(Error::InvalidInput("a blend of this size uses up the whole of a neighbouring edge".into()));
+        return Err(Error::InvalidInput("a blend of this size uses up the whole of a neighbouring edge".into()).at(original.vertices[at]));
     }
     Ok(())
 }
@@ -1386,7 +1405,7 @@ fn chain_lengths(body: &Body, chain: &Chain) -> Vec<f64> {
 fn laws_of(body: &Body, chains: &[Chain], varying: &Varying) -> Result<Laws> {
     let mut out = Laws::default();
     for chain in chains {
-        let law = Law::new(varying, chain, body, &chain_lengths(body, chain))?;
+        let law = Law::new(varying, chain, body, &chain_lengths(body, chain)).map_err(|e| e.at(chain.middle(body)))?;
         for (i, e) in chain.elements.iter().enumerate() {
             out.insert(e.edge, (law.spans[i].clone(), law.kinks[i].clone()));
         }
@@ -1788,6 +1807,16 @@ pub(crate) fn blend(body: &Body, edges: &[usize], kind: Kind, feature: u32) -> R
 }
 
 fn blend_with(body: &Body, edges: &[usize], kind: Kind, varying: Option<&Varying>, feature: u32) -> Result<Body> {
+    blend_chains(body, edges, kind, varying, feature).map_err(|why| {
+        // With one edge there's no doubt which it's about, whatever it was that failed.
+        match edges {
+            [only] if *only < body.edges.len() => why.at(body.edges[*only].eval_mid()),
+            _ => why,
+        }
+    })
+}
+
+fn blend_chains(body: &Body, edges: &[usize], kind: Kind, varying: Option<&Varying>, feature: u32) -> Result<Body> {
     let uses = body.edge_uses();
     let mut at_vertex: Vec<Vec<usize>> = vec![Vec::new(); body.vertices.len()];
     for (i, e) in body.edges.iter().enumerate() {
@@ -1834,12 +1863,14 @@ fn blend_with(body: &Body, edges: &[usize], kind: Kind, varying: Option<&Varying
         }
         (&with_phantoms, uses, at_vertex, Index::new(&with_phantoms))
     };
-    let fitted: Vec<Fitted> = chains.iter().map(|chain| fit_chain(body, &index, chain, kind, laws.as_ref(), &uses, &at_vertex, &balls, &mitres, &pyramids)).collect::<Result<_>>()?;
+    let fitted: Vec<Fitted> = chains.iter().map(|chain| fit_chain(body, &index, chain, kind, laws.as_ref(), &uses, &at_vertex, &balls, &mitres, &pyramids).map_err(|e| e.at(chain.middle(body)))).collect::<Result<_>>()?;
     for m in &mut mitres {
-        meet(body, &chains, &fitted, m, kind)?;
+        let corner = body.vertices[m.vertex];
+        meet(body, &chains, &fitted, m, kind).map_err(|e| e.at(corner))?;
     }
     for p in &mut pyramids {
-        meet_three(body, &chains, &fitted, p, kind)?;
+        let corner = body.vertices[p.vertex];
+        meet_three(body, &chains, &fitted, p, kind).map_err(|e| e.at(corner))?;
     }
     let mut work = body.clone();
     let mut new_faces: Vec<Face> = Vec::new();
@@ -1849,7 +1880,7 @@ fn blend_with(body: &Body, edges: &[usize], kind: Kind, varying: Option<&Varying
     for (chain_index, (chain, f)) in chains.iter().zip(fitted).enumerate() {
         let shape = Shape { surfaces: &f.surfaces, params: &f.params, cuts: &f.cuts, joints: &f.joints, lead: f.lead, side: f.side, rides: &f.rides };
         let inserted = (chain_index >= real).then_some(&mut inserts);
-        assemble(body, &mut work, &index, chain, kind, feature, &uses, &at_vertex, &mut new_faces, &mut placed, &shape, f.start, f.finish, &mut balls, &mut mitres, &mut pyramids, chain_index, &mut ridden, inserted)?;
+        assemble(body, &mut work, &index, chain, kind, feature, &uses, &at_vertex, &mut new_faces, &mut placed, &shape, f.start, f.finish, &mut balls, &mut mitres, &mut pyramids, chain_index, &mut ridden, inserted).map_err(|e| e.at(chain.middle(body)))?;
     }
     // Each short blend's sides go into its faces' loops, across the gap between the balls at either end.
     for (f, pieces) in &inserts {
@@ -1863,7 +1894,7 @@ fn blend_with(body: &Body, edges: &[usize], kind: Kind, varying: Option<&Varying
     for g in edges_ridden {
         let mut pieces: Vec<&Ridden> = ridden.iter().filter(|r| r.edge == g).collect();
         pieces.sort_by(|a, b| a.t.0.total_cmp(&b.t.0));
-        ride_apart(&mut work, &uses, &pieces)?;
+        ride_apart(&mut work, &uses, &pieces).map_err(|e| e.at(body.edges[g].eval_mid()))?;
     }
     for m in &mitres {
         // The sharp edge between the chains' other faces now ends where they reach it.
@@ -1910,13 +1941,13 @@ fn blend_with(body: &Body, edges: &[usize], kind: Kind, varying: Option<&Varying
             into_grooves(&mut work, body, &uses, ball)?;
         }
     }
-    for (_, ball) in &balls {
+    for (v, ball) in &balls {
         match &ball.gap {
-            Some(gap) => new_faces.extend(gap.fill(&mut work, body, &index, ball, kind, feature)?),
-            None => new_faces.push(ball_face(&work, ball, feature)?),
+            Some(gap) => new_faces.extend(gap.fill(&mut work, body, &index, ball, kind, feature).map_err(|e| e.at(body.vertices[*v]))?),
+            None => new_faces.push(ball_face(&work, ball, feature).map_err(|e| e.at(body.vertices[*v]))?),
         }
     }
-    let out = finish(work, new_faces, body, &index, &placed, kind)?;
+    let out = finish(work, new_faces, body, &chains[..real], &index, &placed, kind)?;
     // At the middle of each edge, whether it's convex, as the chain says. The edges themselves have been taken out of their
     // faces here, so one point each is enough to see that the blend went the right way, and finding a point among
     // free-form faces is slow.
@@ -2154,7 +2185,7 @@ fn corners_of(body: &Body, chains: &[Chain], kind: Kind, laws: Option<&Laws>, at
         if here.len() < 2 {
             continue;
         }
-        let refuse = |why: &str| Err(Error::Unsupported(format!("blended edges meeting at a corner {why}, which needs a corner blend this kernel doesn't have yet")));
+        let refuse = |why: &str| Err(Error::Unsupported(format!("blended edges meeting at a corner {why}, which needs a corner blend this kernel doesn't have yet")).at(body.vertices[v]));
         // The end element of each chain here.
         let end_of = |&(i, at_finish): &(usize, bool)| -> Element {
             let els = &chains[i].elements;
@@ -2357,7 +2388,7 @@ fn triangulations(list: &[usize]) -> Vec<Vec<[usize; 3]>> {
 /// faces runs from one's ball to the other's, along where the faces would meet. Balls that come out as one, as at the tip
 /// of an even pyramid, are one ball, touching all of their faces. `first` is how many balls there are already.
 fn many_at_corner(body: &Body, v: usize, list: &[Element], r: f64, side: f64, first: usize) -> Result<(Vec<(usize, Ball)>, Vec<Phantom>)> {
-    let refuse = |why: &str| Error::Unsupported(format!("blended edges meeting at a corner {why}, which needs a corner blend this kernel doesn't have yet"));
+    let refuse = |why: &str| Error::Unsupported(format!("blended edges meeting at a corner {why}, which needs a corner blend this kernel doesn't have yet")).at(body.vertices[v]);
     let n = list.len();
     if n > 8 {
         return Err(refuse(&format!("{n} at once")));
@@ -2940,7 +2971,7 @@ fn fit_chain(
         if let Some(k) = balls.iter().position(|(v, b)| (*v == vertex && (b.ends.is_empty() || b.ends.contains(&e.edge))) || b.also.contains(&vertex)) {
             return Ok(Finish::Ball(k));
         }
-        let end = end_at(at_vertex, uses, vertex, e)?;
+        let end = end_at(body, at_vertex, uses, vertex, e)?;
         if let Some(k) = pyramids.iter().position(|p| p.vertex == vertex) {
             return Ok(Finish::Pyramid(k, end));
         }
@@ -2958,7 +2989,7 @@ fn fit_chain(
     // How much of each element it runs along: all of it, except where it stops short of a ball corner.
     let mut bounds: Vec<(f64, f64)> = vec![(0.0, 1.0); els.len()];
     let stop_at_ball = |k: usize, e: &Element, from_end: bool| -> Result<f64> {
-        let too_tight = || Error::InvalidInput(format!("{}: there's no room for its corner", too_big(kind)));
+        let too_tight = || Error::InvalidInput(format!("{}: there's no room for its corner", too_big(kind))).at(body.vertices[if from_end { e.end } else { e.start }]);
         if let Some(gap) = &balls[k].1.gap {
             return gap.stop(body, e, from_end).ok_or_else(too_tight);
         }
@@ -2987,8 +3018,8 @@ fn fit_chain(
             bounds[l].1 = stop_at_ball(*k, &els[l], true)?;
         }
     }
-    if bounds.iter().any(|(lo, hi)| !(hi - lo > 1e-6)) {
-        return Err(Error::InvalidInput(format!("{}: its corners leave no room for it", too_big(kind))));
+    if let Some(i) = bounds.iter().position(|(lo, hi)| !(hi - lo > 1e-6)) {
+        return Err(Error::InvalidInput(format!("{}: its corners leave no room for it", too_big(kind))).at(els[i].point(body, 0.5)));
     }
     // Vertices along the way may only have seams besides the chain's own edges.
     let in_chain = |g: usize| els.iter().any(|e| e.edge == g);
@@ -3007,7 +3038,7 @@ fn fit_chain(
             // is a corner too, as on the rails of a loft that are only smooth right at the end. Chains are split at such
             // places to meet in a mitre, except where the radius varies.
             if creases_near(body, uses, g, v, reach) {
-                return Err(crease());
+                return Err(crease().at(body.vertices[v]));
             }
         }
     }
@@ -3159,7 +3190,8 @@ fn fit_chain(
     };
     let last = els.len() - 1;
     let headings = [heading(&start_end, 0, bounds[0].0, 1e-4), heading(&finish_end, last, bounds[last].1, -1e-4)];
-    let mut last_error = f64::INFINITY;
+    // How far off the last fit was, and where.
+    let mut last_error = (f64::INFINITY, chain.middle(body));
     // Evenly spaced by each edge's own count, and doubled all along, is enough for nearly every blend. It isn't where the
     // ball hardly moves while its sides sweep round, as at the sharp end of where a slanted grip meets a barrel, since
     // there a fit needs far closer stations than elsewhere; nor where a traced edge has samples a hair's breadth apart,
@@ -3185,6 +3217,8 @@ fn fit_chain(
             .collect();
         (along, places)
     };
+    // What the first go was refused for, if not for being a little off, to say if the second doesn't get there either.
+    let mut refused: Option<Error> = None;
     let mut placed_by_length: Option<(Vec<Lengths>, Vec<Vec<f64>>)> = None;
     // Stations found so far, by what they were found from. Placed by length, most of them are the same ones each time.
     let known: RefCell<HashMap<[u64; 5], Option<Station>>> = RefCell::default();
@@ -3198,7 +3232,8 @@ fn fit_chain(
                 placed_by_length = Some(by_length());
                 continue;
             }
-            return Err(Error::NearDegenerate(format!("a blend on these surfaces only came within {last_error:.1e} of them with {MAX_STATIONS} stations")));
+            let off = || Error::NearDegenerate(format!("a blend on these surfaces only came within {:.1e} of them with {MAX_STATIONS} stations", last_error.0)).at(last_error.1);
+            return Err(refused.unwrap_or_else(off));
         }
         let mut stations: Vec<Station> = Vec::with_capacity(total + 1);
         let mut near = None;
@@ -3214,6 +3249,8 @@ fn fit_chain(
         let mut stops: Vec<usize> = Vec::new();
         for (i, e) in els.iter().enumerate() {
             let solver = solver_at(e);
+            // Where on the edge something is that stops it.
+            let place = |s: f64| e.point(body, s);
             joints.push(stations.len() - usize::from(i > 0));
             // Evenly spaced between the crossings, with enough in each stretch for a cubic.
             let (lo, hi) = bounds[i];
@@ -3267,7 +3304,7 @@ fn fit_chain(
                     let m = match regular(s, probe_near) {
                         Some(st) if !by_an_end(s) => {
                             probe_near = Some(st.center);
-                            mode(&st).map_err(|_| Error::InvalidInput(format!("{}: both its sides run off their faces", too_big(kind_at(i, s)))))?
+                            mode(&st).map_err(|_| Error::InvalidInput(format!("{}: both its sides run off their faces", too_big(kind_at(i, s)))).at(place(s)))?
                         }
                         Some(st) => {
                             probe_near = Some(st.center);
@@ -3281,7 +3318,7 @@ fn fit_chain(
                     let open_start = !chain.closed && i == 0 && marked[0].1.is_some();
                     let open_end = !chain.closed && i + 1 == els.len() && marked[marked.len() - 1].1.is_some();
                     if open_start || open_end {
-                        return Err(Error::InvalidInput(format!("{}: it runs off a neighbouring face at an end", too_big(kind))));
+                        return Err(Error::InvalidInput(format!("{}: it runs off a neighbouring face at an end", too_big(kind))).at(place(if open_start { 0.0 } else { 1.0 })));
                     }
                     let mut more: Vec<f64> = Vec::new();
                     for w in marked.windows(2) {
@@ -3290,7 +3327,7 @@ fn fit_chain(
                             continue;
                         }
                         if ma.is_some() && mb.is_some() {
-                            return Err(Error::InvalidInput(format!("{}: it runs off its face over one edge and on over another", too_big(kind))));
+                            return Err(Error::InvalidInput(format!("{}: it runs off its face over one edge and on over another", too_big(kind))).at(place(sa)));
                         }
                         // Where it just reaches the edge: the regular contact's distance across the edge, within its face,
                         // signed so that it's positive on the face, goes through zero there.
@@ -3308,7 +3345,7 @@ fn fit_chain(
                             Some((q - on).dot(n.cross(g.curve.derivative(t).normalized())))
                         };
                         let inside = if off_at_a { sb } else { sa };
-                        let sign = across(inside).map(f64::signum).ok_or_else(|| Error::InvalidInput(too_big(kind)))?;
+                        let sign = across(inside).map(f64::signum).ok_or_else(|| Error::InvalidInput(too_big(kind)).at(place(inside)))?;
                         let (mut x, mut y) = (sa, sb);
                         for _ in 0..60 {
                             let m = (x + y) / 2.0;
@@ -3322,8 +3359,8 @@ fn fit_chain(
                         more.push((x + y) / 2.0);
                     }
                     let ridden: Vec<(usize, usize)> = marked.iter().filter_map(|m| m.1).collect();
-                    if ridden.iter().any(|r| *r != ridden[0]) {
-                        return Err(Error::InvalidInput(format!("{}: it runs off its face over more than one edge", too_big(kind))));
+                    if let Some((s, _)) = marked.iter().find(|m| m.1.is_some_and(|r| r != ridden[0])) {
+                        return Err(Error::InvalidInput(format!("{}: it runs off its face over more than one edge", too_big(kind))).at(place(*s)));
                     }
                     rides_here.push((i, more.clone(), ridden[0], marked[0].1.is_some()));
                     for s in more {
@@ -3350,7 +3387,7 @@ fn fit_chain(
                     };
                     let from = near.ok_or_else(|| Error::Internal("a ride with no station before it".into()))?;
                     let (p, n, _) = plane_at(i, s);
-                    let (st, t) = solver.riding_station(p, n, r, which, &body.edges[edge], from).ok_or_else(|| Error::InvalidInput(format!("{}: it can't ride on the edge of the face it runs off", too_big(kind_at(i, s)))))?;
+                    let (st, t) = solver.riding_station(p, n, r, which, &body.edges[edge], from).ok_or_else(|| Error::InvalidInput(format!("{}: it can't ride on the edge of the face it runs off", too_big(kind_at(i, s)))).at(place(s)))?;
                     near = Some(st.center);
                     stations.push(st);
                     marks.push(Some(RideMark { which, edge, t, transition: false }));
@@ -3358,12 +3395,12 @@ fn fit_chain(
                 }
                 if let Some((_, list, (which, edge), _)) = rides_here.iter().find(|r| r.0 == i) {
                     if list.iter().any(|x| *x == s) {
-                        let st = regular(s, near).ok_or_else(|| Error::InvalidInput(too_big(kind_at(i, s))))?;
+                        let st = regular(s, near).ok_or_else(|| Error::InvalidInput(too_big(kind_at(i, s))).at(place(s)))?;
                         let q = if *which == 0 { st.section[0].point() } else { st.section[st.section.len() - 1].point() };
                         let g = &body.edges[*edge];
                         let (t, d) = g.curve.closest(q, g.t0, g.t1);
                         if d > 1e-9 * (1.0 + q.norm()) {
-                            return Err(Error::InvalidInput(format!("{}: where it runs off its face isn't on the face's edge", too_big(kind))));
+                            return Err(Error::InvalidInput(format!("{}: where it runs off its face isn't on the face's edge", too_big(kind))).at(place(s)));
                         }
                         near = Some(st.center);
                         stations.push(st);
@@ -3389,7 +3426,7 @@ fn fit_chain(
                     near = Some(center);
                     continue;
                 }
-                let st = regular(s, near).ok_or_else(|| Error::InvalidInput(too_big(kind_at(i, s))))?;
+                let st = regular(s, near).ok_or_else(|| Error::InvalidInput(too_big(kind_at(i, s))).at(place(s)))?;
                 near = Some(st.center);
                 stations.push(st);
             }
@@ -3437,16 +3474,21 @@ fn fit_chain(
             // Into a mitre, as far as it might take to reach where the other chain's side crosses this one's, which at a
             // reflex corner is past the corner.
             let at_least = if matches!(start_end, Some(Finish::Mitre(..) | Finish::Pyramid(..))) { 4.0 * size } else { 0.0 };
-            (before, breaks_before) = extend(body, &solver, els[0].point(body, 0.0), els[0].tangent(body, 0.0), -step.min(size * 0.5).max(size * 0.05), a.third, stations[0].clone(), els[0].point(body, 0.5), kind, at_least)?;
+            (before, breaks_before) = extend(body, &solver, els[0].point(body, 0.0), els[0].tangent(body, 0.0), -step.min(size * 0.5).max(size * 0.05), a.third, stations[0].clone(), els[0].point(body, 0.5), kind, at_least).map_err(|e| e.at(els[0].point(body, 0.0)))?;
         }
         if let Some(Finish::Cut(z) | Finish::Mitre(_, z) | Finish::Pyramid(_, z)) = &finish_end {
             let l = els.len() - 1;
             let step = step_at(l);
             let solver = solver_past(&els[l], kind_at(l, 1.0));
             let at_least = if matches!(finish_end, Some(Finish::Mitre(..) | Finish::Pyramid(..))) { 4.0 * size } else { 0.0 };
-            (after, breaks_after) = extend(body, &solver, els[l].point(body, 1.0), els[l].tangent(body, 1.0), step.min(size * 0.5).max(size * 0.05), z.third, stations[stations.len() - 1].clone(), els[l].point(body, 0.5), kind, at_least)?;
+            (after, breaks_after) = extend(body, &solver, els[l].point(body, 1.0), els[l].tangent(body, 1.0), step.min(size * 0.5).max(size * 0.05), z.third, stations[stations.len() - 1].clone(), els[l].point(body, 0.5), kind, at_least).map_err(|e| e.at(els[l].point(body, 1.0)))?;
         }
         let lead = before.len();
+        // Where on the chain's edges the stretch after a station is.
+        let place_after = |j: usize| -> Vec3 {
+            let k = j.saturating_sub(lead).min(owner.len() - 1);
+            els[owner[k]].point(body, (stretches[k].0 + stretches[k].1) / 2.0)
+        };
         // Where fits start afresh past the ends, among all the stations.
         let past_breaks: Vec<usize> = breaks_before.iter().map(|k| lead - 1 - k).chain(breaks_after.iter().map(|k| lead + stations.len() + k)).collect();
         let mut all: Vec<Station> = before.into_iter().rev().collect();
@@ -3454,14 +3496,16 @@ fn fit_chain(
         all.extend(after);
         let mut params = vec![0.0f64];
         // Stations on top of each other can be a traced edge's samples a hair's breadth apart, which by length they aren't.
-        if placed_by_length.is_none() && all.windows(2).any(|w| !(w[0].mid.dist(w[1].mid) > 1e-9)) {
+        let on_top = |w: &[Station]| !(w[0].mid.dist(w[1].mid) > 1e-9);
+        if let Some(j) = all.windows(2).position(on_top).filter(|_| placed_by_length.is_none()) {
+            refused = Some(Error::InvalidInput(too_big(kind)).at(place_after(j)));
             placed_by_length = Some(by_length());
             continue;
         }
-        for w in all.windows(2) {
+        for (j, w) in all.windows(2).enumerate() {
             let gap = w[0].mid.dist(w[1].mid);
             if !(gap > 1e-9) {
-                return Err(Error::InvalidInput(too_big(kind)));
+                return Err(Error::InvalidInput(too_big(kind)).at(place_after(j)));
             }
             params.push(params[params.len() - 1] + gap);
         }
@@ -3479,8 +3523,8 @@ fn fit_chain(
                     Some((a, ma)) => rides.push(Ride { which: ma.which, edge: ma.edge, v0: params[lead + a], v1: params[lead + k], t0: ma.t, t1: m.t }),
                 }
             }
-            if open.is_some() {
-                return Err(Error::InvalidInput(format!("{}: it runs off its face round where its patches join", too_big(kind))));
+            if let Some((k, _)) = open {
+                return Err(Error::InvalidInput(format!("{}: it runs off its face round where its patches join", too_big(kind))).at(place_after(lead + k)));
             }
         }
         let riding_at = |v: f64, which: usize| -> Option<&Ride> { rides.iter().find(|r| r.which == which && v > r.v0 && v < r.v1) };
@@ -3497,6 +3541,7 @@ fn fit_chain(
         let mut patches = Vec::with_capacity(cuts.len());
         let mut folded = false;
         let mut worst = 0.0f64;
+        let mut worst_after = 0;
         // Which elements the fit is off on.
         let mut off_on = vec![false; els.len()];
         // And between which stations, where more go only there.
@@ -3507,14 +3552,25 @@ fn fit_chain(
             breaks.dedup();
             let patch = match patch_through(&all[a..=b], &params[a..=b], &breaks) {
                 Ok(patch) => patch,
-                // It can be too few stations, or their uneven steps, that make a cubic swing so far it folds over. One that
-                // really does still does with twice as many.
-                Err(_) if placed_by_length.is_none() || 2 * total <= MAX_STATIONS => {
+                Err(why) => {
+                    let why = match why {
+                        Error::InvalidInput(why) if why.contains("fold") || why.contains("pole") => {
+                            // The patch says how far along itself, which is how far along the stations.
+                            let v = why.split("v = ").nth(1).and_then(|x| x.split(',').next()).and_then(|x| x.parse::<f64>().ok());
+                            let j = v.map_or(a, |v| params.partition_point(|p| *p <= v).clamp(a + 1, b) - 1);
+                            Error::InvalidInput(too_big(kind)).at(place_after(j))
+                        }
+                        other => other,
+                    };
+                    // It can be too few stations, or their uneven steps, that make a cubic swing so far it folds over. One
+                    // that really does still does with twice as many.
+                    if placed_by_length.is_some() && 2 * total > MAX_STATIONS {
+                        return Err(why);
+                    }
                     folded = true;
+                    refused = Some(why);
                     break;
                 }
-                Err(Error::InvalidInput(why)) if why.contains("fold") || why.contains("pole") => return Err(Error::InvalidInput(too_big(kind))),
-                Err(other) => return Err(other),
             };
             // Halfway between stations, where a fit is at its worst, measured on the faces themselves. What's past
             // an open end gets cut off, so it doesn't count, except into a mitre or where chamfers meet at a point, where
@@ -3555,7 +3611,9 @@ fn fit_chain(
                     off_on[if j < lead { 0 } else { owner.get(j - lead).copied().unwrap_or(els.len() - 1) }] = true;
                     off_between.push(j.saturating_sub(lead).min(owner.len() - 1));
                 }
-                worst = worst.max(here);
+                if here > worst {
+                    (worst, worst_after) = (here, j);
+                }
             }
             patches.push(patch);
         }
@@ -3571,7 +3629,7 @@ fn fit_chain(
             }
             continue;
         }
-        last_error = worst;
+        last_error = (worst, place_after(worst_after));
         // Where a corner is filled, the surface there carries on from this one, so its sides have to head the right way there as
         // well as being in the right place.
         let mut square = true;
@@ -3600,7 +3658,8 @@ fn fit_chain(
                 continue;
             }
             if worst > FIT {
-                return Err(Error::NearDegenerate(format!("a blend on these surfaces only came within {last_error:.1e} of them, however close its stations")));
+                let off = || Error::NearDegenerate(format!("a blend on these surfaces only came within {:.1e} of them, however close its stations", last_error.0)).at(last_error.1);
+                return Err(refused.unwrap_or_else(off));
             }
             square = true;
         }
@@ -3892,7 +3951,7 @@ fn assemble(
         let p = patch_of(&surfaces[0]);
         let third = &body.faces[end.third].surface;
         let inside = clear_of(third, 0, lead, 1, els[0].point(body, 0.5));
-        let (curve, t0, t1, a, b, va, vb) = cut_across(&surfaces[0], &p, third, params[inside], params[0], true, kind)?;
+        let (curve, t0, t1, a, b, va, vb) = cut_across(&surfaces[0], &p, third, params[inside], params[0], true, kind).map_err(|e| e.at(els[0].point(body, 0.0)))?;
         range_start = va.max(vb);
         start_trace = Some((curve, t0, t1, a, b, va, vb));
     }
@@ -3924,7 +3983,7 @@ fn assemble(
         let third = &body.faces[end.third].surface;
         let z = &els[els.len() - 1];
         let inside = clear_of(third, last, lead + joints[joints.len() - 1], -1, z.point(body, 0.5));
-        let (curve, t0, t1, b, a, vb, va) = cut_across(&surfaces[last], &p, third, params[inside], params[params.len() - 1], false, kind)?;
+        let (curve, t0, t1, b, a, vb, va) = cut_across(&surfaces[last], &p, third, params[inside], params[params.len() - 1], false, kind).map_err(|e| e.at(els[els.len() - 1].point(body, 1.0)))?;
         range_end = va.min(vb);
         finish_trace = Some((curve, t0, t1, a, b, va, vb));
     }
@@ -3967,7 +4026,7 @@ fn assemble(
                 .iter()
                 .copied()
                 .find(|&g| g != before.edge && g != this.edge && uses[g].iter().any(|u| u.0 == fa) && uses[g].iter().any(|u| u.0 == fb))
-                .ok_or_else(|| Error::Unsupported("a blend passing between two faces with no seam between them needs a corner blend".into()))?;
+                .ok_or_else(|| Error::Unsupported("a blend passing between two faces with no seam between them needs a corner blend".into()).at(body.vertices[vertex]))?;
             let center = params[lead + joints[j]];
             let s = &body.edges[seam];
             let measure = |v: f64| -> f64 {
@@ -3991,7 +4050,7 @@ fn assemble(
                     break;
                 }
             }
-            let (mut x, mut y) = bracket.ok_or_else(|| Error::InvalidInput(too_big(kind)))?;
+            let (mut x, mut y) = bracket.ok_or_else(|| Error::InvalidInput(too_big(kind)).at(body.vertices[vertex]))?;
             let fx = measure(x);
             for _ in 0..60 {
                 let m = (x + y) / 2.0;
@@ -4095,7 +4154,7 @@ fn assemble(
         for w in stops.windows(2) {
             let ((a, va), (b, vb)) = (w[0], w[1]);
             if !(b > a) {
-                return Err(Error::InvalidInput(too_big(kind)));
+                return Err(Error::InvalidInput(too_big(kind)).at(chain.nearest(body, work.vertices[va])));
             }
             if let Some(&(_, _, _, _, r)) = ride_ends.iter().find(|x| a >= x.0 - 1e-12 && b <= x.1 + 1e-12) {
                 // The ridden edge between the two ends of this piece, which a cut between patches can split.
@@ -4109,7 +4168,7 @@ fn assemble(
                 ride_pieces.push(c.edge);
                 // The face this side would have been on: the side's face the edge bounds.
                 let near = els.iter().map(|e| face_of(e)).find(|&f| body.faces[f].loops.iter().flatten().any(|x| x.edge == r.edge));
-                let near = near.ok_or_else(|| Error::InvalidInput(format!("{}: it runs off its face over an edge of another", too_big(kind))))?;
+                let near = near.ok_or_else(|| Error::InvalidInput(format!("{}: it runs off its face over an edge of another", too_big(kind))).at(chain.nearest(body, work.vertices[va])))?;
                 ridden.push(Ridden { edge: r.edge, piece: c.edge, t: (lo, hi), ends: (vlo, vhi), face: near });
                 continue;
             }
@@ -4149,7 +4208,7 @@ fn assemble(
                     }
                 }
                 if !any {
-                    return Err(Error::InvalidInput(format!("{}: it runs off a neighbouring face", too_big(kind))));
+                    return Err(Error::InvalidInput(format!("{}: it runs off a neighbouring face", too_big(kind))).at(chain.nearest(body, q)));
                 }
             }
             let f = candidates[(0..candidates.len()).max_by_key(|&n| votes[n]).unwrap_or(0)];
@@ -4426,7 +4485,7 @@ fn wrapped_point(surfaces: &[Surface], params: &[f64], cuts: &[(usize, usize)], 
 }
 
 /// Takes out everything no loop uses any more, then checks the whole result.
-fn finish(mut work: Body, new_faces: Vec<Face>, _original: &Body, index: &Index, placed: &[Placed], kind: Kind) -> Result<Body> {
+fn finish(mut work: Body, new_faces: Vec<Face>, original: &Body, chains: &[Chain], index: &Index, placed: &[Placed], kind: Kind) -> Result<Body> {
     work.faces.extend(new_faces);
     let mut edge_map = vec![usize::MAX; work.edges.len()];
     let mut vertex_map = vec![usize::MAX; work.vertices.len()];
@@ -4470,7 +4529,9 @@ fn finish(mut work: Body, new_faces: Vec<Face>, _original: &Body, index: &Index,
             let loc = index.locate_in_body(q);
             let wrong = if p.side < 0.0 { loc == BodyLoc::Outside } else { loc == BodyLoc::Inside };
             if wrong {
-                return Err(Error::InvalidInput(format!("{}: it runs through another part of the body", too_big(kind))));
+                // Where on the edges asked for that is.
+                let on = chains.iter().map(|c| c.nearest(original, q)).min_by(|a, b| a.dist(q).total_cmp(&b.dist(q))).unwrap_or(q);
+                return Err(Error::InvalidInput(format!("{}: it runs through another part of the body", too_big(kind))).at(on));
             }
         }
     }
