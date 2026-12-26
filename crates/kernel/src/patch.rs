@@ -17,6 +17,7 @@
 
 use crate::error::{Error, Result};
 use crate::math::*;
+use crate::measuring::Measuring;
 use crate::spline::{basis_functions, box_distance, find_knot_span, Hom, Spline, MAX_DEGREE};
 use std::cell::Cell as ThreadCell;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -2015,6 +2016,24 @@ impl Patch {
         if self.offset != 0.0 {
             return None;
         }
+        self.unmoved_foot_from(p, u, v)
+    }
+
+    /// The same for a point that's on the surface, moved or not, to within `TOL`, or nothing. A point on a moved one is the
+    /// offset away from the unmoved one, straight above its foot there, and that's where Newton's method takes it. It only
+    /// ends where the unmoved surface curves away less than that far off, and anything nearer to the point than this foot
+    /// would have the moved surface run through itself. Past a side of a moved surface it's nothing too, and on any moved
+    /// surface unless that way of measuring is chosen.
+    pub(crate) fn foot_on(&self, p: Vec3, u: f64, v: f64) -> Option<PatchFoot> {
+        if self.offset != 0.0 && crate::measuring::now() == Measuring::AsBefore {
+            return None;
+        }
+        let foot = self.unmoved_foot_from(p, u, v)?;
+        let foot = if self.offset == 0.0 { foot } else { self.moved_foot(p, foot) };
+        (foot.distance < TOL).then_some(foot)
+    }
+
+    fn unmoved_foot_from(&self, p: Vec3, u: f64, v: f64) -> Option<PatchFoot> {
         let ((u0, u1), (v0, v1)) = self.domain();
         let (mut u, mut v) = (u.clamp(u0, u1), v.clamp(v0, v1));
         for _ in 0..24 {
@@ -2970,6 +2989,33 @@ mod tests {
             }
         }
         assert!(within * 10 > asked && beyond * 10 > asked, "{within} and {beyond} of {asked}");
+    }
+
+    /// On a moved surface too, a point near the last one is found from there where a full search finds it.
+    #[test]
+    fn a_point_on_a_moved_surface_is_found_from_one_close_by() {
+        let base = wavy();
+        let mut rng = Rng::new(8);
+        for offset in [-0.4 * base.min_radius(), 0.0, 0.4 * base.min_radius()] {
+            let patch = if offset == 0.0 { wavy() } else { base.moved_by(offset).unwrap() };
+            let ((u0, u1), (v0, v1)) = patch.domain();
+            let mut found = 0;
+            for _ in 0..500 {
+                let (u, v) = (rng.range(u0, u1), rng.range(v0, v1));
+                let near = ((u + rng.range(-0.02, 0.02) * (u1 - u0)).clamp(u0, u1), (v + rng.range(-0.02, 0.02) * (v1 - v0)).clamp(v0, v1));
+                let p = patch.eval(u, v);
+                let foot = |p: Vec3| crate::measuring::measured(Measuring::Quick, || patch.foot_on(p, near.0, near.1));
+                assert!(offset == 0.0 || patch.foot_on(p, near.0, near.1).is_none(), "only when it's chosen");
+                let Some(quick) = foot(p) else { continue };
+                found += 1;
+                let full = patch.search(p);
+                assert!((quick.u - full.u).abs() < 1e-9 * (u1 - u0) && (quick.v - full.v).abs() < 1e-9 * (v1 - v0), "{quick:?} and {full:?}");
+                assert!(quick.at.dist(p) < 1e-9 && quick.normal.dist(full.normal) < 1e-9);
+                // Off the surface it's not for this to say.
+                assert!(foot(p + quick.normal * 1e-6).is_none());
+            }
+            assert!(found > 450, "{found} of 500 at {offset}");
+        }
     }
 
     /// Knots put in one after the other in place come out as they do by copying whole lines, bit for bit: saved imports and

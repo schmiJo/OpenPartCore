@@ -9,7 +9,8 @@ pub use mesh::{FlatMesh, InstanceMesh};
 
 use coreshape::export::step::{write_step_parts, StepPart};
 use coreshape::saved::{SavedError, SavedImport};
-use coreshape::{mass_properties, tessellate, validate, Body, Curve, Surface, TessParams};
+use coreshape::measuring::{depends_on_measuring, Measuring};
+use coreshape::{mass_properties, measured, tessellate, validate, Body, Curve, Surface, TessParams};
 use coreshape_assembly::{Project, TabContent, TabId};
 use coreshape_document::json::{self, Value};
 use coreshape_document::*;
@@ -417,6 +418,8 @@ pub struct Session {
     step_offers: Vec<Arc<SavedStep>>,
     /// See `set_earlier_limit`.
     earlier_limit: usize,
+    /// See `set_measuring`.
+    measuring: Measuring,
 }
 
 /// Saved imports and steps, for one document to take in place of building.
@@ -436,8 +439,8 @@ pub struct Offered {
 
 /// What a summary says of one body.
 /// A body's volume, its check, and points on it reaching as far as a mesh of it, worked out once.
-fn measure(body: &Body) -> Facts {
-    let props = mass_properties(body);
+fn measure(body: &Body, way: Measuring) -> Facts {
+    let props = measured(way, || mass_properties(body));
     let points = coreshape::reach_points(body, &TessParams::for_size(body.aabb().diagonal()));
     Facts { props, check: validate(body), points }
 }
@@ -454,7 +457,7 @@ impl Session {
     pub fn new(root: PathBuf) -> Session {
         let project = Project::new();
         let studio = project.tabs[0].id;
-        Session { doc: Document::new(), outcome: None, root, project, studio, active: studio, meshes: Vec::new(), facts: Default::default(), bounds: Default::default(), offers: Vec::new(), build: None, step_offers: Vec::new(), earlier_limit: EARLIER_LIMIT }
+        Session { doc: Document::new(), outcome: None, root, project, studio, active: studio, meshes: Vec::new(), facts: Default::default(), bounds: Default::default(), offers: Vec::new(), build: None, step_offers: Vec::new(), earlier_limit: EARLIER_LIMIT, measuring: Measuring::Quick }
     }
 
     /// A built import as bytes, for `offer_saved_import` when the document is opened again. It's of the Part Studio being
@@ -463,7 +466,8 @@ impl Session {
     /// doesn't check out as valid isn't saved, since nothing checks it when it's read.
     pub fn saved_import(&self, feature: FeatureId, mesh_of: &dyn Fn(&Arc<Body>) -> Option<(f64, Arc<coreshape::Mesh>)>) -> Result<Vec<u8>, SavedError> {
         let saved = self.doc.import_to_save(feature, &|body| {
-            let facts = self.facts_of(body);
+            // Saved numbers are always the ones from before, whoever reads them.
+            let facts = if self.measuring != Measuring::AsBefore && depends_on_measuring(body) { Arc::new(measure(body, Measuring::AsBefore)) } else { self.facts_of(body) };
             let report = facts.check.clone().map_err(|why| SavedError::NotSaveable(format!("a part of it isn't valid: {}", why.join("; "))))?;
             Ok(coreshape::saved::Part { body: body.clone(), facts: coreshape::saved::Facts { props: facts.props, report, points: facts.points.clone() }, mesh: mesh_of(body) })
         })?;
@@ -523,6 +527,22 @@ impl Session {
     pub fn set_earlier_limit(&mut self, bytes: usize) {
         self.earlier_limit = bytes;
         self.settle();
+    }
+
+    /// How volumes, areas, meshes to show and STL files are worked out for parts with moved free-form faces, such as hollowed
+    /// lofts: `Quick` until it's set, or `AsBefore`. See `coreshape::measuring`. Nothing is built again for it, and no saved
+    /// step depends on it, as building a part never does. What was measured and meshed the other way is let go of, and worked
+    /// out when it's next asked for. An app that measures or meshes parts itself does it inside `coreshape::measured`.
+    pub fn set_measuring(&mut self, way: Measuring) {
+        if self.measuring != way {
+            self.measuring = way;
+            self.facts.get_mut().retain(|_, (b, _)| !depends_on_measuring(b));
+            self.meshes.retain(|(b, _, _)| !depends_on_measuring(b));
+        }
+    }
+
+    pub fn measuring(&self) -> Measuring {
+        self.measuring
     }
 
     /// Passes what's been set for all Part Studios on to each, for those that are new.
@@ -913,14 +933,18 @@ impl Session {
         if let Some((_, f)) = self.facts.borrow().get(&key) {
             return f.clone();
         }
-        let facts = Arc::new(measure(body));
+        let facts = Arc::new(measure(body, self.measuring));
         self.facts.borrow_mut().insert(key, (body.clone(), facts.clone()));
         facts
     }
 
     /// Measures every shape among these bodies that isn't measured yet, on every core at once, saying how far it's got.
     fn measure_new(&self, bodies: &[NamedBody]) {
+        let way = self.measuring;
         for (body, facts) in self.doc.saved_facts() {
+            if way != Measuring::AsBefore && depends_on_measuring(body) {
+                continue;
+            }
             let known = || Arc::new(Facts { props: facts.props, check: Ok(facts.report.clone()), points: facts.points.clone() });
             self.facts.borrow_mut().entry(Arc::as_ptr(body) as usize).or_insert_with(|| (body.clone(), known()));
         }
@@ -948,12 +972,12 @@ impl Session {
         let mut done = 0;
         let mut made: Vec<(Arc<Body>, Facts)> = Vec::with_capacity(n);
         for b in big {
-            let facts = measure(&b);
+            let facts = measure(&b, way);
             made.push((b, facts));
             done += 1;
             coreshape::progress::report("measuring", done, n);
         }
-        let rest = coreshape::par::map(&small, |b| measure(b), |k| coreshape::progress::report("measuring", done + k, n));
+        let rest = coreshape::par::map(&small, |b| measure(b, way), |k| coreshape::progress::report("measuring", done + k, n));
         made.extend(small.into_iter().zip(rest));
         let mut known = self.facts.borrow_mut();
         for (body, facts) in made {
@@ -1234,7 +1258,7 @@ impl Session {
             }
             "stl" => {
                 let body = self.view_scope(args)?.body;
-                let mesh = tessellate(&body, &TessParams::for_size(body.aabb().diagonal())).map_err(|x| x.to_string())?;
+                let mesh = measured(self.measuring, || tessellate(&body, &TessParams::for_size(body.aabb().diagonal()))).map_err(|x| x.to_string())?;
                 (coreshape::export::stl::write_binary(&mesh, "model"), &["stl"])
             }
             other => return Err(format!("unknown format \"{other}\"; expected step, stl or coreshape")),

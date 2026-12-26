@@ -3813,6 +3813,11 @@ impl Document {
     /// step whose inputs did not change. A failed feature keeps the last good body available
     /// and blocks the features after it.
     pub fn rebuild(&mut self, upto: Option<usize>) -> Outcome {
+        // What's built never depends on how it's measured afterwards.
+        coreshape::measured(coreshape::Measuring::AsBefore, || self.rebuild_steps(upto))
+    }
+
+    fn rebuild_steps(&mut self, upto: Option<usize>) -> Outcome {
         let n = self.features.len();
         let last = upto.map_or(n, |u| (u + 1).min(n));
         let mut steps: Vec<Step> = Vec::with_capacity(n);

@@ -571,7 +571,7 @@ These move a body's surfaces, so they are exact.
   and offsets outward are only checked by volume there. For a closed shell of free-form faces, meshes of the outside
   and the cavity, 40 times finer than the wall, show that the two don't meet, so the Boolean needn't look for where
   they do, which took most of its time. The exact volume of such a shell is still slow to work out, as every edge of a
-  moved face is followed across that face's knots. A blend on a strongly leaning grip can still fail before any shell,
+  moved face is followed across that face's knots: see [the two ways of measuring](#two-ways-of-measuring). A blend on a strongly leaning grip can still fail before any shell,
   with "a ride with no station before it".
 - **An offset or shell of a loft whose side edges go from sharp to smooth is right, since 2026-12-23.** The `nozzle` demo's
   loft, rectangle through circle to ellipse, taken out 0.25, used to come out with a volume of 84101.7, 1% high, and
@@ -613,6 +613,28 @@ These move a body's surfaces, so they are exact.
 
 Checked in OpenCASCADE: `offset_out` and `offset_in` on a fully rounded box match its own `makeOffsetShape` volumes (12497.7143
 and 5404.3606), and all the results read as valid solids.
+
+## Two ways of measuring
+
+Volumes, areas and meshes of parts with moved free-form faces, such as hollowed lofts, can be worked out quickly or as before
+2026-12-26. Building a part always goes as before. See [the switch](MCP.md#two-ways-of-measuring). On one core:
+
+| Hollowed part | Volume before, natively | Quick | Before, in WebAssembly | Quick | Volumes apart by |
+|---|---|---|---|---|---|
+| Lofted grip on a motor housing | 39.9 s | 9.9 s | 26.6 s | 6.3 s | 8e-12 of it |
+| A smaller one | 23.8 s | 9.4 s | 16.3 s | 5.4 s | 2e-11 |
+| A whole handle with finger grooves, 86 faces | 181 s | 23 s | 155 s | 21 s | 4e-9 |
+
+The native times are from a busy computer. No point of the display meshes is more than 7e-7 mm from the other way's, and a few
+triangles are split along their other diagonal. Meshing takes about as long either way.
+
+- **Which is closer to the truth:** on hollowed ovals, whose volume is known, both are equally right, to between 1e-13 and
+  8e-10, and within 6e-14 of each other. On the whole handle the difference comes from narrow blends that meet. There the
+  search from before stops 2e-6 mm short of points on a face's side, and the quick way finds them to within 1e-7. So the quick
+  way is the closer one there, but that part's true volume isn't known.
+- **What else differs:** areas, by up to 7e-10, the estimate of a volume's error, and STL files, as they're meshes. An
+  assembly's parts list has the same volumes and areas as its parts.
+- **What doesn't:** the parts themselves, whether features work, bounding boxes, names, STEP files, drawings and pictures.
 
 ## Helix
 

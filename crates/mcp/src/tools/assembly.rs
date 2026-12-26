@@ -703,7 +703,8 @@ impl Session {
             }
             "bom" => {
                 let tab = self.tab_arg(args)?;
-                let bom = self.with_project(|p| p.bom(tab)).map_err(e)?;
+                let way = self.measuring;
+                let bom = self.with_project(|p| measured(way, || p.bom(tab))).map_err(e)?;
                 let rows = bom.rows.iter().map(|r| {
                     Value::obj(vec![
                         ("name", Value::str(&r.name)),

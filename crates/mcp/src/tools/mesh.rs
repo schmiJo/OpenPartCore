@@ -99,7 +99,7 @@ impl Session {
         if let Some(found) = self.meshes.iter().find(|(b, d, _)| Arc::ptr_eq(b, body) && *d == draft) {
             return Ok(found.2.clone());
         }
-        let mesh = Arc::new(FlatMesh::of(body, draft)?);
+        let mesh = Arc::new(measured(self.measuring, || FlatMesh::of(body, draft))?);
         if self.meshes.len() >= MESHES_KEPT {
             self.meshes.remove(0);
         }

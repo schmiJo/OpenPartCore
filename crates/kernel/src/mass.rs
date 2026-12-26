@@ -268,11 +268,7 @@ fn traced_breaks(e: &crate::topo::Edge) -> Vec<f64> {
         // and a full search is only for when that doesn't settle.
         let at = |t: f64, near: &mut Option<(f64, f64)>| -> [f64; 2] {
             let p = frame.to_local(e.curve.eval(t));
-            if let Some(f) = near.and_then(|(u, v)| patch.foot_from(p, u, v)).filter(|f| f.distance < TOL) {
-                *near = Some((f.u, f.v));
-                return [f.u, f.v];
-            }
-            let foot = patch.foot(p);
+            let foot = near.and_then(|(u, v)| patch.foot_on(p, u, v)).unwrap_or_else(|| patch.foot(p));
             *near = Some((foot.u, foot.v));
             if patch.offset() == 0.0 {
                 return [foot.u, foot.v];
@@ -338,7 +334,7 @@ fn traced_breaks(e: &crate::topo::Edge) -> Vec<f64> {
     breaks
 }
 
-fn forget_traced_nodes() {
+pub(crate) fn forget_traced_nodes() {
     TRACED.with(|t| t.borrow_mut().clear());
 }
 

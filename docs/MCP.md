@@ -116,6 +116,19 @@ under it, and those whose key no Part Studio's `step_sources` has any more throw
 (`EARLIER_LIMIT`) until it's called, and 0 keeps none. What's over a lower limit is let go of at once. It holds for documents
 and Part Studios opened later too.
 
+## Two ways of measuring
+
+A part with moved free-form faces, such as a hollowed loft, takes long to measure. `Session::set_measuring(way)` says how its
+volume, area, meshes from `part_mesh` and the like, and STL file are worked out, and what an assembly's parts list says: `Measuring::Quick`, until it's called, or
+`Measuring::AsBefore`, bit for bit as before there was a choice. Switching builds nothing again. What was measured or meshed
+the other way is let go of, for the parts where it can differ, and worked out when it's next asked for.
+
+Building a part always goes as before, so no feature, name, refusal, saved step or its key depends on the switch, and
+`rebuild` can't be made to. Pictures and drawings do too, and so do the numbers in a saved import, which a session that
+measures quickly works out again for the parts where they can differ. An app that calls the kernel itself chooses with
+`coreshape::measured(way, || mass_properties(&body))`, and gets the way from before if it doesn't.
+[How far the two are apart](KNOWN_LIMITS.md#two-ways-of-measuring).
+
 ## Several bodies
 
 A body is a part, as in Onshape: one connected solid. A feature acts on all of them unless it lists `"bodies": ["f3.2"]`, and leaves alone any it doesn't reach. `"mode": "new_body"` makes parts that stay separate, and `import_step` with that mode makes one for each solid in the file. `transform`, `delete_bodies` and `boolean` are features too. `bodies_list` gives the names, and `render` tints each body differently unless told otherwise with `colors`, and takes `body` to show just one. `app_set` keeps data for an app with a feature or the document, without touching the model. See the format guide for the details.

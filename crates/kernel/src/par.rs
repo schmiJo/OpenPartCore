@@ -137,15 +137,19 @@ fn run<T: Sync, R: Send>(items: &[T], f: &(impl Fn(&T) -> R + Sync), told: &mut 
     let next = AtomicUsize::new(0);
     let done = AtomicUsize::new(0);
     let results: Mutex<Vec<Option<R>>> = Mutex::new((0..items.len()).map(|_| None).collect());
-    let work = || loop {
-        INSIDE.with(|x| x.set(true));
-        let i = next.fetch_add(1, Ordering::Relaxed);
-        if i >= items.len() {
-            break;
-        }
-        let r = f(&items[i]);
-        results.lock().unwrap_or_else(|e| e.into_inner())[i] = Some(r);
-        done.fetch_add(1, Ordering::Relaxed);
+    // How things are measured is the calling thread's to say.
+    let way = crate::measuring::now();
+    let work = || {
+        crate::measuring::measured(way, || loop {
+            INSIDE.with(|x| x.set(true));
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            if i >= items.len() {
+                break;
+            }
+            let r = f(&items[i]);
+            results.lock().unwrap_or_else(|e| e.into_inner())[i] = Some(r);
+            done.fetch_add(1, Ordering::Relaxed);
+        })
     };
     // Put back as it was when done, even by a panic, and the helpers given back.
     struct Back(bool, usize);

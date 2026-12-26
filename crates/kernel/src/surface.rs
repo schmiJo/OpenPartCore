@@ -339,7 +339,7 @@ impl Surface {
         let Surface::Free { frame, patch } = self else { return self.to_chart(ch, p) };
         let l = frame.to_local(p);
         if let Some((u, v)) = *near {
-            if let Some(foot) = patch.foot_from(l, u, v).filter(|f| f.distance < TOL) {
+            if let Some(foot) = patch.foot_on(l, u, v) {
                 let ((u0, u1), (v0, v1)) = patch.domain();
                 // On the seam of a surface that closes up, a point has two places, and which is meant is for the search to say.
                 let at_seam = (foot.u == u0 || foot.u == u1) && patch.closes_up(false) || (foot.v == v0 || foot.v == v1) && patch.closes_up(true);
