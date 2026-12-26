@@ -1017,7 +1017,57 @@ fn refusal(message: String, entities: Vec<EntityId>) -> SketchError {
     SketchError { kind: ErrorKind::Regions, message, constraints: Vec::new(), entities }
 }
 
+/// All of an entity's curve, from its start to its end, and whether it's closed by itself, as a circle is. None for a point,
+/// and for a curve with no length.
+fn whole_curve(geometry: &Geometry) -> Option<(SegKind, bool)> {
+    match *geometry {
+        Geometry::Spline(ref shape) => {
+            let (t0, t1) = shape.domain();
+            (shape.check().is_ok() && dist(shape.eval(t0).0, shape.eval((t0 + t1) / 2.0).0).max(dist(shape.eval(t0).0, shape.eval(t1).0)) > JOIN)
+                .then(|| (SegKind::Spline { shape: shape.clone(), t0, t1 }, false))
+        }
+        Geometry::Point { .. } => None,
+        Geometry::Line { start, end } => {
+            (dist(start, end) > JOIN && dist(start, end).is_finite()).then_some((SegKind::Line { a: start, b: end }, false))
+        }
+        Geometry::Circle { center, radius } => (radius > JOIN && radius.is_finite() && center.iter().all(|x| x.is_finite()))
+            .then_some((SegKind::Arc { center, radius, a0: 0.0, a1: TAU }, true)),
+        Geometry::Arc { center, radius, start, end } => {
+            let good = radius > JOIN && radius.is_finite() && center.iter().chain(&start).chain(&end).all(|x| x.is_finite());
+            good.then(|| {
+                let a0 = (start[1] - center[1]).atan2(start[0] - center[0]);
+                let mut a1 = (end[1] - center[1]).atan2(end[0] - center[0]);
+                while a1 <= a0 {
+                    a1 += TAU;
+                }
+                (SegKind::Arc { center, radius, a0, a1 }, false)
+            })
+        }
+        Geometry::Ellipse { center, major, minor } => ellipse_axes(center, major, minor).map(|(x, a)| (SegKind::Ellipse { center, x, major: a, minor, a0: 0.0, a1: TAU }, true)),
+        Geometry::EllipticalArc { center, major, minor, start, end } => {
+            ellipse_axes(center, major, minor).filter(|_| start.iter().chain(&end).all(|v| v.is_finite())).map(|(x, a)| {
+                let angle = |p: P2| {
+                    let d = [p[0] - center[0], p[1] - center[1]];
+                    ((d[1] * x[0] - d[0] * x[1]) / minor).atan2((d[0] * x[0] + d[1] * x[1]) / a)
+                };
+                let a0 = angle(start);
+                let mut a1 = angle(end);
+                while a1 <= a0 {
+                    a1 += TAU;
+                }
+                (SegKind::Ellipse { center, x, major: a, minor, a0, a1 }, false)
+            })
+        }
+    }
+}
+
 impl Sketch {
+    /// An entity's whole curve as the sketch stands, not cut where others cross it, construction geometry or not. None if
+    /// there's no such entity, it's a point, or it has no length.
+    pub fn curve(&self, id: EntityId) -> Option<Seg> {
+        whole_curve(&self.entity(id)?.geometry).map(|(kind, _)| Seg { entity: id, kind })
+    }
+
     /// Every closed region of the sketch's geometry as it stands, and the curves that make none. Solve
     /// first: gaps the constraints would close are still gaps here. This never refuses a sketch.
     pub fn arrangement(&self) -> Arrangement {
@@ -1027,45 +1077,10 @@ impl Sketch {
             if e.construction {
                 continue;
             }
-            let curve = match e.geometry {
-                Geometry::Spline(ref shape) => {
-                    let (t0, t1) = shape.domain();
-                    (shape.check().is_ok() && dist(shape.eval(t0).0, shape.eval((t0 + t1) / 2.0).0).max(dist(shape.eval(t0).0, shape.eval(t1).0)) > JOIN)
-                        .then(|| (SegKind::Spline { shape: shape.clone(), t0, t1 }, false))
-                }
-                Geometry::Point { .. } => continue,
-                Geometry::Line { start, end } => {
-                    (dist(start, end) > JOIN && dist(start, end).is_finite()).then_some((SegKind::Line { a: start, b: end }, false))
-                }
-                Geometry::Circle { center, radius } => (radius > JOIN && radius.is_finite() && center.iter().all(|x| x.is_finite()))
-                    .then_some((SegKind::Arc { center, radius, a0: 0.0, a1: TAU }, true)),
-                Geometry::Arc { center, radius, start, end } => {
-                    let good = radius > JOIN && radius.is_finite() && center.iter().chain(&start).chain(&end).all(|x| x.is_finite());
-                    good.then(|| {
-                        let a0 = (start[1] - center[1]).atan2(start[0] - center[0]);
-                        let mut a1 = (end[1] - center[1]).atan2(end[0] - center[0]);
-                        while a1 <= a0 {
-                            a1 += TAU;
-                        }
-                        (SegKind::Arc { center, radius, a0, a1 }, false)
-                    })
-                }
-                Geometry::Ellipse { center, major, minor } => ellipse_axes(center, major, minor).map(|(x, a)| (SegKind::Ellipse { center, x, major: a, minor, a0: 0.0, a1: TAU }, true)),
-                Geometry::EllipticalArc { center, major, minor, start, end } => {
-                    ellipse_axes(center, major, minor).filter(|_| start.iter().chain(&end).all(|v| v.is_finite())).map(|(x, a)| {
-                        let angle = |p: P2| {
-                            let d = [p[0] - center[0], p[1] - center[1]];
-                            ((d[1] * x[0] - d[0] * x[1]) / minor).atan2((d[0] * x[0] + d[1] * x[1]) / a)
-                        };
-                        let a0 = angle(start);
-                        let mut a1 = angle(end);
-                        while a1 <= a0 {
-                            a1 += TAU;
-                        }
-                        (SegKind::Ellipse { center, x, major: a, minor, a0, a1 }, false)
-                    })
-                }
-            };
+            if matches!(e.geometry, Geometry::Point { .. }) {
+                continue;
+            }
+            let curve = whole_curve(&e.geometry);
             match curve {
                 Some((kind, closed)) => curves.push((e.id, kind, closed)),
                 None => ignored.push(Ignored { entity: e.id, whole: true, why: WhyIgnored::NoLength, pieces: Vec::new() }),

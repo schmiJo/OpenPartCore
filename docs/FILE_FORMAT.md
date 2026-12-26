@@ -76,7 +76,7 @@ Common fields: `id`, `name`, `suppressed` (default false), `bodies` (default all
 |---|---|
 | `sketch` | `plane` (default XY; `{"on_plane": "top"}` or `{"on_plane": 7}` puts it on a [plane](#planes) and it follows it, and with `"on_face": "f2:end"` it lies in that flat face's plane and follows it, keeping its own origin. Its normal is then square to the face on the side its own `z` points to, which without one is up: on a part's underside it goes **into** the part, and on an upright face give `z`, or the side isn't said. `{"on_plane": "f2:end"}` takes the face's own normal, out of the part, and its own origin and x), `regions` |
 | `plane` | A plane, not a part: `plane_type` and its fields, and `flip`. See [Planes](#planes) |
-| `sheet_metal` | `sketch`, `thickness`, `bend_radius` (default the thickness), `k_factor` (default 0.45), `depth` for a chain of lines, `flip`, and the part's defaults for what comes after: `minimal_gap` (default a tenth of the thickness) and `corner` (`open`, the default, or `closed`), `relief` and `corner_relief`, and [`bends`](#sheet-metal) for a chain's. A new sheet metal part. See [Sheet metal](#sheet-metal) |
+| `sheet_metal` | `sketch`, or one of a sketch's regions in `regions`: see [below](#extrude-regions-and-ends), `thickness`, `bend_radius` (default the thickness), `k_factor` (default 0.45), `depth` for a chain of lines, `flip`, and the part's defaults for what comes after: `minimal_gap` (default a tenth of the thickness) and `corner` (`open`, the default, or `closed`), `relief` and `corner_relief`, and [`bends`](#sheet-metal) for a chain's. A new sheet metal part. See [Sheet metal](#sheet-metal) |
 | `flange` | `edges` (a [selection](#edge-selections)), `length`, `degrees` (default 90), `alignment` (`outer`, the default, `inner` or `bend`), `bend_radius` (default the part's), `flip`, `corner` (default the part's) and `gap` (default the part's minimal gap) where its edges meet, `span`, `relief`, `corner_relief`, `corners` and [`bends`](#sheet-metal). See [Sheet metal](#sheet-metal) |
 | `hem` | `edges`, `kind` (`straight`, `rounded`, `teardrop` or `rolled`), `length` (not for `rolled`), `gap` (`straight` only, default the part's minimal gap, 0 to fold it shut), `bend_radius` (not for `straight`, default the part's), `degrees` (`teardrop`, default 225, and `rolled`, default 270), `alignment`, `flip`, `span`, `relief`, `corner_relief`, `corners` and [`bends`](#sheet-metal). See [Sheet metal](#sheet-metal) |
 | `tab` | `sketch`, whose regions are drawn on the plane of a sheet metal wall, and `relief` beside bends. See [Sheet metal](#sheet-metal) |
@@ -87,8 +87,8 @@ Common fields: `id`, `name`, `suppressed` (default false), `bodies` (default all
 | `extrude` | `sketch`, `length`, `start` (default 0), `mode` (default `add`), and optionally `regions`, `faces`, `end`, `opposite` and `thin`: see [below](#extrude-regions-and-ends) and [Thin walls](#thin-walls) |
 | `loft` | `sections`, in order, each a sketch id, for a sketch holding one outline, or a region `{"sketch": 2, "region": "r..."}`, so that one sketch with several outlines can feed it, and `mode`. Either form can say where the section [starts](#lofts): `{"sketch": 2, "start": [15, 0, 40]}`. Straight between two, and a smooth cubic through three or more. A region that has gone fails the feature, saying what's there. Optionally `thin`: see [Thin walls](#thin-walls), and the options in [Lofts](#lofts) below: to a point, round in a ring, along guides, and square or rounded ends |
 | `revolve` | `sketch`, `degrees` (default 360), `mode`, and `axis`: `{"point": [x, y], "direction": [dx, dy]}`, a line in the sketch's plane, in its coordinates, to turn around as drawn, right-handed around its direction, or any [line](#planes) lying in the sketch's plane, which the revolve then follows: `{"sketch": 3, "line": 7}` for a line of its sketch, or a straight edge. One out of the plane is refused, saying how far off it is. Without an `axis`, profile x is the distance from the sketch's Z axis, and profile y the height along it. Optionally `regions`, as an extrude has them: see [below](#extrude-regions-and-ends), and `thin`: see [Thin walls](#thin-walls) |
-| `sweep` | `sketch`, `path`, `mode`, and optionally `thin`: see [Thin walls](#thin-walls). `path` is a list of steps, `{"sketch": 5}` or `{"edges": selection}`, and one of `orientation`, `twist_degrees`, `twist_turns`, `guide` or `keep_to_face` can say how the profile turns along it: see below |
-| `helix` | `sketch`, `pitch` (how far along the axis one turn goes), `turns`, `point` (default origin) and `axis` (default +z) for the axis, or `axis` alone naming any [line](#planes), which it then follows, `left_handed` (default false), `mode`. The sketch can hold the axis, for a spring or a thread, or lie across it, for a twisted bar |
+| `sweep` | `sketch`, `path`, `mode`, and optionally `regions`, as an extrude has them: see [below](#extrude-regions-and-ends), and `thin`: see [Thin walls](#thin-walls). `path` is a list of steps, `{"sketch": 5}`, `{"sketch": 5, "curves": [3, 7]}` or `{"edges": selection}`, and one of `orientation`, `twist_degrees`, `twist_turns`, `guide` or `keep_to_face` can say how the profile turns along it: see below |
+| `helix` | `sketch`, `pitch` (how far along the axis one turn goes), `turns`, `point` (default origin) and `axis` (default +z) for the axis, or `axis` alone naming any [line](#planes), which it then follows, `left_handed` (default false), `mode`. The sketch can hold the axis, for a spring or a thread, or lie across it, for a twisted bar. Optionally `regions`, as an extrude has them: see [below](#extrude-regions-and-ends) |
 | `solid` | `shape`, its dimensions, `at` (default XY), `mode` |
 | `pattern` | `of` (feature ids, which can be other patterns and mirrors; leave out for the whole body), and `direction`, `count`, `spacing`, or `center` (default origin), `axis` (default +z), `count`, `degrees` (default 360). `count` includes the original. `direction` is `[x, y, z]` or any [line](#planes), whose direction it takes, and `axis` is `[x, y, z]` through `center`, or a line, which gives the center too, so there's no `center` with one: `{"axis": {"axis_of": "f4:side.0"}, "count": 6}` goes round a boss. A circular pattern turns right-handed about the axis's direction |
 | `mirror` | `of` (as above), and `plane`, any [plane](#planes), or `point` (default origin) and `normal`. Copies of features act on the bodies that the feature they're of acts on, for a pattern too, unless this one has `bodies` of its own |
@@ -102,7 +102,7 @@ Common fields: `id`, `name`, `suppressed` (default false), `bodies` (default all
 | `boolean` | `operation`: `union`, `subtract` or `intersect`, `tools`: a list of bodies, solids or [sheets](#sheets), and `keep_tools` (default false). `subtract` cuts the tools from the `bodies`, its targets, which it has to name. The others take the `bodies` and `tools` together, and what's left has the first one's name. Bodies that don't meet are refused |
 | `delete_face` | `faces` (names or keys): those faces go, and their neighbours grow to close the gap. It takes holes, pockets, bosses, fillets, chamfers, rabbets, slots and corner notches, and refuses by name what it can't close. With `"leave_open": true` they just go, and what's left is a [sheet](#sheets) |
 | `thicken` | `faces` (names or keys), `thickness` (outward, or inward if negative), `mode` (default `add`). A solid between the faces and a copy moved along their normals. Near faces are this feature's `start`, far ones its `end`, and walls its `side.N`. Each keeps the face it came from in its key |
-| `fill` | `sketch`: a flat [sheet](#sheets) filling each of its regions, facing along the sketch's normal, named as this feature's end cap: `f3:end` |
+| `fill` | `sketch`: a flat [sheet](#sheets) filling each of its regions, facing along the sketch's normal, named as this feature's end cap: `f3:end`. Optionally `regions`, as an extrude has them: see [below](#extrude-regions-and-ends) |
 | `copy_faces` | `faces` (names or keys): a copy of them as a sheet. What they're on stays as it is |
 | `sew` | `tolerance` (default 1e-6), and the `bodies` to join, by default every sheet. See [Sheets](#sheets) |
 | `rib` | `sketch`, holding open curves; `thickness`; `direction`, `parallel` (the default) or `normal`; `flip` (default false); `extend` (default true). A wall along each curve that runs until it meets the parts the rib acts on, and joins them: see [Ribs](#ribs) |
@@ -130,15 +130,24 @@ alone, any [plane](#planes) by name, which it then follows, taking its origin, n
 Solids: `box` (`dx dy dz`), `cylinder` (`radius height`), `cone` (`r0 r1 height`), `sphere` (`radius`),
 `torus` (`major minor`).
 
-**Sweep paths** are one of three things:
+**Sweep paths** are one of four things:
 
 | `path` | Goes along |
 |---|---|
 | `[{"line": 10}, {"arc_radius": 5, "degrees": 90, "toward_degrees": 0}, ...]` | Steps from the sketch plane, heading along its normal. Each step carries on from the direction the last ended in, so a path is always smooth. A step is `{"line": length}`, or `{"arc_radius": r, "degrees": a, "toward_degrees": d}`, a bend around a center `r` away in the direction `d` degrees counter-clockwise from the sketch's x axis |
 | `{"sketch": 5}` | That sketch's curves, end to end: its open curves, or if it has none, the outline of its one region. A constrained sketch's open curves are allowed when a sweep uses it as a path |
+| `{"sketch": 5, "curves": [3, 7]}` | Those curves of a constrained sketch, by their entities' ids, whatever else is drawn in it: see below |
 | `{"edges": {"on_face": "f2:end"}}` | Those edges of a part, end to end, picked by any [edge selection](#edge-selections) |
 
 Along a sketch's curves or a part's edges, as Onshape's sweep does, the pieces can come in any order and run either way: lines, arcs, splines, ellipses, and edges where two surfaces meet. The profile goes along the path from its end in the profile's plane, or if the path is closed, from where it crosses that plane nearest the profile, so a closed path makes a ring with no ends. The profile keeps its place across the path and its angle to it. It needn't be centred on the path, or drawn square to it: one drawn at a slant is carried at that slant.
+
+**Some of a sketch's curves.** `curves` lists the ids of lines, arcs, circles, ellipses and splines, in any order: which order makes no difference to what's built. They have to go end to end, or close into one loop, and each is taken whole, even where another curve crosses it. Construction curves can be used. Refused, naming the curves: one that doesn't join the others, three or more meeting at a point, one that's closed by itself among others, one picked twice, one that isn't in the sketch, and a point or a text. An empty list is refused too: leave `curves` out for all of the sketch.
+
+The path can be drawn in the sweep's own `sketch`, as long as the `regions` it takes are from other sketches, on planes the path leaves. A region drawn in the path's own sketch is refused, as the path would run along its plane and sweep nothing.
+
+```json
+{"id": 6, "type": "sweep", "sketch": 4, "regions": ["r0123456789ab"], "path": {"sketch": 5, "curves": [7, 3]}, "mode": "add"}
+```
 
 **Corners are mitred.** The sides either side of a corner run on to meet each other. Between straight pieces that's in the plane halving the corner. Beside a curved piece the path has to stay in the corner's own plane as far as the mitre reaches, or the two sides wouldn't match, and it's refused.
 
@@ -470,6 +479,15 @@ An extrude can choose what it takes and where it stops, as Onshape's can. These 
 A plain id is from `sketch`, and `{"sketch", "region"}` is from any constrained sketch before it, in which case `sketch` can be left out. Each goes along its own sketch's normal, and regions that touch become one part. A region that has gone fails the feature, saying what's there, and so does a sketch that's suppressed.
 
 **A revolve takes `regions` the same way.** With an `axis`, the axis is drawn in the revolve's `sketch`, or the first region's sketch if that's left out, and a region from another sketch has to lie in the same plane, facing either way. One that doesn't is refused, saying how far off it is. Without an `axis`, each region goes around its own sketch's Z axis. A second sketch's faces are named `f5:region.1.side.N`, as an extrude's are.
+
+**So do a sweep, a helix, a fill and sheet metal.** Left out, or empty, it's all of `sketch`, and `sketch` can be left out where every region says its own. Each region goes from its own sketch's plane, wherever that is, and a second sketch's faces are named `f5:region.1.side.N`:
+
+- **Sweep:** steps go from the region's own sketch, along its normal, as an extrude's length does. A path of curves or edges is where it's drawn, so it has to have an end in the plane of each region's sketch, or if it's closed, cross it. One region can go from each end. A region whose plane doesn't fit is refused, saying which sketch it's from and how far off the path is.
+- **Helix:** every region goes round the one axis.
+- **Fill:** a sheet for each, in its own sketch's plane.
+- **Sheet metal:** a plate from one region. More are refused. Its sketch can have other regions and open lines in it, which it leaves alone.
+
+These four refuse a region picked twice.
 
 **`end`** says where it stops, in place of `length`. If there's a `length` as well, it's kept, unused, for going back to it.
 

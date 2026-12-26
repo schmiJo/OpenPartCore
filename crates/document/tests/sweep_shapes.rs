@@ -90,7 +90,7 @@ fn along_a_blocks_sharp_edges() {
     // Added to the block, half of it is inside: a quarter of the section all round, but for the corners.
     let mut doc2 = Document::load_text(&doc.save_text()).unwrap();
     let Op::Sweep { sketch, path, thin, .. } = doc2.feature(FeatureId(3)).unwrap().op.clone() else { panic!() };
-    doc2.edit(FeatureId(3), Op::Sweep { sketch, path, mode: Mode::Add, thin }).unwrap();
+    doc2.edit(FeatureId(3), Op::Sweep { sketch, path, mode: Mode::Add, thin, regions: Vec::new() }).unwrap();
     let o = ok(&mut doc2);
     // The block and a box round its top edge by half a unit every way, less what neither fills in the middle above.
     let above = (11.0 * 7.0 - 9.0 * 5.0) * 0.5;
@@ -119,7 +119,7 @@ fn along_a_spline_and_an_ellipse() {
     let plane = Placement::new(point3(12.0, 0.0, 0.0), point3(0.0, 1.0, 0.0), point3(1.0, 0.0, 0.0));
     let p = doc.add(Op::sketch(plane, vec![rect(2.0, 1.0)])).unwrap();
     let e = doc.add(Op::sketch(Placement::xy(0.0), vec![Region::new(Shape::Ellipse { cx: 0.0.into(), cy: 0.0.into(), rx: 12.0.into(), ry: 8.0.into(), degrees: 0.0.into() })])).unwrap();
-    doc.add(Op::Sweep { sketch: p, path: SweepPath::Sketch(e), mode: Mode::Add, thin: None }).unwrap();
+    doc.add(Op::Sweep { sketch: p, path: SweepPath::Sketch(e), mode: Mode::Add, thin: None, regions: Vec::new() }).unwrap();
     let o = ok(&mut doc);
     let n = 4000;
     let rim: f64 = (0..n).map(|i| 2.0 * PI * (i as f64 + 0.5) / n as f64).map(|a| (12.0 * a.sin()).hypot(8.0 * a.cos()) * 2.0 * PI / n as f64).sum();

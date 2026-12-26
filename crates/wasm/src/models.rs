@@ -295,6 +295,7 @@ fn spring(doc: &mut Document, _: usize) {
         turns: "turns".into(),
         left_handed: false,
         mode: Mode::Add,
+        regions: Vec::new(),
     });
 }
 
@@ -313,6 +314,7 @@ fn screw(doc: &mut Document, _: usize) {
         turns: "length / pitch + 2".into(),
         left_handed: false,
         mode: Mode::Remove,
+        regions: Vec::new(),
     });
 }
 
@@ -454,6 +456,7 @@ fn sheet_tray(doc: &mut Document, _: usize) {
         flip: false,
         minimal_gap: None,
         corner: Corner::Open,
+        regions: Vec::new(),
     });
     let sides = doc.with(Op::Flange {
         edges: EdgeSelect::Any(vec![EdgeSelect::Between(part.end_cap(), part.side(0)), EdgeSelect::Between(part.end_cap(), part.side(2))]),
@@ -536,6 +539,7 @@ fn thin_duct(doc: &mut Document, _: usize) {
         ]),
         mode: Mode::Add,
         thin: thin(),
+        regions: Vec::new(),
     });
     doc.with(Op::Transform { motion: Motion::Stretch { axis: LineRef::through(point3(0.0, 0.0, 0.0), point3(0.0, 1.0, 0.0)), factor: "stretch / 100".into() }, copy: false });
 }
