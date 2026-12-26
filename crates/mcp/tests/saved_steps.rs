@@ -105,7 +105,7 @@ fn a_document_opened_with_saved_steps_is_the_one_built_from_nothing() {
 }
 
 #[test]
-fn offers_are_for_one_opening_and_one_build() {
+fn offers_are_for_one_document_and_one_build() {
     let text = plate();
     let mut first = session("a");
     open(&mut first, &text);
@@ -140,6 +140,135 @@ fn offers_are_for_one_opening_and_one_build() {
     saved.iter().for_each(|b| drop(s.offer_saved_step(b.clone()).unwrap()));
     open(&mut s, &text);
     assert_eq!(from(&s), 5);
+}
+
+fn offer(s: &mut Session, saved: &[Vec<u8>]) {
+    saved.iter().for_each(|b| drop(s.offer_saved_step(b.clone()).unwrap()));
+}
+
+fn select(s: &mut Session, tab: u32) {
+    call(s, "tab_select", &format!("{{\"tab\": {tab}}}"));
+}
+
+/// Which steps of the Part Studio being worked on are from bytes.
+fn from_bytes(s: &Session) -> Vec<u32> {
+    s.step_sources().iter().filter(|x| x.from == StepFrom::Saved).map(|x| x.feature.0).collect()
+}
+
+/// The plate, another Part Studio, and one that's the plate again with wider hole spacing, as a project's text, and every
+/// step of all three.
+fn three_studios() -> (String, Vec<Vec<u8>>) {
+    let mut s = session("a");
+    open(&mut s, &plate());
+    call(&mut s, "tab_new", r#"{"type": "part_studio"}"#);
+    call(&mut s, "feature_add", r#"{"feature": {"type": "solid", "shape": "box", "dx": 20, "dy": 20, "dz": 20, "mode": "new_body"}}"#);
+    call(&mut s, "feature_add", r#"{"feature": {"type": "chamfer", "distance": 2, "edges": "all"}}"#);
+    call(&mut s, "tab_new", r#"{"type": "part_studio"}"#);
+    let v = json::parse(&s.with_project(|p| p.save_text())).unwrap();
+    let mut text = v.to_text();
+    let document = |k: usize| v.get("tabs").and_then(Value::as_array).unwrap()[k].get("document").unwrap().to_text();
+    let copy = document(0).replace("\"spacing\":30", "\"spacing\":32");
+    assert_ne!(copy, document(0));
+    let at = text.rfind(&document(2)).unwrap();
+    text.replace_range(at..at + document(2).len(), &copy);
+    let mut s = session("a");
+    open(&mut s, &text);
+    let mut saved = Vec::new();
+    for (tab, steps) in [(1, 5), (2, 2), (3, 5)] {
+        select(&mut s, tab);
+        s.outcome();
+        let its = save_all(&s);
+        assert_eq!(its.len(), steps);
+        saved.extend(its);
+    }
+    // The third has three steps that are the first's very own, and one is enough for both. The time each took is in the
+    // bytes, and differs.
+    let mut other = session("a");
+    let mut seen = std::collections::HashSet::new();
+    saved.retain(|b| seen.insert(other.offer_saved_step(b.clone()).unwrap().key));
+    assert_eq!(saved.len(), 9);
+    (text, saved)
+}
+
+#[test]
+fn every_part_studio_takes_whats_its_own_whenever_its_got_to() {
+    let (text, saved) = three_studios();
+    let (mut s, mut plain) = (session("a"), session("a"));
+    offer(&mut s, &saved);
+    assert_eq!(open(&mut s, &text), open(&mut plain, &text));
+    assert_eq!(from_bytes(&s), [2, 3, 4, 5, 6]);
+    // With the bar rolled back at first, and then down.
+    select(&mut s, 3);
+    s.outcome_upto(Some(2));
+    assert_eq!(from_bytes(&s), [2, 3]);
+    call(&mut s, "tab_new", r#"{"type": "assembly"}"#);
+    s.outcome_upto(Some(3));
+    assert_eq!(from_bytes(&s), [2, 3, 4]);
+    s.outcome_upto(None);
+    assert_eq!(from_bytes(&s), [2, 3, 4, 5, 6]);
+    select(&mut s, 2);
+    s.outcome();
+    assert_eq!(from_bytes(&s), [1, 2]);
+    for tab in 1..=3 {
+        select(&mut s, tab);
+        select(&mut plain, tab);
+        assert_same(&mut s, &mut plain);
+    }
+}
+
+#[test]
+fn offers_go_with_the_document_they_were_for() {
+    let (text, saved) = three_studios();
+    let bad = [r#"{"text": "{"}"#, r#"{"path": "../../nothing.json"}"#, r#"{}"#, r#"{"text": "{}", "nonsense": 1}"#];
+    for how in 0..bad.len() + 5 {
+        let mut s = session("a");
+        offer(&mut s, &saved);
+        open(&mut s, &text);
+        // None of the second one's have been taken yet. What's offered now is for the next document.
+        offer(&mut s, &saved);
+        let mut kept = true;
+        if let Some(args) = bad.get(how) {
+            // It can't be opened, so the one that's open stays, with what it had.
+            assert_eq!(s.call_safely("document_open", &json::parse(args).unwrap()).get("isError"), Some(&Value::Bool(true)), "{args}");
+        } else {
+            kept = false;
+            match how - bad.len() {
+                0 => s.drop_saved_offers(),
+                1 => s.set_build("b"),
+                2 => {
+                    // Taken over by this one, which is the same, and gone by the next.
+                    open(&mut s, &text);
+                    open(&mut s, &text);
+                }
+                3 => {
+                    call(&mut s, "document_new", "{}");
+                    open(&mut s, &text);
+                }
+                _ => {
+                    // From another tab, those of the one being worked on go too.
+                    select(&mut s, 2);
+                    s.drop_saved_offers();
+                }
+            }
+        }
+        select(&mut s, 2);
+        s.outcome();
+        assert_eq!(from_bytes(&s), if kept { vec![1, 2] } else { vec![] }, "{how}");
+        // And nothing that was meant for the one that couldn't be opened is left for the next, but for what's built.
+        call(&mut s, "document_new", "{}");
+        open(&mut s, &text);
+        select(&mut s, 2);
+        s.outcome();
+        assert!(from_bytes(&s).is_empty(), "{how}");
+    }
+    // Nothing waits after a document that couldn't be opened either, with nothing opened in between.
+    for args in bad {
+        let mut s = session("a");
+        offer(&mut s, &saved);
+        s.call_safely("document_open", &json::parse(args).unwrap());
+        open(&mut s, &text);
+        assert!(from_bytes(&s).is_empty(), "{args}");
+    }
 }
 
 #[test]

@@ -245,13 +245,14 @@ fn why_not(f: &Feature, c: &Cached) -> Option<&'static str> {
 }
 
 impl Document {
-    /// Lets the next rebuild take a saved step in place of building it, for a step that depends on exactly the same. All of
-    /// them are let go of after that rebuild, used or not.
-    pub fn offer_step(&mut self, saved: SavedStep) {
-        self.step_offers.push(Arc::new(saved));
+    /// Lets rebuilds from now on take a saved step in place of building it, for a step that depends on exactly the same. It's
+    /// let go of once it has been taken, and otherwise kept until `drop_step_offers`, for a step that's rolled back or
+    /// suppressed for now. Documents can share one: each takes it for itself.
+    pub fn offer_step(&mut self, saved: impl Into<Arc<SavedStep>>) {
+        self.step_offers.push(saved.into());
     }
 
-    /// Lets go of every saved step that was offered.
+    /// Lets go of every saved step that was offered and not taken.
     pub fn drop_step_offers(&mut self) {
         self.step_offers = Vec::new();
     }

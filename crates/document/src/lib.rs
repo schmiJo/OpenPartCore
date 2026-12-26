@@ -3115,7 +3115,7 @@ pub struct Document {
     whole: Whole,
     /// Saved imports the next rebuild can take in place of reading a file.
     offers: Vec<Arc<SavedImport>>,
-    /// Saved steps the next rebuild can take in place of building them.
+    /// Saved steps that rebuilds can take in place of building them, each once.
     step_offers: Vec<Arc<SavedStep>>,
     /// The features whose results are what the last rebuild that got to them left.
     standing: HashSet<FeatureId>,
@@ -4048,9 +4048,8 @@ impl Document {
             }
         }
         coreshape::progress::report("rebuild", last, last);
-        // Offers are for this rebuild, and hold on to every part of a file.
+        // Offers of imports are for this rebuild, and hold on to every part of a file.
         self.offers.clear();
-        self.drop_step_offers();
         for s in &steps {
             match s.state {
                 StepState::Rebuilt | StepState::Reused => self.standing.insert(s.id),

@@ -5,6 +5,7 @@ use coreshape::saved::{body_bits, SavedError};
 use coreshape_document::json::{self, Value};
 use coreshape_document::*;
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 const BUILD: &str = "a build";
 
@@ -171,19 +172,42 @@ fn damaged_bytes_are_refused_or_built_instead() {
 }
 
 #[test]
-fn whats_offered_is_for_one_rebuild_and_a_step_has_to_be_built_to_be_saved() {
+fn whats_offered_waits_until_its_step_is_got_to_and_goes_when_its_taken() {
+    let mut first = open(PLATE);
+    let built = all_of(&first.rebuild(None));
+    let saved: Vec<Arc<SavedStep>> = save_all(&first).into_iter().map(|b| Arc::new(SavedStep::new(b, BUILD).unwrap())).collect();
+    let held = || saved.iter().map(|s| Arc::strong_count(s) - 1).collect::<Vec<_>>();
+    // Two documents share them, and each takes them for itself.
+    let mut docs = [open(PLATE), open(PLATE)];
+    docs.iter_mut().for_each(|d| saved.iter().for_each(|s| d.offer_step(s.clone())));
+    assert_eq!(held(), [2; 6]);
+    // Rolled back to before the hole, and with the post suppressed.
+    let [doc, other] = &mut docs;
+    doc.suppress(FeatureId(7), true).unwrap();
+    doc.rebuild(Some(2));
+    assert_eq!((taken(doc), held()), (vec![2, 3], vec![1, 1, 2, 2, 2, 2]));
+    // Another rebuild in between changes nothing, and neither does one of another state.
+    doc.rebuild(Some(0));
+    doc.set_parameter("gap", 9.0).unwrap();
+    doc.rebuild(Some(4));
+    doc.set_parameter("gap", 8.0).unwrap();
+    // The hole was taken then, and the row was built with another gap.
+    assert_eq!(held(), [1, 1, 1, 2, 2, 2]);
+    doc.rebuild(None);
+    assert_eq!((taken(doc), held()), (vec![2, 3, 4, 5, 6], vec![1, 1, 1, 1, 1, 2]));
+    doc.suppress(FeatureId(7), false).unwrap();
+    assert!(all_of(&doc.rebuild(None)) == built);
+    assert_eq!((taken(doc), held()), (vec![2, 3, 4, 5, 6, 7], vec![1; 6]));
+    assert!(all_of(&other.rebuild(None)) == built);
+    assert_eq!((taken(other), held()), (vec![2, 3, 4, 5, 6, 7], vec![0; 6]));
+}
+
+#[test]
+fn a_step_has_to_be_built_to_be_saved() {
     let mut first = open(PLATE);
     assert!(first.step_sources(BUILD).is_empty());
     first.rebuild(None);
     let saved = save_all(&first);
-    let mut doc = open(PLATE);
-    doc.suppress(FeatureId(7), true).unwrap();
-    saved.iter().for_each(|b| doc.offer_step(SavedStep::new(b.clone(), BUILD).unwrap()));
-    doc.rebuild(None);
-    assert_eq!(taken(&doc), [2, 3, 4, 5, 6]);
-    // The one that wasn't needed then is gone.
-    doc.suppress(FeatureId(7), false).unwrap();
-    assert_eq!(doc.rebuild(None).steps[6].state, StepState::Rebuilt);
     let mut doc = with(PLATE, &saved);
     doc.drop_step_offers();
     doc.rebuild(None);

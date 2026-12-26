@@ -413,8 +413,15 @@ pub struct Session {
     offers: Vec<Arc<SavedImport>>,
     /// The program's build, which saved steps go by: see `set_build`.
     build: Option<String>,
-    /// Saved steps for the next document that's opened.
-    step_offers: Vec<SavedStep>,
+    /// Saved steps for the next document that's opened. Those of the open one are with its Part Studios.
+    step_offers: Vec<Arc<SavedStep>>,
+}
+
+/// Saved imports and steps, for one document to take in place of building.
+#[derive(Default)]
+struct Offers {
+    imports: Vec<Arc<SavedImport>>,
+    steps: Vec<Arc<SavedStep>>,
 }
 
 /// What a saved import holds for showing it, as soon as it's read. Each body is the very one the document opened next will
@@ -463,7 +470,7 @@ impl Session {
 
     /// Reads a saved import, for the next document that's opened to take in place of the file's text, if it has an import
     /// with the same text under the same id. Nothing refers to the bytes afterwards. After that rebuild it's let go of, used
-    /// or not: `import_sources` says which.
+    /// or not: `import_sources` says which. It's let go of too if that document can't be opened, or is a new one.
     pub fn offer_saved_import(&mut self, bytes: &[u8]) -> Result<Offered, SavedError> {
         let saved = Arc::new(coreshape::saved::read(bytes)?);
         let parts = saved.parts.iter().map(|p| (p.body.clone(), p.mesh.clone())).collect();
@@ -486,21 +493,24 @@ impl Session {
         }
     }
 
-    /// Holds a saved step for the next `document_open`, whose rebuild takes it in place of building a step that depends on
-    /// exactly the same. Any number can be offered. Only the first bytes are looked at here, and they're refused if they're
-    /// from another build or kind of machine. Whatever turns out damaged later is built as if it hadn't been offered. At the
-    /// end of that rebuild all of them are let go of, used or not.
+    /// Holds a saved step for the document that `document_open` opens next, to take in place of building a step that depends
+    /// on exactly the same. Any number can be offered. Only the first bytes are looked at here, and they're refused if they're
+    /// from another build or kind of machine. Whatever turns out damaged later is built as if it hadn't been offered.
+    ///
+    /// Every Part Studio of that document can take each of them once, whenever it gets to a step it's for, and they share the
+    /// bytes. What isn't taken is let go of at the next `document_open` or `document_new`, or by `drop_saved_offers`. If the
+    /// document can't be opened, what was offered for it is let go of, and the one that stays open keeps what it had.
     pub fn offer_saved_step(&mut self, bytes: Vec<u8>) -> Result<StepHeader, SavedError> {
         let saved = SavedStep::new(bytes, self.named_build()?)?;
         let header = saved.header.clone();
-        self.step_offers.push(saved);
+        self.step_offers.push(Arc::new(saved));
         Ok(header)
     }
 
-    /// Lets go of every saved step that was offered and not taken yet.
+    /// Lets go of every saved step that was offered and not taken yet, for the open document and for the next.
     pub fn drop_saved_offers(&mut self) {
         self.step_offers = Vec::new();
-        self.doc.drop_step_offers();
+        self.each_studio(Document::drop_step_offers);
     }
 
     /// Each step in the Part Studio being worked on that's built: what it goes by, what it took to build, and where it came
@@ -550,12 +560,17 @@ impl Session {
     }
 
     fn call(&mut self, name: &str, args: &Value) -> R<Vec<Value>> {
+        // What's offered is for one document. If that one can't be opened, it mustn't wait here for another.
+        let offers = match name {
+            "document_open" | "document_new" => Offers { imports: std::mem::take(&mut self.offers), steps: std::mem::take(&mut self.step_offers) },
+            _ => Offers::default(),
+        };
         known_fields(name, args)?;
         let e = |x: coreshape::Error| x.to_string();
         match name {
             "format_guide" => Ok(vec![text(GUIDE)]),
             "document_new" => {
-                self.replace_project(Project::new());
+                self.replace_project(Project::new(), Offers::default());
                 Ok(vec![text("A new, empty document is open.")])
             }
             "document_open" => {
@@ -574,10 +589,7 @@ impl Session {
                     Some(_) => return Err("\"blobs\" must be an object of texts by their SHA-256".to_string()),
                 };
                 drop(contents);
-                self.replace_project(project);
-                for saved in std::mem::take(&mut self.step_offers) {
-                    self.doc.offer_step(saved);
-                }
+                self.replace_project(project, offers);
                 self.rebuilt(None)
             }
             "document_save" => {

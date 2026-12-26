@@ -86,8 +86,13 @@ them before `document_open`, and `import_sources()` says where each import's par
   steps' earlier results aren't kept for [going back to](KNOWN_LIMITS.md#documents).
 - `offer_saved_step(bytes: Vec<u8>) -> Result<StepHeader, SavedError>`, any number of times before `document_open`. It looks
   at the first bytes only, and gives the `feature`, `key` and `ms` they're for. A step whose key is the same is taken from them.
-  When `document_open` answers, all of them are let go of, used or not.
-- `drop_saved_offers()` lets go of them sooner.
+  They're for the document opened next, and stay with it: every Part Studio can take each of them once, when it's first built,
+  when a rollback bar is moved down, or when a change makes a step what one is for. The Part Studios share the bytes, and what
+  one has taken is let go of once the others have too.
+- What isn't taken goes at the next `document_open` or `document_new`. `drop_saved_offers()` lets go of all of it sooner, which
+  gives its memory back.
+- If `document_open` fails, the document that was open stays, with the offers it had, and those made since are let go of, saved
+  imports too: they were for the one that couldn't be opened. Offer them again before trying again.
 - `step_sources() -> Vec<StepSource>` lists each built step of the Part Studio being worked on, sketches too. Each one's
   `json()` is one of these:
 
@@ -102,8 +107,8 @@ them before `document_open`, and `import_sources()` says where each import's par
   wrote back to compare, so it takes longer than reading does.
 
 A `key` is a SHA-256 of everything the result depends on, the build and the kind of machine included, so bytes can be kept
-under it, and those whose key isn't in `step_sources` any more thrown away. In the opened document a step from bytes is
-`reused`. Only the Part Studio that `document_open` builds, the first, takes offers.
+under it, and those whose key no Part Studio's `step_sources` has any more thrown away. In the opened document a step from bytes is
+`reused`.
 
 ## Several bodies
 
