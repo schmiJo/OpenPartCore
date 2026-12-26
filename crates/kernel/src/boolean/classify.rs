@@ -40,17 +40,17 @@ pub struct Index<'a> {
     quick_boxes: Vec<Aabb>,
     /// Each face's box, as `Body::face_aabb` makes it, worked out the first time it's wanted: a face on a sphere or
     /// a torus takes work to bound, and most faces of a big body are never near what it's being cut by.
-    face_boxes: Vec<std::cell::OnceCell<Aabb>>,
+    face_boxes: Vec<std::sync::OnceLock<Aabb>>,
     /// Chart bounds of each loop of each face. A face can have hundreds of holes, and a
     /// point outside a closed loop's bounds gets no winding from it and is near none of
     /// its edges, so most loops can be skipped without touching their edges. Worked out for a
     /// face when a point is first looked for on it, as most faces of a big body never are.
-    loop_boxes: Vec<std::cell::OnceCell<Vec<(Vec2, Vec2)>>>,
+    loop_boxes: Vec<std::sync::OnceLock<Vec<(Vec2, Vec2)>>>,
     pub bounds: Aabb,
     /// Each loop of each face as it's followed round a point, made when a point is first inside its bounds.
-    outlines: Vec<std::cell::OnceCell<Vec<std::cell::OnceCell<Option<Outline>>>>>,
-    /// Chart positions already worked out along edges, by face, edge and parameter.
-    chart_points: std::cell::RefCell<crate::hash::HashMap<(u32, u32, u64), Vec2>>,
+    outlines: Vec<std::sync::OnceLock<Vec<std::sync::OnceLock<Option<Outline>>>>>,
+    /// Chart positions already worked out along edges, for each face by edge and parameter.
+    chart_points: Vec<std::sync::Mutex<crate::hash::HashMap<(u32, u64), Vec2>>>,
     /// Whether each free-form face stays on its patch, so that the patch's own boxes can rule things out. One that runs off
     /// the end of it along its tangent, as a moved one can, doesn't.
     on_patch: Vec<bool>,
@@ -134,7 +134,7 @@ pub(crate) fn edge_winding(surface: &Surface, chart: &Chart, e: &Edge, reversed:
 impl<'a> Index<'a> {
     pub fn new(body: &'a Body) -> Index<'a> {
         let edge_boxes: Vec<Aabb> = body.edges.iter().map(|e| e.aabb(&body.vertices)).collect();
-        let face_boxes: Vec<std::cell::OnceCell<Aabb>> = (0..body.faces.len()).map(|_| std::cell::OnceCell::new()).collect();
+        let face_boxes: Vec<std::sync::OnceLock<Aabb>> = (0..body.faces.len()).map(|_| std::sync::OnceLock::new()).collect();
         let mut quick_boxes: Vec<Aabb> = Vec::with_capacity(body.faces.len());
         // Faces that can't bulge past their edges are bounded by them, as `face_aabb` bounds them. The rest are known
         // to be within their sphere or torus, or, on other surfaces, are bounded now.
@@ -184,8 +184,9 @@ impl<'a> Index<'a> {
                 bounds.union(face_boxes[f].get_or_init(|| body.face_aabb_with(f, &edge_boxes)));
             }
         }
-        let loop_boxes = (0..body.faces.len()).map(|_| std::cell::OnceCell::new()).collect();
-        let outlines = (0..body.faces.len()).map(|_| std::cell::OnceCell::new()).collect();
+        let loop_boxes = (0..body.faces.len()).map(|_| std::sync::OnceLock::new()).collect();
+        let outlines = (0..body.faces.len()).map(|_| std::sync::OnceLock::new()).collect();
+        let chart_points = (0..body.faces.len()).map(|_| Default::default()).collect();
         let on_patch = body
             .faces
             .iter()
@@ -202,7 +203,20 @@ impl<'a> Index<'a> {
                 _ => false,
             })
             .collect();
-        Index { body, edge_boxes, quick_boxes, face_boxes, loop_boxes, bounds, outlines, chart_points: Default::default(), on_patch }
+        Index { body, edge_boxes, quick_boxes, face_boxes, loop_boxes, bounds, outlines, chart_points, on_patch }
+    }
+
+    /// The chart position of a point of an edge on a face, worked out by `exact` the first time. Another thread may want
+    /// it at the same time, and then both work it out and get the same, instead of one waiting for the other's search.
+    fn chart_point(&self, f: usize, edge: usize, t: f64, exact: &dyn Fn(f64) -> Vec2) -> Vec2 {
+        let key = (edge as u32, t.to_bits());
+        let known = || self.chart_points[f].lock().unwrap_or_else(|e| e.into_inner());
+        let found = known().get(&key).copied();
+        found.unwrap_or_else(|| {
+            let uv = exact(t);
+            known().insert(key, uv);
+            uv
+        })
     }
 
     /// A face's box, as `Body::face_aabb` makes it.
@@ -250,12 +264,12 @@ impl<'a> Index<'a> {
                 }
             }
         }
-        let outlines = self.outlines[f].get_or_init(|| face.loops.iter().map(|_| std::cell::OnceCell::new()).collect());
+        let outlines = self.outlines[f].get_or_init(|| face.loops.iter().map(|_| std::sync::OnceLock::new()).collect());
         let counted: Option<i32> = near_loops()
             .map(|(l, lp)| {
                 let outline = outlines[l].get_or_init(|| Outline::new(&face.surface, &face.chart, &self.body.edges, lp)).as_ref()?;
                 let apart = |e: usize| flat && !self.edge_boxes[e].inflated(tol).contains(p);
-                let mut known = |e: usize, t: f64, exact: &dyn Fn(f64) -> Vec2| *self.chart_points.borrow_mut().entry((f as u32, e as u32, t.to_bits())).or_insert_with(|| exact(t));
+                let mut known = |e: usize, t: f64, exact: &dyn Fn(f64) -> Vec2| self.chart_point(f, e, t, exact);
                 outline.turns(&face.surface, &face.chart, &self.body.edges, target, &apart, &mut known)
             })
             .sum();
@@ -277,8 +291,7 @@ impl<'a> Index<'a> {
                 }
                 // Each point of an edge is worth working out once. A curve on a free-form surface costs a search for each, and
                 // the next point looked up will want the same ones again.
-                let mut known = self.chart_points.borrow_mut();
-                let mut memo = |t: f64, exact: &dyn Fn(f64) -> Vec2| *known.entry((f as u32, c.edge as u32, t.to_bits())).or_insert_with(|| exact(t));
+                let mut memo = |t: f64, exact: &dyn Fn(f64) -> Vec2| self.chart_point(f, c.edge, t, exact);
                 winding += edge_winding(&face.surface, &face.chart, &self.body.edges[c.edge], c.reversed, target, &mut memo);
             }
         }

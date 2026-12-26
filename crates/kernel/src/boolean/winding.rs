@@ -13,7 +13,7 @@ use crate::curve::Curve;
 use crate::math::*;
 use crate::surface::{Chart, Surface};
 use crate::topo::{Coedge, Edge};
-use std::cell::OnceCell;
+use std::sync::OnceLock;
 
 /// How much further off the point an edge's end has to be than all the gaps in its loop together. The gaps then turn by less
 /// than a thousandth of a radian together, which is all that the angles' sum can differ by from the whole number.
@@ -39,7 +39,7 @@ struct Side {
     a: Vec2,
     b: Vec2,
     straight: bool,
-    steps: OnceCell<Option<Steps>>,
+    steps: OnceLock<Option<Steps>>,
 }
 
 /// A loop in its face's chart.
@@ -161,7 +161,7 @@ impl Outline {
                 }
             }
             let (a, b) = (surface.to_chart(chart, p), surface.to_chart(chart, q));
-            sides.push(Side { edge: c.edge, reversed: c.reversed, a, b, straight: is_straight(surface, &e.curve), steps: OnceCell::new() });
+            sides.push(Side { edge: c.edge, reversed: c.reversed, a, b, straight: is_straight(surface, &e.curve), steps: OnceLock::new() });
         }
         let gaps: f64 = (0..sides.len()).map(|k| sides[k].leaves().dist(sides[(k + 1) % sides.len()].enters())).sum();
         gaps.is_finite().then_some(Outline { sides, gaps })

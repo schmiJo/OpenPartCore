@@ -2336,8 +2336,17 @@ fn pieces_of(made: Body, feature: u32) -> (Arc<Body>, Vec<Arc<Body>>) {
         return (Arc::new(solids.remove(0)), Vec::new());
     }
     let older = |b: &Body| b.faces.iter().filter(|f| f.tag.feature != feature && !f.origin.copies.iter().any(|c| c.feature == feature)).count();
-    let volumes: Vec<f64> = solids.iter().map(|b| coreshape::mass_properties(b).volume).collect();
-    let keep = (0..solids.len()).max_by(|&a, &b| older(&solids[a]).cmp(&older(&solids[b])).then(volumes[a].total_cmp(&volumes[b]))).unwrap_or(0);
+    let counts: Vec<usize> = solids.iter().map(older).collect();
+    let most = counts.iter().copied().max().unwrap_or(0);
+    let level: Vec<usize> = (0..solids.len()).filter(|&i| counts[i] == most).collect();
+    // Working out a volume can take longer than the whole feature did, so only where it decides.
+    let keep = match level[..] {
+        [one] => one,
+        _ => {
+            let volumes: Vec<f64> = level.iter().map(|&i| coreshape::mass_properties(&solids[i]).volume).collect();
+            (0..level.len()).max_by(|&a, &b| volumes[a].total_cmp(&volumes[b])).map_or(0, |k| level[k])
+        }
+    };
     let first = solids.remove(keep);
     (Arc::new(first), solids.into_iter().map(Arc::new).collect())
 }
@@ -5264,8 +5273,7 @@ impl Document {
                         continue;
                     }
                     let made = boolean_many(target, &near, BoolOp::Subtract)?;
-                    let before = coreshape::mass_properties(target).volume;
-                    if made.faces.is_empty() || (coreshape::mass_properties(&made).volume - before).abs() > 1e-9 * before.abs().max(1.0) {
+                    if made.faces.is_empty() || coreshape::mass::volume_changed(target, &made, 1e-9) {
                         reached = true;
                         out.settle(*id, made, tag);
                     }

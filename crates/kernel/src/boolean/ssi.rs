@@ -14,6 +14,7 @@ use super::roots::{curve_surface_contact, Contact};
 use crate::curve::{Curve, SampledCurve};
 use crate::error::{Error, Result};
 use crate::math::*;
+use crate::patch::{PatchFoot, Reach};
 use crate::spline::PlaneCurve;
 use crate::surface::{refine_on_two, refine_on_two_hinted, Chart, Hints, Surface};
 use crate::hash::HashMap;
@@ -947,26 +948,46 @@ fn contour_at(
     // A quadtree over the grid. The certificate discards cells the contour cannot
     // enter, since 3D distance never exceeds chart distance.
     let region = region.inflated(dx.hypotenuse(dy));
-    let mut active: Vec<(i64, i64)> = Vec::new();
+    let mut active: Vec<((i64, i64), Option<PatchFoot>)> = Vec::new();
+    // On a free-form surface each distance takes a search. Where the foot was for a square is a good place to look for its
+    // quarters' from, and where a search was needed, its foot is kept for looking at the cell again below.
+    let free = match b {
+        Surface::Free { frame, patch } => Some((frame, patch)),
+        _ => None,
+    };
     let levels = (nx.max(ny) as f64).log2().ceil() as u32;
     let top = 1i64 << levels;
-    let mut stack = vec![(0i64, 0i64, top)];
-    while let Some((i, j, n)) = stack.pop() {
+    let mut stack = vec![(0i64, 0i64, top, None)];
+    while let Some((i, j, n, near)) = stack.pop() {
         if i >= nx || j >= ny {
             continue;
         }
         let centre = corner(i, j) + v2(dx * n as f64 / 2.0, dy * n as f64 / 2.0);
         let radius = (dx * n as f64).hypotenuse(dy * n as f64) / 2.0;
         let q = a.from_chart(chart, centre);
-        if b.sdf(q).abs() > radius || !region.inflated(radius).contains(q) {
+        if !region.inflated(radius).contains(q) {
+            continue;
+        }
+        let (mut reach, mut place, mut foot) = (Reach::Unclear, None, None);
+        if let (Some((frame, patch)), Some(near)) = (free, near) {
+            let (found, at) = patch.reach(frame.to_local(q), radius, near);
+            (reach, place) = (found, Some(at));
+        }
+        if reach == Reach::Unclear {
+            let beyond = b.sdf(q).abs() > radius;
+            foot = free.map(|(frame, patch)| patch.foot(frame.to_local(q)));
+            place = foot.map(|f| (f.u, f.v));
+            reach = if beyond { Reach::Beyond } else { Reach::Within };
+        }
+        if reach == Reach::Beyond {
             continue;
         }
         if n == 1 {
-            active.push((i, j));
+            active.push(((i, j), foot));
         } else {
             let h = n / 2;
             for (di, dj) in [(0, 0), (h, 0), (0, h), (h, h)] {
-                stack.push((i + di, j + dj, h));
+                stack.push((i + di, j + dj, h, place));
             }
         }
     }
@@ -988,9 +1009,9 @@ fn contour_at(
     // so neighbouring cells agree on each crossing.
     type GridEdge = (i64, i64, bool);
     let mut links: HashMap<GridEdge, Vec<GridEdge>> = HashMap::default();
-    let mut quiet_cells: Vec<((i64, i64), f64)> = Vec::new();
+    let mut quiet_cells: Vec<((i64, i64), f64, Option<PatchFoot>)> = Vec::new();
     let mut crossing: HashMap<GridEdge, Vec2> = HashMap::default();
-    for &(i, j) in &active {
+    for &((i, j), foot) in &active {
         let (v00, v10, v11, v01) = (value(i, j), value(i + 1, j), value(i + 1, j + 1), value(i, j + 1));
         let mut found: Vec<GridEdge> = Vec::new();
         let mut note = |edge: GridEdge, p: Vec2, q: Vec2, vp: f64, vq: f64| {
@@ -1004,7 +1025,7 @@ fn contour_at(
         note((i, j + 1, true), corner(i, j + 1), corner(i + 1, j + 1), v01, v11);
         note((i, j, false), corner(i, j), corner(i, j + 1), v00, v01);
         match found.len() {
-            0 => quiet_cells.push(((i, j), v00)),
+            0 => quiet_cells.push(((i, j), v00, foot)),
             2 => {
                 links.entry(found[0]).or_default().push(found[1]);
                 links.entry(found[1]).or_default().push(found[0]);
@@ -1031,8 +1052,12 @@ fn contour_at(
 
     // A cell can hide a small closed loop: no sign change at its corners, but the
     // distance dips through zero inside. Look for the dip directly.
-    for &((i, j), corner_value) in &quiet_cells {
+    for &((i, j), corner_value, foot) in &quiet_cells {
         let centre = corner(i, j) + v2(dx / 2.0, dy / 2.0);
+        // The search starts at the cell's middle, whose foot is known.
+        if let (Some((frame, patch)), Some(foot)) = (free, foot) {
+            patch.remember(frame.to_local(a.from_chart(chart, centre)), foot);
+        }
         if let Some((uv, f0)) = critical_point(a, chart, b, centre, 2.0 * dx.hypotenuse(dy)) {
             // Within tolerance of zero it is a touching point, with no loop to find.
             if f0 * corner_value < 0.0 && f0.abs() > TOL && relevant(b.project(a.from_chart(chart, uv))) {

@@ -742,38 +742,10 @@ pub fn mass_properties(body: &Body) -> MassProps {
     if body.sheet {
         return sheet_properties(body, reference);
     }
-    let numeric = body.faces.iter().any(|f| matches!(f.surface, Surface::Extruded { .. } | Surface::Revolved { .. } | Surface::Free { .. }))
-        || body.edges.iter().any(|e| matches!(e.curve, Curve::Sampled(_)));
+    let numeric = is_numeric(body);
     // Each face's integrals on their own, and with a numeric face, at a coarser rule too, for how far off they can be.
-    // Faces taken numerically can take a while, so with a few of them, or many faces, they're shared among the cores.
-    // Added up in the faces' order, as before, so the sum comes out the same to the last bit.
-    let roughly = ROUGHLY.with(|r| r.get());
     let faces: Vec<usize> = (0..body.faces.len()).collect();
-    let shared = !crate::par::inside() && crate::par::threads() > 1 && ((numeric && faces.len() >= 8) || faces.len() >= 256);
-    // A traced edge's nodes are the costliest part, and both faces beside it want them: with the work shared, each is
-    // worked out once, on whichever core is free, at both rules, and every core is given them all.
-    let traced: Vec<usize> = if shared && !roughly { (0..body.edges.len()).filter(|&i| matches!(body.edges[i].curve, Curve::Sampled(_))).collect() } else { Vec::new() };
-    let nodes: Vec<(usize, TracedNodes, TracedNodes)> = crate::par::map(&traced, |&i| (i, traced_nodes_of(&body.edges[i], gauss_24()), traced_nodes_of(&body.edges[i], gauss_12())), |_| {});
-    let key_of = |edge: usize, rule: &[(f64, f64)]| (body as *const Body as usize, edge, rule.len());
-    let face = |f: &usize| {
-        ROUGHLY.with(|r| r.set(roughly));
-        if let Some((first, _, _)) = nodes.first() {
-            let known = TRACED.with(|t| t.borrow().contains_key(&key_of(*first, gauss_24())));
-            if !known {
-                TRACED.with(|t| {
-                    let mut t = t.borrow_mut();
-                    for (i, fine, coarse) in &nodes {
-                        t.insert(key_of(*i, gauss_24()), fine.clone());
-                        t.insert(key_of(*i, gauss_12()), coarse.clone());
-                    }
-                });
-            }
-        }
-        let (v, a) = face_integrals(body, &body.faces[*f], reference);
-        let coarse = if numeric { face_integrals_with(body, &body.faces[*f], reference, gauss_12()).0 } else { 0.0 };
-        (v, a, coarse)
-    };
-    let each: Vec<(f64, f64, f64)> = if shared { crate::par::map(&faces, face, |_| {}) } else { faces.iter().map(face).collect() };
+    let each = integrals_of(body, reference, &faces, numeric);
     for (v, a, _) in &each {
         out.volume += v;
         out.area += a;
@@ -785,6 +757,132 @@ pub fn mass_properties(body: &Body) -> MassProps {
     }
     forget_traced_nodes();
     out
+}
+
+/// Whether some of a body's volume has to be integrated numerically.
+fn is_numeric(body: &Body) -> bool {
+    body.faces.iter().any(|f| matches!(f.surface, Surface::Extruded { .. } | Surface::Revolved { .. } | Surface::Free { .. }))
+        || body.edges.iter().any(|e| matches!(e.curve, Curve::Sampled(_)))
+}
+
+/// The integrals of these faces, in their order: flux, area, and with `coarsely` the flux at the coarser rule, or nothing.
+fn integrals_of(body: &Body, reference: Vec3, faces: &[usize], coarsely: bool) -> Vec<(f64, f64, f64)> {
+    // Faces taken numerically can take a while, so with a few of them, or many faces, they're shared among the cores.
+    // They come back in the faces' order, so that adding them up gives the same to the last bit.
+    let roughly = ROUGHLY.with(|r| r.get());
+    let shared = !crate::par::inside() && crate::par::threads() > 1 && ((is_numeric(body) && faces.len() >= 8) || faces.len() >= 256);
+    // A traced edge's nodes are the costliest part, and both faces beside it want them: with the work shared, each is
+    // worked out once, on whichever core is free, at every rule that's wanted, and every core is given them all.
+    let traced: Vec<usize> = if shared && !roughly {
+        let mut wanted = vec![false; body.edges.len()];
+        for c in faces.iter().flat_map(|&f| body.faces[f].loops.iter().flatten()) {
+            wanted[c.edge] = true;
+        }
+        (0..body.edges.len()).filter(|&i| wanted[i] && matches!(body.edges[i].curve, Curve::Sampled(_))).collect()
+    } else {
+        Vec::new()
+    };
+    let rules: &[&'static [(f64, f64)]] = if coarsely { &[gauss_24(), gauss_12()] } else { &[gauss_24()] };
+    let nodes: Vec<(usize, Vec<TracedNodes>)> = crate::par::map(&traced, |&i| (i, rules.iter().map(|rule| traced_nodes_of(&body.edges[i], rule)).collect()), |_| {});
+    let key_of = |edge: usize, rule: &[(f64, f64)]| (body as *const Body as usize, edge, rule.len());
+    let face = |f: &usize| {
+        ROUGHLY.with(|r| r.set(roughly));
+        if let Some((first, _)) = nodes.first() {
+            let known = TRACED.with(|t| t.borrow().contains_key(&key_of(*first, gauss_24())));
+            if !known {
+                TRACED.with(|t| {
+                    let mut t = t.borrow_mut();
+                    for (i, by_rule) in &nodes {
+                        for (rule, nodes) in rules.iter().zip(by_rule) {
+                            t.insert(key_of(*i, rule), nodes.clone());
+                        }
+                    }
+                });
+            }
+        }
+        let (v, a) = face_integrals(body, &body.faces[*f], reference);
+        let coarse = if coarsely { face_integrals_with(body, &body.faces[*f], reference, gauss_12()).0 } else { 0.0 };
+        (v, a, coarse)
+    };
+    if shared {
+        crate::par::map(faces, face, |_| {})
+    } else {
+        faces.iter().map(face).collect()
+    }
+}
+
+/// Whether something done to a body changed its volume, by more than `share` of it, or of 1 where it's less: just what
+/// comparing the two volumes that `mass_properties` gives says, and far quicker. An operation leaves most faces as they
+/// were, and what those add is in both volumes alike. So where the faces that did change make a difference well beyond
+/// both `share` and rounding, they're the only ones integrated.
+pub fn volume_changed(before: &Body, after: &Body, share: f64) -> bool {
+    let changed = |was: f64, is: f64| (is - was).abs() > share * was.abs().max(1.0);
+    if before.sheet || after.sheet || share > 1e-7 {
+        return changed(mass_properties(before).volume, mass_properties(after).volume);
+    }
+    let mut by_tag: crate::hash::HashMap<crate::topo::FaceTag, Vec<usize>> = Default::default();
+    for (f, face) in before.faces.iter().enumerate() {
+        by_tag.entry(face.tag).or_default().push(f);
+    }
+    let mut kept = vec![false; before.faces.len()];
+    let new: Vec<usize> = (0..after.faces.len())
+        .filter(|&f| {
+            let face = &after.faces[f];
+            let same = by_tag.get(&face.tag).into_iter().flatten().find(|&&g| !kept[g] && same_face((before, &before.faces[g]), (after, face)));
+            same.map(|&g| kept[g] = true).is_none()
+        })
+        .collect();
+    let gone: Vec<usize> = (0..kept.len()).filter(|&f| !kept[f]).collect();
+    let bounds = before.aabb();
+    // All from one point, so that what's in both adds the same to both.
+    let of = |body: &Body, faces: &[usize]| -> f64 {
+        forget_traced_nodes();
+        let out = integrals_of(body, bounds.center(), faces, false).iter().map(|x| x.0).sum();
+        forget_traced_nodes();
+        out
+    };
+    // No volume in the box is more than the box's cube, and a million rounding errors of that size come to nothing here.
+    if (of(after, &new) - of(before, &gone)).abs() > 1e-6 * bounds.diagonal().powi(3).max(1.0) {
+        return true;
+    }
+    changed(mass_properties(before).volume, mass_properties(after).volume)
+}
+
+/// Whether two faces are the same to the last bit in all that their integrals depend on. A surface or a curve too long to
+/// compare counts as the same only if it's the very same one in memory, as it is on a face that an operation left alone.
+fn same_face((a, f): (&Body, &Face), (b, g): (&Body, &Face)) -> bool {
+    let same = |x: f64, y: f64| x.to_bits() == y.to_bits();
+    let same_vec = |p: Vec3, q: Vec3| same(p.x, q.x) && same(p.y, q.y) && same(p.z, q.z);
+    let same_frame = |p: &Frame, q: &Frame| same_vec(p.origin, q.origin) && same_vec(p.x, q.x) && same_vec(p.y, q.y) && same_vec(p.z, q.z);
+    let same_surface = match (&f.surface, &g.surface) {
+        (Surface::Plane(_), Surface::Plane(_)) => true,
+        (Surface::Cylinder { radius: r, .. }, Surface::Cylinder { radius: s, .. }) | (Surface::Sphere { radius: r, .. }, Surface::Sphere { radius: s, .. }) => same(*r, *s),
+        (Surface::Cone { radius: r, half_angle: x, .. }, Surface::Cone { radius: s, half_angle: y, .. }) => same(*r, *s) && same(*x, *y),
+        (Surface::Torus { major: r, minor: x, .. }, Surface::Torus { major: s, minor: y, .. }) => same(*r, *s) && same(*x, *y),
+        (Surface::Extruded { curve: c, .. }, Surface::Extruded { curve: d, .. }) | (Surface::Revolved { curve: c, .. }, Surface::Revolved { curve: d, .. }) => std::sync::Arc::ptr_eq(c, d),
+        (Surface::Free { patch: p, .. }, Surface::Free { patch: q, .. }) => std::sync::Arc::ptr_eq(p, q),
+        _ => false,
+    };
+    let same_edge = |c: &Coedge, d: &Coedge| {
+        let (x, y) = (&a.edges[c.edge], &b.edges[d.edge]);
+        let same_curve = match (&x.curve, &y.curve) {
+            (Curve::Line { origin: o, dir: d }, Curve::Line { origin: p, dir: e }) => same_vec(*o, *p) && same_vec(*d, *e),
+            (Curve::Circle { frame: o, radius: r }, Curve::Circle { frame: p, radius: s }) => same_frame(o, p) && same(*r, *s),
+            (Curve::Ellipse { frame: o, major: m, minor: r }, Curve::Ellipse { frame: p, major: n, minor: s }) => same_frame(o, p) && same(*m, *n) && same(*r, *s),
+            (Curve::Sampled(o), Curve::Sampled(p)) => std::sync::Arc::ptr_eq(o, p),
+            (Curve::Spline(o), Curve::Spline(p)) => std::sync::Arc::ptr_eq(o, p),
+            _ => false,
+        };
+        c.reversed == d.reversed && same(x.t0, y.t0) && same(x.t1, y.t1) && same_curve
+    };
+    f.flipped == g.flipped
+        && same_surface
+        && same_frame(f.surface.frame(), g.surface.frame())
+        && same(f.chart.u0, g.chart.u0)
+        && same(f.chart.v0, g.chart.v0)
+        && same_frame(&f.chart.frame, &g.chart.frame)
+        && f.loops.len() == g.loops.len()
+        && f.loops.iter().zip(&g.loops).all(|(l, m)| l.len() == m.len() && l.iter().zip(m).all(|(c, d)| same_edge(c, d)))
 }
 
 /// A sheet's area, and the volume of whichever of its shells do close.
