@@ -9,6 +9,7 @@
 
 use crate::curve::Curve;
 use crate::math::*;
+use crate::patch::{ChartPlace, Patch};
 use crate::surface::{Chart, Surface};
 use crate::topo::{Body, Coedge, Face};
 
@@ -362,13 +363,13 @@ fn face_integrals_with(body: &Body, face: &Face, reference: Vec3, along_edges: &
             // nothing, and a tip adds nothing since rho is zero there.
             let d = frame.to_local(frame.origin) - frame.to_local(reference);
             let u0 = chart.u0;
-            let (s0, c0) = u0.sin_cos();
+            let (s0, c0) = u0.sine_cosine();
             let (mut flux, mut area) = (0.0, 0.0);
             for lp in &face.loops {
                 for &c in lp {
                     for_each_boundary_node(body, c, along_edges, |p, dp| {
                         let l = frame.to_local(p);
-                        let rho = l.x.hypot(l.y);
+                        let rho = l.x.hypotenuse(l.y);
                         if rho < 1e-12 {
                             return;
                         }
@@ -441,12 +442,12 @@ fn face_integrals_with(body: &Body, face: &Face, reference: Vec3, along_edges: &
                 for &c in lp {
                     for_each_boundary_node(body, c, along_edges, |p, dp| {
                         let l = frame.to_local(p);
-                        let rho = l.x.hypot(l.y);
+                        let rho = l.x.hypotenuse(l.y);
                         if rho < 1e-9 {
                             return;
                         }
                         let u = l.y.atan2(l.x);
-                        let (su, cu) = u.sin_cos();
+                        let (su, cu) = u.sine_cosine();
                         let theta = frame.y * cu - frame.x * su;
                         let radial = frame.x * cu + frame.y * su;
                         let du = dp.dot(theta) / rho;
@@ -455,7 +456,7 @@ fn face_integrals_with(body: &Body, face: &Face, reference: Vec3, along_edges: &
                         let mut h_flux = 0.0;
                         let mut h_area = 0.0;
                         for &(x, w) in rule {
-                            let (sv, cv) = (mid + half * x).sin_cos();
+                            let (sv, cv) = (mid + half * x).sine_cosine();
                             let r = major + minor * cv;
                             let q = frame.origin + radial * r + frame.z * (minor * sv);
                             let n = radial * cv + frame.z * sv;
@@ -482,24 +483,8 @@ fn face_integrals_with(body: &Body, face: &Face, reference: Vec3, along_edges: &
             let knots = patch.chart_breaks_y();
             // Fewer do for a flux, which is a polynomial on a patch. An area isn't one, and it's all that a sheet has.
             let rule = gauss_legendre(if body.sheet { patch.quadrature_points().max(24) } else { patch.quadrature_points() });
-            let inner = |at: Vec2| -> (f64, f64) {
-                let (from, to) = (y_ref.min(at.y), y_ref.max(at.y));
-                let sense = if at.y >= y_ref { 1.0 } else { -1.0 };
-                let mut stops = vec![from];
-                stops.extend(knots.iter().copied().filter(|k| *k > from && *k < to));
-                stops.push(to);
-                let (mut h_flux, mut h_area) = (0.0, 0.0);
-                for w in stops.windows(2) {
-                    let (mid, half) = ((w[0] + w[1]) / 2.0, (w[1] - w[0]) / 2.0);
-                    for &(y, weight) in &rule {
-                        let (q, sx, sy) = surface.chart_derivs(chart, v2(at.x, mid + half * y));
-                        let n = sx.cross(sy);
-                        h_flux += weight * half * (q - reference).dot(n);
-                        h_area += weight * half * n.norm();
-                    }
-                }
-                (sense * h_flux, sense * h_area)
-            };
+            let inner = Inner::new((surface, chart, patch), false, (y_ref, reference), &knots, &rule);
+            let inner = |at: Vec2| inner.at(at);
             let (mut flux, mut area) = (0.0, 0.0);
             for lp in &face.loops {
                 for &c in lp {
@@ -524,24 +509,8 @@ fn face_integrals_with(body: &Body, face: &Face, reference: Vec3, along_edges: &
             let x_ref = (lo + hi) / 2.0;
             let knots = patch.chart_breaks_x();
             let rule = gauss_legendre(if body.sheet { patch.quadrature_points().max(24) } else { patch.quadrature_points() });
-            let inner = |at: Vec2| -> (f64, f64) {
-                let (from, to) = (x_ref.min(at.x), x_ref.max(at.x));
-                let sense = if at.x >= x_ref { 1.0 } else { -1.0 };
-                let mut stops = vec![from];
-                stops.extend(knots.iter().copied().filter(|k| *k > from && *k < to));
-                stops.push(to);
-                let (mut h_flux, mut h_area) = (0.0, 0.0);
-                for w in stops.windows(2) {
-                    let (mid, half) = ((w[0] + w[1]) / 2.0, (w[1] - w[0]) / 2.0);
-                    for &(x, weight) in &rule {
-                        let (q, sx, sy) = surface.chart_derivs(chart, v2(mid + half * x, at.y));
-                        let n = sx.cross(sy);
-                        h_flux += weight * half * (q - reference).dot(n);
-                        h_area += weight * half * n.norm();
-                    }
-                }
-                (sense * h_flux, sense * h_area)
-            };
+            let inner = Inner::new((surface, chart, patch), true, (x_ref, reference), &knots, &rule);
+            let inner = |at: Vec2| inner.at(at);
             let (mut flux, mut area) = (0.0, 0.0);
             for lp in &face.loops {
                 for &c in lp {
@@ -625,6 +594,68 @@ fn face_integrals_with(body: &Body, face: &Face, reference: Vec3, along_edges: &
     }
 }
 
+/// The inner integrals of flux and area over a free-form face: from a fixed chart x to a point's, at its y, or the same up
+/// the chart. They stop at each knot on the way.
+struct Inner<'a> {
+    on: (&'a Surface, &'a Chart, &'a Patch),
+    along_x: bool,
+    start: f64,
+    reference: Vec3,
+    knots: &'a [f64],
+    rule: &'a [(f64, f64)],
+    /// The rule's places in each stretch from one knot to the next. Every point of the boundary crosses the same ones.
+    between: Vec<std::cell::OnceCell<Places>>,
+    /// The same in the first stretch and the last one of the last integral, with where those ran from and to. Along a side of the
+    /// chart the next one's are the same.
+    outer: std::cell::RefCell<[(u64, u64, Places); 2]>,
+}
+
+type Places = std::rc::Rc<Vec<Option<ChartPlace>>>;
+
+impl<'a> Inner<'a> {
+    fn new(on: (&'a Surface, &'a Chart, &'a Patch), along_x: bool, (start, reference): (f64, Vec3), knots: &'a [f64], rule: &'a [(f64, f64)]) -> Inner<'a> {
+        Inner { on, along_x, start, reference, knots, rule, between: knots.iter().map(|_| Default::default()).collect(), outer: Default::default() }
+    }
+
+    fn at(&self, at: Vec2) -> (f64, f64) {
+        let (surface, chart, patch) = self.on;
+        let (end, fixed) = if self.along_x { (at.x, at.y) } else { (at.y, at.x) };
+        let (from, to) = (self.start.min(end), self.start.max(end));
+        let sense = if end >= self.start { 1.0 } else { -1.0 };
+        let first = self.knots.partition_point(|k| *k <= from);
+        let mut stops = vec![from];
+        stops.extend(self.knots[first..].iter().copied().take_while(|k| *k < to));
+        stops.push(to);
+        let side = patch.chart_place(fixed, !self.along_x);
+        let (mut h_flux, mut h_area) = (0.0, 0.0);
+        for (i, w) in stops.windows(2).enumerate() {
+            let (mid, half) = ((w[0] + w[1]) / 2.0, (w[1] - w[0]) / 2.0);
+            let places = || -> Places { std::rc::Rc::new(self.rule.iter().map(|(x, _)| patch.chart_place(mid + half * x, self.along_x)).collect()) };
+            // All but the first and the last stretch go from knot to knot.
+            let places = if i > 0 && i + 2 < stops.len() {
+                self.between[first + i - 1].get_or_init(places).clone()
+            } else {
+                let kept = &mut self.outer.borrow_mut()[usize::from(i > 0)];
+                let ends = (w[0].to_bits(), w[1].to_bits());
+                if kept.2.is_empty() || (kept.0, kept.1) != ends {
+                    *kept = (ends.0, ends.1, places());
+                }
+                kept.2.clone()
+            };
+            for (&(x, weight), place) in self.rule.iter().zip(places.iter()) {
+                let (q, sx, sy) = match (place, &side) {
+                    (Some(a), Some(b)) => surface.at_places(if self.along_x { (a, b) } else { (b, a) }),
+                    _ => surface.chart_derivs(chart, if self.along_x { v2(mid + half * x, fixed) } else { v2(fixed, mid + half * x) }),
+                };
+                let n = sx.cross(sy);
+                h_flux += weight * half * (q - self.reference).dot(n);
+                h_area += weight * half * n.norm();
+            }
+        }
+        (sense * h_flux, sense * h_area)
+    }
+}
+
 /// Chart coordinates of a point, and the chart displacement for a 3D displacement
 /// along the surface.
 /// `near` is where the last point was, on the same edge.
@@ -639,7 +670,7 @@ fn chart_velocity(surface: &Surface, chart: &crate::surface::Chart, p: Vec3, dp:
 }
 
 /// Whether a free-form face crosses fewer of its surface's knot lines going up its chart than across it.
-fn along_y_is_shorter(body: &Body, face: &Face, patch: &crate::patch::Patch) -> bool {
+fn along_y_is_shorter(body: &Body, face: &Face, patch: &Patch) -> bool {
     let (x0, x1) = body_chart_range(body, face);
     let (y0, y1) = body_chart_range_y(body, face);
     let across = patch.chart_breaks_x().iter().filter(|k| **k > x0 && **k < x1).count();

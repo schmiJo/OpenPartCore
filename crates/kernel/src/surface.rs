@@ -16,7 +16,7 @@
 //! which `crate::spline` finds with certainty. See that module for why it's a true distance.
 
 use crate::math::*;
-use crate::patch::Patch;
+use crate::patch::{ChartPlace, Patch};
 use crate::spline::PlaneCurve;
 use std::sync::Arc;
 
@@ -99,23 +99,23 @@ impl Surface {
         let l = self.frame().to_local(p);
         match self {
             Surface::Extruded { curve, .. } => return curve.signed_distance(v2(l.x, l.y)),
-            Surface::Revolved { curve, .. } => return curve.signed_distance(v2(l.x.hypot(l.y), l.z)),
+            Surface::Revolved { curve, .. } => return curve.signed_distance(v2(l.x.hypotenuse(l.y), l.z)),
             Surface::Free { patch, .. } => return patch.signed_distance(l),
             _ => {}
         }
         match *self {
             Surface::Plane(_) => l.z,
-            Surface::Cylinder { radius, .. } => l.x.hypot(l.y) - radius,
+            Surface::Cylinder { radius, .. } => l.x.hypotenuse(l.y) - radius,
             Surface::Cone { radius, half_angle, .. } => {
-                let (s, c) = half_angle.sin_cos();
-                let rho = l.x.hypot(l.y);
+                let (s, c) = half_angle.sine_cosine();
+                let rho = l.x.hypotenuse(l.y);
                 // Height above the apex is z + radius / tan(a). Multiplying
                 // through by cos(a) keeps this exact and avoids dividing by a
                 // small tangent.
                 (rho - radius) * c - l.z * s
             }
             Surface::Sphere { radius, .. } => l.norm() - radius,
-            Surface::Torus { major, minor, .. } => (l.x.hypot(l.y) - major).hypot(l.z) - minor,
+            Surface::Torus { major, minor, .. } => (l.x.hypotenuse(l.y) - major).hypotenuse(l.z) - minor,
             Surface::Extruded { .. } | Surface::Revolved { .. } | Surface::Free { .. } => unreachable!(),
         }
     }
@@ -127,7 +127,7 @@ impl Surface {
         let f = *self.frame();
         let l = f.to_local(p);
         let radial = |x: f64, y: f64| {
-            let r = x.hypot(y);
+            let r = x.hypotenuse(y);
             if r < 1e-300 {
                 f.x
             } else {
@@ -138,7 +138,7 @@ impl Surface {
             Surface::Plane(_) => f.z,
             Surface::Cylinder { .. } => radial(l.x, l.y),
             Surface::Cone { half_angle, .. } => {
-                let (s, c) = half_angle.sin_cos();
+                let (s, c) = half_angle.sine_cosine();
                 radial(l.x, l.y) * c - f.z * s
             }
             Surface::Sphere { .. } => {
@@ -150,9 +150,9 @@ impl Surface {
                 }
             }
             Surface::Torus { major, .. } => {
-                let rho = l.x.hypot(l.y);
+                let rho = l.x.hypotenuse(l.y);
                 let (a, b) = (rho - major, l.z);
-                let n = a.hypot(b);
+                let n = a.hypotenuse(b);
                 if n < 1e-300 {
                     f.z
                 } else {
@@ -164,7 +164,7 @@ impl Surface {
                 f.x * n.x + f.y * n.y
             }
             Surface::Revolved { ref curve, .. } => {
-                let n = curve.foot(v2(l.x.hypot(l.y), l.z)).tangent.right();
+                let n = curve.foot(v2(l.x.hypotenuse(l.y), l.z)).tangent.right();
                 radial(l.x, l.y) * n.x + f.z * n.y
             }
             Surface::Free { ref patch, .. } => f.dir_to_world(patch.normal(l)),
@@ -199,7 +199,7 @@ impl Surface {
         };
         match self {
             Surface::Extruded { curve, .. } => within(curve, v2(l.x, l.y)),
-            Surface::Revolved { curve, .. } => within(curve, v2(l.x.hypot(l.y), l.z)),
+            Surface::Revolved { curve, .. } => within(curve, v2(l.x.hypotenuse(l.y), l.z)),
             Surface::Free { patch, .. } => !patch.foot(l).boundary,
             _ => true,
         }
@@ -215,7 +215,7 @@ impl Surface {
                 return f.point(at.x, at.y, l.z);
             }
             Surface::Revolved { curve, .. } => {
-                let rho = l.x.hypot(l.y);
+                let rho = l.x.hypotenuse(l.y);
                 let at = curve.foot(v2(rho, l.z)).at;
                 let radial = if rho > 1e-300 { f.x * (l.x / rho) + f.y * (l.y / rho) } else { f.x };
                 return f.origin + radial * at.x + f.z * at.y;
@@ -256,7 +256,7 @@ impl Surface {
                     .iter()
                     .filter_map(|&p| {
                         let l = f.to_local(p);
-                        (l.x.hypot(l.y) > 1e-9).then(|| l.y.atan2(l.x))
+                        (l.x.hypotenuse(l.y) > 1e-9).then(|| l.y.atan2(l.x))
                     })
                     .collect();
                 chart.u0 = angular_center(&us);
@@ -268,7 +268,7 @@ impl Surface {
                     .iter()
                     .filter_map(|&p| {
                         let l = f.to_local(p);
-                        (l.x.hypot(l.y) > 1e-9).then(|| l.y.atan2(l.x))
+                        (l.x.hypotenuse(l.y) > 1e-9).then(|| l.y.atan2(l.x))
                     })
                     .collect();
                 chart.u0 = angular_center(&us);
@@ -288,7 +288,7 @@ impl Surface {
                     .iter()
                     .map(|&p| {
                         let l = f.to_local(p);
-                        l.z.atan2(l.x.hypot(l.y) - major)
+                        l.z.atan2(l.x.hypotenuse(l.y) - major)
                     })
                     .collect();
                 chart.u0 = angular_center(&us);
@@ -314,7 +314,7 @@ impl Surface {
                     .iter()
                     .filter_map(|&p| {
                         let l = f.to_local(p);
-                        (l.x.hypot(l.y) > 1e-9).then(|| l.y.atan2(l.x))
+                        (l.x.hypotenuse(l.y) > 1e-9).then(|| l.y.atan2(l.x))
                     })
                     .collect();
                 chart.u0 = angular_center(&us);
@@ -382,8 +382,8 @@ impl Surface {
             }
             Surface::Cone { radius, half_angle, .. } => {
                 let l = f.to_local(p);
-                let (s, c) = half_angle.sin_cos();
-                let rho = l.x.hypot(l.y);
+                let (s, c) = half_angle.sine_cosine();
+                let rho = l.x.hypotenuse(l.y);
                 // Slant distance from the apex, then the unrolled angle.
                 let slant = (rho * s + (l.z + radius * c / s) * c).max(0.0);
                 let phi = if rho > 1e-300 { wrap_pi(l.y.atan2(l.x) - ch.u0) * s } else { 0.0 };
@@ -397,7 +397,7 @@ impl Surface {
             }
             Surface::Torus { major, minor, .. } if major < 0.0 => {
                 let l = f.to_local(p);
-                let rho = l.x.hypot(l.y);
+                let rho = l.x.hypotenuse(l.y);
                 let v = l.z.atan2(rho - major);
                 let (distance, mirror) =
                     if ch.v0 >= 0.0 { ((ch.v0 - v) * minor, 1.0) } else { ((v - ch.v0) * minor, -1.0) };
@@ -409,7 +409,7 @@ impl Surface {
                 let l = f.to_local(p);
                 v2(
                     (major + minor) * wrap_pi(l.y.atan2(l.x) - ch.u0),
-                    minor * wrap_pi(l.z.atan2(l.x.hypot(l.y) - major) - ch.v0),
+                    minor * wrap_pi(l.z.atan2(l.x.hypotenuse(l.y) - major) - ch.v0),
                 )
             }
             Surface::Extruded { ref curve, .. } => {
@@ -419,7 +419,7 @@ impl Surface {
             Surface::Free { ref patch, .. } => patch.to_chart(f.to_local(p)),
             Surface::Revolved { ref curve, .. } => {
                 let l = f.to_local(p);
-                let rho = l.x.hypot(l.y);
+                let rho = l.x.hypotenuse(l.y);
                 let t = curve.foot(v2(rho, l.z)).t;
                 let phi = if rho > 1e-300 { wrap_pi(l.y.atan2(l.x) - ch.u0) } else { 0.0 };
                 if ch.v0 == 0.0 {
@@ -439,6 +439,13 @@ impl Surface {
         self.chart_derivs(ch, uv).0
     }
 
+    /// What `chart_derivs` gives on a free-form surface, for a chart position given by its places. See `Patch::chart_place`.
+    pub(crate) fn at_places(&self, (x, y): (&ChartPlace, &ChartPlace)) -> (Vec3, Vec3, Vec3) {
+        let Surface::Free { frame: f, patch } = self else { unreachable!("only a free-form surface's chart has places") };
+        let (q, dx, dy) = patch.from_places(x, y);
+        (f.to_world(q), f.dir_to_world(dx), f.dir_to_world(dy))
+    }
+
     /// Surface point and its partial derivatives with respect to chart x and y.
     /// `dx.cross(dy)` points along the surface normal.
     pub fn chart_derivs(&self, ch: &Chart, uv: Vec2) -> (Vec3, Vec3, Vec3) {
@@ -447,16 +454,16 @@ impl Surface {
             Surface::Plane(_) => (f.to_world(v3(uv.x, uv.y, 0.0)), f.x, f.y),
             Surface::Cylinder { radius, .. } => {
                 let u = ch.u0 + uv.x / radius;
-                let (s, c) = u.sin_cos();
+                let (s, c) = u.sine_cosine();
                 let radial = f.x * c + f.y * s;
                 (f.origin + radial * radius + f.z * uv.y, f.y * c - f.x * s, f.z)
             }
             Surface::Cone { radius, half_angle, .. } => {
-                let (sa, ca) = half_angle.sin_cos();
-                let slant = uv.x.hypot(uv.y);
+                let (sa, ca) = half_angle.sine_cosine();
+                let slant = uv.x.hypotenuse(uv.y);
                 let phi = if slant > 1e-300 { (-uv.y).atan2(uv.x) } else { 0.0 };
                 let u = ch.u0 + phi / sa;
-                let (su, cu) = u.sin_cos();
+                let (su, cu) = u.sine_cosine();
                 let radial = f.x * cu + f.y * su;
                 let theta = f.y * cu - f.x * su;
                 let apex = f.origin - f.z * (radius / half_angle.tan());
@@ -481,11 +488,11 @@ impl Surface {
             Surface::Torus { major, minor, .. } if major < 0.0 => {
                 let upper = ch.v0 >= 0.0;
                 let mirror = if upper { 1.0 } else { -1.0 };
-                let distance = uv.x.hypot(uv.y);
+                let distance = uv.x.hypotenuse(uv.y);
                 let phi = if distance > 1e-300 { (mirror * uv.y).atan2(uv.x) } else { 0.0 };
                 let v = if upper { ch.v0 - distance / minor } else { ch.v0 + distance / minor };
-                let (su, cu) = (ch.u0 + phi).sin_cos();
-                let (sv, cv) = v.sin_cos();
+                let (su, cu) = (ch.u0 + phi).sine_cosine();
+                let (sv, cv) = v.sine_cosine();
                 let radial = f.x * cu + f.y * su;
                 let theta = f.y * cu - f.x * su;
                 let rho = major + minor * cv;
@@ -502,8 +509,8 @@ impl Surface {
             Surface::Torus { major, minor, .. } => {
                 let u = ch.u0 + uv.x / (major + minor);
                 let v = ch.v0 + uv.y / minor;
-                let (su, cu) = u.sin_cos();
-                let (sv, cv) = v.sin_cos();
+                let (su, cu) = u.sine_cosine();
+                let (sv, cv) = v.sine_cosine();
                 let radial = f.x * cu + f.y * su;
                 let theta = f.y * cu - f.x * su;
                 let rho = major + minor * cv;
@@ -520,7 +527,7 @@ impl Surface {
             }
             Surface::Revolved { ref curve, .. } if ch.v0 == 0.0 => {
                 let t = uv.y / curve.speed;
-                let (su, cu) = (ch.u0 + uv.x / curve.reach).sin_cos();
+                let (su, cu) = (ch.u0 + uv.x / curve.reach).sine_cosine();
                 let radial = f.x * cu + f.y * su;
                 let theta = f.y * cu - f.x * su;
                 let (at, d) = (curve.eval(t), curve.derivative(t) / curve.speed);
@@ -528,11 +535,11 @@ impl Surface {
             }
             Surface::Revolved { ref curve, .. } => {
                 let (t0, t1) = curve.spline.domain();
-                let distance = uv.x.hypot(uv.y);
+                let distance = uv.x.hypotenuse(uv.y);
                 let mirror = -ch.v0;
                 let phi = if distance > 1e-300 { (mirror * uv.y).atan2(uv.x) } else { 0.0 };
                 let t = if ch.v0 > 0.0 { t0 + distance / curve.speed } else { t1 - distance / curve.speed };
-                let (su, cu) = (ch.u0 + phi).sin_cos();
+                let (su, cu) = (ch.u0 + phi).sine_cosine();
                 let radial = f.x * cu + f.y * su;
                 let theta = f.y * cu - f.x * su;
                 let (at, d) = (curve.eval(t), curve.derivative(t) / curve.speed);
@@ -798,7 +805,7 @@ mod tests {
             }
             // The tip itself is one point of the chart.
             let tip_point = s.from_chart(&ch, v2(0.0, 0.0));
-            assert!(f.to_local(tip_point).x.hypot(f.to_local(tip_point).y) < 1e-9);
+            assert!(f.to_local(tip_point).x.hypotenuse(f.to_local(tip_point).y) < 1e-9);
         }
     }
 
