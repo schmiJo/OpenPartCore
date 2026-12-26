@@ -50,6 +50,8 @@ pub struct Circle {
     pub sweep: f64,
     /// Where each of those edges is on it, from and to, in radians anticlockwise from the view's right.
     pub arcs: Vec<(f64, f64)>,
+    /// Whether any of them can be seen, other than through a gap.
+    pub seen: bool,
 }
 
 impl Circle {
@@ -119,6 +121,9 @@ impl ViewLines {
 
 /// The faces a section's cut made, by the tag the cut gives them.
 pub const CUT_FEATURE: u32 = u32::MAX - 31;
+
+/// How much of a round edge or face has to be seen for it to get a center mark or line where hidden lines aren't drawn.
+const SEEN_SHARE: f64 = 0.25;
 
 /// How many kinds of hatching there are: up to the right, up to the left, and each of them with its lines halfway between.
 pub const HATCHINGS: u8 = 4;
@@ -613,7 +618,24 @@ pub(crate) fn project_with(body: &Body, view: &ViewFrame, chord: f64, hidden: bo
                 _ => None,
             }),
         };
-        for (is_hidden, run) in split_by_sight(line, &[], view, &screen, margin, step) {
+        // An outline is looked at from just off its wall. Between the mesh's points it runs a little inside the round, where a
+        // rounding that goes on from the wall is in front of it, and it would come out dotted.
+        let off: Vec<Vec3> = if outline {
+            let face = &body.faces[faces[0]];
+            line.iter()
+                .map(|p| {
+                    let n = face.surface.normal(face.surface.project(*p)) * if face.flipped { -1.0 } else { 1.0 };
+                    (n - view.toward * n.dot(view.toward)).normalized() * margin
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let (mut in_sight, mut in_all) = (0.0, 0.0);
+        for (is_hidden, run) in split_by_sight(line, &off, view, &screen, margin, step) {
+            let long: f64 = run.windows(2).map(|w| w[0].dist(w[1])).sum();
+            in_all += long;
+            in_sight += if is_hidden { 0.0 } else { long };
             let piece = Piece::new(run, on, straight);
             match (is_hidden, smooth && !outline) {
                 (false, true) => smooth_ones.push(piece),
@@ -634,9 +656,10 @@ pub(crate) fn project_with(body: &Body, view: &ViewFrame, chord: f64, hidden: bo
                 match out.circles.iter_mut().find(|c| c.center.dist(center) < 1e-9 * size && (c.radius - radius).abs() < 1e-9 * size) {
                     Some(c) => {
                         c.sweep += sweep;
+                        c.seen |= in_sight > SEEN_SHARE * in_all;
                         c.arcs.push(arc);
                     }
-                    None => out.circles.push(Circle { center, radius: *radius, at: frame.origin, sweep, arcs: vec![arc] }),
+                    None => out.circles.push(Circle { center, radius: *radius, at: frame.origin, sweep, arcs: vec![arc], seen: in_sight > SEEN_SHARE * in_all }),
                 }
             }
         }
@@ -748,7 +771,32 @@ pub(crate) fn project_with(body: &Body, view: &ViewFrame, chord: f64, hidden: bo
     out.tangent = merged(&smooth_ones, &[], tol);
     out.tangent.extend(others(&smooth_ones, None, &mut Kept::new(tol, step)));
     // Axes of round faces seen side on, from end to end of the face.
-    for face in &body.faces {
+    // A gap between two parts can show a sliver of what's behind them, so a face counts as seen where some of it is along a
+    // quarter of its length.
+    let mut on_face: HashMap<usize, Vec<[u32; 3]>> = HashMap::new();
+    if !hidden {
+        for (t, tri) in mesh.triangles.iter().enumerate() {
+            on_face.entry(mesh.face_of_triangle[t] as usize).or_default().push(*tri);
+        }
+    }
+    let in_view = |f: usize, frame: &Frame, (t0, t1): (f64, f64)| -> bool {
+        const STATIONS: usize = 16;
+        let tris = on_face.get(&f).map_or(&[][..], |l| l.as_slice());
+        let shown = (0..STATIONS).filter(|k| {
+            let t = t0 + (t1 - t0) * (*k as f64 + 0.5) / STATIONS as f64;
+            tris.iter().any(|tri| {
+                let p = tri.map(|v| mesh.positions[v as usize]);
+                let h = p.map(|q| (q - frame.origin).dot(frame.z) - t);
+                // The middle of where the triangle crosses this place along the axis.
+                let mut crossing = [0, 1, 2].into_iter().filter(|&i| (h[i] < 0.0) != (h[(i + 1) % 3] < 0.0)).map(|i| p[i].lerp(p[(i + 1) % 3], h[i] / (h[i] - h[(i + 1) % 3])));
+                let (Some(a), Some(b)) = (crossing.next(), crossing.next()) else { return false };
+                let q = a.lerp(b, 0.5);
+                !screen.covered(view.flat(q), view.depth(q), margin)
+            })
+        });
+        shown.count() as f64 >= SEEN_SHARE * STATIONS as f64
+    };
+    for (f, face) in body.faces.iter().enumerate() {
         let (Surface::Cylinder { frame, .. } | Surface::Cone { frame, .. }) = &face.surface else { continue };
         if frame.z.dot(view.toward).abs() > 1e-9 {
             continue;
@@ -758,17 +806,16 @@ pub(crate) fn project_with(body: &Body, view: &ViewFrame, chord: f64, hidden: bo
             continue;
         }
         // Where hidden lines aren't drawn, a face that's hidden doesn't get one either.
-        let (mut t0, mut t1, mut seen) = (f64::INFINITY, f64::NEG_INFINITY, hidden);
+        let (mut t0, mut t1) = (f64::INFINITY, f64::NEG_INFINITY);
         for c in face.loops.iter().flatten() {
             for k in 0..=8 {
                 let q = body.coedge_point(*c, k as f64 / 8.0);
                 let t = (q - frame.origin).dot(frame.z);
                 t0 = t0.min(t);
                 t1 = t1.max(t);
-                seen = seen || !screen.covered(view.flat(q), view.depth(q), margin);
             }
         }
-        if !(t1 > t0) || !seen {
+        if !(t1 > t0) || !(hidden || in_view(f, frame, (t0, t1))) {
             continue;
         }
         let (a, b) = (view.flat(frame.origin + frame.z * t0), view.flat(frame.origin + frame.z * t1));
@@ -837,6 +884,28 @@ pub fn section(body: &Body, point: Vec3, normal: Vec3) -> coreshape::Result<Body
         kept.push(cut);
     }
     Ok(Body::side_by_side(&kept.iter().collect::<Vec<_>>()))
+}
+
+/// The same for an assembly's parts, of which some are left whole, as shafts and bolts are drawn. One of those that's all in
+/// front of the plane goes with the rest of what's taken away. Also says whether the plane goes through one that's left whole.
+pub fn section_around(cut: &[Body], whole: &[Body], point: Vec3, normal: Vec3) -> coreshape::Result<(Body, bool)> {
+    let n = normal.normalized();
+    let mut kept: Vec<Body> = Vec::new();
+    if !cut.is_empty() {
+        kept.push(section(&Body::side_by_side(&cut.iter().collect::<Vec<_>>()), point, normal)?);
+    }
+    let mut crossed = false;
+    for part in whole {
+        let size = part.aabb().diagonal().max(1e-9);
+        let mesh = tessellate(part, &TessParams { chord: 1e-3 * size, angle: 8f64.to_radians() })?;
+        let (lo, hi) = mesh.positions.iter().map(|p| (*p - point).dot(n)).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), d| (lo.min(d), hi.max(d)));
+        if lo >= -1e-6 * size {
+            continue;
+        }
+        crossed |= hi > 1e-6 * size;
+        kept.push(part.clone());
+    }
+    Ok((Body::side_by_side(&kept.iter().collect::<Vec<_>>()), crossed))
 }
 
 /// A body's solids, and its sheets. A body with a sheet among its parts counts as one all through, so the shells that close

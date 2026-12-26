@@ -100,9 +100,9 @@ fn a_ribs_open_line_is_no_mistake() {
     call(&mut s, "feature_add", r#"{"feature":{"type":"solid","shape":"box","dx":40,"dy":40,"dz":5,"at":{"origin":[0,-20,0]}}}"#);
     call(&mut s, "feature_add", r#"{"feature":{"type":"solid","shape":"box","dx":5,"dy":40,"dz":40,"at":{"origin":[0,-20,0]}}}"#);
     let before = call(&mut s, "feature_add", line);
-    assert!(before.contains("enclose nothing"), "{before}");
+    assert!(before.contains("close no outline"), "{before}");
     let after = call(&mut s, "feature_add", r#"{"feature":{"type":"rib","sketch":3,"thickness":4}}"#);
-    assert!(!after.contains("enclose nothing"), "{after}");
+    assert!(!after.contains("close no outline"), "{after}");
 }
 
 #[test]

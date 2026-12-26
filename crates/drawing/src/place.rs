@@ -255,6 +255,45 @@ impl Placed<'_> {
         }
     }
 
+    /// What's left of a straight line on the sheet that lies in a section's plane, where nothing stands in front of it.
+    pub fn uncovered(&self, line: &[Vec2]) -> Vec<Vec<Vec2>> {
+        let (Some(plane), [a, b]) = (self.cut, line) else { return vec![line.to_vec()] };
+        let under = |t: f64| {
+            let d = *a + (*b - *a) * t - self.at;
+            match (self.across.back(d.x, self.scale), self.upward.back(d.y, self.scale)) {
+                (Some(x), Some(y)) => self.lines.covered(v2(x, y), plane),
+                _ => false,
+            }
+        };
+        // Looked at every fifth of a millimetre, and halved to where it changes.
+        let n = (a.dist(*b) / 0.2).ceil().clamp(1.0, 5000.0) as usize;
+        let mut out = Vec::new();
+        let (mut last, mut was) = (0.0, under(0.0));
+        let mut from = (!was).then_some(0.0);
+        for k in 1..=n {
+            let t = k as f64 / n as f64;
+            let now = under(t);
+            if now != was {
+                let (mut lo, mut hi) = (last, t);
+                for _ in 0..20 {
+                    let m = (lo + hi) * 0.5;
+                    if under(m) == was {
+                        lo = m;
+                    } else {
+                        hi = m;
+                    }
+                }
+                match from.take() {
+                    Some(f) => out.push((f, lo)),
+                    None => from = Some(hi),
+                }
+            }
+            (last, was) = (t, now);
+        }
+        out.extend(from.map(|f| (f, 1.0)));
+        out.into_iter().filter(|(f, t)| t > f).map(|(f, t)| vec![*a + (*b - *a) * f, *a + (*b - *a) * t]).collect()
+    }
+
     /// The cut faces' triangles on the sheet that get this kind of hatching, split where breaks take something out.
     pub fn cut(&self, kind: u8) -> Vec<[Vec2; 3]> {
         let ours = || self.lines.cut.iter().zip(&self.lines.hatching).filter(move |(_, k)| **k == kind).map(|(t, _)| t);

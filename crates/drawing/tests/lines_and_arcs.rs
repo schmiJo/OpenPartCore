@@ -128,3 +128,40 @@ fn an_arc_a_detail_cuts_off_is_still_one_and_an_ellipse_isnt() {
     let near: Vec<Vec2> = (0..=90).map(|k| k as f64 / 90.0 * TAU).map(|t| v2(50.0 * t.cos(), 50.0001 * t.sin())).collect();
     assert!(out::arc_of(&near).is_none());
 }
+
+#[test]
+fn what_shows_only_through_a_gap_gets_no_center_line_or_mark() {
+    let view = hlr::ViewFrame::looking(-Vec3::Y, Vec3::Z);
+    // A rod behind two slabs with a gap of 0.2 between them, one of its ends in the gap.
+    let upright = rod(20.0, 20.0, 5.0, [5.0, 20.1], 1);
+    let slabs = [block([0.0, 40.0], [0.0, 5.0], [0.0, 20.0], 2), block([0.0, 40.0], [0.0, 5.0], [20.2, 40.0], 3)];
+    let see = |parts: &[&Body], view: &hlr::ViewFrame, hidden: bool| hlr::project(&Body::side_by_side(parts), view, 0.01, hidden).unwrap();
+    assert_eq!(see(&[&upright], &view, false).axes.len(), 1);
+    assert_eq!(see(&[&upright, &slabs[1]], &view, false).axes.len(), 1);
+    assert_eq!(see(&[&upright, &slabs[0], &slabs[1]], &view, false).axes.len(), 0);
+    assert_eq!(see(&[&upright, &slabs[0], &slabs[1]], &view, true).axes.len(), 1);
+    // The same from above, over two plates with the gap across the rod's middle.
+    let plates = [block([0.0, 19.9], [0.0, 40.0], [30.0, 35.0], 2), block([20.1, 40.0], [0.0, 40.0], [30.0, 35.0], 3)];
+    let above = hlr::ViewFrame::looking(Vec3::Z, Vec3::Y);
+    assert!(see(&[&upright], &above, false).circles.iter().all(|c| c.seen));
+    assert!(see(&[&upright, &plates[0]], &above, false).circles.iter().all(|c| c.seen));
+    let under = see(&[&upright, &plates[0], &plates[1]], &above, false);
+    assert!(!under.circles.is_empty() && under.circles.iter().all(|c| !c.seen));
+}
+
+#[test]
+fn an_upright_wall_between_two_roundings_is_a_whole_circle_from_above() {
+    // A boss on a plate, its foot and its top rounded: from above, its wall is seen edge on.
+    let plate = extrude(&Profile::new(Wire::circle(v2(0.0, 0.0), 48.0)), &Frame::WORLD, 6.0, 1).unwrap();
+    let part = union(&plate, &rod(0.0, 0.0, 36.25, [6.0, 20.0], 2)).unwrap();
+    let rims: Vec<usize> = (0..part.edges.len())
+        .filter(|&e| matches!(&part.edges[e].curve, Curve::Circle { radius, .. } if (radius - 36.25).abs() < 1e-9))
+        .collect();
+    assert_eq!(rims.len(), 4);
+    let part = blend::fillet(&part, &rims, 3.0, 3).unwrap();
+    for chord in [0.05, 0.02] {
+        let l = hlr::project(&part, &hlr::ViewFrame::looking(Vec3::Z, Vec3::Y), chord, false).unwrap();
+        let wall: Vec<f64> = l.visible.iter().filter(|r| r.iter().all(|p| (p.norm() - 36.25).abs() < 0.03)).map(|r| length(r)).collect();
+        assert!(wall.len() == 1 && (wall[0] - std::f64::consts::TAU * 36.25).abs() < 0.2, "{wall:?}");
+    }
+}

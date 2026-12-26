@@ -949,7 +949,7 @@ impl Session {
                         who.dedup();
                         if !who.is_empty() {
                             let list = who.iter().map(u32::to_string).collect::<Vec<_>>().join(", ");
-                            notes.push(Value::str(format!("f{} ({}): all or part of entities {list} enclose nothing and were left out", s.id.0, s.name)));
+                            notes.push(Value::str(format!("f{} ({}): the curves of entities {list}, or parts of them, close no outline, so they add no material. The outlines that do close were used", s.id.0, s.name)));
                         }
                     }
                 }

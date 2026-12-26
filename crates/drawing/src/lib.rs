@@ -163,6 +163,9 @@ pub struct View {
     pub hidden: Option<bool>,
     /// Stretches left out of it. A detail has none.
     pub breaks: Vec<Break>,
+    /// The instances a section of an assembly doesn't cut, as shafts, bolts and pins are drawn: each the ids down to it. A
+    /// sub-assembly's is all of its parts.
+    pub whole: Vec<Vec<u32>>,
 }
 
 impl View {
@@ -271,7 +274,7 @@ impl Drawing {
 
     pub fn add_view(&mut self, kind: ViewKind, at: Option<[f64; 2]>) -> u32 {
         let id = self.fresh();
-        self.views.push(View { id, kind, at, scale: None, hidden: None, breaks: Vec::new() });
+        self.views.push(View { id, kind, at, scale: None, hidden: None, breaks: Vec::new(), whole: Vec::new() });
         id
     }
 
@@ -500,7 +503,7 @@ impl Seen<'_> {
 }
 
 /// What a view shows, or why it can't be drawn. A view taken from another needs that one to be in `done`.
-fn see<'a>(v: &View, body: &'a Body, chord: f64, round: &Rc<Vec<(Vec3, Vec3)>>, done: &[(u32, Seen<'a>)]) -> Result<Seen<'a>> {
+fn see<'a>(v: &View, body: &'a Body, parts: &[PlacedPart], chord: f64, round: &Rc<Vec<(Vec3, Vec3)>>, done: &[(u32, Seen<'a>)]) -> Result<Seen<'a>> {
     let parent = |of: u32| done.iter().find(|d| d.0 == of).map(|d| &d.1).ok_or_else(|| Error::InvalidInput(format!("the view it's taken from, {of}, isn't drawn")));
     if let Some(s) = v.scale {
         if !(s.is_finite() && s > 0.0) {
@@ -516,9 +519,16 @@ fn see<'a>(v: &View, body: &'a Body, chord: f64, round: &Rc<Vec<(Vec3, Vec3)>>, 
     let whole = std::borrow::Cow::Borrowed(body);
     match &v.kind {
         ViewKind::Section { point, normal, letter } => {
-            let cut = hlr::section(body, *point, *normal).map_err(|e| Error::InvalidInput(format!("section {letter}: {e}")))?;
+            let named = |e| Error::InvalidInput(format!("section {letter}: {e}"));
+            let (uncut, rest): (Vec<_>, Vec<_>) = parts.iter().partition(|(path, _)| v.whole.iter().any(|w| path.starts_with(w)));
+            let (cut, crossed) = if uncut.is_empty() {
+                (hlr::section(body, *point, *normal).map_err(named)?, false)
+            } else {
+                let bodies = |list: &[&PlacedPart]| -> Vec<Body> { list.iter().map(|p| p.1.as_ref().clone()).collect() };
+                hlr::section_around(&bodies(&rest), &bodies(&uncut), *point, *normal).map_err(named)?
+            };
             // A plane past the part, on either side, or just touching it, takes everything or nothing, and cuts no face.
-            if !cut.faces.iter().any(|f| f.tag.feature == hlr::CUT_FEATURE) {
+            if !crossed && !cut.faces.iter().any(|f| f.tag.feature == hlr::CUT_FEATURE) {
                 return Err(Error::InvalidInput(format!("section {letter}'s plane misses the part")));
             }
             let frame = v.kind.frame();
@@ -626,6 +636,14 @@ pub fn page(drawing: &Drawing, body: &Body, locate: &dyn Fn(&Value) -> Result<Ve
 
 /// The same, given how to look up everything a dimension can name, and the threads to draw.
 pub fn page_of(drawing: &Drawing, shown: &Shown) -> Result<Page> {
+    page_of_parts(drawing, shown, &[])
+}
+
+/// An assembly's part: the instances down to it, by id, and its body where it is.
+pub type PlacedPart = (Vec<u32>, std::sync::Arc<Body>);
+
+/// The same for an assembly, given its parts, side by side in `shown.body`: a section can leave some of them whole.
+pub fn page_of_parts(drawing: &Drawing, shown: &Shown, parts: &[PlacedPart]) -> Result<Page> {
     let body = shown.body;
     let (w, h) = drawing.size()?;
     let mut page = Page { width: w, height: h, language: drawing.language, ..Page::default() };
@@ -641,6 +659,12 @@ pub fn page_of(drawing: &Drawing, shown: &Shown) -> Result<Page> {
     let largest = drawing.scale.unwrap_or(SCALES[0]).max(drawing.views.iter().filter_map(|v| v.scale).fold(0.0, f64::max));
     let chord = hlr::mesh_chord(body, 0.05 / largest.max(1e-9)).min(size * 2e-3);
     let round = Rc::new(hlr::round_axes(body));
+    for v in &drawing.views {
+        for path in v.whole.iter().filter(|w| !parts.iter().any(|(p, _)| p.starts_with(w))) {
+            let ids = path.iter().map(u32::to_string).collect::<Vec<_>>().join(", ");
+            page.notes.push(format!("view {}: there's no part at instance {ids} to leave whole", v.id));
+        }
+    }
     // Views taken from others come after them, whichever order they're listed in.
     let mut seen: Vec<(u32, Seen)> = Vec::with_capacity(drawing.views.len());
     let mut waiting: Vec<&View> = drawing.views.iter().collect();
@@ -651,7 +675,7 @@ pub fn page_of(drawing: &Drawing, shown: &Shown) -> Result<Page> {
             if v.kind.of().is_some_and(|of| still.contains(&of)) {
                 return true;
             }
-            match see(v, body, chord, &round, &seen) {
+            match see(v, body, parts, chord, &round, &seen) {
                 Ok(s) => seen.push((v.id, s)),
                 Err(why) => page.notes.push(format!("view {}: {}", v.id, plainly(&why))),
             }
@@ -811,7 +835,7 @@ fn draw_view(page: &mut Page, p: &Placed) {
     }
     // Center marks on circles seen face on, at least half round, and center lines along axes seen side on, each 3 past.
     for c in &p.lines.circles {
-        if c.covered() < PI - 1e-6 || !p.shows_circle(c) {
+        if c.covered() < PI - 1e-6 || !p.shows_circle(c) || !(p.hidden || c.seen) {
             continue;
         }
         let (o, r) = (p.sheet(c.center), c.radius * p.scale + 3.0);
@@ -854,7 +878,9 @@ fn draw_view(page: &mut Page, p: &Placed) {
         }
         let mut lines = Page::default();
         hatch(&mut lines, &tris, 3.0, kind);
-        for (pen, line) in lines.lines {
+        // A part that's left whole stands out of the plane, over the hatching.
+        let bare = lines.lines.into_iter().flat_map(|(pen, line)| if p.view.whole.is_empty() { vec![(pen, line)] } else { p.uncovered(&line).into_iter().map(|l| (pen, l)).collect() });
+        for (pen, line) in bare {
             for piece in p.keep(line) {
                 page.line(pen, piece);
             }
@@ -1258,7 +1284,7 @@ pub fn read_view_kind(v: &Value) -> Result<ViewKind> {
     let kind = view_kind_in_file(v)?;
     text_field(v, "letter")?;
     let own: &[&str] = match kind {
-        ViewKind::Section { .. } => &["point", "normal", "letter"],
+        ViewKind::Section { .. } => &["point", "normal", "letter", "whole"],
         ViewKind::Detail { .. } => &["of", "center", "radius", "letter"],
         ViewKind::Auxiliary { .. } => &["of", "normal", "letter"],
         _ => &[],
@@ -1266,6 +1292,18 @@ pub fn read_view_kind(v: &Value) -> Result<ViewKind> {
     let what = format!("{} {} view", if matches!(kind, ViewKind::Iso | ViewKind::Auxiliary { .. }) { "an" } else { "a" }, kind.name());
     only_fields(v, &["id", "tab", "type"], &[own, &["at", "scale", "hidden", "breaks"]].concat(), &what)?;
     Ok(kind)
+}
+
+/// A section's `whole`: instances' ids, or lists of ids down into sub-assemblies.
+pub fn read_whole(v: &Value) -> Result<Vec<Vec<u32>>> {
+    let id = |x: &Value| x.as_f64().filter(|n| n.fract() == 0.0 && *n >= 0.0 && *n < 4e9).map(|n| n as u32);
+    let path = |x: &Value| match x {
+        Value::Arr(list) if !list.is_empty() => list.iter().map(id).collect::<Option<Vec<u32>>>(),
+        one => id(one).map(|i| vec![i]),
+    };
+    v.as_array()
+        .and_then(|list| list.iter().map(path).collect())
+        .ok_or_else(|| Error::InvalidInput("\"whole\" is a list of the instances a section leaves uncut, each by its id, or a list of ids down into a sub-assembly, as in [3, [4, 1]]".into()))
 }
 
 /// Refuses a field that's in neither list, naming only those of the second as what's taken.
@@ -1444,6 +1482,13 @@ impl Drawing {
                 let list = v.breaks.iter().map(|b| Value::obj(vec![("along", along_value(b.along)), ("from", vec3_value(b.from)), ("to", vec3_value(b.to))]));
                 items.push(("breaks", Value::Arr(list.collect())));
             }
+            if !v.whole.is_empty() {
+                let one = |path: &Vec<u32>| match path.as_slice() {
+                    [id] => num(*id as f64),
+                    ids => Value::Arr(ids.iter().map(|i| num(*i as f64)).collect()),
+                };
+                items.push(("whole", Value::Arr(v.whole.iter().map(one).collect())));
+            }
             Value::obj(items)
         });
         let dims = self.dimensions.iter().map(|d| {
@@ -1530,7 +1575,7 @@ impl Drawing {
                 Some(_) => return Err(bad("view place")),
                 None => None,
             };
-            d.views.push(View { id: id_of(x, "view id")?, kind: view_kind_in_file(x)?, at, scale: x.get("scale").and_then(Value::as_f64), hidden: x.get("hidden").and_then(Value::as_bool), breaks: x.get("breaks").map_or(Ok(Vec::new()), breaks_in_file)? });
+            d.views.push(View { id: id_of(x, "view id")?, kind: view_kind_in_file(x)?, at, scale: x.get("scale").and_then(Value::as_f64), hidden: x.get("hidden").and_then(Value::as_bool), breaks: x.get("breaks").map_or(Ok(Vec::new()), breaks_in_file)?, whole: x.get("whole").map_or(Ok(Vec::new()), read_whole)? });
         }
         for x in v.get("dimensions").and_then(Value::as_array).unwrap_or(&[]) {
             let view = x.get("view").and_then(Value::as_f64).filter(|n| n.fract() == 0.0 && *n >= 1.0).ok_or_else(|| bad("dimension's view"))? as u32;

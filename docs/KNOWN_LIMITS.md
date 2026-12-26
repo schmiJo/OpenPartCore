@@ -1174,13 +1174,19 @@ and each format's structure.
   One that a break cuts is refused, as is an angle across a break. An automatic
   diameter on a tapped hole is the drill's, not the thread's. Text is the reader's sans serif in SVG, PDF and DXF, so its width is only estimated for
   centering, from the built-in Noto Sans's; the PNG draws it with Noto Sans itself.
+- **Center marks and lines without hidden lines** are for round edges and faces that can be seen: at least a quarter of the edge, or
+  some of the face along a quarter of its length. So one behind a gap between two parts gets none, and one that shows less than
+  that gets none either.
+- **Parts a section leaves whole** (`whole`) are drawn as they are, and hide the hatching behind them. That's looked at every
+  fifth of a millimetre on the sheet, so a stretch of hatching narrower than that can be missed. They're for assemblies'
+  drawings, not for the parts of one Part Studio. The app has to say which ones: nothing guesses that a part is a bolt.
 - **Threads** are drawn from what hole features say, for views that look along the hole or square to it. At a slant and in iso
   views there's none, nor for a thread that came with a STEP file.
 - **The PDF and DXF** are the simplest that work: PDF 1.4 with Helvetica, every reader's, in WinAnsi, so characters
-  outside Latin-1 become question marks, and R12 DXF, lines as LINEs, no polylines or blocks, with × written x and other
+  outside Latin-1 become question marks, and R12 DXF, straight lines as LINEs, circles and arcs as CIRCLEs and ARCs, ellipses and other curves as short LINEs, no polylines or blocks, with × written x and other
   characters by their code, `\U+00FC`. Opened on 2026-12-23: the PDF in Poppler, MuPDF and Ghostscript, without a complaint, and
   Poppler's picture looks the same as the PNG; the DXF in FreeCAD 1.1.4's importer, all 1,091 lines of `examples/kinds.rs` there and their
-  total length the same. FreeCAD's importer wasn't asked for texts and left out the filled arrowheads, so those aren't checked
+  total length the same, from before circles and arcs were written as such. FreeCAD's importer wasn't asked for texts and left out the filled arrowheads, so those aren't checked
   in a CAD program.
 
 ## Not tested

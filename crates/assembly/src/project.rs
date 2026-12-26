@@ -406,6 +406,8 @@ impl Project {
         let body = self.drawing_body(id)?;
         // The parts that are drawn, and where each one's faces and edges are in the body.
         let mut parts: Vec<DrawnPart> = Vec::new();
+        let mut placed: Vec<(Vec<u32>, Arc<Body>)> = Vec::new();
+        let tab_has_whole = tab.drawing.views.iter().any(|v| !v.whole.is_empty());
         match &tab.source {
             DrawingSource::Part { studio, body } => {
                 let outcome = Arc::new(self.studio_mut(*studio)?.rebuild(None));
@@ -419,6 +421,10 @@ impl Project {
                         outcomes.insert(p.studio, Arc::new(self.studio_mut(p.studio)?.rebuild(None)));
                     }
                     let next = (first.0 + p.body.faces.len(), first.1 + p.body.edges.len());
+                    // Only a section that leaves some whole asks for them.
+                    if tab_has_whole {
+                        placed.push((p.path.clone(), Arc::new(p.body.transformed(&p.at))));
+                    }
                     parts.push(DrawnPart { path: p.path, studio: p.studio, part: Some(p.part), outcome: outcomes[&p.studio].clone(), at: p.at, first });
                     first = next;
                 }
@@ -487,7 +493,7 @@ impl Project {
             }
             Some(value)
         };
-        coreshape_drawing::page_of(&tab.drawing, &Shown { body: &body, find: &find, name: &name, threads: &threads })
+        coreshape_drawing::page_of_parts(&tab.drawing, &Shown { body: &body, find: &find, name: &name, threads: &threads }, &placed)
     }
 
     pub fn add_studio(&mut self, name: &str) -> TabId {
