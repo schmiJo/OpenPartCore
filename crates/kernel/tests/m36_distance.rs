@@ -128,3 +128,77 @@ fn many_placings_agree_with_fine_meshes() {
     assert!(apart > 30, "{apart}");
     assert_eq!(not_exact, 0);
 }
+
+/// The least distance between two outlines, the second moved, by looking at points all along both, and closer about the nearest
+/// of each two pieces that could have it. Nothing here is shared with the search it checks.
+fn between_outlines(a: &coreshape::profile::Profile, b: &coreshape::profile::Profile, at: Vec2) -> f64 {
+    let pieces = |p: &coreshape::profile::Profile| -> Vec<coreshape::profile::Seg> { std::iter::once(&p.outer).chain(&p.holes).flat_map(|w| w.segs.clone()).collect() };
+    let (a, b) = (pieces(a), pieces(b));
+    let along = |n: usize| (0..=n).map(move |i| i as f64 / n as f64);
+    let coarse = |s: &coreshape::profile::Seg, by: Vec2| -> Vec<Vec2> { along(12).map(|u| s.at(u) + by).collect() };
+    let (pa, pb): (Vec<_>, Vec<_>) = (a.iter().map(|s| coarse(s, v2(0.0, 0.0))).collect(), b.iter().map(|s| coarse(s, at)).collect());
+    let mut least = f64::INFINITY;
+    for (s, ps) in a.iter().zip(&pa) {
+        for (t, pt) in b.iter().zip(&pb) {
+            if !ps.iter().any(|p| pt.iter().any(|q| p.dist(*q) < 0.4)) {
+                continue;
+            }
+            let (mut u, mut v, mut half) = (0.5, 0.5, 0.5);
+            for _ in 0..12 {
+                let mut best = (f64::INFINITY, u, v);
+                for i in along(60) {
+                    let x: f64 = (u + (2.0 * i - 1.0) * half).clamp(0.0, 1.0);
+                    let p = s.at(x);
+                    for j in along(60) {
+                        let y: f64 = (v + (2.0 * j - 1.0) * half).clamp(0.0, 1.0);
+                        let far = p.dist(t.at(y) + at);
+                        if far < best.0 {
+                            best = (far, x, y);
+                        }
+                    }
+                }
+                (u, v, half) = (best.1, best.2, half / 6.0);
+                least = least.min(best.0);
+            }
+        }
+    }
+    least
+}
+
+#[test]
+fn the_play_between_gears_in_mesh() {
+    // Far less than the first meshes can tell, with many teeth nearly as near: it's the backlash square to the flanks.
+    use coreshape::gear::*;
+    let plain = |teeth, body, phase, backlash| GearShape {
+        module: 1.0,
+        teeth,
+        width: 5.0,
+        pressure_angle: 20f64.to_radians(),
+        profile_shift: 0.0,
+        backlash,
+        helix_angle: 0.0,
+        addendum: None,
+        dedendum: 1.25,
+        root_fillet: None,
+        body,
+        phase,
+        turned_over: false,
+    };
+    for (backlash, d, pr) in [(0.02, 1.1f64, 0.15), (0.05, 0.0, 0.1)] {
+        let ring = plain(48, GearBody::RingRim(2.0), pr, backlash);
+        let planet = plain(18, GearBody::Outside { bore: None }, d - (d - pr) * 48.0 / 18.0, backlash);
+        let (one, _) = gear(&ring, &Frame::WORLD, 1).unwrap();
+        let (two, _) = gear(&planet, &Frame::translation(v3(d.cos(), d.sin(), 0.0) * 15.0), 2).unwrap();
+        let t = std::time::Instant::now();
+        let n = nearest(&one, &two, None).unwrap().unwrap();
+        println!("{:.2} s, {n:?}", t.elapsed().as_secs_f64());
+        let want = between_outlines(&gear_profile(&ring).unwrap().0, &gear_profile(&planet).unwrap().0, v2(d.cos(), d.sin()) * 15.0);
+        // Between flanks it's the backlash square to them. A ring's tip can come a little nearer to the planet's foot.
+        let flanks = backlash * 20f64.to_radians().cos();
+        println!("by brute force {want}, between flanks {flanks}");
+        assert!(want <= flanks + 1e-7 && want > 0.98 * flanks, "{want} {flanks}");
+        assert!((n.distance - want).abs() < 1e-7, "{n:?}, not {want}");
+        assert!(n.at_least > 0.7 * want && n.at_least <= n.distance, "{n:?}, not {want}");
+        assert!(n.exact, "{n:?}");
+    }
+}

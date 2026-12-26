@@ -503,7 +503,10 @@ impl Project {
             }
             Some(value)
         };
-        coreshape_drawing::page_of_parts(&tab.drawing, &Shown { body: &body, find: &find, name: &name, threads: &threads }, &placed)
+        // An assembly has no one part to lay flat.
+        let lay_flat = || cell.borrow().studio(parts[0].studio)?.flat_pattern(&parts[0].outcome, parts[0].part);
+        let flat: Option<&dyn Fn() -> Result<coreshape_document::FlatPattern>> = if assembly { None } else { Some(&lay_flat) };
+        coreshape_drawing::page_with(&tab.drawing, &Shown { body: &body, find: &find, name: &name, threads: &threads }, &coreshape_drawing::More { parts: &placed, flat })
     }
 
     pub fn add_studio(&mut self, name: &str) -> TabId {

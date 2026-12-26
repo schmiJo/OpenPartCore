@@ -139,6 +139,8 @@ pub(crate) struct Placed<'a> {
     pub chord: f64,
     /// Whether it has hidden lines.
     pub hidden: bool,
+    /// The flat part it's of, if it is of one.
+    pub flat: Option<Rc<coreshape_document::FlatPattern>>,
 }
 
 impl Placed<'_> {

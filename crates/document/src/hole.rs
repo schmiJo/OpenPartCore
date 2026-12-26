@@ -227,7 +227,11 @@ impl HoleNumbers {
     pub(super) fn to_json(&self) -> Vec<(&'static str, Value)> {
         let mut out = Vec::new();
         if !self.by_point.is_empty() {
-            out.push(("numbers", Value::Obj(self.by_point.iter().map(|(r, n)| (r.name(), Value::Num(*n as f64))).collect())));
+            // By the points' ids, those alone first, which is the order JavaScript has an object's keys in, so that a text read and
+            // written there comes out the same.
+            let mut items: Vec<(String, Value)> = self.by_point.iter().map(|(r, n)| (r.name(), Value::Num(*n as f64))).collect();
+            items.sort_by_key(|(k, _)| (k.parse::<u32>().is_err(), k.split('.').next().and_then(|id| id.parse::<u32>().ok()), k.clone()));
+            out.push(("numbers", Value::Obj(items)));
         }
         if !self.by_place.is_empty() {
             out.push(("numbers", Value::Arr(self.by_place.iter().map(|n| Value::Num(*n as f64)).collect())));

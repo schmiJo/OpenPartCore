@@ -1012,9 +1012,10 @@ the front and the view from the right to its left, or `third_angle`, the other w
 | `section` | The part cut by the plane through `point` square to `normal`, the half `normal` points to taken away, seen from that side, its cut faces hatched at 45 degrees, parts beside each other leaning different ways, labelled `SECTION A-A` by its `letter`, with its cutting line on a view that sees the plane edge on. `whole` lists an assembly's instances that aren't cut, as shafts, bolts and pins are drawn: `[3, [4, 1]]`, each an id, or the ids down into a sub-assembly, whose own id means all its parts |
 | `detail` | At what's within a circle on the view `of`, about the model point `center`, `radius` in the model's units, the way that view looks. Twice that view's scale unless it has its own. The circle and `letter` are drawn on that view |
 | `auxiliary` | Against `normal`, which the view `of` must see across the sheet, such as a slanted face's normal, so that the face shows its true shape. It's turned as if folded off that view, where an arrow and its `letter` show which way it looks |
+| `flat` | At a sheet metal part laid out flat, with x and y as in its flat pattern. A line along the middle of each bend says whether what's beyond it goes up, toward you, or down, how far, and at what inner radius: `UP 90° R2`. Dimensions on it are between places on the flat part, `[x, y, z]`, not names. Not for assemblies |
 
 A view can also have `at`, its middle on the sheet in millimetres from the bottom left, `scale`, times the sheet's, and
-`hidden`, which is on for the six views and off for iso, sections and auxiliary views; a detail has them as its view does.
+`hidden`, which is on for the six views and off for iso, sections, auxiliary and flat views; a detail has them as its view does.
 `breaks` leaves stretches out of a long part's view: `[{"along": "horizontal", "from": [30, 0, 0], "to": [170, 0, 0]}]` takes out
 what's between those two model points as the view shows them, `horizontal` or `vertical`, and leaves a gap of 3 millimetres on the
 sheet with a zigzag line either side. A detail can't be broken. Seen edges are thick, hidden ones dashed, edges
