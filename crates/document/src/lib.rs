@@ -2074,6 +2074,48 @@ struct Held {
     copy_of: Option<CopyOf>,
 }
 
+/// Which copies of a cut, counted from 1, are where there's no material, given what the parts were and came to. One that left
+/// a face did something. One that didn't can still have cut flush, or where another did, so that's looked at.
+fn copies_in_the_air(before: &[(BodyId, Arc<Body>)], step: &Changes, made: &[Arc<Body>], places: usize, feature: u32) -> Vec<usize> {
+    let after = step.changed.iter().filter_map(|(_, b)| b.as_ref()).chain(&step.added);
+    let left: HashSet<u32> = after.flat_map(|b| &b.faces).flat_map(|f| &f.origin.copies).filter(|c| c.feature == feature).map(|c| c.index).collect();
+    let hits = |tool: &Body| {
+        let bounds = tool.aabb();
+        // Where a Boolean can't tell, nothing is said.
+        before.iter().any(|(_, b)| b.aabb().overlaps(&bounds) && coreshape::boolean::intersect(b, tool).map_or(true, |both| !both.faces.is_empty()))
+    };
+    (0..places).filter(|k| !left.contains(&(*k as u32 + 1)) && !made.iter().skip(*k).step_by(places).any(|t| hits(t))).map(|k| k + 1).collect()
+}
+
+/// Whether a feature left a body as it was: with no face from it, and as many faces and edges as before, with the same corners.
+fn as_it_was(before: &Body, after: &Body, feature: u32) -> bool {
+    let corners = |b: &Body| {
+        let mut at: Vec<[i64; 3]> = b.edges.iter().flat_map(|e| [e.v0, e.v1]).map(|v| b.vertices[v]).map(|p| [p.x, p.y, p.z].map(|c| (c * 1e6).round() as i64)).collect();
+        at.sort_unstable();
+        at
+    };
+    before.faces.len() == after.faces.len()
+        && before.edges.len() == after.edges.len()
+        && !after.faces.iter().any(|f| f.tag.feature == feature || f.origin.copies.iter().any(|c| c.feature == feature))
+        && corners(before) == corners(after)
+}
+
+/// What to say about a feature that's meant to change the parts and didn't. It isn't an error, and it's easy to miss.
+fn did_nothing(op: &Op, feature: FeatureId, held: &[Held], result: &RunResult) -> Option<String> {
+    let why = match (op, op.mode()) {
+        (Op::Pattern { .. } | Op::Mirror { .. }, _) => "its copies add only what was there already, or remove where there's nothing",
+        (Op::Hole { .. }, _) | (_, Some(Mode::Remove)) => "there's nothing where it removes",
+        (_, Some(Mode::Add)) => "what it adds was there already",
+        (_, Some(Mode::Intersect)) => "everything is inside what it keeps",
+        _ => return None,
+    };
+    let same = |(id, now): &(BodyId, Option<Arc<Body>>)| match (now, held.iter().find(|h| h.id == *id)) {
+        (Some(now), Some(was)) => Arc::ptr_eq(now, &was.body) || as_it_was(&was.body, now, feature.0),
+        _ => false,
+    };
+    (result.added.is_empty() && result.changed.iter().all(same)).then(|| format!("it changed nothing: {why}"))
+}
+
 /// A feature's results, applied to the bodies so far. A body keeps its place in the list however it changes.
 fn take_result(held: &mut Vec<Held>, feature: FeatureId, key: u64, changed: &[(BodyId, Option<Arc<Body>>)], added: &[Arc<Body>], names: &[Option<String>], copies: &[Option<CopyOf>]) {
     for (id, now) in changed {
@@ -3894,8 +3936,10 @@ impl Document {
             let ran = self.run(&feature, &env, &scope, &held, &listed);
             coreshape::progress::feature(None);
             match ran {
-                Ok(result) => {
+                Ok(mut result) => {
                     keys.insert(feature.id, key);
+                    let nothing = did_nothing(&feature.op, feature.id, &held, &result);
+                    result.notes.extend(nothing);
                     if result.sketch.is_none() {
                         take_result(&mut held, feature.id, key, &result.changed, &result.added, &result.names, &result.copies);
                     }
@@ -5219,6 +5263,7 @@ impl Document {
         let mut gone: Vec<BodyId> = Vec::new();
         let mut touched: Vec<BodyId> = Vec::new();
         let mut notes: Vec<String> = Vec::new();
+        let mut missed: Vec<(FeatureId, usize)> = Vec::new();
         let (mut modes, mut all_made, mut mixed): (Vec<Mode>, Vec<Arc<Body>>, bool) = (Vec::new(), Vec::new(), false);
         for id in of {
             if self.feature(*id).is_some_and(|f| f.suppressed) {
@@ -5256,6 +5301,9 @@ impl Document {
                 }
             }
             let step = combined(&within, made.iter().map(|b| b.as_ref().clone()).collect(), mode, feature)?;
+            if mode == Mode::Remove {
+                missed.extend(copies_in_the_air(&within, &step, &made, places.len(), feature).into_iter().map(|k| (*id, k)));
+            }
             for (changed, now) in step.changed {
                 match now {
                     Some(body) => {
@@ -5280,6 +5328,14 @@ impl Document {
             }
         }
         out.changed.extend(gone.into_iter().map(|id| (id, None)));
+        for id in of {
+            let which: Vec<String> = missed.iter().filter(|m| m.0 == *id).map(|m| m.1.to_string()).collect();
+            // All of them missing is a feature that did nothing, if it has no other, and that's said anyway.
+            if !which.is_empty() && (which.len() < places.len() || of.len() > 1) {
+                let (s, they) = if which.len() == 1 { ("y", "it removes") } else { ("ies", "they remove") };
+                notes.push(format!("cop{s} {} of f{}: there's nothing where {they}", which.join(", "), id.0));
+            }
+        }
         // Patterns of a cut and an add together can't be copied as one, and that's refused when something tries.
         let tools = modes.first().filter(|_| !mixed).map(|mode| (Arc::new(all_made), *mode));
         Ok(RunResult { listed: copied, notes, ..out.done(tools) })

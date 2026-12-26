@@ -220,3 +220,13 @@ fn what_is_on_a_hole_stays_on_it_while_another_comes_and_goes() {
     let o = doc.rebuild(None);
     assert_eq!(o.failed, Some(3), "{:?}", o.steps);
 }
+
+#[test]
+fn numbers_are_written_in_the_order_of_the_ids() {
+    // JavaScript puts an object's whole numbers first and in order, so a text that went through it has to come out the same.
+    let text = r#"{"type":"hole","sketch":2,"points":["10","3","9.center","1"],"numbers":{"10":4,"9.center":7,"3":1,"1":2},"diameter":4,"end":"through_all"}"#;
+    let out = op_value(&op(text)).to_text();
+    let at = |k: &str| out[out.find("numbers").unwrap()..].find(k).unwrap_or_else(|| panic!("{k} in {out}"));
+    assert!(at("\"1\"") < at("\"3\"") && at("\"3\"") < at("\"10\"") && at("\"10\"") < at("\"9.center\""), "{out}");
+    assert_eq!(op_value(&op(&out)).to_text(), out);
+}

@@ -20,7 +20,7 @@ use coreshape::error::{Error, Result};
 use coreshape::math::*;
 use coreshape::Body;
 use coreshape_document::json::Value;
-use coreshape_document::{read_edge_select, read_point_ref, FaceKey};
+use coreshape_document::{read_edge_select, read_point_ref, FaceKey, FlatPattern};
 use hlr::{ViewFrame, ViewLines};
 use place::{Overhang, Placed};
 pub use named::{find_on, Found, Names, Shown, Thing};
@@ -73,10 +73,13 @@ pub enum ViewKind {
     /// The part seen from `normal`, a direction another view, `of`, sees across the sheet, such as a slanted face's: so
     /// that face shows its true shape. It's turned as if folded off that view.
     Auxiliary { of: u32, normal: Vec3, letter: String },
+    /// A sheet metal part laid out flat, seen from the side its bends are named up or down from, with a line along the middle
+    /// of each bend that says which way it goes, how far and at what inner radius.
+    Flat,
 }
 
 impl ViewKind {
-    /// Which way it looks. A detail looks the way of the view it's of, and an auxiliary view is turned by the view it's
+    /// Which way it looks. A flat view looks at the flat part, wherever that lies: here, it's the front view's. A detail looks the way of the view it's of, and an auxiliary view is turned by the view it's
     /// of, so those two need the drawing: see `PlacedView::frame`. Here, a detail's is the front view's, and an auxiliary
     /// view has up as near z as it can be.
     pub fn frame(&self) -> ViewFrame {
@@ -88,7 +91,7 @@ impl ViewKind {
             ViewKind::Right => ViewFrame::looking(Vec3::X, Vec3::Z),
             ViewKind::Left => ViewFrame::looking(-Vec3::X, Vec3::Z),
             ViewKind::Iso => ViewFrame::looking(v3(1.0, -1.0, 1.0), Vec3::Z),
-            ViewKind::Detail { .. } => ViewKind::Front.frame(),
+            ViewKind::Detail { .. } | ViewKind::Flat => ViewKind::Front.frame(),
             ViewKind::Section { normal, .. } | ViewKind::Auxiliary { normal, .. } => ViewFrame::looking(*normal, if normal.cross(Vec3::Z).norm() > 1e-9 { Vec3::Z } else { Vec3::Y }),
         }
     }
@@ -105,6 +108,7 @@ impl ViewKind {
             ViewKind::Section { .. } => "section",
             ViewKind::Detail { .. } => "detail",
             ViewKind::Auxiliary { .. } => "auxiliary",
+            ViewKind::Flat => "flat",
         }
     }
 
@@ -158,7 +162,7 @@ pub struct View {
     pub at: Option<[f64; 2]>,
     /// Its own scale, or the sheet's.
     pub scale: Option<f64>,
-    /// Hidden lines, dashed: by default for the six views, not for iso, sections and auxiliary views. A detail has them
+    /// Hidden lines, dashed: by default for the six views, not for iso, sections, auxiliary and flat views. A detail has them
     /// as the view it's of does.
     pub hidden: Option<bool>,
     /// Stretches left out of it. A detail has none.
@@ -170,7 +174,7 @@ pub struct View {
 
 impl View {
     fn shows_hidden(&self) -> bool {
-        self.hidden.unwrap_or(!matches!(self.kind, ViewKind::Iso | ViewKind::Section { .. } | ViewKind::Auxiliary { .. }))
+        self.hidden.unwrap_or(!matches!(self.kind, ViewKind::Iso | ViewKind::Section { .. } | ViewKind::Auxiliary { .. } | ViewKind::Flat))
     }
 }
 
@@ -247,12 +251,15 @@ pub struct Drawing {
     pub title: Title,
     /// What its labels and title block are written in.
     pub language: Language,
+    /// Boxes on the sheet that the layout keeps its views off, as for a parts list or notes an app draws there: left, bottom,
+    /// right and top, in millimetres from the sheet's bottom left. A view with an `at` goes where that says all the same.
+    pub keep_clear: Vec<[f64; 4]>,
     pub next_id: u32,
 }
 
 impl Default for Drawing {
     fn default() -> Drawing {
-        Drawing { sheet: "A3".into(), projection: Projection::FirstAngle, scale: None, views: Vec::new(), dimensions: Vec::new(), auto_dimensions: true, title: Title::default(), language: Language::English, next_id: 1 }
+        Drawing { sheet: "A3".into(), projection: Projection::FirstAngle, scale: None, views: Vec::new(), dimensions: Vec::new(), auto_dimensions: true, title: Title::default(), language: Language::English, keep_clear: Vec::new(), next_id: 1 }
     }
 }
 
@@ -492,6 +499,8 @@ struct Seen<'a> {
     cut: Option<f64>,
     /// The axes center lines are drawn along.
     round: Rc<Vec<(Vec3, Vec3)>>,
+    /// The flat part it's of, if it is of one.
+    flat: Option<Rc<FlatPattern>>,
 }
 
 impl Seen<'_> {
@@ -503,7 +512,7 @@ impl Seen<'_> {
 }
 
 /// What a view shows, or why it can't be drawn. A view taken from another needs that one to be in `done`.
-fn see<'a>(v: &View, body: &'a Body, parts: &[PlacedPart], chord: f64, round: &Rc<Vec<(Vec3, Vec3)>>, done: &[(u32, Seen<'a>)]) -> Result<Seen<'a>> {
+fn see<'a>(v: &View, body: &'a Body, more: &More, chord: f64, round: &Rc<Vec<(Vec3, Vec3)>>, done: &[(u32, Seen<'a>)]) -> Result<Seen<'a>> {
     let parent = |of: u32| done.iter().find(|d| d.0 == of).map(|d| &d.1).ok_or_else(|| Error::InvalidInput(format!("the view it's taken from, {of}, isn't drawn")));
     if let Some(s) = v.scale {
         if !(s.is_finite() && s > 0.0) {
@@ -511,10 +520,11 @@ fn see<'a>(v: &View, body: &'a Body, parts: &[PlacedPart], chord: f64, round: &R
         }
     }
     let hidden = v.shows_hidden();
+    let parts = more.parts;
     let make = |body: std::borrow::Cow<'a, Body>, frame: ViewFrame, depth: Option<f64>| -> Result<Seen<'a>> {
         let lines = Rc::new(hlr::project_with(&body, &frame, chord, hidden, round)?);
         let depth = depth.unwrap_or_else(|| body.aabb().center().dot(frame.toward));
-        Ok(Seen { body, frame, lines, chord, hidden, depth, circle: None, ratio: v.scale.unwrap_or(1.0), cut: None, round: round.clone() })
+        Ok(Seen { body, frame, lines, chord, hidden, depth, circle: None, ratio: v.scale.unwrap_or(1.0), cut: None, round: round.clone(), flat: None })
     };
     let whole = std::borrow::Cow::Borrowed(body);
     match &v.kind {
@@ -549,11 +559,24 @@ fn see<'a>(v: &View, body: &'a Body, parts: &[PlacedPart], chord: f64, round: &R
             Ok(seen)
         }
         ViewKind::Auxiliary { of, normal, .. } => {
-            let from = parent(*of)?.frame;
+            let from = parent(*of)?;
+            if from.flat.is_some() {
+                return Err(Error::InvalidInput(format!("view {of} is of the flat part, which has no slanted faces to see")));
+            }
+            let from = from.frame;
             if normal.dot(from.toward).abs() > 1e-6 {
                 return Err(Error::InvalidInput(format!("its normal isn't across view {of}: take it from a view that sees the face edge on")));
             }
             make(whole, auxiliary_frame(&from, *normal), None)
+        }
+        ViewKind::Flat => {
+            let flat = Rc::new(more.flat.ok_or_else(|| Error::InvalidInput("a flat view is of a sheet metal part in a Part Studio, and there's none to lay flat here".into()))?()?);
+            let frame = ViewFrame { right: flat.frame.x, up: flat.frame.y, toward: flat.frame.z };
+            let round = Rc::new(hlr::round_axes(&flat.body));
+            let chord = chord.min(hlr::mesh_chord(&flat.body, chord));
+            let lines = Rc::new(hlr::project_with(&flat.body, &frame, chord, hidden, &round)?);
+            let depth = flat.body.aabb().center().dot(frame.toward);
+            Ok(Seen { body: std::borrow::Cow::Owned(flat.body.clone()), frame, lines, chord, hidden, depth, circle: None, ratio: v.scale.unwrap_or(1.0), cut: None, round, flat: Some(flat) })
         }
         kind => make(whole, kind.frame(), None),
     }
@@ -644,6 +667,21 @@ pub type PlacedPart = (Vec<u32>, std::sync::Arc<Body>);
 
 /// The same for an assembly, given its parts, side by side in `shown.body`: a section can leave some of them whole.
 pub fn page_of_parts(drawing: &Drawing, shown: &Shown, parts: &[PlacedPart]) -> Result<Page> {
+    page_with(drawing, shown, &More { parts, flat: None })
+}
+
+/// What only some kinds of views ask for.
+#[derive(Clone, Copy, Default)]
+pub struct More<'a> {
+    /// An assembly's parts, side by side in `Shown::body`, for sections that leave some whole.
+    pub parts: &'a [PlacedPart],
+    /// Lays the sheet metal part flat, for flat views: `Document::flat_pattern`. Only called if there's one.
+    pub flat: Option<&'a dyn Fn() -> Result<FlatPattern>>,
+}
+
+/// The same with everything that any view can ask for.
+pub fn page_with(drawing: &Drawing, shown: &Shown, more: &More) -> Result<Page> {
+    let parts = more.parts;
     let body = shown.body;
     let (w, h) = drawing.size()?;
     let mut page = Page { width: w, height: h, language: drawing.language, ..Page::default() };
@@ -675,7 +713,7 @@ pub fn page_of_parts(drawing: &Drawing, shown: &Shown, parts: &[PlacedPart]) -> 
             if v.kind.of().is_some_and(|of| still.contains(&of)) {
                 return true;
             }
-            match see(v, body, parts, chord, &round, &seen) {
+            match see(v, body, more, chord, &round, &seen) {
                 Ok(s) => seen.push((v.id, s)),
                 Err(why) => page.notes.push(format!("view {}: {}", v.id, plainly(&why))),
             }
@@ -693,14 +731,19 @@ pub fn page_of_parts(drawing: &Drawing, shown: &Shown, parts: &[PlacedPart]) -> 
             let (across, upward) = read_out(v, s, &mut page.notes);
             let middle = v2(across.lo + across.hi, upward.lo + upward.hi) * 0.5;
             let center = s.frame.right * middle.x + s.frame.up * middle.y + s.frame.toward * s.depth;
-            placed.push(Placed { view: v, frame: s.frame, lines: s.lines.clone(), center, across, upward, circle: s.circle, at: v2(0.0, 0.0), scale: s.ratio, cut: s.cut, chord: s.chord, hidden: s.hidden });
+            placed.push(Placed { view: v, frame: s.frame, lines: s.lines.clone(), center, across, upward, circle: s.circle, at: v2(0.0, 0.0), scale: s.ratio, cut: s.cut, chord: s.chord, hidden: s.hidden, flat: s.flat.clone() });
         }
     }
     // What each dimension measures doesn't depend on the scale, so it's worked out once.
     let mut ready: Vec<(&Dimension, Result<measure::Ready>)> = Vec::with_capacity(drawing.dimensions.len());
     for d in &drawing.dimensions {
         if let Some(p) = placed.iter().find(|p| p.view.id == d.view) {
-            ready.push((d, measure::measure(p, d, shown)));
+            // Names are of the part as it's bent, whose faces are elsewhere.
+            let bent = |_: &Value| Err(Error::InvalidInput("a flat view's dimensions are between places on the flat part, given as points, not names: names are of the part as it's bent".into()));
+            ready.push((d, match &p.flat {
+                Some(flat) => measure::measure(p, d, &Shown { body: &flat.body, find: &bent, name: &|_| None, threads: &[] }),
+                None => measure::measure(p, d, shown),
+            }));
         }
     }
     // The scale: the largest standard one at which the layout fits the space above the title block, or as given.
@@ -713,16 +756,20 @@ pub fn page_of_parts(drawing: &Drawing, shown: &Shown, parts: &[PlacedPart]) -> 
             p.scale = s * r;
         }
         let over: Vec<Overhang> = (0..placed.len()).map(|i| overhang(&marks(drawing, &placed, i, &ready), &placed[i])).collect();
-        place::grid(&placed.iter().map(Placed::half).collect::<Vec<_>>(), &over, &cells)
+        let halves: Vec<Vec2> = placed.iter().map(Placed::half).collect();
+        let (size, middles) = place::grid(&halves, &over, &cells);
+        // What each view that the layout places takes up, from the grid's top left corner.
+        let taken: Vec<(Vec2, Vec2)> = (0..placed.len()).filter(|i| placed[*i].view.at.is_none()).map(|i| (middles[i] - halves[i] - v2(over[i][0], over[i][2]), middles[i] + halves[i] + v2(over[i][1], over[i][3]))).collect();
+        let corner = place::corner_clear_of(area, size, &taken, &drawing.keep_clear);
+        (size, middles, corner)
     };
-    let fits = |size: Vec2| size.x <= area.1.x - area.0.x && size.y <= area.1.y - area.0.y;
-    let (scale, (grid, middles)) = match drawing.scale {
+    let (scale, (grid, middles, clear)) = match drawing.scale {
         Some(s) => (s, lay(s)),
         None => {
             let mut last = None;
             for &s in SCALES {
                 let made = lay(s);
-                let done = fits(made.0);
+                let done = made.2.is_some();
                 last = Some((s, made));
                 if done {
                     break;
@@ -733,7 +780,12 @@ pub fn page_of_parts(drawing: &Drawing, shown: &Shown, parts: &[PlacedPart]) -> 
     };
     page.scale = scale;
     // Where each view goes: on the grid, centered in the space, or where it's told.
-    let corner = v2((area.0.x + area.1.x - grid.x) / 2.0, (area.0.y + area.1.y + grid.y) / 2.0);
+    let corner = clear.unwrap_or_else(|| {
+        if !drawing.keep_clear.is_empty() {
+            page.notes.push("there's no place on the sheet where the views fit off what's to be kept clear: use a larger sheet, a smaller scale, or places of their own for the views".into());
+        }
+        place::centered(area, grid)
+    });
     for (p, m) in placed.iter_mut().zip(middles) {
         p.at = p.view.at.map_or(corner + m, |a| v2(a[0], a[1]));
     }
@@ -750,7 +802,9 @@ pub fn page_of_parts(drawing: &Drawing, shown: &Shown, parts: &[PlacedPart]) -> 
     }
     for i in 0..placed.len() {
         draw_view(&mut page, &placed[i]);
-        threads::draw(&mut page, &placed[i], shown.threads);
+        if placed[i].flat.is_none() {
+            threads::draw(&mut page, &placed[i], shown.threads);
+        }
         let on = marks(drawing, &placed, i, &ready);
         page.lines.extend(on.lines);
         page.fills.extend(on.fills);
@@ -979,7 +1033,10 @@ fn marks(drawing: &Drawing, placed: &[Placed], i: usize, ready: &[(&Dimension, R
             Err(why) => page.notes.push(format!("dimension {}: {}", d.id, plainly(&why))),
         }
     }
-    if drawing.auto_dimensions && p.view.kind.cell(drawing.projection).is_some() {
+    if let Some(flat) = &p.flat {
+        bend_lines(&mut page, p, flat);
+    }
+    if drawing.auto_dimensions && (p.view.kind.cell(drawing.projection).is_some() || p.view.kind == ViewKind::Flat) {
         dims::automatic(&mut page, p, circles_done);
     }
     // Its label, under all that.
@@ -990,12 +1047,38 @@ fn marks(drawing: &Drawing, placed: &[Placed], i: usize, ready: &[(&Dimension, R
         ViewKind::Detail { letter, .. } => format!("{} {letter} ({})", words.detail, drawing.language.number(format_scale(p.scale))),
         ViewKind::Auxiliary { letter, .. } if p.view.scale.is_some_and(|s| s != 1.0) => format!("{} {letter} ({})", words.view, drawing.language.number(format_scale(p.scale))),
         ViewKind::Auxiliary { letter, .. } => format!("{} {letter}", words.view),
+        ViewKind::Flat if p.view.scale.is_some_and(|s| s != 1.0) => format!("{} ({})", words.flat, drawing.language.number(format_scale(p.scale))),
+        ViewKind::Flat => words.flat.to_string(),
         _ => return page,
     };
     let under = p.bounds().0.y - 10.0;
     let y = extent(&page).map_or(under, |(lo, _)| under.min(lo.y - 8.0));
     page.text(v2(p.at.x, y), 5.0, label, Align::Center, 0.0);
     page
+}
+
+/// A flat part's bends: a line along the middle of each, and on the longest piece of each what the brake needs to know.
+fn bend_lines(page: &mut Page, p: &Placed, flat: &FlatPattern) {
+    let words = page.language.words();
+    for (k, b) in flat.bends.iter().enumerate() {
+        let on = |q: Vec2| p.frame.flat(flat.frame.to_world(v3(q.x, q.y, 0.0)));
+        for run in p.run(&[on(b.a), on(b.b)]) {
+            page.line(Pen::Center, run);
+        }
+        let longest = !flat.bends.iter().enumerate().any(|(j, o)| o.name == b.name && (o.a.dist(o.b), k) > (b.a.dist(b.b), j));
+        let middle = on(b.a).lerp(on(b.b), 0.5);
+        if !longest || p.shows(middle).is_err() {
+            continue;
+        }
+        let (from, to) = (p.sheet(on(b.a)), p.sheet(on(b.b)));
+        // Read from below or from the right.
+        let mut along = (to - from).normalized();
+        if along.x < -1e-9 || (along.x.abs() <= 1e-9 && along.y < 0.0) {
+            along = -along;
+        }
+        let says = format!("{} {}° R{}", if b.up { words.up } else { words.down }, format_length(b.degrees), format_length(b.radius));
+        page.text(p.sheet(middle) + v2(-along.y, along.x) * 1.0, 2.5, page.language.number(says), Align::Center, along.y.atan2(along.x).to_degrees());
+    }
 }
 
 /// Hatches the area the triangles cover, with lines at 45 degrees `spacing` apart: up to the right for the kinds 0 and 2, up
@@ -1294,6 +1377,17 @@ pub fn read_view_kind(v: &Value) -> Result<ViewKind> {
     Ok(kind)
 }
 
+/// A drawing's `keep_clear`: boxes on the sheet, each its left, bottom, right and top.
+pub fn read_keep_clear(v: &Value) -> Result<Vec<[f64; 4]>> {
+    let one = |x: &Value| -> Option<[f64; 4]> {
+        let list: Vec<f64> = x.as_array()?.iter().map(Value::as_f64).collect::<Option<_>>()?;
+        <[f64; 4]>::try_from(list).ok().filter(|b| b.iter().all(|c| c.is_finite()) && b[2] > b[0] && b[3] > b[1])
+    };
+    v.as_array()
+        .and_then(|list| list.iter().map(one).collect())
+        .ok_or_else(|| Error::InvalidInput("\"keep_clear\" is a list of boxes on the sheet, each [left, bottom, right, top] in millimetres from its bottom left, as in [[230, 200, 410, 287]]".into()))
+}
+
 /// A section's `whole`: instances' ids, or lists of ids down into sub-assemblies.
 pub fn read_whole(v: &Value) -> Result<Vec<Vec<u32>>> {
     let id = |x: &Value| x.as_f64().filter(|n| n.fract() == 0.0 && *n >= 0.0 && *n < 4e9).map(|n| n as u32);
@@ -1332,6 +1426,7 @@ fn view_kind_in_file(v: &Value) -> Result<ViewKind> {
         "left" => ViewKind::Left,
         "right" => ViewKind::Right,
         "iso" => ViewKind::Iso,
+        "flat" => ViewKind::Flat,
         "section" => {
             let point = v.get("point").map_or(Ok(Vec3::ZERO), read_vec3)?;
             ViewKind::Section { point, normal: normal()?, letter: letter() }
@@ -1552,6 +1647,9 @@ impl Drawing {
         if self.language != Language::English {
             items.push(("language", Value::str(self.language.code())));
         }
+        if !self.keep_clear.is_empty() {
+            items.push(("keep_clear", Value::Arr(self.keep_clear.iter().map(|b| Value::Arr(b.map(num).to_vec())).collect())));
+        }
         Value::obj(items)
     }
 
@@ -1568,6 +1666,7 @@ impl Drawing {
             d.language = Language::parse(l.as_str().ok_or_else(|| bad("language"))?)?;
         }
         d.auto_dimensions = v.get("auto_dimensions").and_then(Value::as_bool).unwrap_or(true);
+        d.keep_clear = v.get("keep_clear").map_or(Ok(Vec::new()), read_keep_clear)?;
         let id_of = |x: &Value, what: &str| x.get("id").and_then(Value::as_f64).filter(|n| n.fract() == 0.0 && *n >= 1.0 && *n < 4e9).map(|n| n as u32).ok_or_else(|| bad(what));
         for x in v.get("views").and_then(Value::as_array).unwrap_or(&[]) {
             let at = match x.get("at").and_then(Value::as_array) {

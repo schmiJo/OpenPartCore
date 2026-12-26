@@ -984,22 +984,11 @@ impl Session {
         }
         match &o.body {
             Some(body) => {
-                // A cut in the wrong place changes nothing and isn't an error, which is easy to
-                // miss without looking. A feature that left no faces is worth pointing out.
                 let mut notes = Vec::new();
-                // What features said about what they did, such as the parts of a file they left out.
+                // What features said about what they did, such as the parts of a file they left out, or that a cut met nothing.
                 for s in o.steps.iter().filter(|s| matches!(s.state, StepState::Rebuilt | StepState::Reused)) {
                     for n in &s.notes {
                         notes.push(Value::str(format!("f{} ({}): {n}", s.id.0, s.name)));
-                    }
-                }
-                for s in &o.steps {
-                    let built = matches!(s.state, StepState::Rebuilt | StepState::Reused);
-                    // Copies keep the names of what they copied, so these have no faces of their own, and sketches and planes
-                    // make none by design. A split by a part leaves that part's faces.
-                    let names_none = matches!(s.kind, "transform" | "delete_bodies" | "boolean" | "sketch" | "constrained_sketch" | "plane" | "pattern" | "mirror" | "offset" | "draft" | "delete_face" | "split" | "extend" | "mutual_trim");
-                    if built && !names_none && !body.faces.iter().any(|f| f.tag.feature == s.id.0) {
-                        notes.push(Value::str(format!("f{} ({}) left no faces on the solid, so it may not have touched it", s.id.0, s.name)));
                     }
                 }
                 // A curve that closes nothing no longer stops a sketch, so say which ones those were.

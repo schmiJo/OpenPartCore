@@ -544,3 +544,66 @@ fn a_section_leaves_shafts_whole() {
     both.views[0].whole = vec![vec![3], vec![sub, shaft]];
     assert_eq!(Drawing::from_json(&json::parse(&both.to_json().to_text()).unwrap()).unwrap(), both);
 }
+
+/// A plate 100 by 60 by 2 with a hole, a wall of 20 up along its far edge, and one down along its right edge.
+fn bracket() -> Document {
+    document(
+        &[],
+        &[
+            r#"{"type":"sketch","plane":{"origin":[0,0,0]},"regions":[{"outer":{"type":"polygon","points":[[0,0],[100,0],[100,60],[0,60]]}}]}"#,
+            r#"{"type":"sheet_metal","sketch":1,"thickness":2}"#,
+            r#"{"type":"flange","edges":{"near":[50,60,2]},"length":20}"#,
+            r#"{"type":"flange","edges":{"between":["f2:side.1","f2:end"]},"length":20,"flip":true}"#,
+            r#"{"type":"hole","plane":"f2:end","points":[[30,30]],"diameter":8,"end":"through_all"}"#,
+        ],
+    )
+}
+
+#[test]
+fn a_flat_view_shows_the_part_laid_out_with_its_bends() {
+    let doc = bracket();
+    let o = doc.clone().rebuild(None);
+    let flat = doc.flat_pattern(&o, None).unwrap();
+    let (mut p, tab) = drawn(doc, &[FRONT, r#"{"type":"flat"}"#]);
+    let page = p.drawing_page(tab).unwrap();
+    assert!(page.notes.is_empty(), "{:?}", page.notes);
+    let view = page.views.iter().find(|v| v.id == 2).unwrap();
+    // As wide and high as the flat part, at 1:1.
+    let ends: Vec<Vec2> = flat.outline.iter().flat_map(|e| match e {
+        coreshape_document::FlatEdge::Line { a, b } | coreshape_document::FlatEdge::Arc { a, b, .. } => vec![*a, *b],
+        coreshape_document::FlatEdge::Points(q) => q.clone(),
+    }).collect();
+    let wide = |f: &dyn Fn(&Vec2) -> f64| ends.iter().map(f).fold(f64::NEG_INFINITY, f64::max) - ends.iter().map(f).fold(f64::INFINITY, f64::min);
+    assert!((view.hi.x - view.lo.x - wide(&|q| q.x)).abs() < 1e-6 && (view.hi.y - view.lo.y - wide(&|q| q.y)).abs() < 1e-6, "{view:?}");
+    // A line along each bend, where the flat pattern has it, and what each says.
+    assert_eq!(flat.bends.len(), 2);
+    for b in &flat.bends {
+        let [from, to] = [b.a, b.b].map(|q| view.to_sheet(flat.frame.to_world(v3(q.x, q.y, 0.0))));
+        assert!(page.lines.iter().any(|(pen, l)| *pen == Pen::Center && l.len() == 2 && (l[0].dist(from) + l[1].dist(to) < 1e-6 || l[0].dist(to) + l[1].dist(from) < 1e-6)), "{b:?}");
+        let says = format!("{} 90° R2", if b.up { "UP" } else { "DOWN" });
+        let text = page.texts.iter().find(|t| t.text == says).unwrap_or_else(|| panic!("{says}: {:?}", page.texts));
+        assert!(text.at.dist(from.lerp(to, 0.5)) < 1.5);
+    }
+    assert!(flat.bends[0].up != flat.bends[1].up);
+    assert!(page.texts.iter().any(|t| t.text == "FLAT PATTERN"));
+    // Dimensions between places on it, and none by names, which are of the bent part.
+    let corner = |x: f64, y: f64| { let q = flat.frame.to_world(v3(x, y, 0.0)); format!("[{},{},{}]", q.x, q.y, q.z) };
+    let hole = flat.outline.iter().find_map(|e| if let coreshape_document::FlatEdge::Arc { center, .. } = e { Some(*center) } else { None }).unwrap();
+    assert_eq!(says(&mut p, tab, 2, &format!(r#"{{"type":"diameter","near":{}}}"#, corner(hole.x, hole.y))), "\u{D8}8");
+    assert!(says(&mut p, tab, 2, r#"{"type":"diameter","near":{"face":"f5:bore.0"}}"#).contains("given as points, not names"));
+    // In German, with the sizes it gives by itself.
+    let drawing = &mut p.drawing_mut(tab).unwrap().drawing;
+    (drawing.language, drawing.auto_dimensions) = (Language::German, true);
+    assert_eq!(Drawing::from_json(&drawing.to_json()).unwrap(), *drawing);
+    let page = p.drawing_page(tab).unwrap();
+    for t in ["ABWICKLUNG", "HOCH 90° R2", "RUNTER 90° R2"] {
+        assert!(page.texts.iter().any(|x| x.text == t), "{t}");
+    }
+    if let Ok(to) = std::env::var("PICTURES") {
+        std::fs::write(format!("{to}/flat.png"), out::png(&page, 4.0)).unwrap();
+    }
+    // What has nothing to lay flat says so, and draws the rest.
+    let (mut p, tab) = drawn(bearing(), &[FRONT, r#"{"type":"flat"}"#]);
+    let page = p.drawing_page(tab).unwrap();
+    assert!(page.views.len() == 1 && page.notes.iter().any(|n| n.contains("no sheet metal part to lay flat")), "{:?}", page.notes);
+}

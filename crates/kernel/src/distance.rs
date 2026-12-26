@@ -46,6 +46,23 @@ pub fn nearest(a: &Body, b: &Body, cutoff: Option<f64>) -> Result<Option<Nearest
     }
     let size = box_a.diagonal().max(box_b.diagonal());
     let chord = 1e-3 * box_a.diagonal().min(box_b.diagonal()).max(1e-3 * size);
+    let found = nearest_at(a, b, far, size, chord)?;
+    // Where the gap is less than the meshes can tell, as between two gears' teeth, they leave far more places to follow than
+    // could be nearest, and say nothing of how near the bodies come. So once more, with meshes fine enough for the gap.
+    match found {
+        Some(n) if !n.exact && n.distance < 20.0 * chord => {
+            let finer = nearest_at(a, b, far, size, (0.05 * n.distance).max(1e-6 * size))?;
+            Ok(finer.map(|f| {
+                let least = f.at_least.max(n.at_least);
+                if f.distance <= n.distance || f.exact { Nearest { at_least: least.min(f.distance), ..f } } else { Nearest { at_least: least.min(n.distance), ..n } }
+            }))
+        }
+        found => Ok(found),
+    }
+}
+
+/// The same, with meshes no farther than `chord` from the bodies.
+fn nearest_at(a: &Body, b: &Body, far: f64, size: f64, chord: f64) -> Result<Option<Nearest>> {
     let params = TessParams { chord, angle: 20f64.to_radians() };
     let sides = [Side::new(a, &params)?, Side::new(b, &params)?];
     // The meshes' own fineness, and a little.

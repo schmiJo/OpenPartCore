@@ -139,6 +139,8 @@ pub(crate) struct Placed<'a> {
     pub chord: f64,
     /// Whether it has hidden lines.
     pub hidden: bool,
+    /// The flat part it's of, if it is of one.
+    pub flat: Option<Rc<coreshape_document::FlatPattern>>,
 }
 
 impl Placed<'_> {
@@ -452,4 +454,45 @@ pub(crate) fn grid(halves: &[Vec2], over: &[Overhang], cells: &[(i32, i32)]) -> 
     let (h, rows) = along(&|i| cells[i].1, &|i| halves[i].y, &|i| over[i][3], &|i| over[i][2]);
     let find = |list: &[(i32, f64)], k: i32| list.iter().find(|x| x.0 == k).map_or(0.0, |x| x.1);
     (v2(w, h), cells.iter().map(|c| v2(find(&cols, c.0), -find(&rows, c.1))).collect())
+}
+
+/// The grid's top left corner with it in the middle of the space there is.
+pub(crate) fn centered(area: (Vec2, Vec2), size: Vec2) -> Vec2 {
+    v2((area.0.x + area.1.x - size.x) / 2.0, (area.0.y + area.1.y + size.y) / 2.0)
+}
+
+/// Where the grid's top left corner goes for it to be in the space there is and no view on a box that's to be kept clear, as
+/// near to the middle as that can be. `taken` is what each view takes up, from the corner. Nothing if there's no such place.
+pub(crate) fn corner_clear_of(area: (Vec2, Vec2), size: Vec2, taken: &[(Vec2, Vec2)], keep: &[[f64; 4]]) -> Option<Vec2> {
+    let room = (area.1 - area.0) - size;
+    if room.x < 0.0 || room.y < 0.0 {
+        return None;
+    }
+    let middle = centered(area, size);
+    let clear = |c: Vec2| taken.iter().all(|(lo, hi)| keep.iter().all(|k| c.x + hi.x + CLEAR <= k[0] || c.x + lo.x - CLEAR >= k[2] || c.y + hi.y + CLEAR <= k[1] || c.y + lo.y - CLEAR >= k[3]));
+    if clear(middle) {
+        return Some(middle);
+    }
+    // The nearest place is in the middle one way or up against a box or the border, for each way.
+    let (mut xs, mut ys) = (vec![middle.x, area.0.x, area.1.x - size.x], vec![middle.y, area.0.y + size.y, area.1.y]);
+    for (lo, hi) in taken {
+        for k in keep {
+            xs.extend([k[0] - CLEAR - hi.x, k[2] + CLEAR - lo.x]);
+            ys.extend([k[1] - CLEAR - hi.y, k[3] + CLEAR - lo.y]);
+        }
+    }
+    // A hair further off than touching, so that rounding doesn't count against it.
+    let near = |list: Vec<f64>, lo: f64, hi: f64| -> Vec<f64> { list.into_iter().flat_map(|x| [x - 1e-9, x, x + 1e-9]).filter(|x| *x >= lo - 1e-6 && *x <= hi + 1e-6).collect() };
+    let xs = near(xs, area.0.x, area.1.x - size.x);
+    let ys = near(ys, area.0.y + size.y, area.1.y);
+    let mut best: Option<Vec2> = None;
+    for &x in &xs {
+        for &y in &ys {
+            let c = v2(x, y);
+            if best.map_or(true, |b| c.dist(middle) < b.dist(middle)) && clear(c) {
+                best = Some(c);
+            }
+        }
+    }
+    best
 }
