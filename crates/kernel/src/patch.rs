@@ -248,6 +248,14 @@ impl Table {
     }
 }
 
+/// How far a point is from a patch compared with some reach, as far as can be told quickly.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Reach {
+    Within,
+    Beyond,
+    Unclear,
+}
+
 /// What's needed to tell quickly, for most points, that one of the stationary polynomials has one sign over a piece of a
 /// surface: about a point `at` on the piece, its coefficients for `at + r` are `a[i] - r . v[i]`, and here are the least and
 /// the most `a[i]`, the mean `v[i]`, and how far any `v[i]` is from that mean.
@@ -1551,15 +1559,18 @@ impl Patch {
         LAST.with(|c| c.set(Some((self.id, [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()], foot))));
     }
 
-    /// True only if a point's foot is off the patch's sides and further away than `reach`, as `foot` would find after a
-    /// longer search. `near` is where on the patch to look first, such as the foot of a point close by. This goes by the
-    /// boxes alone: some point of the surface is no further than the one looked at, so the foot is in a leaf that comes as
-    /// near as that. False says nothing. Nor does it say more where many leaves come that near, as round a center of
-    /// curvature, since there `search` can run out of its budget and settle for less than the distance.
-    pub(crate) fn clearly_beyond(&self, p: Vec3, reach: f64, near: (f64, f64)) -> bool {
-        const FEW: usize = 4;
+    /// Whether a point is clearly within `reach` of the surface by `signed_distance`, clearly beyond it, or neither can be told
+    /// without the longer search that `foot` does, and the closest place found so far. `near` is where on the patch to look
+    /// first, such as that place for a point close by.
+    ///
+    /// Within is easy: no point of the surface is nearer than the foot, and past a side the height above the tangent plane is
+    /// less still. Beyond goes by the boxes alone: some point of the surface is no further than the one looked at, so the
+    /// foot is in a leaf that comes as near as that, or on a side that does. It isn't said where many leaves come that near,
+    /// as round a center of curvature, since there `search` can run out of its budget and settle for less than the distance.
+    pub(crate) fn reach(&self, p: Vec3, reach: f64, near: (f64, f64)) -> (Reach, (f64, f64)) {
+        const FEW: usize = 8;
         if self.offset != 0.0 || !(reach > TOL) {
-            return false;
+            return (Reach::Unclear, near);
         }
         let ((u0, u1), (v0, v1)) = self.domain();
         let (mut u, mut v) = near;
@@ -1587,11 +1598,15 @@ impl Patch {
                 break;
             }
         }
+        if nearest < reach * (1.0 - 1e-9) {
+            return (Reach::Within, (u, v));
+        }
         let beyond = reach * (1.0 + 1e-9);
         if !(nearest > beyond) {
-            return false;
+            return (Reach::Unclear, (u, v));
         }
         let mut open = 0;
+        let mut near_side = [false; 4];
         for cell in &self.cells {
             if box_distance(p, cell.lo, cell.hi) > nearest {
                 continue;
@@ -1601,19 +1616,32 @@ impl Patch {
                 if !leaf.could_be_within(p, nearest * (1.0 + 1e-9)) {
                     continue;
                 }
-                let at_side = (leaf.t.0 == 0.0 && cell.v.0 == v0) || (leaf.s.1 == 1.0 && cell.u.1 == u1) || (leaf.t.1 == 1.0 && cell.v.1 == v1) || (leaf.s.0 == 0.0 && cell.u.0 == u0);
-                if at_side || leaf.could_be_within(p, beyond) {
-                    return false;
+                if leaf.could_be_within(p, beyond) {
+                    return (Reach::Unclear, (u, v));
                 }
+                near_side[0] |= leaf.t.0 == 0.0 && cell.v.0 == v0;
+                near_side[1] |= leaf.s.1 == 1.0 && cell.u.1 == u1;
+                near_side[2] |= leaf.t.1 == 1.0 && cell.v.1 == v1;
+                near_side[3] |= leaf.s.0 == 0.0 && cell.u.0 == u0;
                 if !nothing && !leaf.lean.iter().any(|l| l.one_sign(p)) {
                     open += 1;
                     if open > FEW {
-                        return false;
+                        return (Reach::Unclear, (u, v));
                     }
                 }
             }
         }
-        true
+        // With a side as near as that, the foot may be on it, and then it's the height that counts, which could be anything.
+        for (k, entry) in self.sides.iter().enumerate() {
+            let Some((side, lo, hi)) = entry else { continue };
+            if near_side[k] && box_distance(p, *lo, *hi) <= nearest * (1.0 + 1e-9) {
+                let (a, b) = side.domain();
+                if !(side.closest(p, a, b).1 > nearest * (1.0 + 1e-9)) {
+                    return (Reach::Unclear, (u, v));
+                }
+            }
+        }
+        (Reach::Beyond, (u, v))
     }
 
     fn search(&self, p: Vec3) -> PatchFoot {
@@ -2809,30 +2837,34 @@ mod tests {
         assert!(said * 2 > asked, "{said} of {asked}");
     }
 
-    /// Being clearly out of reach means just that by the full search too, wherever the look round starts, and also close to
-    /// where many places on the surface are about as near.
+    /// Being clearly in or out of reach means just that by the full search too, wherever the look round starts, off the sides,
+    /// and also close to where many places on the surface are about as near.
     #[test]
-    fn clearly_beyond_agrees_with_the_full_search() {
+    fn within_and_beyond_agree_with_the_full_search() {
         let patch = wavy();
         let ((u0, u1), (v0, v1)) = patch.domain();
         let mut rng = Rng::new(6);
-        let (mut beyond, mut sure) = (0, 0);
+        let (mut asked, mut within, mut beyond) = (0, 0, 0);
         for k in 0..4000 {
             let (u, v) = (rng.range(u0, u1), rng.range(v0, v1));
             let away = rng.range(-1.0, 1.0) * [1.0, 12.0, 60.0][k % 3];
             let (at, normal) = patch.point_and_normal(u, v);
-            let p = at + normal * away + v3(rng.range(-1.0, 1.0), rng.range(-1.0, 1.0), 0.0);
+            let p = at + normal * away + v3(rng.range(-1.0, 1.0), rng.range(-1.0, 1.0), 0.0) * [1.0, 9.0][k / 7 % 2];
             let near = if k % 2 == 0 { (u, v) } else { (rng.range(u0, u1), rng.range(v0, v1)) };
             let d = patch.signed_distance(p).abs();
             for share in [0.2, 0.9, 0.999999, 1.0, 1.000001, 1.5] {
                 let reach = d * share;
-                let says = patch.clearly_beyond(p, reach, near);
-                assert!(!says || d > reach, "{p:?} is {d} away, not beyond {reach}");
-                beyond += (d > reach && reach > TOL) as usize;
-                sure += says as usize;
+                asked += 1;
+                match patch.reach(p, reach, near).0 {
+                    Reach::Within => within += 1,
+                    Reach::Beyond => beyond += 1,
+                    Reach::Unclear => continue,
+                }
+                let says = patch.reach(p, reach, near).0;
+                assert_eq!(says == Reach::Beyond, d > reach, "{p:?} is {d} away, not {says:?} {reach}");
             }
         }
-        assert!(sure * 4 > beyond, "{sure} of {beyond}");
+        assert!(within * 10 > asked && beyond * 10 > asked, "{within} and {beyond} of {asked}");
     }
 
     /// Knots put in one after the other in place come out as they do by copying whole lines, bit for bit: saved imports and

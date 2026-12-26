@@ -14,7 +14,7 @@ use super::roots::{curve_surface_contact, Contact};
 use crate::curve::{Curve, SampledCurve};
 use crate::error::{Error, Result};
 use crate::math::*;
-use crate::patch::PatchFoot;
+use crate::patch::{PatchFoot, Reach};
 use crate::spline::PlaneCurve;
 use crate::surface::{refine_on_two, refine_on_two_hinted, Chart, Hints, Surface};
 use crate::hash::HashMap;
@@ -950,7 +950,7 @@ fn contour_at(
     let region = region.inflated(dx.hypotenuse(dy));
     let mut active: Vec<((i64, i64), Option<PatchFoot>)> = Vec::new();
     // On a free-form surface each distance takes a search. Where the foot was for a square is a good place to look for its
-    // quarters' from, and its foot is kept for looking at the cell again below.
+    // quarters' from, and where a search was needed, its foot is kept for looking at the cell again below.
     let free = match b {
         Surface::Free { frame, patch } => Some((frame, patch)),
         _ => None,
@@ -968,21 +968,26 @@ fn contour_at(
         if !region.inflated(radius).contains(q) {
             continue;
         }
+        let (mut reach, mut place, mut foot) = (Reach::Unclear, None, None);
         if let (Some((frame, patch)), Some(near)) = (free, near) {
-            if patch.clearly_beyond(frame.to_local(q), radius, near) {
-                continue;
-            }
+            let (found, at) = patch.reach(frame.to_local(q), radius, near);
+            (reach, place) = (found, Some(at));
         }
-        if b.sdf(q).abs() > radius {
+        if reach == Reach::Unclear {
+            let beyond = b.sdf(q).abs() > radius;
+            foot = free.map(|(frame, patch)| patch.foot(frame.to_local(q)));
+            place = foot.map(|f| (f.u, f.v));
+            reach = if beyond { Reach::Beyond } else { Reach::Within };
+        }
+        if reach == Reach::Beyond {
             continue;
         }
-        let foot = free.map(|(frame, patch)| patch.foot(frame.to_local(q)));
         if n == 1 {
             active.push(((i, j), foot));
         } else {
             let h = n / 2;
             for (di, dj) in [(0, 0), (h, 0), (0, h), (h, h)] {
-                stack.push((i + di, j + dj, h, foot.map(|f| (f.u, f.v))));
+                stack.push((i + di, j + dj, h, place));
             }
         }
     }
