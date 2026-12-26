@@ -560,7 +560,7 @@ fn hole_plate(doc: &mut Document, variant: usize) {
     if tapped {
         spec.tapped = Some(Tapped { pitch: None, depth: None });
     }
-    doc.with(Op::Hole { at: HoleAt::Plane { plane: PlaneRef::Face(FaceKey::plain(e.end_cap())), points }, spec, end, from_sketch: false, opposite: false });
+    doc.with(Op::Hole { at: HoleAt::Plane { plane: PlaneRef::Face(FaceKey::plain(e.end_cap())), points }, spec, end, from_sketch: false, opposite: false, numbers: Default::default() });
     // The front face is side 0 of the rectangle: x along X and y up, seen from in front.
     let front = vec![corner("-across / 4", "thick / 2"), corner("across / 4", "thick / 2")];
     doc.with(Op::Hole {
@@ -569,6 +569,7 @@ fn hole_plate(doc: &mut Document, variant: usize) {
         end: HoleEnd::Blind(13.0.into()),
         from_sketch: false,
         opposite: false,
+        numbers: Default::default(),
     });
 }
 

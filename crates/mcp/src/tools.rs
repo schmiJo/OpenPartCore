@@ -546,7 +546,10 @@ impl Session {
                     let scope = read_body_list(spec, "bodies").map_err(e);
                     if let Err(why) = scope.and_then(|list| self.doc.set_scope(id, list).map_err(e)) {
                         // All of it or none of it.
-                        if let Some(old) = before {
+                        if let Some(mut old) = before {
+                            if let coreshape_document::Op::Hole { numbers, .. } = &mut old.op {
+                                *numbers = std::mem::take(numbers).as_given();
+                            }
                             self.doc.edit(id, old.op).map_err(e)?;
                         }
                         return Err(why);
