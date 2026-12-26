@@ -97,10 +97,11 @@ Each one is then checked by things that don't depend on this kernel's own answer
 | With the fillet work too | 59 of 63 | 4 | 0 |
 | With a boss's root fillet beside a rib fixed | 60 of 63 | 3 | 0 |
 | With fillet corners, on 2026-11-30 | 61 of 63 | 2 | 0 |
+| With shells of blended bodies, on 2026-12-26 | 62 of 63 | 1 | 0 |
 
 A part is only whole if everything above holds, at its own dimensions and after each change. Of the first run's 5 wrong, 2 were really wrong, on fillets and chamfers, and the fillet work fixed both (below), 2 were assemblies coming to rest a degree or so off, now fixed, and 1 was OpenCASCADE's: see the spring below.
 
-The table's own count for the last row says 1 wrong, the drafted cup, and that one is OpenCASCADE's. Its fitted fillet reads back 0.28% short in OpenCASCADE's volume, while OpenCASCADE's own fine mesh of the same file comes to within 3e-6 of this kernel's, as under fillets below. What stops the cup now is the shell after the fillet, so it counts as refused.
+The table's own count for the last row says 1 wrong, the drafted cup, and that one is OpenCASCADE's. Hollowed after its fitted fillet, the cup reads back 1.8% to 2.5% short in OpenCASCADE's volume, while OpenCASCADE's own mesh of the same files, at 0.005, comes to within 3e-5 of this kernel's, at the cup's own dimensions and after each change. Its walls, measured on that mesh at about 490 places each, are 2 and 2.5 thick as asked, to 0.007.
 
 Merging the fillet work also showed that one part counted whole was wrong all along: the plate with drafted bosses and a rib. Its fillet around the bosses' roots came out at half, and the old checks had no formula for that step. The fillet's own checks then refused it, and on 2026-11-12 it was fixed: see fillets below. The part is whole, and its fillets match a numerical integral to 5e-6, at its own dimensions and after each change.
 
