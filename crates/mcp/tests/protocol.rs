@@ -526,6 +526,13 @@ fn an_assembly_can_be_built_moved_and_kept_through_the_tools() {
     near(origin_of(&state, "Pin"), [20.0, 20.0, 25.0]);
     assert!(state.get("problems").is_none());
 
+    // Touching parts are no distance apart.
+    let near_ones = parsed(&c.ok("distance_check", &format!(r#"{{"a":{pin},"b":{plate}}}"#)));
+    let list = near_ones.get("distances").unwrap().as_array().unwrap();
+    assert_eq!((list.len(), list[0].get("distance").and_then(Value::as_f64)), (1, Some(0.0)), "{}", near_ones.to_text());
+    assert!(c.call("distance_check", "{}").1, "all pairs need a cutoff");
+    assert!(c.call("distance_check", &format!(r#"{{"a":{pin},"b":{pin}}}"#)).1);
+
     // Touching isn't interference, and two of the same part are one line of a bill of materials.
     let check = parsed(&c.ok("interference_check", "{}"));
     assert!(check.get("interferences").unwrap().as_array().unwrap().is_empty(), "{}", check.to_text());

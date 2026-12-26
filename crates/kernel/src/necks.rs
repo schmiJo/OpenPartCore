@@ -260,7 +260,7 @@ impl Slices {
 }
 
 /// The nearest point of a triangle.
-fn triangle_nearest(p: Vec3, [a, b, c]: [Vec3; 3]) -> Vec3 {
+pub(crate) fn triangle_nearest(p: Vec3, [a, b, c]: [Vec3; 3]) -> Vec3 {
     let along = |a: Vec3, b: Vec3| {
         let ab = b - a;
         a + ab * ((p - a).dot(ab) / ab.norm2().max(1e-300)).clamp(0.0, 1.0)

@@ -13,6 +13,7 @@ pub mod boolean;
 pub mod build;
 pub mod curve;
 pub mod delete;
+pub mod distance;
 pub mod error;
 pub mod export;
 mod filling;
