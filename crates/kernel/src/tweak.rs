@@ -1175,6 +1175,7 @@ fn just_as_far(base: &Body, result: &Body, distances: &[f64]) -> Result<()> {
             short(f) && short(g) && edge.curve.closest(q, edge.t0, edge.t1).1 < 4.0 * distances[f].abs().max(distances[g].abs())
         })
     };
+    let farthest = distances.iter().fold(0.0f64, |m, d| m.max(d.abs()));
     for g in 0..base.faces.len() {
         let d = distances[g];
         let side = if d < 0.0 { BodyLoc::Inside } else { BodyLoc::Outside };
@@ -1184,6 +1185,18 @@ fn just_as_far(base: &Body, result: &Body, distances: &[f64]) -> Result<()> {
         for p in samples_across(base, &index, g).into_iter().chain(just_inside(base, g, d.abs())) {
             if index.locate_on_face(g, p, 1e-6) != FaceLoc::Inside {
                 continue;
+            }
+            // A place on a face moving out, with every wall moving in further off than it moves, is well within the result.
+            // That's the walls' whole surfaces, as a wall leaning over the face carries on past where it ends. A cavity
+            // stopping short of the face it opens through has its corners where they belong, on its walls.
+            if d > 0.0
+                && !one_way
+                && (0..base.faces.len()).all(|h| distances[h] >= 0.0 || base.faces[h].surface.sdf(p).abs() > near - distances[h])
+                && !base.edges.iter().any(|e| e.curve.closest(p, e.t0, e.t1).1 < farthest + near)
+                && !past_a_corner(p, p)
+                && moved.locate_in_body(p) != BodyLoc::Inside
+            {
+                return Err(refuse(format!("the result stops short of a face it should reach past, near ({:.3}, {:.3}, {:.3})", p.x, p.y, p.z)));
             }
             let q = p + base.faces[g].outward_normal(p) * d;
             // Only plain cases: nothing else near it, and no wall moving the other way that might cut it off.
@@ -2131,6 +2144,54 @@ mod tests {
                     let moved = p + s.normal(p) * d;
                     assert!(t.sdf(moved).abs() < 1e-9, "{s:?} by {d}: {}", t.sdf(moved));
                 }
+            }
+        }
+    }
+
+    /// A square tube's outside whose top is `lean` further along x than its bottom, a part leaning over on its side.
+    fn leaning(lean: f64) -> Body {
+        use crate::profile::{Profile, Wire};
+        let square = Profile::new(Wire::rect_centered(20.0, 20.0));
+        let top = Frame { origin: v3(lean, 0.0, 40.0), ..Frame::WORLD };
+        crate::loft::loft(&[(&square, Frame::WORLD), (&square, top)], 1).unwrap()
+    }
+
+    /// Cavities made wrong on purpose. The right one passes its open face nearer to it than that moves, which is allowed,
+    /// but one breaking through a wall, leaving it thin, or stopping short of the open face isn't.
+    #[test]
+    fn a_cavity_that_is_wrong_is_still_refused() {
+        let upright = leaning(0.0);
+        // Far enough over that the walls' boxes take in all of the open face.
+        let over = leaning(40.0);
+        let rail = (0..upright.edges.len()).find(|&e| { let m = upright.edges[e].eval_mid(); m.x > 9.0 && m.y > 9.0 && (m.z - 20.0).abs() < 1.0 }).unwrap();
+        let rounded = crate::blend::fillet(&upright, &[rail], 1.0, 2).unwrap();
+        for (name, part) in [("upright", upright), ("leaning", over), ("rounded", rounded)] {
+            let t = 3.0;
+            let top = v3(0.0, 0.0, 1.0);
+            let open: Vec<usize> = (0..part.faces.len()).filter(|&f| part.faces[f].tag.slot == crate::build::SLOT_END_CAP && part.faces[f].tag.feature == 1).collect();
+            assert_eq!(open.len(), 1);
+            assert!(part.faces[open[0]].outward_normal(part.aabb().max).dot(top) > 0.99);
+            let distances: Vec<f64> = (0..part.faces.len()).map(|f| if open.contains(&f) { t } else { -t }).collect();
+            let right = offset_faces(&part, &distances).unwrap();
+            assert_eq!(just_as_far(&part, &right, &distances).err().map(|e| e.to_string()), None, "{name}: the right cavity");
+            let refused = |wrong: &Body, what: &str, says: &str| {
+                let why = just_as_far(&part, wrong, &distances).expect_err(&format!("{name}: {what}")).to_string();
+                assert!(why.contains(says), "{name}: {what}: {why}");
+            };
+            for (by, what) in [(1.0, "a wall left thin"), (2.99, "a wall all but gone"), (5.0, "a wall broken through")] {
+                for along in [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, -Vec3::Z] {
+                    refused(&right.transformed(&Frame::translation(along * by)), what, "too near");
+                }
+            }
+            // Through one wall by a hole of its own, with the rest right.
+            let drill = crate::build::box_solid(&Frame::translation(v3(-1.0, 0.0, 6.0)), 2.0, 30.0, 2.0, 9).unwrap();
+            let through = crate::boolean::union(&right, &drill).unwrap();
+            refused(&through, "a hole through a wall", "part of the result");
+            for lid in [20.0, 38.0, 39.9] {
+                let around = right.aabb().inflated(5.0);
+                let below = crate::build::box_solid(&Frame::translation(around.min), around.max.x - around.min.x, around.max.y - around.min.y, lid - around.min.z, 9).unwrap();
+                let short = crate::boolean::intersect(&right, &below).unwrap();
+                refused(&short, "a cavity stopping short", "the result");
             }
         }
     }
