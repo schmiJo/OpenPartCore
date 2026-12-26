@@ -1,14 +1,17 @@
 //! Where an extrude ends when it isn't at a length: through everything, at the next thing it meets, or at a face, a part or
 //! a vertex, as Onshape offers. An end on a flat face square to the direction, or at a vertex, is just a length, and exact.
-//! Any other surface is extended as far as it needs to go, as Onshape does, and a long tool is cut with it.
+//! Any other surface is extended as far as it needs to go, as Onshape does, and a long tool is cut with it. A free-form
+//! surface can't be extended, so there the tool is cut with the part itself, and has to meet it all over.
 
 use super::*;
-use coreshape::boolean::classify::{ray_surface, Index};
+use coreshape::boolean::classify::{ray_surface, BodyLoc, Index};
 use coreshape::build::{SLOT_END_CAP, SLOT_START_CAP};
 use coreshape::{cone_frustum, intersect, sphere, subtract, tessellate, torus, TessParams};
 
 /// Marks a long tool's far end, which shouldn't survive being cut.
 const FAR_END: u32 = u32::MAX;
+/// Marks the face an end was asked for on, in a copy of its part, to tell it from the part's other faces.
+const ASKED_FOR: u32 = u32::MAX - 1;
 /// How far along a ray something has to be, not to be the surface the sketch is already on.
 const ALREADY_THERE: f64 = 1e-6;
 
@@ -34,7 +37,15 @@ pub(super) fn tools_to(profile: &Profile, frame: &Frame, opposite: bool, end: &E
             let h = (at - frame.origin).dot(way.dir);
             way.flat(profile, h, "that vertex")
         }
-        ExtrudeEnd::UpToFace(key) => way.to_surface(profile, &surface_of(key, reach.all)?, &format!("the face {}", key.text())),
+        ExtrudeEnd::UpToFace(key) => {
+            let (body, f) = face_of(key, reach.all)?;
+            let label = format!("the face {}", key.text());
+            if extends(&body.faces[f].surface) {
+                way.to_surface(profile, &body.faces[f].surface, &label)
+            } else {
+                way.to_part(profile, body, Some(f), None, &label)
+            }
+        }
         ExtrudeEnd::UpToPlane(plane) => {
             let at = reach.plane.ok_or_else(|| Error::InvalidInput(format!("{} wasn't worked out", plane.describe())))?;
             way.to_surface(profile, &Surface::Plane(at), &plane.describe())
@@ -52,13 +63,23 @@ pub(super) fn tools_to(profile: &Profile, frame: &Frame, opposite: bool, end: &E
     }
 }
 
+/// Whether a surface goes on past its faces, by a formula. A free-form one ends where it ends.
+fn extends(surface: &Surface) -> bool {
+    matches!(surface, Surface::Plane(_) | Surface::Cylinder { .. } | Surface::Cone { .. } | Surface::Sphere { .. } | Surface::Torus { .. })
+}
+
 /// The surface a face is on.
 fn surface_of(key: &FaceKey, all: &[Held]) -> Result<Surface> {
+    face_of(key, all).map(|(body, f)| body.faces[f].surface.clone())
+}
+
+/// A face, and the body it's on.
+fn face_of<'a>(key: &FaceKey, all: &'a [Held]) -> Result<(&'a Body, usize)> {
     for h in all {
         let found = find_faces(&h.body, key);
         if let Some(f) = found.first() {
             crate::keys::Keys::default().one_piece(&h.body, key, &found)?;
-            return Ok(h.body.faces[*f].surface.clone());
+            return Ok((&h.body, *f));
         }
     }
     Err(Error::InvalidInput(format!("the face {} no longer exists in the model", key.text())))
@@ -339,13 +360,15 @@ impl Way {
         let Nearest { body: b, face: f, started_within } = self.nearest(profile, bodies, leaving, what)?;
         let surface = &bodies[b].faces[f].surface;
         let label = format!("the face {}", face_keys(&bodies[b])[f].text());
-        let tools = self.to_surface(profile, surface, &label)?;
+        let on_part = !extends(surface);
+        let tools = if on_part { self.to_part(profile, &bodies[b], None, Some(leaving), &label)? } else { self.to_surface(profile, surface, &label)? };
         // Those rays were only a sample, and the surface is extended. Something the tool now runs into means it wasn't the
         // nearest all over, which a single surface can't deal with. A part it started inside is its own to overlap.
         if !leaving && !started_within {
             for tool in &tools {
-                for body in bodies {
-                    if !boxes_meet(tool, body) {
+                for (k, body) in bodies.iter().enumerate() {
+                    // Cut with that part itself, it can't run into it.
+                    if (on_part && k == b) || !boxes_meet(tool, body) {
                         continue;
                     }
                     let Ok(common) = intersect(tool, body) else { continue };
@@ -367,8 +390,8 @@ impl Way {
                 return Err(Error::InvalidInput(format!("{label} runs along the direction it goes in, so it would never get there")));
             }
         }
-        if !matches!(surface, Surface::Plane(_) | Surface::Cylinder { .. } | Surface::Cone { .. } | Surface::Sphere { .. } | Surface::Torus { .. }) {
-            return Err(Error::Unsupported(format!("{label} is on a spline or free-form surface, and an extrude or a hole can only end on a plane, cylinder, cone, sphere or torus")));
+        if !extends(surface) {
+            return Err(Error::Unsupported(format!("{label} is on a spline or free-form surface, and a hole can only end on a plane, cylinder, cone, sphere or torus")));
         }
         // Which side of it the sketch is on.
         let sides: Vec<f64> = inside.iter().map(|p| surface.sdf(*p)).collect();
@@ -387,6 +410,66 @@ impl Way {
             return Err(Error::InvalidInput(format!("it never meets {label} in that direction: \"opposite\" goes the other way")));
         }
         Ok((before, far))
+    }
+
+    /// Up to where a part begins, from outside it, or ends, from inside: a long tool cut with the part itself. This is for a
+    /// free-form surface, which can't be extended, so the whole outline has to meet the part, and with `asked`, that face.
+    /// `leaving` is whether it's to end where it comes out of the part, and not where it goes in, if that matters.
+    fn to_part(&self, profile: &Profile, body: &Body, asked: Option<usize>, leaving: Option<bool>, label: &str) -> Result<Vec<Body>> {
+        if body.sheet {
+            return Err(Error::Unsupported(format!("{label} is on a free-form surface of a sheet, and an extrude can only end on a solid's")));
+        }
+        // From just ahead of the sketch, which can lie on the part.
+        let (inside, _) = samples_of(profile, self)?;
+        let index = Index::new(body);
+        let within: Vec<BodyLoc> = inside.iter().map(|p| index.locate_in_body(*p + self.dir * (10.0 * TOL))).collect();
+        let starts_within = within.iter().all(|w| *w == BodyLoc::Inside);
+        if !starts_within && !within.iter().all(|w| *w == BodyLoc::Outside) {
+            return Err(Error::InvalidInput(format!("the outline it starts from is partly inside the part {label} is on: up to a free-form surface, it has to be all inside or all outside")));
+        }
+        // It would end at the wrong side of the part otherwise: a cut that starts clear of it would cut nothing.
+        if leaving.is_some_and(|leaving| leaving != starts_within) {
+            let (starts, ends) = if starts_within { ("inside", "goes back in") } else { ("outside", "comes out") };
+            return Err(Error::Unsupported(format!("it starts {starts} the part {label} is on, and an extrude can't go up to where it {ends} on a free-form surface: start it on the part, or give it a length")));
+        }
+        let bounds = body.aabb();
+        let reach = inside.iter().map(|p| p.dist(bounds.center())).fold(0.0, f64::max) + bounds.diagonal() + 1.0;
+        let (near_slot, far_slot) = self.slots();
+        let mut tool = extrude(profile, &self.frame, self.sign * reach, self.tag)?;
+        for f in &mut tool.faces {
+            if f.tag.slot == far_slot {
+                f.tag.slot = FAR_END;
+            }
+        }
+        let mut limit = body.clone();
+        if let Some(f) = asked {
+            limit.faces[f].tag = FaceTag { feature: self.tag, slot: ASKED_FOR };
+        }
+        let cut = if starts_within { intersect(&tool, &limit) } else { subtract(&tool, &limit) };
+        let cut = cut.map_err(|e| Error::InvalidInput(format!("it couldn't end on {label}: {e}")))?;
+        let mut out = Vec::new();
+        for mut piece in cut.solids() {
+            if !piece.faces.iter().any(|f| f.tag == FaceTag { feature: self.tag, slot: near_slot }) {
+                continue;
+            }
+            if piece.faces.iter().any(|f| f.tag == FaceTag { feature: self.tag, slot: FAR_END }) {
+                return Err(Error::InvalidInput(format!("part of the sketch never meets the part {label} is on: a free-form surface isn't extended past its edges")));
+            }
+            for f in &mut piece.faces {
+                let of_part = f.tag.feature != self.tag;
+                if of_part && asked.is_some() {
+                    return Err(Error::InvalidInput(format!("part of the sketch meets another face before {label}: a free-form surface isn't extended past its edges, but up_to_next follows them all")));
+                }
+                if of_part || f.tag.slot == ASKED_FOR {
+                    f.tag = FaceTag { feature: self.tag, slot: far_slot };
+                }
+            }
+            out.push(piece);
+        }
+        if out.is_empty() {
+            return Err(Error::InvalidInput(format!("it never meets {label} in that direction")));
+        }
+        Ok(out)
     }
 
     /// Up to a surface, extended as far as it needs to go.

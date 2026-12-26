@@ -478,7 +478,7 @@ A plain id is from `sketch`, and `{"sketch", "region"}` is from any constrained 
 | `"blind"` | At `length`. This is the default |
 | `"through_all"` | Past every part it acts on. A new solid stops flush with the furthest |
 | `"up_to_next"` | At the nearest surface in the way among the parts it acts on. A cut goes on through the material to its far side |
-| `{"type": "up_to_face", "face": "f1:end"}` | At that face's surface, extended as far as it needs to be. A plane, cylinder, cone, sphere or torus. `face` can also be a [plane](#planes): `"top"`, `"front"`, `"right"`, a plane feature's id, like `4`, or `{"point": [x, y, z], "normal": [x, y, z]}` |
+| `{"type": "up_to_face", "face": "f1:end"}` | At that face's surface, extended as far as it needs to be, if it's a plane, cylinder, cone, sphere or torus. A spline or free-form face of a solid isn't extended: the whole outline has to meet that face, and nothing else of its part before it. `face` can also be a [plane](#planes): `"top"`, `"front"`, `"right"`, a plane feature's id, like `4`, or `{"point": [x, y, z], "normal": [x, y, z]}` |
 | `{"type": "up_to_part", "part": "f3"}` | At that part's nearest surface, going on past anything else |
 | `{"type": "up_to_vertex", "vertex": {"faces": [...], "near": [x, y, z]}}` | At a plane through the vertex those faces share, square to the direction. `near` says which if they share several. `edges_list` gives these for each edge's ends as `start_vertex` and `end_vertex` |
 | `{"type": "up_to_vertex", "vertex": {"point": [x, y, z]}}` | The same, through a place |

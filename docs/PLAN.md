@@ -64,6 +64,7 @@ progress happens on the `next` branch in `.worktrees/next`, so the main working 
 
 | Commit | Change | What to do |
 |---|---|---|
+| Ends on free-form faces | Nothing breaking. An extrude's `up_to_next`, `up_to_part` and `up_to_face` can end on a spline or free-form face of a solid, which was refused | None |
 | Where a fillet was refused | Nothing in old files changes. A refused fillet or chamfer says where, after what it said before: "a fillet of radius 3 doesn't fit on this edge at (45.0000, 12.5000, 4.0000), on the edge between f3:side.0 and f3:start". In Rust, `Error::place` gives that point, and `blend::refused_edges` the edges through it | Code that compares a whole message, not just its beginning, has to change |
 | Fillets that only just failed | Nothing breaking. More fitted fillets and chamfers build: those refused with "only came within 2.1e-7 of them with 1024 stations", and some with "doesn't fit on this edge". Those that built before come out the same to the last digit | Nothing |
 | Fillets that lost an edge | Where a radius is so big that rounding the short edges at the corners first takes another picked edge away altogether, the fillet is refused, with a point on that edge. It used to be left out without a word: a box 40 by 20 by 10 with all its edges at 30 came out as a lens. A feature that failed keeps its reason until its inputs or a body before it change, and isn't worked out again before | A saved document with such a fillet fails there. Give it a radius that fits, or pick only the edges that are to go |
