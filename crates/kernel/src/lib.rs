@@ -48,6 +48,7 @@ pub mod sheet_extend;
 mod sheet_move;
 pub mod sheet_offset;
 pub mod spline;
+pub mod streams;
 pub mod stretch;
 pub mod surface;
 pub mod sweep_path;

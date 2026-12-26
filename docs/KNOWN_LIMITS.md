@@ -15,6 +15,7 @@ These are missing, not failing. [PLAN.md](PLAN.md) has the order.
 
 - **Offset and shell through a neck with a smooth wall that isn't round,** such as an oval loft's, or a fillet onto a ball off its middle. Necks of most other shapes part, moving in and out: see [below](#offset-shell-and-draft). Necks made by a sweep, and shells with open faces through a flared neck, haven't been tested.
 - **A saved import of anything but a file's parts as bodies of their own.** One merged into a body, or from `import_step_parts`, is built from its text each time. The bytes are a cache for one version and one kind of machine, not a format to keep parts in, and a display mesh read back has 32 bits to a number.
+- **Saved steps of sketches, imports and copies of parts.** Sketches are quick, an import is saved as one, and a step holding copies that share their part (`import_step` with `new_body`, `import_step_parts`) isn't saved. Each is named in `step_sources` with why. Nor is a step with a body that doesn't check out as valid, which only shows once it's written. Only the first Part Studio of a document, the one `document_open` builds, takes what's offered. Bytes go by the program's build, so a new version builds everything once. See [MCP.md](MCP.md#keeping-whats-built-between-sessions), and [Documents](#documents) for sizes and times.
 - **A Boolean of two outlines in one plane that nearly touch along a stretch,** within about a thousandth for many millimetres. It's refused, saying where and for how far. Extrude the rim itself in place of a sketch drawn close to it.
 - **An offset out past a bite that gets smaller but doesn't go,** where its faces can't be moved where they are: a ball's or a cylinder's cut through a rim, mostly. It's refused since 2026-12-24. Before, the bite was filled in without a word whenever its faces got in the way, however much of it should have been left: 14 of 600 random parts, of which the fuzzer noticed one. A bite smaller than the move goes, as it should. The same holds for a rounded boss moving in, as under a shell.
 - **Thin lofts to a point along guides, through several outlines, or along an open curve.** Solid lofts along smooth guides made of several pieces can crease where the pieces join.
@@ -922,6 +923,14 @@ are no faster than before. 400 holes: 0.44 s at once, 7.9 s one by one, and 19.7
 
 - Each feature keeps one cached result, so switching back and forth between two states recomputes
   whatever changed each time.
+- **Saved steps, measured** on 2026-12-26 on a part of 147 features, one thread on a busy desktop computer, natively. 41 of its
+  steps took over 200 ms, 107 of its 109 s. Their bytes are 35 MB together, 33 KB to 1.9 MB each, as each holds the whole of the bodies
+  it changed. Writing one takes up to 0.9 s, most of it checking the bodies, and all of them 13 s. With them the rebuild takes 0.4 s
+  if the quick steps are saved too. `document_open` with only those 41 takes 7.3 s in place of 125 s, nearly all of it the quick steps
+  and measuring the part for the summary, which isn't saved. `cargo run --release -p coreshape-document --example saved_steps --
+  document.json --each` gives this for any document, and compares what comes out to the last bit. None of it was measured in a browser.
+- **A saved step from another computer** is taken if the build and the kind of processor are the same. A native program takes its sines
+  from the system it runs on, so two computers can differ in the last bit there. WebAssembly brings its own.
 - **A face name is stable but not unique.** No feature renames a face, but a name means every face that has it:
   a pattern or mirror copy has the same name as its original, even in a different plane; all the faces of one fillet or chamfer
   feature share a name; a whole circle's wall is two faces under one name; and a later cut leaves pieces under one name. Offset

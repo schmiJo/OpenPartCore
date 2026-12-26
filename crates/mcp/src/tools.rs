@@ -411,6 +411,10 @@ pub struct Session {
     bounds: std::cell::RefCell<std::collections::HashMap<usize, (Arc<Body>, coreshape::Aabb)>>,
     /// Saved imports for the next document that's opened.
     offers: Vec<Arc<SavedImport>>,
+    /// The program's build, which saved steps go by: see `set_build`.
+    build: Option<String>,
+    /// Saved steps for the next document that's opened.
+    step_offers: Vec<SavedStep>,
 }
 
 /// What a saved import holds for showing it, as soon as it's read. Each body is the very one the document opened next will
@@ -441,7 +445,7 @@ impl Session {
     pub fn new(root: PathBuf) -> Session {
         let project = Project::new();
         let studio = project.tabs[0].id;
-        Session { doc: Document::new(), outcome: None, root, project, studio, active: studio, meshes: Vec::new(), facts: Default::default(), bounds: Default::default(), offers: Vec::new() }
+        Session { doc: Document::new(), outcome: None, root, project, studio, active: studio, meshes: Vec::new(), facts: Default::default(), bounds: Default::default(), offers: Vec::new(), build: None, step_offers: Vec::new() }
     }
 
     /// A built import as bytes, for `offer_saved_import` when the document is opened again. It's of the Part Studio being
@@ -470,6 +474,48 @@ impl Session {
     /// Each STEP import in the Part Studio being worked on that's built, and where its parts came from.
     pub fn import_sources(&self) -> Vec<(FeatureId, ImportSource)> {
         self.doc.import_sources()
+    }
+
+    /// Names the program's build, which saved steps go by, so that what one build saved another never takes: the SHA-256 of
+    /// the `.wasm` it's in, say. It has to be another whenever anything in the program is. Until it's set, no step can be
+    /// saved or offered. Another name lets go of what was offered under the last.
+    pub fn set_build(&mut self, name: &str) {
+        if self.build.as_deref() != Some(name) {
+            self.drop_saved_offers();
+            self.build = Some(name.to_string());
+        }
+    }
+
+    /// Holds a saved step for the next `document_open`, whose rebuild takes it in place of building a step that depends on
+    /// exactly the same. Any number can be offered. Only the first bytes are looked at here, and they're refused if they're
+    /// from another build or kind of machine. Whatever turns out damaged later is built as if it hadn't been offered. At the
+    /// end of that rebuild all of them are let go of, used or not.
+    pub fn offer_saved_step(&mut self, bytes: Vec<u8>) -> Result<StepHeader, SavedError> {
+        let saved = SavedStep::new(bytes, self.named_build()?)?;
+        let header = saved.header.clone();
+        self.step_offers.push(saved);
+        Ok(header)
+    }
+
+    /// Lets go of every saved step that was offered and not taken yet.
+    pub fn drop_saved_offers(&mut self) {
+        self.step_offers = Vec::new();
+        self.doc.drop_step_offers();
+    }
+
+    /// Each step in the Part Studio being worked on that's built: what it goes by, what it took to build, and where it came
+    /// from, or why it can't be saved. `StepSource::json` gives one as JSON. Empty until a build is named.
+    pub fn step_sources(&self) -> Vec<StepSource> {
+        self.build.as_ref().map_or_else(Vec::new, |b| self.doc.step_sources(b))
+    }
+
+    /// A built step as bytes, for `offer_saved_step` before the document is opened again, or why there can't be any.
+    pub fn saved_step(&self, feature: FeatureId) -> Result<Vec<u8>, SavedError> {
+        self.doc.saved_step(feature, self.named_build()?)
+    }
+
+    fn named_build(&self) -> Result<&str, SavedError> {
+        self.build.as_deref().ok_or_else(|| SavedError::NotSaveable("no build has been named yet: see set_build".into()))
     }
 
     /// The document being worked on.
@@ -529,6 +575,9 @@ impl Session {
                 };
                 drop(contents);
                 self.replace_project(project);
+                for saved in std::mem::take(&mut self.step_offers) {
+                    self.doc.offer_step(saved);
+                }
                 self.rebuilt(None)
             }
             "document_save" => {

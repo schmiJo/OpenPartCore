@@ -54,6 +54,7 @@ pub mod sha256;
 #[doc(hidden)]
 pub mod trace;
 mod rib;
+mod saved_steps;
 mod sheet_choices;
 mod sheet_flat;
 mod sheet_metal;
@@ -76,6 +77,8 @@ pub use hole::{on_cylinder, Fit, HoleAt, HoleCallout, HoleEnd, HoleFace, HoleNum
 pub use planes::{default_x, line_ref_value, plane_ref_value, point_ref_value, read_line_ref, read_plane_ref, read_point_ref, AlongEdge, LineRef, PlaneDef, PlaneRef, PointRef, TangentAt};
 use planes::{Geo, Looker};
 pub use hole_tables::hole_sizes;
+pub use saved_steps::{set_clock, SavedStep, StepFrom, StepHeader, StepSource, STEP_VERSION};
+use saved_steps::{Key, Parts, Written};
 pub use coreshape::gear::{GearBody, GearShape, GearSizes};
 pub use gear::{GearCallout, GearRim, GearSpec, Hand};
 pub use keys::{face_keys, find_faces, find_one, FaceKey};
@@ -2004,8 +2007,15 @@ fn shared(list: Vec<Body>) -> Arc<Vec<Arc<Body>>> {
 #[derive(Clone)]
 struct Cached {
     key: u64,
+    /// The key for keeping it as bytes, of the same things as `key`: see `saved_steps`.
+    strong: [u8; 32],
     /// A hash of the feature's own inputs, without what it depends on: see `Document::keep_built_from`.
     own: u64,
+    /// What it took to build, in milliseconds, if there was a clock. A result from bytes has what it took back then.
+    ms: Option<f64>,
+    /// Whether it was read from bytes that were offered.
+    from_bytes: bool,
+    written: Written,
     notes: Vec<String>,
     names: Vec<Option<String>>,
     copies: Vec<Option<CopyOf>>,
@@ -2069,7 +2079,8 @@ struct RunResult {
 struct Held {
     id: BodyId,
     body: Arc<Body>,
-    key: u64,
+    /// Its step's keys, the short one with the body's id mixed in.
+    key: Key,
     name: Option<String>,
     copy_of: Option<CopyOf>,
 }
@@ -2117,7 +2128,7 @@ fn did_nothing(op: &Op, feature: FeatureId, held: &[Held], result: &RunResult) -
 }
 
 /// A feature's results, applied to the bodies so far. A body keeps its place in the list however it changes.
-fn take_result(held: &mut Vec<Held>, feature: FeatureId, key: u64, changed: &[(BodyId, Option<Arc<Body>>)], added: &[Arc<Body>], names: &[Option<String>], copies: &[Option<CopyOf>]) {
+fn take_result(held: &mut Vec<Held>, feature: FeatureId, key: Key, changed: &[(BodyId, Option<Arc<Body>>)], added: &[Arc<Body>], names: &[Option<String>], copies: &[Option<CopyOf>]) {
     for (id, now) in changed {
         let Some(at) = held.iter().position(|h| h.id == *id) else { continue };
         match now {
@@ -2125,7 +2136,7 @@ fn take_result(held: &mut Vec<Held>, feature: FeatureId, key: u64, changed: &[(B
                 // Changed, it's no copy of anything any more.
                 held[at].copy_of = None;
                 held[at].body = body.clone();
-                held[at].key = hash_text(key, &id.text());
+                held[at].key = Key { short: hash_text(key.short, &id.text()), ..key };
             }
             None => {
                 held.remove(at);
@@ -2136,7 +2147,7 @@ fn take_result(held: &mut Vec<Held>, feature: FeatureId, key: u64, changed: &[(B
         held.push(Held {
             id: BodyId { feature, index: k as u32 },
             body: body.clone(),
-            key: hash_text(key, &format!("+{k}")),
+            key: Key { short: hash_text(key.short, &format!("+{k}")), ..key },
             name: names.get(k).cloned().flatten(),
             copy_of: copies.get(k).cloned().flatten(),
         });
@@ -3103,6 +3114,10 @@ pub struct Document {
     whole: Whole,
     /// Saved imports the next rebuild can take in place of reading a file.
     offers: Vec<Arc<SavedImport>>,
+    /// Saved steps the next rebuild can take in place of building them.
+    step_offers: Vec<Arc<SavedStep>>,
+    /// The features whose results are what the last rebuild that got to them left.
+    standing: HashSet<FeatureId>,
 }
 
 /// How many deleted features' results are kept.
@@ -3234,7 +3249,7 @@ impl Document {
             Vec::new()
         } else {
             let o = self.rebuild(Some(position - 1));
-            o.bodies.iter().map(|b| Held { id: b.id, body: b.body.clone(), key: 0, name: b.name.clone(), copy_of: b.copy_of.clone() }).collect()
+            o.bodies.iter().map(|b| Held { id: b.id, body: b.body.clone(), key: Key::default(), name: b.name.clone(), copy_of: b.copy_of.clone() }).collect()
         };
         let frame = Looker::new(self, &env, &held).placement(plane)?;
         placed_sketch(sketch, &frame, &held, &env)
@@ -3371,7 +3386,7 @@ impl Document {
     /// has changed.
     pub fn locate_point(&mut self, r: &PointRef) -> Result<Vec3> {
         let outcome = self.rebuild(None);
-        let held: Vec<Held> = outcome.bodies.iter().map(|b| Held { id: b.id, body: b.body.clone(), key: 0, name: b.name.clone(), copy_of: b.copy_of.clone() }).collect();
+        let held: Vec<Held> = outcome.bodies.iter().map(|b| Held { id: b.id, body: b.body.clone(), key: Key::default(), name: b.name.clone(), copy_of: b.copy_of.clone() }).collect();
         let env = self.environment()?;
         Looker::new(self, &env, &held).point(r)
     }
@@ -3675,6 +3690,12 @@ impl Document {
         self.cache.get(&f.id).filter(|c| c.own == hash_text(7, &own) && !f.suppressed)
     }
 
+    /// What a feature built, if it's for the feature as it is now, and the last rebuild got to it.
+    fn standing(&self, f: &Feature, env: &Env) -> Option<&Cached> {
+        let own = Self::own_text(f, env).ok()?;
+        self.cache.get(&f.id).filter(|c| self.standing.contains(&f.id) && c.own == hash_text(7, &own) && !f.suppressed)
+    }
+
     fn imported(&self, id: FeatureId) -> std::result::Result<(&FileText, &Imported, &Cached), SavedError> {
         let no = |why: &str| Err(SavedError::NotSaveable(why.to_string()));
         let Some(f) = self.feature(id) else { return no("there's no such feature") };
@@ -3772,7 +3793,8 @@ impl Document {
         };
 
         // Each feature's key, for what depends on it.
-        let mut keys: HashMap<FeatureId, u64> = HashMap::new();
+        let mut keys: HashMap<FeatureId, Key> = HashMap::new();
+        let mut pool = coreshape::streams::Pool::default();
         for i in 0..n {
             let feature = self.features[i].clone();
             let kind = feature.op.kind();
@@ -3845,6 +3867,10 @@ impl Document {
             } else {
                 feature.scope.iter().filter_map(|id| held.iter().find(|h| h.id == *id).map(|h| (h.id, h.body.clone()))).collect()
             };
+            // Copies are refused with nothing there to copy, even those that go by nothing else about the bodies.
+            if matches!(feature.op, Op::Pattern { .. } | Op::Mirror { .. }) && scope.is_empty() {
+                own.push_str(" with nothing there");
+            }
             // A sketch depends only on its own inputs. Everything else also depends on the bodies it acts on, and on its
             // sketch or what it copies when it has them. A new body needs nothing from the others, unless it's made
             // from their faces.
@@ -3861,43 +3887,26 @@ impl Document {
                 Op::Pattern { of, .. } | Op::Mirror { of, .. } => !of.is_empty() && of.iter().all(makes_its_own),
                 op => matches!(op.mode(), Some(Mode::NewBody | Mode::Surface)),
             };
-            let key_of = |id: &BodyId| held.iter().find(|h| h.id == *id).map_or(0, |h| h.key);
-            let mut body_key = 0u64;
+            let key_of = |id: &BodyId| (*id, held.iter().find(|h| h.id == *id).map_or(Key::default(), |h| h.key));
+            let (mut bodies, mut tool_bodies): (Vec<(BodyId, Key)>, Vec<(BodyId, Key)>) = Default::default();
             if !independent {
                 // Where it ends can be on any part, in the scope or not.
                 if looks_around {
-                    for h in &held {
-                        body_key ^= h.key;
-                    }
+                    bodies.extend(held.iter().map(|h| (h.id, h.key)));
                 } else {
-                    for (id, _) in &scope {
-                        body_key ^= key_of(id);
-                    }
+                    bodies.extend(scope.iter().map(|(id, _)| key_of(id)));
                 }
                 if let Op::BooleanBodies { tools, .. } = &feature.op {
-                    for id in tools {
-                        body_key ^= key_of(id).rotate_left(29);
-                    }
+                    tool_bodies.extend(tools.iter().map(key_of));
                 }
                 if let Op::Trim { tool: TrimTool::Body(id) | TrimTool::ExtendedBody(id), .. } | Op::Split { tool: SplitTool::Body(id), .. } | Op::MutualTrim { tool: id, .. } = &feature.op {
-                    body_key ^= key_of(id).rotate_left(29);
+                    tool_bodies.push(key_of(id));
                 }
             }
-            let mixed = |list: &[FeatureId]| list.iter().enumerate().fold(0u64, |sum, (k, id)| sum ^ keys.get(id).copied().unwrap_or(0).rotate_left(17 + k as u32));
-            let key = match feature.op.plain() {
-                Op::Sketch { .. } | Op::ConstrainedSketch { .. } | Op::Plane { .. } => hash_text(1, &own),
-                Op::Extrude { sketch, regions, .. } => {
-                    let sketches: Vec<FeatureId> = sketch.iter().copied().chain(regions.iter().map(|r| r.sketch)).collect();
-                    hash_text(body_key ^ mixed(&sketches), &own)
-                }
-                Op::Revolve { sketch, regions, .. } => {
-                    let sketches: Vec<FeatureId> = std::iter::once(*sketch).chain(regions.iter().map(|r| r.sketch)).collect();
-                    hash_text(body_key ^ mixed(&sketches), &own)
-                }
-                Op::Sweep { sketch, path, .. } => {
-                    let sketches: Vec<FeatureId> = std::iter::once(*sketch).chain(path.sketches()).collect();
-                    hash_text(body_key ^ mixed(&sketches), &own)
-                }
+            let used: Vec<FeatureId> = match feature.op.plain() {
+                Op::Extrude { sketch, regions, .. } => sketch.iter().copied().chain(regions.iter().map(|r| r.sketch)).collect(),
+                Op::Revolve { sketch, regions, .. } => std::iter::once(*sketch).chain(regions.iter().map(|r| r.sketch)).collect(),
+                Op::Sweep { sketch, path, .. } => std::iter::once(*sketch).chain(path.sketches()).collect(),
                 Op::Helix { sketch, .. }
                 | Op::Fill { sketch }
                 | Op::Trim { tool: TrimTool::Sketch(sketch), .. }
@@ -3906,14 +3915,25 @@ impl Document {
                 | Op::Bend { sketch, .. }
                 | Op::Rip { sketch, .. }
                 | Op::Rib { sketch, .. }
-                | Op::Hole { at: HoleAt::Sketch { sketch, .. }, .. } => hash_text(body_key ^ mixed(&[*sketch]), &own),
-                Op::Loft { sections, shape, .. } => {
-                    let sketches: Vec<FeatureId> = sections.iter().map(|s| s.sketch).chain(shape.guides.iter().copied()).collect();
-                    hash_text(body_key ^ mixed(&sketches), &own)
-                }
-                Op::Pattern { of, .. } | Op::Mirror { of, .. } => hash_text(body_key ^ mixed(of), &own),
-                _ => hash_text(body_key, &own),
+                | Op::Hole { at: HoleAt::Sketch { sketch, .. }, .. } => vec![*sketch],
+                Op::Loft { sections, shape, .. } => sections.iter().map(|s| s.sketch).chain(shape.guides.iter().copied()).collect(),
+                Op::Pattern { of, .. } | Op::Mirror { of, .. } => of.clone(),
+                _ => Vec::new(),
             };
+            let file = match &feature.op {
+                Op::ImportStep { text, .. } | Op::ImportStepParts { text, .. } => Some(text),
+                _ => None,
+            };
+            // Whatever a result depends on goes in here, and both keys are made from it.
+            let parts = Parts {
+                feature: feature.id,
+                own: &own,
+                file,
+                bodies,
+                tools: tool_bodies,
+                features: used.iter().map(|id| (*id, keys.get(id).copied().unwrap_or_default())).collect(),
+            };
+            let key = parts.short();
             let mut cached = self.cache.get(&feature.id).filter(|c| c.key == key).cloned();
             // What it built when it was deleted is taken up if it's for the same key, and otherwise it never will be.
             if let Some(k) = self.deleted.iter().position(|(d, _)| *d == feature.id) {
@@ -3923,10 +3943,21 @@ impl Document {
                     cached = Some(built);
                 }
             }
+            // What's built already keeps the strong key it was built with, so there's nothing to hash for it.
+            let strong = cached.as_ref().map_or_else(|| parts.strong(), |c| c.strong);
+            if cached.is_none() {
+                if let Some(c) = self.take_offered(feature.id, &strong, &mut pool) {
+                    let c = Cached { key, own: own_hash, ..c };
+                    self.failures.remove(&feature.id);
+                    self.cache.insert(feature.id, c.clone());
+                    cached = Some(c);
+                }
+            }
+            let keyed = Key { short: key, strong };
             if let Some(c) = cached {
-                keys.insert(feature.id, key);
+                keys.insert(feature.id, keyed);
                 if !feature.op.is_sketch() {
-                    take_result(&mut held, feature.id, key, &c.changed, &c.added, &c.names, &c.copies);
+                    take_result(&mut held, feature.id, keyed, &c.changed, &c.added, &c.names, &c.copies);
                 }
                 if let Some(frame) = c.plane {
                     planes.push(PlaneAt { id: feature.id, frame });
@@ -3936,7 +3967,7 @@ impl Document {
                 continue;
             }
             // What it says of why it failed can name any body, not only those that a result would depend on.
-            let failure_key = held.iter().fold(key, |sum, h| hash_text(sum ^ h.key, &h.id.text()));
+            let failure_key = held.iter().fold(key, |sum, h| hash_text(sum ^ h.key.short, &h.id.text()));
             if let Some((_, why)) = self.failures.get(&feature.id).filter(|f| f.0 == failure_key) {
                 failed = Some(i);
                 steps.push(step(StepState::Failed(why.clone())));
@@ -3944,16 +3975,18 @@ impl Document {
             }
             coreshape::progress::feature(Some(feature.id.0));
             coreshape::progress::report("rebuild", i, last);
+            let start = saved_steps::now();
             let ran = self.run(&feature, &env, &scope, &held, &listed);
             coreshape::progress::feature(None);
             match ran {
                 Ok(mut result) => {
-                    keys.insert(feature.id, key);
+                    let ms = saved_steps::since(start);
+                    keys.insert(feature.id, keyed);
                     self.failures.remove(&feature.id);
                     let nothing = did_nothing(&feature.op, feature.id, &held, &result);
                     result.notes.extend(nothing);
                     if result.sketch.is_none() {
-                        take_result(&mut held, feature.id, key, &result.changed, &result.added, &result.names, &result.copies);
+                        take_result(&mut held, feature.id, keyed, &result.changed, &result.added, &result.names, &result.copies);
                     }
                     if let Some(frame) = result.plane {
                         planes.push(PlaneAt { id: feature.id, frame });
@@ -3964,7 +3997,11 @@ impl Document {
                         feature.id,
                         Cached {
                             key,
+                            strong,
                             own: own_hash,
+                            ms,
+                            from_bytes: false,
+                            written: Written::new(),
                             notes: result.notes,
                             names: result.names,
                             copies: result.copies,
@@ -3995,6 +4032,15 @@ impl Document {
         coreshape::progress::report("rebuild", last, last);
         // Offers are for this rebuild, and hold on to every part of a file.
         self.offers.clear();
+        self.drop_step_offers();
+        for s in &steps {
+            match s.state {
+                StepState::Rebuilt | StepState::Reused => self.standing.insert(s.id),
+                // Not got to this time, so nothing has changed about it.
+                StepState::RolledBack => false,
+                StepState::Suppressed | StepState::Failed(_) | StepState::Blocked => self.standing.remove(&s.id),
+            };
+        }
         finished(steps, &held, failed, planes, listed, &mut self.whole)
     }
 

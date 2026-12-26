@@ -68,6 +68,42 @@ coreshape::progress::set_hook(|p| {
 The kernel has no clock, as WebAssembly in a browser can't read one, so it doesn't throttle by time: whole percents keep it
 to about a hundred calls a stage. `coreshape::progress::clear()` stops it.
 
+## Keeping what's built between sessions
+
+An app that uses `Session` directly can keep what took long to build as bytes, and give them back before the document is
+opened again. The bytes are a cache and never needed for a right result: any that are damaged, cut off, or from another build
+or kind of machine are refused or passed over, and the document is built as if they weren't there.
+
+**Imports.** `Session::saved_import(feature, mesh_of)` gives a built STEP import as bytes, `offer_saved_import(&bytes)` takes
+them before `document_open`, and `import_sources()` says where each import's parts came from.
+
+**Steps.** Any other feature that makes or changes bodies can be kept the same way:
+
+- `set_build(name)`, once at the start, names the program's build. It has to be another name whenever anything in the program
+  is, so the SHA-256 of the `.wasm` is a good one. Without it no step can be saved or offered.
+- `coreshape_mcp::set_clock(f)`, once on the thread that calls the tools, where `f: fn() -> f64` gives milliseconds from any
+  start, as `performance.now()` does. Only WebAssembly in a browser needs it, and without it there `ms` is left out.
+- `offer_saved_step(bytes: Vec<u8>) -> Result<StepHeader, SavedError>`, any number of times before `document_open`. It looks
+  at the first bytes only, and gives the `feature`, `key` and `ms` they're for. A step whose key is the same is taken from them.
+  When `document_open` answers, all of them are let go of, used or not.
+- `drop_saved_offers()` lets go of them sooner.
+- `step_sources() -> Vec<StepSource>` lists each built step of the Part Studio being worked on, sketches too. Each one's
+  `json()` is one of these:
+
+```json
+{"feature": 4, "key": "9f2c…", "ms": 812.402, "bytes": 51234, "from": "built"}
+{"feature": 1, "ms": 0.310, "from": "no", "why": "a sketch isn't saved, as it's quick to solve"}
+```
+
+- `from` is `saved` for a step taken from bytes, `built`, or `no` for one that can't be saved. `ms` is what it took to build,
+  in whichever session that was. `bytes` is there once it has been written or read.
+- `saved_step(feature: FeatureId) -> Result<Vec<u8>, SavedError>` writes one. It checks each body first, and reads what it
+  wrote back to compare, so it takes longer than reading does.
+
+A `key` is a SHA-256 of everything the result depends on, the build and the kind of machine included, so bytes can be kept
+under it, and those whose key isn't in `step_sources` any more thrown away. In the opened document a step from bytes is
+`reused`. Only the Part Studio that `document_open` builds, the first, takes offers.
+
 ## Several bodies
 
 A body is a part, as in Onshape: one connected solid. A feature acts on all of them unless it lists `"bodies": ["f3.2"]`, and leaves alone any it doesn't reach. `"mode": "new_body"` makes parts that stay separate, and `import_step` with that mode makes one for each solid in the file. `transform`, `delete_bodies` and `boolean` are features too. `bodies_list` gives the names, and `render` tints each body differently unless told otherwise with `colors`, and takes `body` to show just one. `app_set` keeps data for an app with a feature or the document, without touching the model. See the format guide for the details.

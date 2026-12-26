@@ -12,7 +12,7 @@ use coreshape_document::json::{self, Value};
 use std::path::PathBuf;
 
 pub use coreshape_assembly::{Placed, Solved, TabId};
-pub use coreshape_document::ImportSource;
+pub use coreshape_document::{set_clock, ImportSource, StepFrom, StepHeader, StepSource};
 pub use tools::{FlatMesh, InstanceMesh, Offered, Session};
 
 /// Newest first. This server only uses tools, which didn't change across these.
