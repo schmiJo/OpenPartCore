@@ -110,6 +110,7 @@ const TOOLS: &[(&str, &str, &str, &str)] = &[
     ("sketch_arrangement", "Every closed region a sketch's curves make, split at crossings and T-junctions, each with a stable id, plus the curves that make none and why.", r#"{"sketch": {"type": "object"}, "context": {"type": "object", "description": "Where the sketch is, for projected entities: {\"plane\": placement, \"position\": n}, n being where the sketch is or will go in the history. Their geometry is worked out from the parts the features before n make. plane defaults to XY and position to the end."}}"#, r#"["sketch"]"#),
     ("planes_list", "Where each plane is: Top, Front and Right, then each plane feature and each sketch, in history order, with its position, origin, normal, and x and y directions, or why it didn't build. With upto, as the history stood after that position, for rolling back past them.", r#"{"upto": {"type": "integer", "description": "As after the feature at this position."}}"#, "[]"),
     ("holes_list", "Each hole that hole features made, and each copy of one, where it is now and in history order: its feature and number, where it starts on its axis, the way it goes in, what a drawing would say (\"M6 clearance, ⌀6.6 through, counterbore ⌀11 6 deep\"), its bore face's key, as f9:bore.0, or f9:bore.0@f11.2 for a copy that f11 made, and for a tapped hole its thread, which isn't modelled: size, major diameter, pitch, whether it's tapered, and depth from the start, or through. With upto, as the history stood after that position.", r#"{"upto": {"type": "integer", "description": "As after the feature at this position."}}"#, "[]"),
+    ("gears_list", "Each gear that gear features made, and each copy of one, where it is now and in history order: its feature, its tips' key, as f1:tip, or f1:tip@f5.2 for a copy that f5 made, its sizes in mm and degrees with what was left out filled in, its center where its teeth start, its axis from start to end, and tooth, the direction from its center to the middle of its tooth 1, or of a ring's gap 1. Diameters are across its axis. With pair, two gears from the list, the answer is {\"gears\", \"center_distance\", \"working_pressure_angle\"}: how far apart their axes go for them to mesh with only their backlashes between them, whatever their profile shifts, or why they can't. With upto, as the history stood after that position.", r#"{"pair": {"type": "array", "items": {"type": ["string", "integer"]}, "minItems": 2, "maxItems": 2, "description": "Two gears, each by its feature's id or its key."}, "upto": {"type": "integer", "description": "As after the feature at this position."}}"#, "[]"),
     ("flat_pattern", "A sheet metal part laid out flat, unfolded from its first wall's face on its sketch's side, which stays where it is: the frame it lies in (z into the sheet), its outline and holes as lines and arcs in that frame's x and y, each bend's middle line there with its name, angle, inner radius, whether what's beyond it goes up (toward +z), how wide its strip is and its k-factor, its size, thickness and k-factor. With path, it's also written as a DXF in millimetres, with the outline, the holes, and the lines of bends that go up and down on layers of their own: OUTLINE, HOLES, BEND_UP and BEND_DOWN. With body, that part, and without, the only sheet metal part. With upto, as the history stood after that position.", r#"{"body": {"type": "string", "description": "One body, like f3 or f3.2. bodies_list gives the names."}, "upto": {"type": "integer", "description": "As after the feature at this position."}, "path": {"type": "string", "description": "A .dxf file to write it to, under the server's root folder."}}"#, "[]"),
     ("vertices_list", "The solid's corners: where each is, the edges that meet there, and the vertex that picks it, {\"faces\": [...], \"near\": [x, y, z]}, as an extrude's up_to_vertex and a sketch's projected vertex take it.", r#"{"body": {"type": "string", "description": "One body, like f3 or f3.2. bodies_list gives the names. Leave it out for all of them."}}"#, "[]"),
 ];
@@ -251,6 +252,60 @@ fn holes_value(o: &Outcome) -> Value {
             })
             .collect(),
     )
+}
+
+/// The gears a rebuild made, for `gears_list`, and with a pair of them, how those two mesh.
+fn gears_value(o: &Outcome, pair: Option<&Value>) -> Result<Value, String> {
+    let keys: Vec<String> = o.gear_keys().iter().map(FaceKey::text).collect();
+    let row = |(g, key): (&GearCallout, &String)| {
+        let (s, z) = (&g.shape, &g.sizes);
+        let mut items = vec![
+            ("feature", Value::Num(g.feature.0 as f64)),
+            ("key", Value::str(key)),
+            ("internal", Value::Bool(g.internal())),
+            ("teeth", Value::Num(s.teeth as f64)),
+            ("module", Value::Num(s.module)),
+            ("pressure_angle", Value::Num(tidy(s.pressure_angle.to_degrees()))),
+            ("profile_shift", Value::Num(s.profile_shift)),
+            ("backlash", Value::Num(s.backlash)),
+            ("helix_angle", Value::Num(tidy(s.helix_angle.abs().to_degrees()))),
+            ("hand", Value::str(if g.hand() == Hand::Left { "left" } else { "right" })),
+            ("width", Value::Num(s.width)),
+            ("center", vec3(g.center)),
+            ("axis", vec3(g.axis)),
+            ("tooth", vec3(g.tooth)),
+            ("phase", Value::Num(g.phase)),
+            ("pitch_diameter", Value::Num(z.pitch_diameter)),
+            ("tip_diameter", Value::Num(z.tip_diameter)),
+            ("root_diameter", Value::Num(z.root_diameter)),
+            ("base_diameter", Value::Num(z.base_diameter)),
+        ];
+        items.extend(z.outer_diameter.map(|d| ("outer_diameter", Value::Num(d))));
+        if let GearBody::Outside { bore: Some(d) } = s.body {
+            items.push(("bore", Value::Num(d)));
+        }
+        if z.undercut.is_some() {
+            items.push(("undercut", Value::Bool(true)));
+        }
+        Value::obj(items)
+    };
+    let list = Value::Arr(o.gears.iter().zip(&keys).map(row).collect());
+    let Some(pair) = pair else { return Ok(list) };
+    let find = |v: &Value| -> Result<&GearCallout, String> {
+        let name = v.as_str().map_or_else(|| v.to_text(), str::to_string);
+        let id = name.strip_prefix('f').unwrap_or(&name).parse::<u32>().ok();
+        // By a feature's number, the gear it made itself, which comes before its copies.
+        let at = keys.iter().position(|k| *k == name).or_else(|| o.gears.iter().position(|g| Some(g.feature.0) == id));
+        at.map(|i| &o.gears[i]).ok_or_else(|| if keys.is_empty() { "there are no gears here".into() } else { format!("there's no gear \"{name}\": there's {}", keys.join(", ")) })
+    };
+    let Some([a, b]) = pair.as_array() else { return Err("\"pair\" is two gears, each by its feature's id or its key".into()) };
+    let (far, angle) = find(a)?.meshing(find(b)?).map_err(|e| e.to_string())?;
+    Ok(Value::obj(vec![("gears", list), ("center_distance", Value::Num(far)), ("working_pressure_angle", Value::Num(tidy(angle)))]))
+}
+
+/// An angle in degrees without what turning it to radians and back leaves in its last places.
+fn tidy(degrees: f64) -> f64 {
+    (degrees * 1e12).round() / 1e12
 }
 
 /// A flat pattern as the MCP gives it.
@@ -609,6 +664,11 @@ impl Session {
                 let upto = position_arg(args, "upto")?;
                 let o = self.doc.rebuild(upto);
                 Ok(vec![text(holes_value(&o).to_pretty())])
+            }
+            "gears_list" => {
+                let upto = position_arg(args, "upto")?;
+                let o = self.doc.rebuild(upto);
+                Ok(vec![text(gears_value(&o, args.get("pair"))?.to_pretty())])
             }
             "flat_pattern" => {
                 let upto = position_arg(args, "upto")?;

@@ -248,7 +248,7 @@ pub struct HoleCallout {
     pub copies: Vec<CopyStep>,
 }
 
-/// Which hole: its feature, its number there, and which copy.
+/// Which hole or gear: its feature, its number there, and which copy.
 pub(crate) type HoleId = (u32, u32, Vec<CopyStep>);
 
 impl HoleCallout {
@@ -284,14 +284,14 @@ impl CopyMove {
         }
     }
 
-    fn point(&self, p: Vec3) -> Vec3 {
+    pub(crate) fn point(&self, p: Vec3) -> Vec3 {
         match self {
             CopyMove::Moved(m) => m.point(p.x, p.y, p.z),
             CopyMove::Mirrored(m) => m.of_point(p),
         }
     }
 
-    fn dir(&self, d: Vec3) -> Vec3 {
+    pub(crate) fn dir(&self, d: Vec3) -> Vec3 {
         match self {
             CopyMove::Moved(m) => m.dir_to_world(d),
             CopyMove::Mirrored(m) => m.of_dir(d),
@@ -299,12 +299,81 @@ impl CopyMove {
     }
 }
 
-/// The holes that have a face on a body. What's left of one can be its counterbore alone, so any of its faces will do.
-pub(crate) fn holes_on(body: &Body) -> HashSet<HoleId> {
+/// The holes and gears a rebuild has made, for listing.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Listed {
+    pub holes: Vec<HoleCallout>,
+    pub gears: Vec<GearCallout>,
+}
+
+impl Listed {
+    /// Takes up what a feature did to them. One it moved keeps its place in its list, which is in history order.
+    pub(crate) fn take(&mut self, gone: &[HoleId], new: &Listed) {
+        take(&mut self.holes, gone, &new.holes, HoleCallout::id);
+        take(&mut self.gears, gone, &new.gears, GearCallout::id);
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.holes.is_empty() && self.gears.is_empty()
+    }
+
+    pub(crate) fn keep(&mut self, ids: &HashSet<HoleId>) {
+        self.holes.retain(|h| ids.contains(&h.id()));
+        self.gears.retain(|g| ids.contains(&g.id()));
+    }
+
+    pub(crate) fn extend(&mut self, more: Listed) {
+        self.holes.extend(more.holes);
+        self.gears.extend(more.gears);
+    }
+
+    /// Those of a list, or all without one, on something that was moved, and which copy that is, if it's a copy.
+    pub(crate) fn placed(&self, only: Option<&HashSet<HoleId>>, by: &CopyMove, copy: Option<CopyStep>) -> Listed {
+        let on = |id: HoleId| only.is_none_or(|ids| ids.contains(&id));
+        Listed {
+            holes: self.holes.iter().filter(|h| on(h.id())).map(|h| h.placed(by, copy)).collect(),
+            gears: self.gears.iter().filter(|g| on(g.id())).map(|g| g.placed(by, copy)).collect(),
+        }
+    }
+
+    /// Each only once.
+    pub(crate) fn once(&mut self) {
+        let mut seen = HashSet::new();
+        self.holes.retain(|h| seen.insert(h.id()));
+        self.gears.retain(|g| seen.insert(g.id()));
+    }
+}
+
+fn take<T: Clone>(list: &mut Vec<T>, gone: &[HoleId], new: &[T], id_of: fn(&T) -> HoleId) {
+    let mut gone = gone.to_vec();
+    for h in new {
+        let id = id_of(h);
+        match gone.iter().position(|g| *g == id) {
+            Some(k) => {
+                gone.swap_remove(k);
+                match list.iter_mut().find(|old| id_of(old) == id) {
+                    Some(old) => *old = h.clone(),
+                    None => list.push(h.clone()),
+                }
+            }
+            None => list.push(h.clone()),
+        }
+    }
+    if !gone.is_empty() {
+        list.retain(|h| !gone.contains(&id_of(h)));
+    }
+}
+
+/// The holes and gears that have a face on a body. What's left of a hole can be its counterbore alone, so any of its faces
+/// will do.
+pub(crate) fn listed_on(body: &Body) -> HashSet<HoleId> {
     body.faces
         .iter()
         .filter(|f| f.tag.slot >= SLOT_HOLE_BASE)
-        .map(|f| (f.tag.feature, (f.tag.slot - SLOT_HOLE_BASE) / HOLE_PARTS, f.origin.copies.clone()))
+        .map(|f| match f.tag.slot >= gear::SLOT_GEAR_BASE {
+            true => gear::gear_of(f),
+            false => (f.tag.feature, (f.tag.slot - SLOT_HOLE_BASE) / HOLE_PARTS, f.origin.copies.clone()),
+        })
         .collect()
 }
 

@@ -21,7 +21,7 @@ pub const SLOT_SEG_BASE: u32 = 2;
 /// Lifts a profile segment into 3D. The profile's x and y map to `frame.x` and
 /// `frame.y`, offset by `z` along `frame.z`. Returns the curve and the parameters
 /// at the segment's start and end.
-fn lift_seg(seg: &Seg, frame: &Frame, z: f64) -> (Curve, f64, f64) {
+pub(crate) fn lift_seg(seg: &Seg, frame: &Frame, z: f64) -> (Curve, f64, f64) {
     match seg.geom {
         SegGeom::Line { a, b } => {
             let (pa, pb) = (frame.point(a.x, a.y, z), frame.point(b.x, b.y, z));

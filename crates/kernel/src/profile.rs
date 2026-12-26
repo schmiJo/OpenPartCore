@@ -347,8 +347,23 @@ impl Wire {
             return Err(Error::InvalidProfile(format!("{what} wire encloses no area")));
         }
         let flat = self.pieces();
-        for i in 0..flat.len() {
-            for j in i + 1..flat.len() {
+        let bounds: Vec<(Vec2, Vec2)> = flat.iter().map(|(p, _)| p.bounds()).collect();
+        // A sweep across x, so that only pieces near each other are ever compared.
+        let mut order: Vec<usize> = (0..flat.len()).collect();
+        order.sort_by(|&a, &b| bounds[a].0.x.total_cmp(&bounds[b].0.x));
+        // The first two that cross, by where they are along the wire.
+        let mut found: Option<(usize, usize)> = None;
+        for (at, &one) in order.iter().enumerate() {
+            let (lo, hi) = bounds[one];
+            for &other in &order[at + 1..] {
+                let (low, high) = bounds[other];
+                if low.x > hi.x {
+                    break;
+                }
+                if low.y > hi.y || high.y < lo.y {
+                    continue;
+                }
+                let (i, j) = (one.min(other), one.max(other));
                 let (first, si) = flat[i];
                 let (second, sj) = flat[j];
                 // Pieces of one segment and neighbouring segments meet at their
@@ -367,12 +382,13 @@ impl Wire {
                         continue;
                     }
                 }
-                if first.crosses(&second) {
-                    return Err(Error::InvalidProfile(format!(
-                        "{what} wire crosses itself between segments {si} and {sj}"
-                    )));
+                if found.is_none_or(|f| (i, j) < f) && first.crosses(&second) {
+                    found = Some((i, j));
                 }
             }
+        }
+        if let Some((i, j)) = found {
+            return Err(Error::InvalidProfile(format!("{what} wire crosses itself between segments {} and {}", flat[i].1, flat[j].1)));
         }
         Ok(())
     }
@@ -459,6 +475,30 @@ impl Piece {
         match *self {
             Piece::Line(_, b) => b,
             Piece::Arc { center, radius, a1, .. } => center + v2(a1.cos(), a1.sin()) * radius,
+        }
+    }
+
+    /// A box round it, lowest corner first.
+    fn bounds(&self) -> (Vec2, Vec2) {
+        match *self {
+            Piece::Line(a, b) => (v2(a.x.min(b.x), a.y.min(b.y)), v2(a.x.max(b.x), a.y.max(b.y))),
+            Piece::Arc { center, radius, a0, a1 } => {
+                let (p, q) = (self.start(), self.end());
+                let (mut lo, mut hi) = (v2(p.x.min(q.x), p.y.min(q.y)), v2(p.x.max(q.x), p.y.max(q.y)));
+                // Where it's furthest along an axis, if it gets there. A little is left over for rounding.
+                let (from, to) = (a0.min(a1) - 1e-9, a0.max(a1) + 1e-9);
+                let quarter = PI / 2.0;
+                for k in ((from / quarter).ceil() as i64)..=((to / quarter).floor() as i64) {
+                    match k.rem_euclid(4) {
+                        0 => hi.x = center.x + radius,
+                        1 => hi.y = center.y + radius,
+                        2 => lo.x = center.x - radius,
+                        _ => lo.y = center.y - radius,
+                    }
+                }
+                let spare = v2(1e-9, 1e-9) * (1.0 + radius);
+                (lo - spare, hi + spare)
+            }
         }
     }
 
@@ -653,13 +693,6 @@ impl Profile {
         }
         self.outer.check("outer")?;
         let outer_pieces = self.outer.pieces();
-        let bounds_of = |p: &Piece| -> (Vec2, Vec2) {
-            match *p {
-                Piece::Line(a, b) => (v2(a.x.min(b.x), a.y.min(b.y)), v2(a.x.max(b.x), a.y.max(b.y))),
-                // The whole circle, which is enough to rule things out.
-                Piece::Arc { center, radius, .. } => (center - v2(radius, radius), center + v2(radius, radius)),
-            }
-        };
         let bounds = |flat: &[(Vec2, Vec2, usize)]| {
             let (mut lo, mut hi) = (v2(f64::INFINITY, f64::INFINITY), v2(f64::NEG_INFINITY, f64::NEG_INFINITY));
             for &(a, _, _) in flat {
@@ -680,7 +713,7 @@ impl Profile {
             let (lo, hi) = boxes[i];
             let hole_pieces = h.pieces();
             for (outer_piece, _) in &outer_pieces {
-                let (low, high) = bounds_of(outer_piece);
+                let (low, high) = outer_piece.bounds();
                 if high.x < lo.x || low.x > hi.x || high.y < lo.y || low.y > hi.y {
                     continue;
                 }

@@ -19,6 +19,7 @@ mod filling;
 pub mod flat;
 pub mod fuzz;
 pub mod hash;
+pub mod gear;
 pub mod helix;
 pub mod import;
 pub mod loft;
