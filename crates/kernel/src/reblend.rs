@@ -42,12 +42,13 @@ fn outside(body: &Body, f: usize, p: Vec3) -> f64 {
     if body.faces[f].flipped { -s } else { s }
 }
 
-/// The faces that round an edge between two walls with one radius all along.
-pub(crate) fn rounds(body: &Body) -> Vec<Round> {
+/// Those of some faces that round an edge between two walls with one radius all along.
+pub(crate) fn rounds(body: &Body, faces: &[usize]) -> Vec<Round> {
     let uses = body.edge_uses();
     let index = Index::new(body);
-    (0..body.faces.len())
-        .filter_map(|f| {
+    faces
+        .iter()
+        .filter_map(|&f| {
             let mut walls: Vec<usize> = Vec::new();
             for c in body.faces[f].loops.iter().flatten() {
                 let edge = &body.edges[c.edge];
@@ -106,11 +107,13 @@ pub(crate) fn rounds(body: &Body) -> Vec<Round> {
         .collect()
 }
 
-/// Moves a part with a rounded edge, as the top of this file says. `offset` moves the part without it.
-pub(crate) fn offset(body: &Body, distances: &[f64], offset: &dyn Fn(&Body, &[f64]) -> Result<Body>) -> Result<Body> {
+/// Moves a part with a rounded edge, as the top of this file says: one of the faces `among`, if there are any to go by.
+/// `offset` moves the part without it.
+pub(crate) fn offset(body: &Body, distances: &[f64], among: Option<&[usize]>, offset: &dyn Fn(&Body, &[f64]) -> Result<Body>) -> Result<Body> {
     let moves_as_one = |r: &Round| r.walls.iter().all(|&g| (distances[g] - distances[r.face]).abs() < TOL);
-    let mut last = refuse("there's none with the same radius all along that moves with both its walls");
-    for round in rounds(body).iter().filter(|r| distances[r.face] != 0.0 && moves_as_one(r)).take(2) {
+    let mut last = refuse("there's none in the way with the same radius all along that moves with both its walls");
+    let faces: Vec<usize> = (0..body.faces.len()).filter(|f| among.is_none_or(|a| a.contains(f))).collect();
+    for round in rounds(body, &faces).iter().filter(|r| distances[r.face] != 0.0 && moves_as_one(r)).take(2) {
         match one(body, distances, round, offset) {
             Ok(done) => return Ok(done),
             Err(why) => last = why,

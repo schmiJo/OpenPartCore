@@ -195,7 +195,7 @@ impl<'a> Rail<'a> {
             q -= na * ((da * own - db * g) / det) + nb * ((db * own - da * g) / det);
         }
         if height(a, q).abs().max(height(b, q).abs()) > 0.1 * TOL {
-            return Err(Error::InvalidInput("an edge can't be followed onto the new surfaces: they may have stopped meeting there".to_string()));
+            return Err(Error::InvalidInput(format!("an edge can't be followed onto the new surfaces near ({:.3}, {:.3}, {:.3}): they may have stopped meeting there", p.x, p.y, p.z)));
         }
         Ok(q)
     }

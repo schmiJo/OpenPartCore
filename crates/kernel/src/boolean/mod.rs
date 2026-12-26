@@ -157,6 +157,14 @@ pub fn boolean_with(a: &Body, b: &Body, op: BoolOp, checks: Checks) -> Result<Bo
     run(a, b, Plan::Solids(op, checks)).map_err(|why| near_touch::explained(a, b, why).unwrap_or_else(|why| settle::explained(a, b, why)))
 }
 
+/// Subtracts a body whose surface comes nowhere near the other's, as is known already, so that no face or edge has to be
+/// looked for on the other body's faces. Everything after that is the same, and so is what comes out.
+pub(crate) fn subtract_apart(a: &Body, b: &Body) -> Result<Body> {
+    a.needs_solid("a Boolean")?;
+    b.needs_solid("a Boolean")?;
+    run_from(a, b, Plan::Solids(BoolOp::Subtract, Checks::Full), true)
+}
+
 /// Which part of a sheet a trim keeps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Keep {
@@ -298,6 +306,11 @@ enum Plan {
 }
 
 fn run(a: &Body, b: &Body, plan: Plan) -> Result<Body> {
+    run_from(a, b, plan, false)
+}
+
+/// `apart` says that the two surfaces are known not to meet.
+fn run_from(a: &Body, b: &Body, plan: Plan, apart: bool) -> Result<Body> {
     for p in a.vertices.iter().chain(&b.vertices) {
         // Written so that a NaN fails too.
         if !(p.x.abs().max(p.y.abs()).max(p.z.abs()) <= MAX_COORD) {
@@ -321,7 +334,7 @@ fn run(a: &Body, b: &Body, plan: Plan) -> Result<Body> {
         splits[s] =
             bodies[s].edges.iter().map(|e| vec![(e.t0, vertex_map[s][e.v0]), (e.t1, vertex_map[s][e.v1])]).collect();
     }
-    for s in 0..2 {
+    for s in if apart { 0..0 } else { 0..2 } {
         let other = 1 - s;
         for (i, e) in bodies[s].edges.iter().enumerate() {
             let bx = index[s].edge_boxes[i].inflated(2.0 * TOL);
@@ -440,7 +453,7 @@ fn run(a: &Body, b: &Body, plan: Plan) -> Result<Body> {
     let near_b = index[1].bounds.inflated(4.0 * TOL);
     for fa in 0..a.faces.len() {
         // Each face's quick box first, so a face far from the other body is never bounded closely.
-        if !index[0].face_box_overlaps(fa, &near_b) {
+        if apart || !index[0].face_box_overlaps(fa, &near_b) {
             continue;
         }
         let ba = index[0].face_box(fa).inflated(4.0 * TOL);
