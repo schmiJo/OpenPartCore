@@ -285,14 +285,37 @@ fn moving(sheet: &Body, d: f64, reach: Option<f64>, flat: bool) -> std::result::
             }
             if let Some(w) = shared_plane(sheet, &uses, a, b) {
                 for e in [a, b] {
-                    paths[e].wall = Some(w.clone());
-                    paths[e].curve = None;
+                    for e in straight_on(sheet, &uses, v, e) {
+                        paths[e].wall = Some(w.clone());
+                        paths[e].curve = None;
+                    }
                 }
             }
         }
     }
     let moved = vec![true; sheet.faces.len()];
     Ok(Move { body: sheet, surfaces, moved, paths, starts, what: WHAT })
+}
+
+/// A boundary edge that starts at `v`, and those that carry on from it along the same line: a straight boundary can be in
+/// pieces, where something else meets it, and they all stand on one wall.
+fn straight_on(sheet: &Body, uses: &Uses, v: usize, e: usize) -> Vec<usize> {
+    let mut run = vec![e];
+    let Curve::Line { origin, dir } = sheet.edges[e].curve else { return run };
+    let (mut v, mut e) = (v, e);
+    loop {
+        let edge = &sheet.edges[e];
+        v = if edge.v0 == v { edge.v1 } else { edge.v0 };
+        let here: Vec<usize> = (0..sheet.edges.len()).filter(|x| *x != e && (sheet.edges[*x].v0 == v || sheet.edges[*x].v1 == v)).collect();
+        let [next] = here[..] else { return run };
+        let on_line = |p: Vec3| (p - origin).cross(dir).norm() <= TOL * dir.norm();
+        let more = &sheet.edges[next];
+        if run.contains(&next) || uses[next].len() != 1 || !matches!(more.curve, Curve::Line { .. }) || !on_line(sheet.vertices[more.v0]) || !on_line(sheet.vertices[more.v1]) {
+            return run;
+        }
+        run.push(next);
+        e = next;
+    }
 }
 
 /// The plane that two edges are both in, if there's one and it crosses the faces they bound.
