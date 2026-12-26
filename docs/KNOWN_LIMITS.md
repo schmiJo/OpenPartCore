@@ -543,6 +543,12 @@ These move a body's surfaces, so they are exact.
     36 cases tried with a radius below the wall's thickness, and in none with one above it.
   - **Some closed shells with the round end's rim filleted,** 16 of the 27 tried: the fillet there is four faces in a ring,
     which are given up together or not at all.
+- **A refused offset or shell is refused soon, since 2026-12-26.** Whatever stopped it, every fillet was taken off to try
+  without it, two at each step, and each of those parts was refused and taken apart in turn, so the work multiplied with
+  every fillet: a lofted grip on a foot with four rounded corners took over ten minutes to be refused. A fillet is only
+  taken off now if it's at the place that stopped the change, a piece that was refused isn't tried again, and one offset
+  moves at most 40 parts and pieces in all, counted, so the answer doesn't depend on the machine. The most that anything in
+  the tests and fuzzers took to build was 20. Refusals name the place, and the kinds of face that meet there.
 - **An offset or shell of a loft whose side edges go from sharp to smooth is right, since 2026-12-23.** The `nozzle` demo's
   loft, rectangle through circle to ellipse, taken out 0.25, used to come out with a volume of 84101.7, 1% high, and
   shelling a square-to-round duct was refused. Toward the round end the moved side faces come near tangent, and a point on

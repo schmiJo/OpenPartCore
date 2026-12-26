@@ -42,17 +42,95 @@ fn refuse(what: String) -> Error {
     Error::InvalidInput(what)
 }
 
-/// What stopped a change, and which faces or edges it came down to, if any.
+/// What stopped a change, and which faces or edges it came down to, if any, for `heal` to take off. `at` is the faces at the
+/// place it stopped at, where that's known, whether or not taking them off would help.
 struct Stuck {
     why: Error,
     faces: Vec<usize>,
     edges: Vec<usize>,
+    at: Vec<usize>,
 }
 
 impl From<Error> for Stuck {
     fn from(why: Error) -> Stuck {
-        Stuck { why, faces: Vec::new(), edges: Vec::new() }
+        Stuck { why, faces: Vec::new(), edges: Vec::new(), at: Vec::new() }
     }
+}
+
+impl Stuck {
+    /// Something that went wrong at an edge, which its message gets to say, if it doesn't say where already.
+    fn at_edge(body: &Body, uses: &[Vec<(usize, usize, usize, bool)>], e: usize, why: Error) -> Stuck {
+        let at: Vec<usize> = uses[e].iter().map(|u| u.0).collect();
+        let kinds: Vec<&str> = at.iter().map(|&f| body.faces[f].surface.name()).collect();
+        let place = format!("at the edge {} between a {}", near(body.edges[e].eval_mid()), kinds.join(" and a "));
+        Stuck { why: placed(why, &place), at, ..Stuck::from(Error::Internal(String::new())) }
+    }
+}
+
+/// A place, for a refusal to name.
+fn near(p: Vec3) -> String {
+    format!("near ({:.3}, {:.3}, {:.3})", p.x, p.y, p.z)
+}
+
+/// A refusal with the place it's about added, unless it names one already.
+fn placed(why: Error, place: &str) -> Error {
+    let add = |s: String| if s.contains("near (") { s } else { format!("{s}, {place}") };
+    match why {
+        Error::InvalidInput(s) => Error::InvalidInput(add(s)),
+        Error::Unsupported(s) => Error::Unsupported(add(s)),
+        Error::NearDegenerate(s) => Error::NearDegenerate(add(s)),
+        Error::Internal(s) => Error::Internal(add(s)),
+        other => other,
+    }
+}
+
+/// Why a part couldn't be changed by moving its faces where they are, and which of its faces that came down to: those at
+/// the place it stopped, and any that had been taken off by then. None if it isn't known.
+struct Stopped {
+    why: Error,
+    at: Option<Vec<usize>>,
+}
+
+impl From<Error> for Stopped {
+    fn from(why: Error) -> Stopped {
+        Stopped { why, at: None }
+    }
+}
+
+impl From<Stopped> for Error {
+    fn from(stopped: Stopped) -> Error {
+        stopped.why
+    }
+}
+
+impl From<Stopped> for Stuck {
+    fn from(stopped: Stopped) -> Stuck {
+        Stuck { at: stopped.at.unwrap_or_default(), ..Stuck::from(stopped.why) }
+    }
+}
+
+/// What a check of a body found wrong with it, with the place and the faces there. The checks name a face or an edge by its
+/// number, which says nothing to whoever asked for the change.
+fn unsound(body: &Body, what: &str, found: &str) -> Stopped {
+    let numbered = |kind: &str, count: usize| {
+        let i = found.find(kind)? + kind.len();
+        found[i..].chars().take_while(char::is_ascii_digit).collect::<String>().parse::<usize>().ok().filter(|&n| n < count)
+    };
+    let (edge, face) = (numbered("edge ", body.edges.len()), numbered("face ", body.faces.len()));
+    let (at, place) = match (edge, face) {
+        (Some(e), _) => (body.edge_uses()[e].iter().map(|u| u.0).collect(), body.edges[e].eval_mid()),
+        (None, Some(f)) => {
+            let around = boundary_samples(body, f);
+            (vec![f], around.iter().fold(Vec3::ZERO, |sum, p| sum + *p) / around.len().max(1) as f64)
+        }
+        (None, None) => return refuse(format!("{what}: {found}")).into(),
+    };
+    Stopped { why: refuse(format!("{what} {}: {found}", near(place))), at: Some(at) }
+}
+
+/// That a changed body is a valid solid.
+fn sound(body: &Body) -> std::result::Result<(), Stopped> {
+    validate(body).map(|_| ()).map_err(|defects| unsound(body, "the result isn't a valid solid", &defects.join("; ")))
 }
 
 /// Whether two faces meet convex, concave or smoothly along an edge, by its middle.
@@ -156,7 +234,7 @@ fn surviving(
     attempt: &mut dyn FnMut(&Body, &[usize]) -> std::result::Result<Body, Stuck>,
     closes: &dyn Fn(usize, bool) -> bool,
     went: &dyn Fn(&Body, usize, &[Vec3]) -> Result<()>,
-) -> Result<Body> {
+) -> std::result::Result<Body, Stopped> {
     let mut current = body.clone();
     let mut from: Vec<usize> = (0..body.faces.len()).collect();
     let mut healed = false;
@@ -168,16 +246,22 @@ fn surviving(
                     return Ok(done);
                 }
                 for (f, points) in &removed {
-                    went(&done, *f, points)?;
+                    went(&done, *f, points).map_err(|why| Stopped { why, at: Some(removed.iter().map(|r| r.0).collect()) })?;
                 }
                 let tidy = simplify(done)?;
-                validate(&tidy).map_err(|defects| refuse(format!("the result isn't a valid solid: {}", defects.join("; "))))?;
+                sound(&tidy)?;
                 return Ok(tidy);
             }
             Err(stuck) => {
                 let closes_here = |f: usize, convex: bool| closes(from[f], convex);
                 let Some((next, kept)) = heal(&current, &stuck, &closes_here) else {
-                    return Err(stuck.why);
+                    let uses = current.edge_uses();
+                    let mut at = stuck.at;
+                    at.extend(&stuck.faces);
+                    at.extend(stuck.edges.iter().flat_map(|&e| uses[e].iter().map(|u| u.0)));
+                    let known = !at.is_empty();
+                    let at = at.into_iter().map(|f| from[f]).chain(removed.iter().map(|r| r.0)).collect();
+                    return Err(Stopped { why: stuck.why, at: known.then_some(at) });
                 };
                 let index = Index::new(&current);
                 for f in 0..current.faces.len() {
@@ -191,7 +275,7 @@ fn surviving(
             }
         }
     }
-    Err(refuse("too many faces gave way one after the other".to_string()))
+    Err(refuse("too many faces gave way one after the other".to_string()).into())
 }
 
 /// Refuses walls that have crossed: a point of a moved face that has ended up nearer another face of the part than that
@@ -728,7 +812,7 @@ pub(crate) fn curve_between(s: &Surface, other: &Surface, a: Vec3, b: Vec3, midd
     let mut points = Vec::with_capacity(samples.len() + 2);
     points.push(a);
     for p in samples {
-        points.push(refine_on_two(s, other, *p).ok_or_else(|| refuse("an edge can't be followed onto the new surfaces: they may have stopped meeting there".to_string()))?);
+        points.push(refine_on_two(s, other, *p).ok_or_else(|| refuse(format!("an edge can't be followed onto the new surfaces {}: they may have stopped meeting there", near(*p))))?);
     }
     points.push(b);
     let curve = ssi::sampled_from_points(points, s, other)?;
@@ -811,7 +895,7 @@ fn with_surfaces(body: &Body, surfaces: &[Surface], tangent_map: TangentMap<'_>,
     let size = body.rough_size();
     for (e, edge) in body.edges.iter().enumerate() {
         if uses[e].len() != 2 {
-            return Err(Error::Unsupported("an edge used by other than two faces can't be moved".into()).into());
+            return Err(Stuck::at_edge(body, &uses, e, Error::Unsupported("an edge used by other than two faces can't be moved".into())));
         }
         if given.ridges.contains(&e) || matches!(given.along.get(&e), Some(Along::On(_))) {
             continue;
@@ -828,7 +912,7 @@ fn with_surfaces(body: &Body, surfaces: &[Surface], tangent_map: TangentMap<'_>,
                 let (near, all) = near_tangent(edge, &body.faces[f].surface, &body.faces[g].surface, TANGENT);
                 if near && !all {
                     if (moves(f) - moves(g)).abs() > TOL {
-                        return Err(refuse("two faces that come near tangent along an edge can't move by different distances".to_string()).into());
+                        return Err(Stuck::at_edge(body, &uses, e, refuse("two faces that come near tangent along an edge can't move by different distances".to_string())));
                     }
                     tangent[e] = false;
                     let old = [f, g].map(|h| (&body.faces[h].surface, body.faces[h].flipped));
@@ -860,10 +944,11 @@ fn with_surfaces(body: &Body, surfaces: &[Surface], tangent_map: TangentMap<'_>,
     let mut tangent_curves: Vec<Option<Curve>> = vec![None; body.edges.len()];
     for e in 0..body.edges.len() {
         if tangent[e] {
-            tangent_curves[e] = Some(curve_for_tangent(e)?);
+            tangent_curves[e] = Some(curve_for_tangent(e).map_err(|why| Stuck::at_edge(body, &uses, e, why))?);
         }
     }
     // Vertices.
+    let no_corner = |v: usize, edges: &[usize]| Stuck { edges: edges.to_vec(), ..Stuck::from(refuse(format!("the new surfaces no longer meet at the corner {}", near(body.vertices[v])))) };
     let mut at_vertex: Vec<Vec<usize>> = vec![Vec::new(); body.vertices.len()];
     for (e, edge) in body.edges.iter().enumerate() {
         at_vertex[edge.v0].push(e);
@@ -890,7 +975,7 @@ fn with_surfaces(body: &Body, surfaces: &[Surface], tangent_map: TangentMap<'_>,
             let others: Vec<Surface> = faces.iter().filter(|&&f| f != uses[e][0].0 && f != uses[e][1].0).map(|&f| surfaces[f].clone()).collect();
             let p = point_along(c, tangent_map(e, body.vertices[v])?, &others);
             if faces.iter().any(|&f| surfaces[f].sdf(p).abs() > 10.0 * TOL) {
-                return Err(Stuck { why: refuse("the new surfaces no longer meet at a corner".to_string()), faces: Vec::new(), edges: edges.clone() });
+                return Err(no_corner(v, edges));
             }
             vertices[v] = p;
             continue;
@@ -937,11 +1022,11 @@ fn with_surfaces(body: &Body, surfaces: &[Surface], tangent_map: TangentMap<'_>,
             }
             None => match point_on_surfaces(&list, start) {
                 Some(p) => p,
-                None => return Err(Stuck { why: refuse("the new surfaces no longer meet at a corner".to_string()), faces: Vec::new(), edges: edges.clone() }),
+                None => return Err(no_corner(v, edges)),
             },
         };
         if list.iter().any(|s| s.sdf(vertices[v]).abs() > 10.0 * TOL) {
-            return Err(Stuck { why: refuse("the new surfaces no longer meet at a corner".to_string()), faces: Vec::new(), edges: edges.clone() });
+            return Err(no_corner(v, edges));
         }
     }
     // An edge that has shrunk away or turned round means a face has gone.
@@ -959,7 +1044,8 @@ fn with_surfaces(body: &Body, surfaces: &[Surface], tangent_map: TangentMap<'_>,
         })
         .collect();
     if !turned.is_empty() {
-        return Err(Stuck { why: refuse("an edge shrinks away or turns round: the change is too big for the part's shape".to_string()), faces: Vec::new(), edges: turned });
+        let place = near(body.edges[turned[0]].eval_mid());
+        return Err(Stuck { edges: turned, ..Stuck::from(refuse(format!("the edge {place} shrinks away or turns round: the change is too big for the part's shape"))) });
     }
     // Edges.
     let mut out = Body { vertices, ..Body::default() };
@@ -967,7 +1053,7 @@ fn with_surfaces(body: &Body, surfaces: &[Surface], tangent_map: TangentMap<'_>,
         let (f, g) = (uses[e][0].0, uses[e][1].0);
         let (a, b) = (out.vertices[edge.v0], out.vertices[edge.v1]);
         if let Some(rail) = &rails[e] {
-            let (curve, t0, t1) = rail.curve(a, b)?;
+            let (curve, t0, t1) = rail.curve(a, b).map_err(|why| Stuck::at_edge(body, &uses, e, why))?;
             out.edges.push(Edge { curve, t0, t1, v0: edge.v0, v1: edge.v1 });
             continue;
         }
@@ -984,14 +1070,14 @@ fn with_surfaces(body: &Body, surfaces: &[Surface], tangent_map: TangentMap<'_>,
                     _ => fitted(c, a, b, middle),
                 },
             };
-            let (curve, t0, t1) = found.ok_or_else(|| refuse("an edge that runs to where a neck closes doesn't reach its other end".to_string()))?;
+            let (curve, t0, t1) = found.ok_or_else(|| Stuck::at_edge(body, &uses, e, refuse("an edge that runs to where a neck closes doesn't reach its other end".to_string())))?;
             out.edges.push(Edge { curve, t0, t1, v0: edge.v0, v1: edge.v1 });
             continue;
         }
         let (curve, t0, t1) = match &tangent_curves[e] {
-            Some(c) => fitted(c, a, b, tangent_map(e, edge.eval_mid())?).filter(|f| f.0.eval(f.1).dist(a) <= TOL && f.0.eval(f.2).dist(b) <= TOL).or_else(|| spliced(c, a, b)).ok_or_else(|| refuse("a smooth edge didn't fit its new corners".to_string()))?,
+            Some(c) => fitted(c, a, b, tangent_map(e, edge.eval_mid())?).filter(|f| f.0.eval(f.1).dist(a) <= TOL && f.0.eval(f.2).dist(b) <= TOL).or_else(|| spliced(c, a, b)).ok_or_else(|| Stuck::at_edge(body, &uses, e, refuse("a smooth edge didn't fit its new corners".to_string())))?,
             None => {
-                let (c, t0, t1) = rebuilt_curve(edge, &surfaces[f], &surfaces[g], same[e], a, b)?;
+                let (c, t0, t1) = rebuilt_curve(edge, &surfaces[f], &surfaces[g], same[e], a, b).map_err(|why| Stuck::at_edge(body, &uses, e, why))?;
                 // The same goes for a curve traced on a moved surface: fitted once, within the tolerance, if it can be.
                 let moved = [f, g].iter().any(|&h| matches!(&surfaces[h], Surface::Free { patch, .. } if patch.offset() != 0.0));
                 if moved { sampled_as_spline(&c, t0, t1).unwrap_or((c, t0, t1)) } else { (c, t0, t1) }
@@ -1004,16 +1090,17 @@ fn with_surfaces(body: &Body, surfaces: &[Surface], tangent_map: TangentMap<'_>,
         out.faces[i].origin = face.origin.clone();
     }
     out.shells = body.shells.clone();
-    validate(&out).map_err(|defects| refuse(format!("the result isn't a valid solid: {}", defects.join("; "))))?;
+    sound(&out)?;
     Ok(out)
 }
 
 /// Whether a result meshes into a closed surface, which a change too big for the part's shape often doesn't.
-fn meshes_closed(body: &Body) -> Result<()> {
+fn meshes_closed(body: &Body) -> std::result::Result<(), Stopped> {
     let check = crate::tess::tessellate(body, &crate::tess::TessParams::for_size(body.aabb().diagonal()))
-        .map_err(|why| refuse(format!("the result doesn't mesh, as a face's edges cross each other, so the change is too big for the part's shape: {why}")))?;
-    if check.open_edge_count() > 0 {
-        return Err(refuse("the result doesn't mesh into a closed surface: the change is too big for the part's shape".to_string()));
+        .map_err(|why| unsound(body, "the result doesn't mesh, as a face's edges cross each other, so the change is too big for the part's shape", &why.to_string()))?;
+    if let Some((p, _)) = check.open_edges().first() {
+        let at = (0..body.faces.len()).filter(|&f| body.face_aabb(f).inflated(1e-3).contains(*p) && body.faces[f].surface.sdf(*p).abs() < 1e-3).collect();
+        return Err(Stopped { why: refuse(format!("the result doesn't mesh into a closed surface {}: the change is too big for the part's shape", near(*p))), at: Some(at) });
     }
     Ok(())
 }
@@ -1028,19 +1115,74 @@ pub fn offset_faces(body: &Body, distances: &[f64]) -> Result<Body> {
     if distances.iter().any(|d| !d.is_finite() || d.abs() > MAX_COORD) {
         return Err(refuse("an offset distance must be a sensible number".to_string()));
     }
-    // A budget of cuts across necks for this whole offset, however deep it goes, kept apart from any offset this is inside.
+    offset_in_tries(body, distances).0
+}
+
+/// An offset, and how many parts and pieces it moved to get there.
+fn offset_in_tries(body: &Body, distances: &[f64]) -> (Result<Body>, usize) {
+    // A budget of cuts across necks and of tries for this whole offset, however deep it goes, kept apart from any offset this
+    // is inside.
     let before = NECK_CUTS_LEFT.with(|left| left.replace(MOST_NECK_CUTS));
+    let tries = TRIES_LEFT.with(|left| left.replace(MOST_TRIES));
+    let refused = REFUSED.with(|list| list.take());
     let out = offset_within(body, distances, 0);
     NECK_CUTS_LEFT.with(|left| left.set(before));
-    out
+    let left = TRIES_LEFT.with(|left| left.replace(tries));
+    REFUSED.with(|list| list.replace(refused));
+    (out, MOST_TRIES - left)
 }
 
 /// How many cuts across a neck one offset may try in all: each moves both sides again, and on a curved part with a
 /// feature, unlimited, they took over ten minutes to be refused, where without them it's refused in twenty seconds.
 const MOST_NECK_CUTS: usize = 4;
 
+/// How many parts and pieces one offset may move in all. Every way of getting past a refusal moves simpler parts, and each of
+/// those can be refused and have ways of its own, so without this the tries multiply with every feature a part has.
+const MOST_TRIES: usize = 40;
+
 thread_local! {
     static NECK_CUTS_LEFT: std::cell::Cell<usize> = const { std::cell::Cell::new(MOST_NECK_CUTS) };
+    static TRIES_LEFT: std::cell::Cell<usize> = const { std::cell::Cell::new(MOST_TRIES) };
+    /// The pieces this offset has been refused for.
+    static REFUSED: std::cell::RefCell<Vec<Refused>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A piece of a part that couldn't be moved, and how deep in it was, as one further in has fewer ways left to try. The same
+/// piece comes up again and again: two features taken off in either order leave the same part, and one that isn't what's in
+/// the way leaves what is.
+struct Refused {
+    piece: Body,
+    distances: Vec<f64>,
+    depth: usize,
+    why: Error,
+}
+
+/// Whether two parts are the same and move the same, whatever order their faces, edges and corners are in.
+fn same_move(a: &Body, da: &[f64], b: &Body, db: &[f64]) -> bool {
+    if (a.faces.len(), a.edges.len(), a.vertices.len()) != (b.faces.len(), b.edges.len(), b.vertices.len()) {
+        return false;
+    }
+    let outline = |body: &Body, f: usize| -> Vec<Vec3> { body.faces[f].loops.iter().flatten().flat_map(|c| [0.0, 0.25, 0.5, 0.75].map(|s| body.coedge_point(*c, s))).collect() };
+    let same_face = |f: usize, g: usize| {
+        let (x, y) = (&a.faces[f], &b.faces[g]);
+        if x.tag != y.tag || x.flipped != y.flipped || da[f] != db[g] || x.loops.iter().map(Vec::len).ne(y.loops.iter().map(Vec::len)) || !same_surface(&x.surface, &y.surface) {
+            return false;
+        }
+        let (p, q) = (outline(a, f), outline(b, g));
+        p.iter().all(|p| q.iter().any(|q| p.dist(*q) <= TOL)) && q.iter().all(|q| p.iter().any(|p| p.dist(*q) <= TOL))
+    };
+    let mut free = vec![true; b.faces.len()];
+    (0..a.faces.len()).all(|f| match (0..b.faces.len()).find(|&g| free[g] && same_face(f, g)) {
+        Some(g) => {
+            free[g] = false;
+            true
+        }
+        None => false,
+    })
+}
+
+fn same_surface(a: &Surface, b: &Surface) -> bool {
+    a == b || ssi::coincident(a, b, 1.0).is_some()
 }
 
 /// How many times over a part gets taken apart, and how many ways of doing that get tried each time.
@@ -1052,6 +1194,26 @@ const MOST_NECK_DEPTH: usize = 2;
 const MOST_NECKS: usize = 2;
 
 fn offset_within(body: &Body, distances: &[f64], depth: usize) -> Result<Body> {
+    let known = REFUSED.with(|list| list.borrow().iter().find(|r| r.depth <= depth && same_move(&r.piece, &r.distances, body, distances)).map(|r| r.why.clone()));
+    if let Some(why) = known {
+        return Err(why);
+    }
+    let left = TRIES_LEFT.with(|left| left.get());
+    if left == 0 {
+        return Err(refuse("as many ways of moving it in pieces have been tried as it's worth".to_string()));
+    }
+    TRIES_LEFT.with(|cell| cell.set(left - 1));
+    let out = offset_or_apart(body, distances, depth);
+    if let Err(why) = &out {
+        // Out of tries, it's what's left of them that refused it.
+        if depth > 0 && TRIES_LEFT.with(|left| left.get()) > 0 {
+            REFUSED.with(|list| list.borrow_mut().push(Refused { piece: body.clone(), distances: distances.to_vec(), depth, why: why.clone() }));
+        }
+    }
+    out
+}
+
+fn offset_or_apart(body: &Body, distances: &[f64], depth: usize) -> Result<Body> {
     // Walls exactly as far apart as they move in would meet, and moving them straight there leaves the two sides touching
     // along a face. Cut across them first, if they're a neck.
     if depth < MOST_NECK_DEPTH && touching_walls(body, distances) {
@@ -1064,7 +1226,7 @@ fn offset_within(body: &Body, distances: &[f64], depth: usize) -> Result<Body> {
     let check = depth == 0 || !both_ways(distances);
     match offset_directly(body, distances, check) {
         Ok(done) => Ok(done),
-        Err(why) => {
+        Err(Stopped { why, at }) => {
             if depth >= MOST_DEPTH {
                 return Err(why);
             }
@@ -1074,7 +1236,7 @@ fn offset_within(body: &Body, distances: &[f64], depth: usize) -> Result<Body> {
             let crossing = ["walls cross", "shrinks a curved face away"].iter().any(|s| why.to_string().contains(s));
             // Nor does taking a part apart help a fillet that has run out of walls to join.
             if !crossing {
-                if let Ok(done) = rounded_again(body, distances, depth) {
+                if let Ok(done) = rounded_again(body, distances, depth, at.as_deref()) {
                     return Ok(done);
                 }
             }
@@ -1108,10 +1270,12 @@ fn offset_within(body: &Body, distances: &[f64], depth: usize) -> Result<Body> {
 /// How a refusal that names a neck starts.
 const AT_A_NECK: &str = "the neck near ";
 
-/// Moves a part without one of its fillets, and rounds that edge again: see `reblend`.
-fn rounded_again(body: &Body, distances: &[f64], depth: usize) -> Result<Body> {
-    let done = crate::reblend::offset(body, distances, &|plain, moves| offset_within(plain, moves, depth + 1))?;
-    validate(&done).map_err(|defects| refuse(format!("the result isn't a valid solid: {}", defects.join("; "))))?;
+/// Moves a part without one of its fillets, and rounds that edge again: see `reblend`. That's only for a fillet that's in
+/// the way, one of the faces `at` the place moving the part stopped, if that's known. Without any other, it would stop there
+/// just the same.
+fn rounded_again(body: &Body, distances: &[f64], depth: usize, at: Option<&[usize]>) -> Result<Body> {
+    let done = crate::reblend::offset(body, distances, at, &|plain, moves| offset_within(plain, moves, depth + 1))?;
+    sound(&done)?;
     meshes_closed(&done)?;
     just_as_far(body, &done, distances)?;
     Ok(done)
@@ -1128,7 +1292,7 @@ fn by_its_outline(body: &Body, distances: &[f64]) -> Result<Body> {
 /// That a result made otherwise than by moving faces where they are is the one that moving them would give: nowhere nearer
 /// one of the part's faces than that face moves, and with nothing missing. Each point of a face, moved as far as the face
 /// is, is on the result unless something else of the part is nearer there.
-fn just_as_far(base: &Body, result: &Body, distances: &[f64]) -> Result<()> {
+fn just_as_far(base: &Body, result: &Body, distances: &[f64]) -> std::result::Result<(), Stopped> {
     let near = 1e-5;
     let index = Index::new(base);
     let boxes: Vec<Aabb> = (0..base.faces.len()).map(|f| base.face_aabb(f)).collect();
@@ -1148,7 +1312,7 @@ fn just_as_far(base: &Body, result: &Body, distances: &[f64]) -> Result<()> {
         // A wall moving in passes one moving out quite properly, as a cavity's walls pass the face it opens through. So a
         // place on one that moved in still has to be far enough from all the others that did, but not from one moving out.
         if too_near(*q, usize::MAX, near) && (one_way || !(moves_out(*q) || (moves_in(*q) && !too_near_any(*q, usize::MAX, near, true)))) {
-            return Err(refuse(format!("part of the result came out too near ({:.3}, {:.3}, {:.3})", q.x, q.y, q.z)));
+            return Err(refuse(format!("part of the result came out too near ({:.3}, {:.3}, {:.3})", q.x, q.y, q.z)).into());
         }
     }
     let moved = Index::new(result);
@@ -1175,6 +1339,7 @@ fn just_as_far(base: &Body, result: &Body, distances: &[f64]) -> Result<()> {
             short(f) && short(g) && edge.curve.closest(q, edge.t0, edge.t1).1 < 4.0 * distances[f].abs().max(distances[g].abs())
         })
     };
+    let at_face = |g: usize, why: String| Stopped { why: refuse(why), at: Some(vec![g]) };
     let farthest = distances.iter().fold(0.0f64, |m, d| m.max(d.abs()));
     for g in 0..base.faces.len() {
         let d = distances[g];
@@ -1196,7 +1361,7 @@ fn just_as_far(base: &Body, result: &Body, distances: &[f64]) -> Result<()> {
                 && !past_a_corner(p, p)
                 && moved.locate_in_body(p) != BodyLoc::Inside
             {
-                return Err(refuse(format!("the result stops short of a face it should reach past, near ({:.3}, {:.3}, {:.3})", p.x, p.y, p.z)));
+                return Err(at_face(g, format!("the result stops short of a face it should reach past, near ({:.3}, {:.3}, {:.3})", p.x, p.y, p.z)));
             }
             let q = p + base.faces[g].outward_normal(p) * d;
             // Only plain cases: nothing else near it, and no wall moving the other way that might cut it off.
@@ -1210,9 +1375,9 @@ fn just_as_far(base: &Body, result: &Body, distances: &[f64]) -> Result<()> {
             if plain && distance_to_surface(result, &moved, q) > near {
                 // A round dimple's mouth can close over before the rest of it has.
                 if d > 0.0 && moved.locate_in_body(q) == BodyLoc::Inside {
-                    return Err(refuse(format!("a hollow near ({:.3}, {:.3}, {:.3}) isn't used up at this distance, and would be filled in", q.x, q.y, q.z)));
+                    return Err(at_face(g, format!("a hollow near ({:.3}, {:.3}, {:.3}) isn't used up at this distance, and would be filled in", q.x, q.y, q.z)));
                 }
-                return Err(refuse(format!("part of the result went missing near ({:.3}, {:.3}, {:.3})", q.x, q.y, q.z)));
+                return Err(at_face(g, format!("part of the result went missing near ({:.3}, {:.3}, {:.3})", q.x, q.y, q.z)));
             }
         }
     }
@@ -1238,7 +1403,7 @@ fn past_its_necks(body: &Body, distances: &[f64], depth: usize) -> Result<Body> 
     } else {
         necks_cut(body, distances, depth)?
     };
-    validate(&result).map_err(|defects| refuse(format!("the result isn't a valid solid: {}", defects.join("; "))))?;
+    sound(&result)?;
     meshes_closed(&result)?;
     let d = distances[0];
     if distances.iter().all(|x| *x == d) {
@@ -1499,7 +1664,7 @@ fn apart_at(body: &Body, distances: &[f64], depth: usize, point: Vec3, normal: V
         [a, b] => crate::boolean::union(a, b)?,
         _ => unreachable!(),
     };
-    validate(&result).map_err(|defects| refuse(format!("the result isn't a valid solid: {}", defects.join("; "))))?;
+    sound(&result)?;
     meshes_closed(&result)?;
     let d = distances[0];
     if distances.iter().all(|x| *x == d) {
@@ -1607,7 +1772,7 @@ fn with_feature_apart(body: &Body, distances: &[f64], depth: usize, group: &[usi
     if result.faces.is_empty() {
         return Err(refuse("moving this far leaves nothing of the part".to_string()));
     }
-    validate(&result).map_err(|defects| refuse(format!("the result isn't a valid solid: {}", defects.join("; "))))?;
+    sound(&result)?;
     meshes_closed(&result)?;
     // Every point of the result's surface is still at least the distance from the part's, if everything moved one way.
     let d0 = distances[0];
@@ -1655,10 +1820,10 @@ fn moved_faces(body: &Body, distance: &dyn Fn(usize) -> f64) -> Vec<Result<Surfa
 }
 
 /// One way through, moving faces where they are, which is exact and keeps the most names.
-fn offset_directly(body: &Body, distances: &[f64], check: bool) -> Result<Body> {
+fn offset_directly(body: &Body, distances: &[f64], check: bool) -> std::result::Result<Body, Stopped> {
     // Moving out closes up what's concave, and moving in closes up what's convex.
     let closes = |f: usize, convex: bool| convex == (distances[f] < 0.0);
-    let went = std::cell::Cell::new(false);
+    let went = std::cell::RefCell::new(Vec::new());
     let done = surviving(
         body,
         &mut |current: &Body, from: &[usize]| {
@@ -1679,7 +1844,7 @@ fn offset_directly(body: &Body, distances: &[f64], check: bool) -> Result<Body> 
                 }
             }
             if let Some(why) = first {
-                return Err(Stuck { why, faces: gone, edges: Vec::new() });
+                return Err(Stuck { faces: gone, ..Stuck::from(why) });
             }
             let mut surfaces: Vec<Surface> = surfaces.into_iter().flatten().collect();
             let none = Given::default();
@@ -1701,24 +1866,30 @@ fn offset_directly(body: &Body, distances: &[f64], check: bool) -> Result<Body> 
                 Ok(p + now.faces[f].outward_normal(p) * distance_now(f))
             };
             let done = with_surfaces(now, &surfaces, &map, Some(&distance_now), given).map_err(|stuck| match &closed {
-                Some(c) => Stuck { why: stuck.why, faces: stuck.faces.iter().map(|&f| c.faces[f]).collect(), edges: stuck.edges.iter().filter_map(|&e| c.edges[e]).collect() },
+                Some(c) => Stuck {
+                    why: stuck.why,
+                    faces: stuck.faces.iter().map(|&f| c.faces[f]).collect(),
+                    edges: stuck.edges.iter().filter_map(|&e| c.edges[e]).collect(),
+                    at: stuck.at.iter().map(|&f| c.faces[f]).collect(),
+                },
                 None => stuck,
             })?;
             // A cut is no wall, and nothing has to be clear of it.
             walls_clear(current, &done, of, &|f| if current.faces[f].tag.feature == necks::CUT { 0.0 } else { distance(f) })?;
-            meshes_closed(&done)?;
+            meshes_closed(&done).map_err(|stopped| Stopped { at: stopped.at.map(|at| at.iter().map(|&f| of[f]).collect()), ..stopped })?;
             Ok(done)
         },
         &closes,
         &|result: &Body, f: usize, points: &[Vec3]| {
-            went.set(true);
+            went.borrow_mut().push(f);
             redundant(result, distances[f], points)
         },
     )?;
     // A face that went may have left a gap where some of it should still be, as well as standing in the way: a cone on a
     // block, whose narrow end goes, was taken off whole.
-    if went.get() && check {
-        just_as_far(body, &done, distances)?;
+    let went = went.into_inner();
+    if !went.is_empty() && check {
+        just_as_far(body, &done, distances).map_err(|stopped| Stopped { at: stopped.at.map(|at| at.into_iter().chain(went).collect()), ..stopped })?;
     }
     Ok(done)
 }
@@ -2156,6 +2327,51 @@ mod tests {
         crate::loft::loft(&[(&square, Frame::WORLD), (&square, top)], 1).unwrap()
     }
 
+    fn oval(a: f64, b: f64) -> crate::profile::Profile {
+        let round = Spline::ellipse_arc(Vec3::ZERO, Vec3::X, Vec3::Y, a, b, 0.0, TAU).unwrap();
+        crate::profile::Profile::new(crate::profile::PathBuilder::new(v2(a, 0.0)).spline_to(round).close())
+    }
+
+    /// A grip too flat to be moved in, on a foot with rounded corners. Those have nothing to do with it, so the refusal comes
+    /// without taking them off one after the other, in every order.
+    #[test]
+    fn a_refusal_does_not_try_every_fillet_in_every_order() {
+        let mut foot = box_of(60.0, 50.0, 20.0);
+        let corners: Vec<usize> = (0..foot.edges.len()).filter(|&e| (foot.edges[e].eval_mid().z - 10.0).abs() < 1e-9).collect();
+        foot = crate::blend::fillet(&foot, &corners, 8.0, 2).unwrap();
+        let up = |z: f64| Frame { origin: v3(30.0, 25.0, z), ..Frame::WORLD };
+        let grip = crate::loft::loft(&[(&oval(12.0, 4.0), up(15.0)), (&oval(11.0, 4.0), up(40.0)), (&oval(12.0, 4.5), up(70.0))], 3).unwrap();
+        let part = crate::boolean::union(&foot, &grip).unwrap();
+        let (done, tries) = offset_in_tries(&part, &vec![-2.0; part.faces.len()]);
+        let why = done.unwrap_err().to_string();
+        assert!(why.contains("near ("), "{why}");
+        assert!(tries < 8, "{tries} tries for: {why}");
+    }
+
+    /// However many ways there are to try, they come to an end, and a piece that's been refused isn't tried again.
+    #[test]
+    fn tries_are_counted_and_none_is_made_twice() {
+        let part = box_of(20.0, 20.0, 20.0);
+        let mut turned = part.clone();
+        turned.faces.reverse();
+        let (in_by_one, mut uneven) = (vec![-1.0; 6], vec![-1.0; 6]);
+        assert!(same_move(&part, &in_by_one, &turned, &in_by_one));
+        uneven[2] = -2.0;
+        assert!(!same_move(&part, &in_by_one, &turned, &uneven));
+        assert!(!same_move(&part, &in_by_one, &box_of(20.0, 20.0, 20.001), &in_by_one));
+        TRIES_LEFT.with(|left| left.set(0));
+        let why = offset_within(&part, &in_by_one, 1).unwrap_err().to_string();
+        assert!(why.contains("as many ways"), "{why}");
+        TRIES_LEFT.with(|left| left.set(1));
+        assert!(offset_within(&part, &in_by_one, 1).is_ok());
+        assert!(offset_faces(&part, &in_by_one).is_ok(), "an offset has tries of its own");
+        TRIES_LEFT.with(|left| left.set(MOST_TRIES));
+    }
+
+    fn box_of(x: f64, y: f64, z: f64) -> Body {
+        crate::build::box_solid(&Frame::WORLD, x, y, z, 1).unwrap()
+    }
+
     /// Cavities made wrong on purpose. The right one passes its open face nearer to it than that moves, which is allowed,
     /// but one breaking through a wall, leaving it thin, or stopping short of the open face isn't.
     #[test]
@@ -2173,9 +2389,9 @@ mod tests {
             assert!(part.faces[open[0]].outward_normal(part.aabb().max).dot(top) > 0.99);
             let distances: Vec<f64> = (0..part.faces.len()).map(|f| if open.contains(&f) { t } else { -t }).collect();
             let right = offset_faces(&part, &distances).unwrap();
-            assert_eq!(just_as_far(&part, &right, &distances).err().map(|e| e.to_string()), None, "{name}: the right cavity");
+            assert_eq!(just_as_far(&part, &right, &distances).err().map(|e| e.why.to_string()), None, "{name}: the right cavity");
             let refused = |wrong: &Body, what: &str, says: &str| {
-                let why = just_as_far(&part, wrong, &distances).expect_err(&format!("{name}: {what}")).to_string();
+                let why = just_as_far(&part, wrong, &distances).err().unwrap_or_else(|| panic!("{name}: {what}")).why.to_string();
                 assert!(why.contains(says), "{name}: {what}: {why}");
             };
             for (by, what) in [(1.0, "a wall left thin"), (2.99, "a wall all but gone"), (5.0, "a wall broken through")] {
