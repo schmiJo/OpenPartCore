@@ -643,7 +643,7 @@ fn up_to_next_with_a_hole_in_the_way_stops_at_the_surface_of_what_it_met() {
 }
 
 #[test]
-fn up_to_next_that_would_run_into_something_else_is_refused() {
+fn up_to_next_goes_round_something_in_front_of_a_slope() {
     // A slope that the sketch meets first low down, and a part that the slope, extended, would run the tool into.
     let mut doc = Document::new();
     let wedge = doc.add(Op::sketch(Placement::new(point3(-50.0, 100.0, 0.0), point3(0.0, -1.0, 0.0), point3(1.0, 0.0, 0.0)), vec![Region::new(Shape::polygon(vec![point(0.0, 30.0), point(100.0, 80.0), point(100.0, 100.0), point(0.0, 100.0)]))])).unwrap();
@@ -655,8 +655,9 @@ fn up_to_next_that_would_run_into_something_else_is_refused() {
     wide.circle([0.0, 0.0], 20.0);
     let s = sketch_on(&mut doc, Placement::xy(0.0), wide);
     doc.add(extrude_to(s, ExtrudeEnd::UpToNext, Mode::NewBody)).unwrap();
-    let why = failure(&mut doc);
-    assert!(why.contains("run into"), "{why}");
+    // Under the slope, at z = 55 + x / 2, less what's above the peg's end: 2 by 2 around x = 11.
+    let o = ok(&mut doc);
+    near(vol(&o.bodies.last().unwrap().body), PI * 400.0 * 55.0 - 4.0 * 10.5, 1e-5, "the slope, and the peg's end");
 }
 
 #[test]
@@ -1003,4 +1004,84 @@ fn a_free_form_face_isnt_extended_past_its_edges() {
     let mut doc = onto_a_twisted_top(-10.0, [4.0, 20.0], r#"{"type":"extrude","sketch":4,"end":"up_to_next","mode":"remove"}"#);
     let why = failure(&mut doc);
     assert!(why.contains("it starts outside the part"), "{why}");
+}
+
+// ----- Up to several faces at once -----
+
+/// A prism along y, from y = -50 to 50, of an outline in x and z.
+fn along_y(doc: &mut Document, outline: &[(f64, f64)]) -> FeatureId {
+    let points = outline.iter().map(|p| point(p.0, p.1)).collect();
+    let s = doc.add(Op::sketch(Placement::new(point3(0.0, 50.0, 0.0), point3(0.0, -1.0, 0.0), point3(1.0, 0.0, 0.0)), vec![Region::new(Shape::polygon(points))])).unwrap();
+    doc.add(Op::extrude(s, 0.0, 100.0, Mode::NewBody)).unwrap()
+}
+
+fn rectangle(a: [f64; 2], b: [f64; 2]) -> Sketch {
+    let mut s = Sketch::new();
+    let (p, q) = ([b[0], a[1]], [a[0], b[1]]);
+    let lines = [s.line(a, p), s.line(p, b), s.line(b, q), s.line(q, a)];
+    for k in 0..4 {
+        s.constrain(Rule::Coincident { a: lines[k].end(), b: lines[(k + 1) % 4].start() });
+    }
+    s
+}
+
+/// The volume of what an extrude down from `z` to the next face makes, as a new part.
+fn down_to_next(doc: &mut Document, z: f64, sketch: Sketch) -> f64 {
+    let before = ok(doc).bodies.len();
+    let s = sketch_on(doc, Placement::xy(z), sketch);
+    doc.add(backward(extrude_to(s, ExtrudeEnd::UpToNext, Mode::NewBody))).unwrap();
+    ok(doc).bodies[before..].iter().map(|b| vol(&b.body)).sum()
+}
+
+#[test]
+fn up_to_next_ends_on_both_flats_of_a_ridge_and_of_a_valley() {
+    // From z = 20 down onto a roof whose ridge is at x = 0, z = 10, falling by 0.5 to the left and 0.2 to the right.
+    let mut doc = Document::new();
+    along_y(&mut doc, &[(-20.0, -5.0), (20.0, -5.0), (20.0, 6.0), (0.0, 10.0), (-20.0, 0.0)]);
+    let got = down_to_next(&mut doc, 20.0, rectangle([-8.0, -10.0], [12.0, 10.0]));
+    near(got, 20.0 * (10.0 * 20.0 + 0.5 * 32.0 + 0.2 * 72.0), 1e-6, "over the ridge");
+    // The same with a valley.
+    let mut doc = Document::new();
+    along_y(&mut doc, &[(-20.0, -5.0), (20.0, -5.0), (20.0, 4.0), (0.0, 0.0), (-20.0, 10.0)]);
+    let got = down_to_next(&mut doc, 20.0, rectangle([-8.0, -10.0], [12.0, 10.0]));
+    near(got, 20.0 * (20.0 * 20.0 - 0.5 * 32.0 - 0.2 * 72.0), 1e-6, "into the valley");
+}
+
+#[test]
+fn up_to_next_ends_on_a_step_and_on_a_flat_next_to_a_cylinder() {
+    let mut doc = Document::new();
+    along_y(&mut doc, &[(-20.0, 0.0), (20.0, 0.0), (20.0, 4.0), (3.0, 4.0), (3.0, 9.0), (-20.0, 9.0)]);
+    let got = down_to_next(&mut doc, 20.0, rectangle([-8.0, -10.0], [12.0, 10.0]));
+    near(got, 20.0 * (11.0 * 11.0 + 9.0 * 16.0), 1e-6, "on a step");
+    // A plate with its top at z = 0 and a rod of radius 5 lying half in it.
+    let mut doc = Document::new();
+    doc.add(solid(60.0, 60.0, 10.0, [-30.0, -30.0, -10.0])).unwrap();
+    let rod = Placement::new(point3(0.0, -30.0, 0.0), point3(0.0, 1.0, 0.0), point3(1.0, 0.0, 0.0));
+    doc.add(Op::solid(Primitive::Cylinder { radius: 5.0.into(), height: 60.0.into() }, rod, Mode::Add)).unwrap();
+    let got = down_to_next(&mut doc, 20.0, rectangle([-10.0, -10.0], [12.0, 10.0]));
+    near(got, 20.0 * (22.0 * 20.0 - PI * 12.5), 1e-5, "over a rod on a plate");
+}
+
+#[test]
+fn up_to_next_makes_nothing_where_the_sketch_is_on_material_already() {
+    // The sketch lies on a block's top at z = 10, half of it out over a plate whose top is at z = 0.
+    for mode in [Mode::NewBody, Mode::Add] {
+        let mut doc = Document::new();
+        doc.add(solid(60.0, 60.0, 10.0, [-30.0, -30.0, -10.0])).unwrap();
+        doc.add(solid(20.0, 60.0, 10.0, [-20.0, -30.0, 0.0])).unwrap();
+        let before = total(&ok(&mut doc));
+        let s = sketch_on(&mut doc, Placement::xy(10.0), rectangle([-8.0, -10.0], [12.0, 10.0]));
+        doc.add(backward(extrude_to(s, ExtrudeEnd::UpToNext, mode))).unwrap();
+        near(total(&ok(&mut doc)) - before, 12.0 * 20.0 * 10.0, 1e-6, "only where there's room");
+    }
+}
+
+#[test]
+fn up_to_next_over_the_edge_of_a_ridge_says_that_some_never_meets_anything() {
+    let mut doc = Document::new();
+    along_y(&mut doc, &[(-20.0, -5.0), (20.0, -5.0), (20.0, 6.0), (0.0, 10.0), (-20.0, 0.0)]);
+    let s = sketch_on(&mut doc, Placement::xy(20.0), rectangle([-8.0, -10.0], [25.0, 10.0]));
+    doc.add(backward(extrude_to(s, ExtrudeEnd::UpToNext, Mode::NewBody))).unwrap();
+    let why = failure(&mut doc);
+    assert!(why.contains("never meets anything"), "{why}");
 }

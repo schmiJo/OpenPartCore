@@ -488,6 +488,8 @@ impl Fitted {
 /// their sides on the face they share cross, to where their other sides reach the third edge, which they do at one point
 /// when the corner is regular, as at a box's corner or the top of any upright wall.
 struct Mitre {
+    /// Whether it may be at a reflex corner so slight that neither chain gets past the other's wall.
+    slight: bool,
     vertex: usize,
     /// The face both chains run along, and the sharp edge between their other faces.
     shared: usize,
@@ -1806,8 +1808,15 @@ pub(crate) fn blend(body: &Body, edges: &[usize], kind: Kind, feature: u32) -> R
     blend_with(body, edges, kind, None, feature)
 }
 
+/// The same, also where two chains meet at a corner that hardly bends, inwards, as where a line leaves a circle it nearly
+/// touches. That's for where nothing else worked: this route goes on round such a corner to the next edge, where stopping
+/// square at it, as the exact one does, is what a part may have been built with.
+pub(crate) fn blend_round_slight_corners(body: &Body, edges: &[usize], kind: Kind, feature: u32) -> Result<Body> {
+    blend_chains(body, edges, kind, None, feature, true)
+}
+
 fn blend_with(body: &Body, edges: &[usize], kind: Kind, varying: Option<&Varying>, feature: u32) -> Result<Body> {
-    blend_chains(body, edges, kind, varying, feature).map_err(|why| {
+    blend_chains(body, edges, kind, varying, feature, false).map_err(|why| {
         // With one edge there's no doubt which it's about, whatever it was that failed.
         match edges {
             [only] if *only < body.edges.len() => why.at(body.edges[*only].eval_mid()),
@@ -1816,7 +1825,7 @@ fn blend_with(body: &Body, edges: &[usize], kind: Kind, varying: Option<&Varying
     })
 }
 
-fn blend_chains(body: &Body, edges: &[usize], kind: Kind, varying: Option<&Varying>, feature: u32) -> Result<Body> {
+fn blend_chains(body: &Body, edges: &[usize], kind: Kind, varying: Option<&Varying>, feature: u32, slight: bool) -> Result<Body> {
     let uses = body.edge_uses();
     let mut at_vertex: Vec<Vec<usize>> = vec![Vec::new(); body.vertices.len()];
     for (i, e) in body.edges.iter().enumerate() {
@@ -1863,6 +1872,9 @@ fn blend_chains(body: &Body, edges: &[usize], kind: Kind, varying: Option<&Varyi
         }
         (&with_phantoms, uses, at_vertex, Index::new(&with_phantoms))
     };
+    for m in &mut mitres {
+        m.slight = slight;
+    }
     let fitted: Vec<Fitted> = chains.iter().map(|chain| fit_chain(body, &index, chain, kind, laws.as_ref(), &uses, &at_vertex, &balls, &mitres, &pyramids).map_err(|e| e.at(chain.middle(body)))).collect::<Result<_>>()?;
     for m in &mut mitres {
         let corner = body.vertices[m.vertex];
@@ -2237,6 +2249,7 @@ fn corners_of(body: &Body, chains: &[Chain], kind: Kind, laws: Option<&Laws>, at
                 }
                 mitres.push(Mitre {
                     vertex: v,
+                    slight: false,
                     shared,
                     third_edge: third,
                     chains: [*a, *b],
@@ -3474,14 +3487,16 @@ fn fit_chain(
             // Into a mitre, as far as it might take to reach where the other chain's side crosses this one's, which at a
             // reflex corner is past the corner.
             let at_least = if matches!(start_end, Some(Finish::Mitre(..) | Finish::Pyramid(..))) { 4.0 * size } else { 0.0 };
-            (before, breaks_before) = extend(body, &solver, els[0].point(body, 0.0), els[0].tangent(body, 0.0), -step.min(size * 0.5).max(size * 0.05), a.third, stations[0].clone(), els[0].point(body, 0.5), kind, at_least).map_err(|e| e.at(els[0].point(body, 0.0)))?;
+            let slight = matches!(&start_end, Some(Finish::Mitre(k, _)) if mitres[*k].slight);
+            (before, breaks_before) = extend(body, &solver, els[0].point(body, 0.0), els[0].tangent(body, 0.0), -step.min(size * 0.5).max(size * 0.05), a.third, stations[0].clone(), els[0].point(body, 0.5), kind, at_least, slight).map_err(|e| e.at(els[0].point(body, 0.0)))?;
         }
         if let Some(Finish::Cut(z) | Finish::Mitre(_, z) | Finish::Pyramid(_, z)) = &finish_end {
             let l = els.len() - 1;
             let step = step_at(l);
             let solver = solver_past(&els[l], kind_at(l, 1.0));
             let at_least = if matches!(finish_end, Some(Finish::Mitre(..) | Finish::Pyramid(..))) { 4.0 * size } else { 0.0 };
-            (after, breaks_after) = extend(body, &solver, els[l].point(body, 1.0), els[l].tangent(body, 1.0), step.min(size * 0.5).max(size * 0.05), z.third, stations[stations.len() - 1].clone(), els[l].point(body, 0.5), kind, at_least).map_err(|e| e.at(els[l].point(body, 1.0)))?;
+            let slight = matches!(&finish_end, Some(Finish::Mitre(k, _)) if mitres[*k].slight);
+            (after, breaks_after) = extend(body, &solver, els[l].point(body, 1.0), els[l].tangent(body, 1.0), step.min(size * 0.5).max(size * 0.05), z.third, stations[stations.len() - 1].clone(), els[l].point(body, 0.5), kind, at_least, slight).map_err(|e| e.at(els[l].point(body, 1.0)))?;
         }
         let lead = before.len();
         // Where on the chain's edges the stretch after a station is.
@@ -3708,7 +3723,7 @@ struct Ridden {
 /// matters into a mitre, which keeps some of what's past the end, so those are looked for only when `at_least` asks to
 /// go some way past.
 #[allow(clippy::too_many_arguments)]
-fn extend(body: &Body, solver: &Solver, from: Vec3, travel: Vec3, step: f64, third: usize, first: Station, inside: Vec3, kind: Kind, at_least: f64) -> Result<(Vec<Station>, Vec<usize>)> {
+fn extend(body: &Body, solver: &Solver, from: Vec3, travel: Vec3, step: f64, third: usize, first: Station, inside: Vec3, kind: Kind, at_least: f64, slight: bool) -> Result<(Vec<Station>, Vec<usize>)> {
     let c = &body.faces[third];
     let near_side = c.surface.sdf(inside);
     let points = |s: &Station| -> Vec<Vec3> { s.section.iter().map(|q| q.point()).chain([s.mid]).collect() };
@@ -3736,6 +3751,19 @@ fn extend(body: &Body, solver: &Solver, from: Vec3, travel: Vec3, step: f64, thi
     let mut was = within(&first);
     let mut passed = 0;
     let enough = |passed: usize, count: usize| passed >= 2 && count >= 3;
+    // Into a mitre at a slight reflex corner (`slight`) it never gets past the third face, which is nearly in line with it, and doesn't
+    // have to: the other chain is what cuts it, not far past the corner. So as far as was asked for will do, or as far as
+    // there's a ball. Whether they meet within that is seen where they're cut.
+    let mut far_enough: Option<usize> = None;
+    let reached = |mut out: Vec<Station>, mut breaks: Vec<usize>, far_enough: Option<usize>| -> Option<(Vec<Station>, Vec<usize>)> {
+        if !slight || out.len() < 3 {
+            return None;
+        }
+        out.truncate(far_enough.unwrap_or(out.len()).max(3));
+        // A fit needs some way after where it starts afresh, too.
+        breaks.retain(|b| b + 2 < out.len());
+        Some((out, breaks))
+    };
     let steps = ((at_least / step.abs()).ceil() as usize).max(200);
     for k in 1..=steps {
         // Further than it has to go, it stops where the faces stop giving a ball.
@@ -3743,7 +3771,7 @@ fn extend(body: &Body, solver: &Solver, from: Vec3, travel: Vec3, step: f64, thi
             if enough(passed, out.len()) {
                 return Ok((out, breaks));
             }
-            return Err(Error::InvalidInput(too_big(kind)));
+            return reached(out, breaks, far_enough).ok_or_else(|| Error::InvalidInput(too_big(kind)));
         };
         let now = within(&st);
         if at_least > 0.0 && now != was {
@@ -3796,8 +3824,11 @@ fn extend(body: &Body, solver: &Solver, from: Vec3, travel: Vec3, step: f64, thi
         if enough(passed, out.len()) && (step * k as f64).abs() >= at_least {
             return Ok((out, breaks));
         }
+        if far_enough.is_none() && (step * k as f64).abs() >= at_least {
+            far_enough = Some(out.len());
+        }
     }
-    Err(Error::NearDegenerate("a blend's end never gets past the face that should cut it".into()))
+    reached(out, breaks, far_enough).ok_or_else(|| Error::NearDegenerate("a blend's end never gets past the face that should cut it".into()))
 }
 
 /// The curve where a blend's patch meets a third face, across from `u = 0` to `u = 1`, or the other way. It looks
