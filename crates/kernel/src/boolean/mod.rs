@@ -321,35 +321,39 @@ fn run(a: &Body, b: &Body, plan: Plan) -> Result<Body> {
         splits[s] =
             bodies[s].edges.iter().map(|e| vec![(e.t0, vertex_map[s][e.v0]), (e.t1, vertex_map[s][e.v1])]).collect();
     }
+    let mut pairs: Vec<(usize, usize, usize)> = Vec::new(); // (body, edge, face of the other)
     for s in 0..2 {
         let other = 1 - s;
-        for (i, e) in bodies[s].edges.iter().enumerate() {
+        for i in 0..bodies[s].edges.len() {
             let bx = index[s].edge_boxes[i].inflated(2.0 * TOL);
-            for g in 0..bodies[other].faces.len() {
-                if !index[other].face_box_overlaps(g, &bx) {
-                    continue;
-                }
-                let surf = &bodies[other].faces[g].surface;
-                let Contact::Roots(found) = index[other].edge_meets_face(g, &e.curve, e.t0, e.t1, TOL) else {
-                    continue;
-                };
-                for t in found {
-                    let p = e.curve.eval(t);
-                    if index[other].locate_on_face(g, p, 2.0 * TOL) == FaceLoc::Outside {
-                        continue;
-                    }
-                    // A shallow crossing can land a little way from a split that
-                    // already represents this contact. Don't make a second vertex.
-                    let speed = e.curve.speed_bound();
-                    let merged = splits[s][i].iter().any(|&(u, _)| {
-                        (u - t).abs() * speed < 1e4 * TOL
-                            && surf.sdf(e.curve.eval(u)).abs() <= TOL
-                            && surf.sdf(e.curve.eval((u + t) / 2.0)).abs() <= TOL
-                    });
-                    if !merged {
-                        splits[s][i].push((t, arr.vertex(p)));
-                    }
-                }
+            pairs.extend((0..bodies[other].faces.len()).filter(|&g| index[other].face_box_overlaps(g, &bx)).map(|g| (s, i, g)));
+        }
+    }
+    // Where each edge meets each face, found for many at once.
+    let on_face = |&(s, i, g): &(usize, usize, usize)| -> Result<Vec<(f64, Vec3)>> {
+        let (e, other) = (&bodies[s].edges[i], 1 - s);
+        let Contact::Roots(found) = index[other].edge_meets_face(g, &e.curve, e.t0, e.t1, TOL) else {
+            return Ok(Vec::new());
+        };
+        Ok(found.into_iter().map(|t| (t, e.curve.eval(t))).filter(|&(_, p)| index[other].locate_on_face(g, p, 2.0 * TOL) != FaceLoc::Outside).collect())
+    };
+    let slow = pairs.iter().filter(|&&(s, _, g)| is_slow(&bodies[1 - s].faces[g].surface)).count();
+    let mut found = crate::par::ahead(&pairs, slow >= 2, on_face);
+    for (k, pair) in pairs.iter().enumerate() {
+        let &(s, i, g) = pair;
+        let e = &bodies[s].edges[i];
+        let surf = &bodies[1 - s].faces[g].surface;
+        for (t, p) in found.take(k, || on_face(pair))? {
+            // A shallow crossing can land a little way from a split that
+            // already represents this contact. Don't make a second vertex.
+            let speed = e.curve.speed_bound();
+            let merged = splits[s][i].iter().any(|&(u, _)| {
+                (u - t).abs() * speed < 1e4 * TOL
+                    && surf.sdf(e.curve.eval(u)).abs() <= TOL
+                    && surf.sdf(e.curve.eval((u + t) / 2.0)).abs() <= TOL
+            });
+            if !merged {
+                splits[s][i].push((t, arr.vertex(p)));
             }
         }
     }
@@ -438,6 +442,7 @@ fn run(a: &Body, b: &Body, plan: Plan) -> Result<Body> {
     // Step 4: intersect faces.
     let mut extras: [Vec<Vec<usize>>; 2] = [vec![Vec::new(); a.faces.len()], vec![Vec::new(); b.faces.len()]];
     let near_b = index[1].bounds.inflated(4.0 * TOL);
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
     for fa in 0..a.faces.len() {
         // Each face's quick box first, so a face far from the other body is never bounded closely.
         if !index[0].face_box_overlaps(fa, &near_b) {
@@ -448,8 +453,16 @@ fn run(a: &Body, b: &Body, plan: Plan) -> Result<Body> {
             if !index[1].face_box_overlaps(fb, &ba) {
                 continue;
             }
-            intersect_faces(a, b, &index, fa, fb, &mut arr, &boundaries, &mut extras)?;
+            pairs.push((fa, fb));
         }
+    }
+    // Where the surfaces meet is found for many pairs at once, and what's made of it one pair after another, in order.
+    let slow = pairs.iter().filter(|&&(fa, fb)| is_slow(&a.faces[fa].surface) || is_slow(&b.faces[fb].surface)).count();
+    let meet = |&(fa, fb): &(usize, usize)| surfaces_meet(a, b, &index, fa, fb);
+    let mut met = crate::par::ahead(&pairs, slow >= 2, meet);
+    for (i, pair) in pairs.iter().enumerate() {
+        let met = met.take(i, || meet(pair))?;
+        intersect_faces(a, b, &index, pair.0, pair.1, met, &mut arr, &boundaries, &mut extras)?;
     }
 
     // Step 5: cut each face into regions.
@@ -510,10 +523,16 @@ fn run(a: &Body, b: &Body, plan: Plan) -> Result<Body> {
         }
         return Ok(body);
     }
+    let numbers: Vec<usize> = (0..pieces.len()).filter(|&i| plan != Plan::Split || pieces[i].source == 1).collect();
+    let classify = |&i: &usize| classify_piece(&pieces[i], bodies, &index, &arr);
+    let slow = bodies.iter().any(|b| b.faces.iter().any(|f| is_slow(&f.surface)));
+    let mut classes = crate::par::ahead(&numbers, slow, classify);
+    let mut classes = numbers.iter().enumerate().map(|(k, i)| classes.take(k, || classify(i)));
+    let mut class_of_next = || classes.next().unwrap_or_else(|| Err(Error::Internal("a region was not classified".into())));
     for (i, piece) in pieces.iter().enumerate() {
         if plan == Plan::Split {
             // A sheet has no inside to sort the solid's pieces by: they all stay.
-            if piece.source == 0 || classify_piece(piece, bodies, &index, &arr)? == Class::In {
+            if piece.source == 0 || class_of_next()? == Class::In {
                 selected.push((i, false));
             }
             if piece.source == 1 && selected.last() == Some(&(i, false)) {
@@ -521,7 +540,7 @@ fn run(a: &Body, b: &Body, plan: Plan) -> Result<Body> {
             }
             continue;
         }
-        let class = classify_piece(piece, bodies, &index, &arr)?;
+        let class = class_of_next()?;
         let keep = match plan {
             Plan::Solids(op, _) => match (op, piece.source, class) {
                 (BoolOp::Union, 0, Class::Out | Class::OnSame) => Some(false),
@@ -786,17 +805,9 @@ fn verify_by_meshing(body: &Body, params: &crate::tess::TessParams) -> Result<()
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn intersect_faces(
-    a: &Body,
-    b: &Body,
-    index: &[Index; 2],
-    fa: usize,
-    fb: usize,
-    arr: &mut Arrangement,
-    boundaries: &[Vec<Vec<Vec<Coedge>>>; 2],
-    extras: &mut [Vec<Vec<usize>>; 2],
-) -> Result<()> {
+/// Where the surfaces of two faces meet, near both faces, with a curve that has no closed form traced. This is the costly part
+/// of cutting two faces along each other, and depends on nothing but the two, so it can be done for many pairs at once.
+fn surfaces_meet(a: &Body, b: &Body, index: &[Index; 2], fa: usize, fb: usize) -> Result<Ssi> {
     let (face_a, face_b) = (&a.faces[fa], &b.faces[fb]);
     let (ba, bb) = (&index[0].face_box(fa), &index[1].face_box(fb));
     let mut region = Aabb {
@@ -817,10 +828,79 @@ fn intersect_faces(
     }
     let region = region.inflated(1e-6);
 
-    let result = ssi::intersect(&face_a.surface, &face_b.surface, &region);
+    let met = ssi::intersect(&face_a.surface, &face_b.surface, &region);
+    if !matches!(met, Ssi::General) {
+        return Ok(met);
+    }
+    // Trace over whichever face has the smaller chart window.
+    let (la, ha) = a.face_chart_bounds(fa);
+    let (lb, hb) = b.face_chart_bounds(fb);
+    let area_a = (ha.x - la.x) * (ha.y - la.y);
+    let area_b = (hb.x - lb.x) * (hb.y - lb.y);
+    // A point matters if it is on or near both faces. The tolerance here is
+    // generous because a suspect point need not lie exactly on the surfaces.
+    let relevant = |p: Vec3| {
+        let reach = (region.diagonal() * 1e-3).clamp(1e-4, 1e-2);
+        let near = reach / 2.0;
+        let qa = face_a.surface.project(p);
+        let qb = face_b.surface.project(p);
+        let (la, lb) = (index[0].locate_on_face(fa, qa, near), index[1].locate_on_face(fb, qb, near));
+        if la == FaceLoc::Outside || lb == FaceLoc::Outside {
+            return false;
+        }
+        if la == FaceLoc::Inside || lb == FaceLoc::Inside {
+            return true;
+        }
+        // On the boundary of both. If the faces lie on opposite sides there,
+        // they only touch at this point and no curve runs between them. Look
+        // around the point for anywhere that is inside both.
+        let n = face_a.surface.normal(qa);
+        let e1 = n.any_perpendicular();
+        let e2 = n.cross(e1);
+        (0..24).any(|k| {
+            let (s, c) = (k as f64 * TAU / 24.0).sine_cosine();
+            let q = qa + (e1 * c + e2 * s) * reach;
+            index[0].locate_on_face(fa, face_a.surface.project(q), 2.0 * TOL) == FaceLoc::Inside
+                && index[1].locate_on_face(fb, face_b.surface.project(q), 2.0 * TOL) == FaceLoc::Inside
+        })
+    };
+    // A free-form surface's distance takes a search and its chart doesn't, so its chart is the one to
+    // trace over against anything else.
+    let use_a = match (&face_a.surface, &face_b.surface) {
+        (Surface::Free { .. }, Surface::Free { .. }) => area_a <= area_b,
+        (Surface::Free { .. }, _) => true,
+        (_, Surface::Free { .. }) => false,
+        _ => area_a <= area_b,
+    };
+    let curves = if use_a {
+        ssi::contour(&face_a.surface, &face_a.chart, la, ha, &face_b.surface, &region, &relevant)?
+    } else {
+        ssi::contour(&face_b.surface, &face_b.chart, lb, hb, &face_a.surface, &region, &relevant)?
+    };
+    Ok(Ssi::Curves { curves, crossings: Vec::new() })
+}
+
+/// Whether finding a point on a surface takes a search, so that work on it is worth sharing among the cores.
+fn is_slow(surface: &Surface) -> bool {
+    matches!(surface, Surface::Extruded { .. } | Surface::Revolved { .. } | Surface::Free { .. })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn intersect_faces(
+    a: &Body,
+    b: &Body,
+    index: &[Index; 2],
+    fa: usize,
+    fb: usize,
+    met: Ssi,
+    arr: &mut Arrangement,
+    boundaries: &[Vec<Vec<Vec<Coedge>>>; 2],
+    extras: &mut [Vec<Vec<usize>>; 2],
+) -> Result<()> {
+    let (face_a, face_b) = (&a.faces[fa], &b.faces[fb]);
     let curves: Vec<SsiCurve>;
     let crossings: Vec<Vec3>;
-    match result {
+    match met {
         Ssi::PartlyCoincident { at } => {
             // Only a problem where both faces actually are.
             let there = |s: usize, f: usize, face: &Face| index[s].locate_on_face(f, face.surface.project(at), 4.0 * TOL) != FaceLoc::Outside;
@@ -853,54 +933,7 @@ fn intersect_faces(
             curves = c;
             crossings = x;
         }
-        Ssi::General => {
-            // Trace over whichever face has the smaller chart window.
-            let (la, ha) = a.face_chart_bounds(fa);
-            let (lb, hb) = b.face_chart_bounds(fb);
-            let area_a = (ha.x - la.x) * (ha.y - la.y);
-            let area_b = (hb.x - lb.x) * (hb.y - lb.y);
-            // A point matters if it is on or near both faces. The tolerance here is
-            // generous because a suspect point need not lie exactly on the surfaces.
-            let relevant = |p: Vec3| {
-                let reach = (region.diagonal() * 1e-3).clamp(1e-4, 1e-2);
-                let near = reach / 2.0;
-                let qa = face_a.surface.project(p);
-                let qb = face_b.surface.project(p);
-                let (la, lb) = (index[0].locate_on_face(fa, qa, near), index[1].locate_on_face(fb, qb, near));
-                if la == FaceLoc::Outside || lb == FaceLoc::Outside {
-                    return false;
-                }
-                if la == FaceLoc::Inside || lb == FaceLoc::Inside {
-                    return true;
-                }
-                // On the boundary of both. If the faces lie on opposite sides there,
-                // they only touch at this point and no curve runs between them. Look
-                // around the point for anywhere that is inside both.
-                let n = face_a.surface.normal(qa);
-                let e1 = n.any_perpendicular();
-                let e2 = n.cross(e1);
-                (0..24).any(|k| {
-                    let (s, c) = (k as f64 * TAU / 24.0).sine_cosine();
-                    let q = qa + (e1 * c + e2 * s) * reach;
-                    index[0].locate_on_face(fa, face_a.surface.project(q), 2.0 * TOL) == FaceLoc::Inside
-                        && index[1].locate_on_face(fb, face_b.surface.project(q), 2.0 * TOL) == FaceLoc::Inside
-                })
-            };
-            // A free-form surface's distance takes a search and its chart doesn't, so its chart is the one to
-            // trace over against anything else.
-            let use_a = match (&face_a.surface, &face_b.surface) {
-                (Surface::Free { .. }, Surface::Free { .. }) => area_a <= area_b,
-                (Surface::Free { .. }, _) => true,
-                (_, Surface::Free { .. }) => false,
-                _ => area_a <= area_b,
-            };
-            curves = if use_a {
-                ssi::contour(&face_a.surface, &face_a.chart, la, ha, &face_b.surface, &region, &relevant)?
-            } else {
-                ssi::contour(&face_b.surface, &face_b.chart, lb, hb, &face_a.surface, &region, &relevant)?
-            };
-            crossings = Vec::new();
-        }
+        Ssi::General => unreachable!("traced by `surfaces_meet`"),
     }
     if curves.is_empty() {
         return Ok(());
@@ -1215,9 +1248,13 @@ fn verify_membership(index: &[Index; 2], result: &Body, op: BoolOp, points: usiz
     };
     let usable = overlap.min.x < overlap.max.x && overlap.min.y < overlap.max.y && overlap.min.z < overlap.max.z;
     let mut rng = Rng::new(0xC0FFEE);
-    for i in 0..points {
-        let bx = if usable && i % 2 == 0 { &overlap } else { &all };
-        let p = v3(rng.range(bx.min.x, bx.max.x), rng.range(bx.min.y, bx.max.y), rng.range(bx.min.z, bx.max.z));
+    let points: Vec<Vec3> = (0..points)
+        .map(|i| {
+            let bx = if usable && i % 2 == 0 { &overlap } else { &all };
+            v3(rng.range(bx.min.x, bx.max.x), rng.range(bx.min.y, bx.max.y), rng.range(bx.min.z, bx.max.z))
+        })
+        .collect();
+    let check = |&p: &Vec3| -> Result<()> {
         let inside = |loc: BodyLoc| match loc {
             BodyLoc::Inside => Some(true),
             BodyLoc::Outside => Some(false),
@@ -1226,7 +1263,7 @@ fn verify_membership(index: &[Index; 2], result: &Body, op: BoolOp, points: usiz
         let (Some(ina), Some(inb), Some(got)) =
             (inside(index[0].locate_in_body(p)), inside(index[1].locate_in_body(p)), inside(out.locate_in_body(p)))
         else {
-            continue;
+            return Ok(());
         };
         let want = match op {
             BoolOp::Union => ina || inb,
@@ -1239,6 +1276,12 @@ fn verify_membership(index: &[Index; 2], result: &Body, op: BoolOp, points: usiz
                 p.x, p.y, p.z
             )));
         }
+        Ok(())
+    };
+    let slow = result.faces.iter().any(|f| is_slow(&f.surface));
+    let mut checked = crate::par::ahead(&points, slow, check);
+    for (i, p) in points.iter().enumerate() {
+        checked.take(i, || check(p))?;
     }
     Ok(())
 }

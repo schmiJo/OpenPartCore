@@ -22,6 +22,40 @@ pub fn map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync, mut told: 
     run(items, &f, &mut told, threads)
 }
 
+/// Results worked out ahead of when they're wanted, for work that takes them one after another and stops at the first that
+/// fails.
+pub struct Ahead<R>(Vec<Option<R>>);
+
+/// Works out `f` of each item ahead of time, shared among the cores, if there's more than one to share it with and `worth`
+/// says it takes long enough. Otherwise nothing is done yet, and `take` does each piece as it's wanted. Once a piece has
+/// failed, those after it are left, as nothing will ask for them.
+pub fn ahead<T: Sync, R: Send, E: Send>(items: &[T], worth: bool, f: impl Fn(&T) -> Result<R, E> + Sync) -> Ahead<Result<R, E>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    if !worth || items.len() < 2 || inside() || threads() < 2 {
+        return Ahead(Vec::new());
+    }
+    let failed = AtomicUsize::new(usize::MAX);
+    let numbered: Vec<(usize, &T)> = items.iter().enumerate().collect();
+    let one = |&(i, item): &(usize, &T)| {
+        if i > failed.load(Ordering::Relaxed) {
+            return None;
+        }
+        let r = f(item);
+        if r.is_err() {
+            failed.fetch_min(i, Ordering::Relaxed);
+        }
+        Some(r)
+    };
+    Ahead(map(&numbered, one, |_| {}))
+}
+
+impl<R> Ahead<R> {
+    /// The result for item `i`, from what was done ahead, or from `now`.
+    pub fn take(&mut self, i: usize, now: impl FnOnce() -> R) -> R {
+        self.0.get_mut(i).and_then(Option::take).unwrap_or_else(now)
+    }
+}
+
 std::thread_local! {
     /// Whether this thread is doing a share of some work, or sharing some out.
     static INSIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -154,5 +188,20 @@ mod tests {
         assert_eq!(out, items.iter().map(|x| x * x).collect::<Vec<_>>());
         assert_eq!(last, 1000);
         assert!(super::map(&Vec::<u8>::new(), |x| *x, |_| {}).is_empty());
+    }
+
+    /// Taking results in order gives the same first failure whether they were worked out ahead or not.
+    #[test]
+    fn work_done_ahead_stops_at_the_same_failure() {
+        let items: Vec<u64> = (0..200).collect();
+        let f = |x: &u64| if x % 70 == 69 { Err(*x) } else { Ok(x * x) };
+        for worth in [false, true] {
+            let mut ahead = super::ahead(&items, worth, f);
+            let taken: Result<Vec<u64>, u64> = items.iter().enumerate().map(|(i, x)| ahead.take(i, || f(x))).collect();
+            assert_eq!(taken, Err(69));
+            let mut ahead = super::ahead(&items[..60], worth, f);
+            let taken: Result<Vec<u64>, u64> = items[..60].iter().enumerate().map(|(i, x)| ahead.take(i, || f(x))).collect();
+            assert_eq!(taken, Ok(items[..60].iter().map(|x| x * x).collect()));
+        }
     }
 }
