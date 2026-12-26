@@ -701,7 +701,7 @@ fn new_kinds_read_back_as_they_were_written() {
 #[test]
 fn arcs_past_the_views_right_count_all_the_way_round() {
     use std::f64::consts::{PI, TAU};
-    let circle = |arcs: Vec<(f64, f64)>| coreshape_drawing::hlr::Circle { center: v2(0.0, 0.0), radius: 1.0, at: v3(0.0, 0.0, 0.0), sweep: arcs.iter().map(|a| a.1 - a.0).sum(), arcs };
+    let circle = |arcs: Vec<(f64, f64)>| coreshape_drawing::hlr::Circle { center: v2(0.0, 0.0), radius: 1.0, at: v3(0.0, 0.0, 0.0), sweep: arcs.iter().map(|a| a.1 - a.0).sum(), arcs, seen: true };
     // Whole, in one arc or two that cross the view's right, and three quarters where two halves lie on each other.
     assert!(circle(vec![(5.0, 5.0 + TAU)]).whole());
     assert!(circle(vec![(-1.0, PI - 1.0), (PI - 1.0, TAU - 1.0)]).whole());

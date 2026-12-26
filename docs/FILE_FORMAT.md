@@ -930,7 +930,7 @@ the front and the view from the right to its left, or `third_angle`, the other w
 | `top`, `bottom` | Down, or up, y up or down |
 | `left`, `right` | From -x, or +x, z up |
 | `iso` | From (1, -1, 1), z up |
-| `section` | The part cut by the plane through `point` square to `normal`, the half `normal` points to taken away, seen from that side, its cut faces hatched at 45 degrees, parts beside each other leaning different ways, labelled `SECTION A-A` by its `letter`, with its cutting line on a view that sees the plane edge on |
+| `section` | The part cut by the plane through `point` square to `normal`, the half `normal` points to taken away, seen from that side, its cut faces hatched at 45 degrees, parts beside each other leaning different ways, labelled `SECTION A-A` by its `letter`, with its cutting line on a view that sees the plane edge on. `whole` lists an assembly's instances that aren't cut, as shafts, bolts and pins are drawn: `[3, [4, 1]]`, each an id, or the ids down into a sub-assembly, whose own id means all its parts |
 | `detail` | At what's within a circle on the view `of`, about the model point `center`, `radius` in the model's units, the way that view looks. Twice that view's scale unless it has its own. The circle and `letter` are drawn on that view |
 | `auxiliary` | Against `normal`, which the view `of` must see across the sheet, such as a slanted face's normal, so that the face shows its true shape. It's turned as if folded off that view, where an arrow and its `letter` show which way it looks |
 
@@ -940,7 +940,8 @@ A view can also have `at`, its middle on the sheet in millimetres from the botto
 what's between those two model points as the view shows them, `horizontal` or `vertical`, and leaves a gap of 3 millimetres on the
 sheet with a zigzag line either side. A detail can't be broken. Seen edges are thick, hidden ones dashed, edges
 where faces meet smoothly thin, and circles seen face on get center marks and axes seen side on center lines, but for faces
-that go less than half round, such as fillets. A tapped hole that a hole feature made has its thread drawn, as ISO 6410 does: a thin
+that go less than half round, such as fillets. Without hidden lines, only those that can be seen get them. In SVG, PDF and DXF, circles
+and arcs are true ones. A tapped hole that a hole feature made has its thread drawn, as ISO 6410 does: a thin
 three-quarter circle at the major diameter seen end on, thin lines seen side on or cut, with a line across where it stops, and
 dashed where it's hidden.
 

@@ -486,3 +486,61 @@ fn an_assemblys_dimensions_name_the_instance() {
     let page = p.drawing_page(tab).unwrap();
     assert!(lines(&page, 3, Pen::Thin).iter().any(|l| l.len() > 40 && l.iter().all(|q| (v2(q.x - 112.0, q.y - 25.0).norm() - 4.0).abs() < 1e-9)));
 }
+
+/// The hatching's length times how far apart its lines are, which is the area it covers.
+fn hatched(p: &Page) -> f64 {
+    let slanted = |l: &[Vec2]| l.len() == 2 && ((l[1].x - l[0].x).abs() - (l[1].y - l[0].y).abs()).abs() < 1e-9 && l[0].dist(l[1]) > 1e-6;
+    3.0 * p.lines.iter().filter(|(pen, l)| *pen == Pen::Thin && slanted(l)).map(|(_, l)| l[0].dist(l[1])).sum::<f64>()
+}
+
+#[test]
+fn a_section_leaves_shafts_whole() {
+    // A block with a bore of 20, a shaft of 24 in it, which bites into the block all round, and a pin in front of the plane.
+    let mut p = Project::from_document(document(
+        &[],
+        &[
+            r#"{"type":"solid","shape":"box","dx":40,"dy":40,"dz":40}"#,
+            r#"{"type":"hole","plane":"f1:end","points":[[20,20]],"diameter":20,"end":"through_all"}"#,
+            r#"{"type":"solid","shape":"cylinder","radius":12,"height":70,"mode":"new_body"}"#,
+            r#"{"type":"solid","shape":"cylinder","radius":2,"height":9,"mode":"new_body"}"#,
+        ],
+    ));
+    let studio = p.tabs[0].id;
+    let part = |f: u32| Source::Part { studio, body: BodyId { feature: coreshape_document::FeatureId(f), index: 0 } };
+    let inner = p.add_assembly("Inner");
+    let shaft = p.assembly_mut(inner).unwrap().add_instance(part(3), "Shaft".into(), Frame::translation(v3(20.0, 20.0, -10.0)));
+    let outer = p.add_assembly("Outer");
+    p.assembly_mut(outer).unwrap().add_instance(part(1), "Block".into(), Frame::WORLD);
+    let sub = p.assembly_mut(outer).unwrap().add_instance(Source::Assembly { tab: inner }, "Sub".into(), Frame::WORLD);
+    let pin = p.assembly_mut(outer).unwrap().add_instance(part(4), "Pin".into(), Frame::translation(v3(80.0, -20.0, 0.0)));
+    let tab = p.add_drawing("Cut", DrawingSource::Assembly { tab: outer }, sheet(&[r#"{"type":"section","point":[20,20,0],"normal":[0,-1,0]}"#])).unwrap();
+    let mut area = |whole: Vec<Vec<u32>>| {
+        p.drawing_mut(tab).unwrap().drawing.views[0].whole = whole;
+        let page = p.drawing_page(tab).unwrap();
+        (hatched(&page), page.notes.clone(), page.views.len())
+    };
+    // Everything cut: the block's two sides, 10 by 40 each, and the shaft, 24 by 70.
+    let (all, notes, _) = area(vec![]);
+    assert!((all - (800.0 + 24.0 * 70.0)).abs() < 60.0 && notes.is_empty(), "{all} {notes:?}");
+    // The shaft whole: it isn't hatched, and it hides 2 of the 10 on either side, where it bites in.
+    for whole in [vec![vec![sub]], vec![vec![sub, shaft]], vec![vec![sub], vec![pin]]] {
+        let (left, notes, _) = area(whole);
+        assert!((left - 640.0).abs() < 30.0 && notes.is_empty(), "{left} {notes:?}");
+    }
+    // The pin, all in front of the plane, isn't drawn, whole or not, so the view is as wide as the block.
+    p.drawing_mut(tab).unwrap().drawing.views[0].whole = vec![vec![pin]];
+    let page = p.drawing_page(tab).unwrap();
+    let view = &page.views[0];
+    assert!((view.hi.x - view.lo.x - 40.0).abs() < 1e-6, "{:?}", (view.lo, view.hi));
+    // One that isn't there is said, and the rest is drawn.
+    p.drawing_mut(tab).unwrap().drawing.views[0].whole = vec![vec![77], vec![sub]];
+    let page = p.drawing_page(tab).unwrap();
+    assert!(page.notes.iter().any(|n| n.contains("no part at instance 77 to leave whole")), "{:?}", page.notes);
+    assert!((hatched(&page) - 640.0).abs() < 30.0);
+    // And a file keeps them.
+    let d = &p.drawing(tab).unwrap().drawing;
+    assert_eq!(&Drawing::from_json(&d.to_json()).unwrap(), d);
+    let mut both = d.clone();
+    both.views[0].whole = vec![vec![3], vec![sub, shaft]];
+    assert_eq!(Drawing::from_json(&json::parse(&both.to_json().to_text()).unwrap()).unwrap(), both);
+}

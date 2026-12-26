@@ -23,6 +23,69 @@ fn left_of(t: &Text) -> Vec2 {
     t.at - v2(a.cos(), a.sin()) * shift
 }
 
+/// An arc a run of points goes along: from an angle, counterclockwise if `sweep` is positive.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Arc {
+    pub center: Vec2,
+    pub radius: f64,
+    pub from: f64,
+    pub sweep: f64,
+}
+
+impl Arc {
+    pub fn at(&self, t: f64) -> Vec2 {
+        let a = self.from + self.sweep * t;
+        self.center + v2(a.cos(), a.sin()) * self.radius
+    }
+
+    pub fn whole(&self) -> bool {
+        self.sweep.abs() > TAU - 1e-9
+    }
+}
+
+/// The arc a line of the page is, if it's one: its points are on one circle, and close together round it. Where a detail or a
+/// break ends one, it ends on the line between two of its points, a hair inside the circle.
+pub fn arc_of(points: &[Vec2]) -> Option<Arc> {
+    let on = |list: &[Vec2]| -> Option<(Vec2, f64)> {
+        // Five at least: any three are on a circle, and four of an ellipse can be.
+        if list.len() < 5 {
+            return None;
+        }
+        let whole = list[0].dist(list[list.len() - 1]) < 1e-9;
+        let n = if whole { list.len() - 1 } else { list.len() };
+        let (a, b, c) = if whole { (list[0], list[n / 3], list[2 * n / 3]) } else { (list[0], list[n / 2], list[n - 1]) };
+        let (u, v) = (b - a, c - a);
+        let d = 2.0 * u.cross(v);
+        if d.abs() < 1e-9 * u.norm() * v.norm() {
+            return None;
+        }
+        let o = v2(v.y * u.dot(u) - u.y * v.dot(v), u.x * v.dot(v) - v.x * u.dot(u)) * (1.0 / d);
+        let (center, r) = (a + o, o.norm());
+        list.iter().all(|p| (p.dist(center) - r).abs() < 1e-7).then_some((center, r))
+    };
+    let n = points.len();
+    let (center, radius) = on(points).or_else(|| if n > 2 { on(&points[1..n - 1]) } else { None }).or_else(|| on(&points[..n.max(1) - 1])).or_else(|| if n > 0 { on(&points[1..]) } else { None })?;
+    let mut sweep = 0.0;
+    for w in points.windows(2) {
+        let (a, b) = (w[0] - center, w[1] - center);
+        let turn = a.cross(b).atan2(a.dot(b));
+        // Going on the same way all along, in short pieces, each no farther inside than a straight one is.
+        if turn.abs() > 0.35 || turn == 0.0 || turn * sweep < 0.0 || [a, b].iter().any(|p| p.norm() < radius * (0.5 * turn).cos() * (1.0 - 1e-3) - 1e-7 || p.norm() > radius + 1e-7) {
+            return None;
+        }
+        sweep += turn;
+    }
+    let from = (points[0].y - center.y).atan2(points[0].x - center.x);
+    (sweep.abs() < TAU + 1e-9).then_some(Arc { center, radius, from, sweep })
+}
+
+/// A number for DXF, which other programs measure: to a millionth.
+fn fine(x: f64) -> String {
+    let s = format!("{:.6}", x);
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s == "-0" { "0".to_string() } else { s.to_string() }
+}
+
 fn number(x: f64) -> String {
     let s = format!("{:.3}", x);
     let s = s.trim_end_matches('0').trim_end_matches('.');
@@ -52,8 +115,19 @@ pub fn svg(page: &Page) -> String {
     let y = |v: f64| h - v;
     out.push_str("<g fill=\"none\" stroke=\"black\" stroke-linecap=\"round\" stroke-linejoin=\"round\">\n");
     for (pen, points) in &page.lines {
-        let path: Vec<String> = points.iter().map(|p| format!("{},{}", number(p.x), number(y(p.y)))).collect();
         let dash = if pen.dashes().is_empty() { String::new() } else { format!(" stroke-dasharray=\"{}\"", pen.dashes().iter().map(|d| number(*d)).collect::<Vec<_>>().join(" ")) };
+        if let Some(arc) = arc_of(points) {
+            let r = number(arc.radius);
+            let end = |t: f64| format!("{} {}", number(arc.at(t).x), number(y(arc.at(t).y)));
+            let shape = if arc.whole() {
+                format!("circle cx=\"{}\" cy=\"{}\" r=\"{r}\"", number(arc.center.x), number(y(arc.center.y)))
+            } else {
+                format!("path d=\"M {} A {r} {r} 0 {} {} {}\"", end(0.0), (arc.sweep.abs() > PI) as u8, (arc.sweep < 0.0) as u8, end(1.0))
+            };
+            out.push_str(&format!("<{shape} stroke-width=\"{}\"{dash}/>\n", number(pen.width())));
+            continue;
+        }
+        let path: Vec<String> = points.iter().map(|p| format!("{},{}", number(p.x), number(y(p.y)))).collect();
         out.push_str(&format!("<polyline points=\"{}\" stroke-width=\"{}\"{dash}/>\n", path.join(" "), number(pen.width())));
     }
     out.push_str("</g>\n<g fill=\"black\" stroke=\"none\">\n");
@@ -115,6 +189,20 @@ pub fn pdf(page: &Page) -> Vec<u8> {
             content.push_str("[] 0 d\n");
         } else {
             content.push_str(&format!("[{}] 0 d\n", pen.dashes().iter().map(|d| number(d * pt)).collect::<Vec<_>>().join(" ")));
+        }
+        if let Some(arc) = arc_of(points) {
+            // As cubics of an eighth of a turn at most, which are within 5 millionths of the radius.
+            let n = (arc.sweep.abs() / (PI / 4.0) - 1e-9).ceil().max(1.0) as usize;
+            let reach = 4.0 / 3.0 * (arc.sweep / n as f64 / 4.0).tan();
+            let pair = |p: Vec2| format!("{} {}", number(p.x * pt), number(p.y * pt));
+            content.push_str(&format!("{} m\n", pair(arc.at(0.0))));
+            for k in 0..n {
+                let (p, q) = (arc.at(k as f64 / n as f64), arc.at((k + 1) as f64 / n as f64));
+                let (u, v) = (p - arc.center, q - arc.center);
+                content.push_str(&format!("{} {} {} c\n", pair(p + v2(-u.y, u.x) * reach), pair(q - v2(-v.y, v.x) * reach), pair(q)));
+            }
+            content.push_str(if arc.whole() { "s\n" } else { "S\n" });
+            continue;
         }
         for (i, p) in points.iter().enumerate() {
             content.push_str(&format!("{} {} {}\n", number(p.x * pt), number(p.y * pt), if i == 0 { "m" } else { "l" }));
@@ -185,7 +273,7 @@ fn dxf_string(s: &str) -> String {
         .collect()
 }
 
-/// The page as an R12 DXF, in millimetres: a layer for each pen with its line type, lines as LINEs, arrowheads as SOLIDs
+/// The page as an R12 DXF, in millimetres: a layer for each pen with its line type, lines as LINEs, CIRCLEs and ARCs, arrowheads as SOLIDs
 /// and text as TEXT.
 pub fn dxf(page: &Page) -> String {
     let mut out = String::new();
@@ -239,14 +327,29 @@ pub fn dxf(page: &Page) -> String {
     pair(0, "SECTION");
     pair(2, "ENTITIES");
     for (pen, points) in &page.lines {
+        if let Some(arc) = arc_of(points) {
+            pair(0, if arc.whole() { "CIRCLE" } else { "ARC" });
+            pair(8, pen.name());
+            pair(10, &fine(arc.center.x));
+            pair(20, &fine(arc.center.y));
+            pair(30, "0");
+            pair(40, &fine(arc.radius));
+            if !arc.whole() {
+                // Always counterclockwise.
+                let (a, b) = if arc.sweep > 0.0 { (arc.from, arc.from + arc.sweep) } else { (arc.from + arc.sweep, arc.from) };
+                pair(50, &fine(a.to_degrees().rem_euclid(360.0)));
+                pair(51, &fine(b.to_degrees().rem_euclid(360.0)));
+            }
+            continue;
+        }
         for w in points.windows(2) {
             pair(0, "LINE");
             pair(8, pen.name());
-            pair(10, &number(w[0].x));
-            pair(20, &number(w[0].y));
+            pair(10, &fine(w[0].x));
+            pair(20, &fine(w[0].y));
             pair(30, "0");
-            pair(11, &number(w[1].x));
-            pair(21, &number(w[1].y));
+            pair(11, &fine(w[1].x));
+            pair(21, &fine(w[1].y));
             pair(31, "0");
         }
     }

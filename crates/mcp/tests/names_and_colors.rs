@@ -100,9 +100,9 @@ fn a_ribs_open_line_is_no_mistake() {
     call(&mut s, "feature_add", r#"{"feature":{"type":"solid","shape":"box","dx":40,"dy":40,"dz":5,"at":{"origin":[0,-20,0]}}}"#);
     call(&mut s, "feature_add", r#"{"feature":{"type":"solid","shape":"box","dx":5,"dy":40,"dz":40,"at":{"origin":[0,-20,0]}}}"#);
     let before = call(&mut s, "feature_add", line);
-    assert!(before.contains("enclose nothing"), "{before}");
+    assert!(before.contains("close no outline"), "{before}");
     let after = call(&mut s, "feature_add", r#"{"feature":{"type":"rib","sketch":3,"thickness":4}}"#);
-    assert!(!after.contains("enclose nothing"), "{after}");
+    assert!(!after.contains("close no outline"), "{after}");
 }
 
 #[test]
@@ -133,4 +133,15 @@ fn assembly_tools_take_the_tab_they_name() {
     call(&mut s, "instance_add", r#"{"part":"f2","studio":1,"tab":2}"#);
     let bom = call(&mut s, "bom", r#"{"tab":2}"#);
     assert!(bom.contains("\"count\": 2"), "{tabs} {bom}");
+}
+
+#[test]
+fn names_outside_ascii_come_through_a_step_file() {
+    let name = "Geh\u{e4}use \u{d8}10 'A' \\ \u{4e2d} \u{1f527}";
+    let body = coreshape::extrude(&coreshape::profile::Profile::new(coreshape::profile::Wire::rect(0.0, 0.0, 1.0, 1.0)), &coreshape::Frame::WORLD, 1.0, 1).unwrap();
+    let text = coreshape::export::step::write_step(&body, name);
+    assert!(text.is_ascii());
+    assert!(text.contains(r"Geh\X2\00E4\X0\use \X2\00D8\X0\10 ''A'' \\ \X2\4E2D\X0\ \X2\D83DDD27\X0\'"), "{}", &text[..400]);
+    let back = coreshape::import::step::read_step_structure(&text).unwrap();
+    assert_eq!(back.names, [name]);
 }
