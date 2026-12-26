@@ -36,6 +36,7 @@ pub mod profile;
 pub mod progress;
 pub mod radii;
 mod rail;
+mod reblend;
 pub mod rolling;
 pub mod route;
 pub mod saved;
