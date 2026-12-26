@@ -325,7 +325,9 @@ fn walls_clear(base: &Body, moved: &Body, of: &[usize], distance: &dyn Fn(usize)
                 if g == f || reach == 0.0 || distance(g) * distance(f) < 0.0 || !boxes[g].inflated(reach).contains(q) {
                     continue;
                 }
-                if face.surface.sdf(q).abs() >= reach - 1e-6 {
+                let short = reach - face.surface.sdf(q).abs();
+                // The edge between a fitted fillet and the face it runs into is only on both to within that much.
+                if short <= 1e-6 || (short <= FITTED_EDGE && beside(f, g) && matches!((&base.faces[f].surface, &face.surface), (Surface::Free { .. }, _) | (_, Surface::Free { .. }))) {
                     continue;
                 }
                 let foot = face.surface.project(q);
@@ -929,6 +931,9 @@ pub(crate) fn sampled_as_spline(curve: &Curve, t0: f64, t1: f64) -> Option<(Curv
 /// its sides are on its walls to within its fit, and level with them to about this. Moved by a distance, a point of such an
 /// edge comes as near to both moved faces as it was to both before, but for the distance times half this squared.
 const FITTED_TANGENT: f64 = 1e-5;
+
+/// How far the edge between a fitted face and its neighbour may be from either, once both have moved.
+const FITTED_EDGE: f64 = 1e-5;
 
 /// How a change treats a tangent edge: its faces stay tangent to each other, so their intersection is
 /// ill-conditioned, and the new edge has to come from where the old one's points go.
