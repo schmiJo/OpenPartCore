@@ -1546,6 +1546,76 @@ impl Patch {
         PatchFoot { at, distance: p.dist(at), ..foot }
     }
 
+    /// Has `foot` answer for this point at once, for a point whose foot is known from before.
+    pub(crate) fn remember(&self, p: Vec3, foot: PatchFoot) {
+        LAST.with(|c| c.set(Some((self.id, [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()], foot))));
+    }
+
+    /// True only if a point's foot is off the patch's sides and further away than `reach`, as `foot` would find after a
+    /// longer search. `near` is where on the patch to look first, such as the foot of a point close by. This goes by the
+    /// boxes alone: some point of the surface is no further than the one looked at, so the foot is in a leaf that comes as
+    /// near as that. False says nothing. Nor does it say more where many leaves come that near, as round a center of
+    /// curvature, since there `search` can run out of its budget and settle for less than the distance.
+    pub(crate) fn clearly_beyond(&self, p: Vec3, reach: f64, near: (f64, f64)) -> bool {
+        const FEW: usize = 4;
+        if self.offset != 0.0 || !(reach > TOL) {
+            return false;
+        }
+        let ((u0, u1), (v0, v1)) = self.domain();
+        let (mut u, mut v) = near;
+        let mut nearest = self.base_point(u, v).dist(p);
+        for _ in 0..4 {
+            let (cell, s, t) = self.cell_at(u, v);
+            let (q, ds, dt) = cell.first(s, t);
+            // Each step to the nearest point of the tangent plane, which needs no second derivatives.
+            let r = p - q;
+            let (e, f, g) = (ds.dot(ds), ds.dot(dt), dt.dot(dt));
+            let (a, b) = (r.dot(ds), r.dot(dt));
+            let det = e * g - f * f;
+            if !(det > 0.0) {
+                break;
+            }
+            let next_u = (u + (a * g - b * f) / det * (cell.u.1 - cell.u.0)).clamp(u0, u1);
+            let next_v = (v + (e * b - f * a) / det * (cell.v.1 - cell.v.0)).clamp(v0, v1);
+            let d = self.base_point(next_u, next_v).dist(p);
+            if !(d < nearest) {
+                break;
+            }
+            let settled = nearest - d < 1e-3 * d;
+            (nearest, u, v) = (d, next_u, next_v);
+            if settled {
+                break;
+            }
+        }
+        let beyond = reach * (1.0 + 1e-9);
+        if !(nearest > beyond) {
+            return false;
+        }
+        let mut open = 0;
+        for cell in &self.cells {
+            if box_distance(p, cell.lo, cell.hi) > nearest {
+                continue;
+            }
+            let nothing = cell.clearly_no_root(p);
+            for leaf in cell.leaves() {
+                if !leaf.could_be_within(p, nearest * (1.0 + 1e-9)) {
+                    continue;
+                }
+                let at_side = (leaf.t.0 == 0.0 && cell.v.0 == v0) || (leaf.s.1 == 1.0 && cell.u.1 == u1) || (leaf.t.1 == 1.0 && cell.v.1 == v1) || (leaf.s.0 == 0.0 && cell.u.0 == u0);
+                if at_side || leaf.could_be_within(p, beyond) {
+                    return false;
+                }
+                if !nothing && !leaf.lean.iter().any(|l| l.one_sign(p)) {
+                    open += 1;
+                    if open > FEW {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
     fn search(&self, p: Vec3) -> PatchFoot {
         let mut best = (f64::INFINITY, 0.0, 0.0);
         let mut budget = SEARCH_BUDGET;
@@ -2715,6 +2785,54 @@ mod tests {
             }
             assert!((a - values[k].a).norm() < 1e-11 && (w - values[k].w).abs() < 1e-11);
         }
+    }
+
+    /// Every coefficient worked out for a point, which is what the quick look at a piece's signs stands in for.
+    #[test]
+    fn a_quick_look_at_signs_never_says_more_than_the_coefficients() {
+        let patch = wavy();
+        let mut rng = Rng::new(5);
+        let (mut said, mut asked) = (0, 0);
+        for _ in 0..200 {
+            let p = v3(rng.range(-30.0, 70.0), rng.range(-30.0, 62.0), rng.range(-40.0, 40.0));
+            for cell in &patch.cells {
+                let whole = cell.clearly_no_root(p);
+                for leaf in cell.leaves() {
+                    let plain = leaf.along_s.one_sign(p) || leaf.along_t.one_sign(p);
+                    let quick = leaf.lean.iter().any(|l| l.one_sign(p));
+                    assert!(plain || !(quick || whole));
+                    asked += plain as usize;
+                    said += quick as usize;
+                }
+            }
+        }
+        assert!(said * 2 > asked, "{said} of {asked}");
+    }
+
+    /// Being clearly out of reach means just that by the full search too, wherever the look round starts, and also close to
+    /// where many places on the surface are about as near.
+    #[test]
+    fn clearly_beyond_agrees_with_the_full_search() {
+        let patch = wavy();
+        let ((u0, u1), (v0, v1)) = patch.domain();
+        let mut rng = Rng::new(6);
+        let (mut beyond, mut sure) = (0, 0);
+        for k in 0..4000 {
+            let (u, v) = (rng.range(u0, u1), rng.range(v0, v1));
+            let away = rng.range(-1.0, 1.0) * [1.0, 12.0, 60.0][k % 3];
+            let (at, normal) = patch.point_and_normal(u, v);
+            let p = at + normal * away + v3(rng.range(-1.0, 1.0), rng.range(-1.0, 1.0), 0.0);
+            let near = if k % 2 == 0 { (u, v) } else { (rng.range(u0, u1), rng.range(v0, v1)) };
+            let d = patch.signed_distance(p).abs();
+            for share in [0.2, 0.9, 0.999999, 1.0, 1.000001, 1.5] {
+                let reach = d * share;
+                let says = patch.clearly_beyond(p, reach, near);
+                assert!(!says || d > reach, "{p:?} is {d} away, not beyond {reach}");
+                beyond += (d > reach && reach > TOL) as usize;
+                sure += says as usize;
+            }
+        }
+        assert!(sure * 4 > beyond, "{sure} of {beyond}");
     }
 
     /// Knots put in one after the other in place come out as they do by copying whole lines, bit for bit: saved imports and
