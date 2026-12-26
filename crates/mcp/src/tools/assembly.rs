@@ -31,6 +31,7 @@ pub(super) const TOOLS: &[(&str, &str, &str, &str)] = &[
     ("relation_delete", "Deletes a relation. Then solves.", r#"{"id": {"type": "integer"}, "tab": {"type": "integer", "description": "The assembly's tab. The selected one if left out."}}"#, r#"["id"]"#),
     ("assembly_solve", "Solves the selected assembly, or another by its tab, and gives where every part is, how many ways it can still move, each mate's values, and which mates can't be met and why. A part that has changed brings what's mated to it along.", r#"{"tab": {"type": "integer"}}"#, "[]"),
     ("assembly_drag", "Moves an instance toward where it's wanted, as far as its mates let it. Either a point on it, in its part's coordinates, to a place in the assembly, or its whole pose.", r#"{"instance": {"description": "An instance's id, or a list of ids to reach into a sub-assembly."}, "point": {"type": "array"}, "to": {"type": "array"}, "pose": {"type": "object"}, "tab": {"type": "integer", "description": "The assembly's tab. The selected one if left out."}}"#, r#"["instance"]"#),
+    ("distance_check", "The least distance between parts of the assembly, nearest first, with the point on each that it's between, in the assembly's coordinates. Give instances \"a\" and \"b\" for those two, one of them for it against every other part, or neither, with a \"cutoff\", for every pair no farther apart than that. An assembly's instance stands for all its parts. Parts that touch or overlap are at 0: interference_check tells which. Where \"exact\" is false, the true distance is between \"at_least\" and \"distance\".", r#"{"a": {"description": "An instance's id, or a list of them for a part in a sub-assembly"}, "b": {"description": "Another"}, "cutoff": {"type": "number", "description": "Leave out pairs farther apart than this, in mm"}, "tab": {"type": "integer"}}"#, "[]"),
     ("interference_check", "Which parts in the assembly are in the same place as each other, with the volume they share, and any pair it couldn't tell about. Parts that only touch don't count, nor do parts that a move of 0.000002 mm would take out of each other. Where a part had to be moved slightly to tell, \"off_by\" is the most the volume can be off by.", r#"{"tab": {"type": "integer"}}"#, "[]"),
     ("bom", "A bill of materials: each part, how many times it's used however deep, and its volume and area.", r#"{"tab": {"type": "integer"}}"#, "[]"),
     ("pattern_add", "Copies instances in a row or round an axis, as Onshape's assembly pattern does: linear, spacing apart along the axis, or circular, degrees apart round it, count in all with the instances themselves the first. The axis is {\"point\": [x, y, z], \"direction\": [x, y, z]} in the assembly, or {\"connector\": id}, whose z axis follows its part. The copies follow the instances wherever they're mated, and can't be mated themselves. Then solves.", r#"{"of": {"type": "array", "description": "Top-level instance ids."}, "type": {"type": "string", "enum": ["linear", "circular"]}, "axis": {"type": "object"}, "spacing": {"type": "number"}, "degrees": {"type": "number"}, "count": {"type": "integer"}, "tab": {"type": "integer", "description": "The assembly's tab. The selected one if left out."}}"#, r#"["of", "type", "axis", "count"]"#),
@@ -649,6 +650,26 @@ impl Session {
                 };
                 let state = self.state(tab, &solved);
                 Ok(vec![text(state.to_pretty())])
+            }
+            "distance_check" => {
+                let tab = self.tab_arg(args)?;
+                let side = |key: &str| args.get(key).map(|v| path_of(Some(v), key)).transpose();
+                let (a, b) = (side("a")?, side("b")?);
+                let cutoff = args.get("cutoff").map(|_| number_of(args, "cutoff")).transpose()?;
+                let (found, unknown) = self.with_project(|p| p.distances(tab, a.as_deref(), b.as_deref(), cutoff)).map_err(e)?;
+                let path = |p: &[u32]| Value::Arr(p.iter().map(|i| Value::Num(*i as f64)).collect());
+                let point = |p: Vec3| Value::Arr([p.x, p.y, p.z].map(num).to_vec());
+                let list = found.iter().map(|f| {
+                    let n = &f.nearest;
+                    let mut items = vec![("a", path(&f.a)), ("b", path(&f.b)), ("distance", num(n.distance)), ("on_a", point(n.a)), ("on_b", point(n.b)), ("exact", Value::Bool(n.exact))];
+                    if !n.exact {
+                        items.push(("at_least", num(n.at_least)));
+                    }
+                    Value::obj(items)
+                });
+                let list = list.collect();
+                let unknown = unknown.iter().map(Value::str).collect();
+                Ok(vec![text(Value::obj(vec![("distances", Value::Arr(list)), ("couldnt_tell", Value::Arr(unknown))]).to_pretty())])
             }
             "interference_check" => {
                 let tab = self.tab_arg(args)?;

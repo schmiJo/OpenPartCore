@@ -39,7 +39,7 @@ under the root, which is the current folder unless given. A path that leaves it,
 | `mate_add`, `mate_edit`, `mate_delete`, `mate_set_value` | Mates, whose ends can be connectors or made on the spot, and taking one to a value |
 | `group_add`, `group_delete`, `relation_add`, `relation_delete` | Instances that move as one, and gears, racks, screws and linear relations |
 | `assembly_solve`, `assembly_drag` | Where every part is, what can still move, each mate's values, and which mates can't be met and why |
-| `interference_check`, `bom`, `assembly_import_step` | What overlaps and by how much, how many of each part, and a STEP assembly as new tabs |
+| `interference_check`, `distance_check`, `bom`, `assembly_import_step` | What overlaps and by how much, how near parts come to each other and where, how many of each part, and a STEP assembly as new tabs |
 | `drawing_new`, `drawing_view_add`, `drawing_dimension_add`, `drawing_edit`, `drawing_export` | A drawing of a Part Studio, a part or an assembly: its views, dimensions, sheet and title block, and SVG, PDF, DXF or PNG. Each answer has a picture and says [where each view went](FILE_FORMAT.md#drawings). A view or dimension that can't be drawn is refused and not kept |
 
 Each face in `faces_list` has a `key` as well as a `name`, since a name can cover several faces, and `highlight_faces` and edge selections take either. An edge's `select` uses keys when names alone

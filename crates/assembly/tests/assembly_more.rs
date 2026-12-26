@@ -310,3 +310,41 @@ fn named_positions_go_back_to_where_the_mates_were() {
     assert_eq!(Assembly::from_json(&a.to_json()).unwrap().positions, a.positions);
     assert_eq!(a.positions.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), vec!["Shut", "Position 2"]);
 }
+
+// ----- Distances -----
+
+#[test]
+fn distances_between_parts_are_exact_and_say_where() {
+    let (mut p, studio, inner, parts) = project(vec![block(100.0, 60.0, 10.0), ball(5.0)]);
+    let at = |x: f64, z: f64| Frame::translation(v3(x, 20.0, z));
+    // Two balls in an assembly of their own, 2 apart, and that over a plate.
+    let first = add(&mut p, inner, studio, parts[1], "First", at(30.0, 0.0));
+    let second = add(&mut p, inner, studio, parts[1], "Second", at(42.0, 1.0));
+    let outer = p.add_assembly("Assembly 2");
+    let plate = add(&mut p, outer, studio, parts[0], "Plate", Frame::WORLD);
+    let pair = p.assembly_mut(outer).unwrap().add_instance(Source::Assembly { tab: inner }, "Pair".to_string(), Frame::translation(v3(0.0, 0.0, 22.0)));
+    let apart = 145f64.sqrt() - 10.0;
+
+    let (all, unknown) = p.distances(outer, None, None, Some(20.0)).unwrap();
+    assert!(unknown.is_empty(), "{unknown:?}");
+    assert_eq!(all.len(), 3);
+    for (d, want) in all.iter().zip([apart, 7.0, 8.0]) {
+        near(d.nearest.distance, want, "distance");
+        assert!(d.nearest.exact);
+        near(d.nearest.a.dist(d.nearest.b), want, "between its points");
+    }
+    // The pair against the plate leaves its own two parts out, and the first is the one asked about.
+    let (found, _) = p.distances(outer, Some(&[pair]), None, None).unwrap();
+    assert_eq!(found.iter().map(|d| (d.a.clone(), d.b.clone())).collect::<Vec<_>>(), [(vec![pair, first], vec![plate]), (vec![pair, second], vec![plate])]);
+    assert!(found[0].nearest.a.dist(v3(30.0, 20.0, 17.0)) < NEAR && found[0].nearest.b.dist(v3(30.0, 20.0, 10.0)) < NEAR, "{:?}", found[0]);
+    // The same asked the other way round.
+    let (back, _) = p.distances(outer, Some(&[plate]), Some(&[pair, first]), None).unwrap();
+    assert_eq!((back.len(), &back[0].a), (1, &vec![plate]));
+    near(back[0].nearest.distance, 7.0, "the other way round");
+    // Farther than the cutoff is nothing found, not a wrong number.
+    assert!(p.distances(outer, Some(&[pair]), None, Some(6.9)).unwrap().0.is_empty());
+
+    for (a, b, cutoff) in [(None, None, None), (Some(&[pair][..]), Some(&[pair, first][..]), None), (Some(&[99][..]), None, None), (Some(&[][..]), None, None), (None, None, Some(-1.0)), (None, None, Some(f64::NAN))] {
+        assert!(p.distances(outer, a, b, cutoff).is_err(), "{a:?} {b:?} {cutoff:?}");
+    }
+}

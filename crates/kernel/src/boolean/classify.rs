@@ -241,6 +241,7 @@ impl<'a> Index<'a> {
         if !in_box(0) {
             return FaceLoc::Outside;
         }
+        let flat = matches!(face.surface, Surface::Plane(_));
         let mut winding = 0.0;
         for (l, lp) in face.loops.iter().enumerate() {
             if l > 0 && !in_box(l) {
@@ -255,6 +256,15 @@ impl<'a> Index<'a> {
                 }
             }
             for c in lp {
+                // In a plane, an edge goes round a point outside its box by just what the straight line between its ends does, as
+                // both are in the box, and nothing in a box goes round what's outside it.
+                if flat && !self.edge_boxes[c.edge].inflated(tol).contains(p) {
+                    let e = &self.body.edges[c.edge];
+                    let (u, v) = (face.surface.to_chart(&face.chart, e.curve.eval(e.t0)) - target, face.surface.to_chart(&face.chart, e.curve.eval(e.t1)) - target);
+                    let by = u.cross(v).atan2(u.dot(v));
+                    winding += if c.reversed { -by } else { by };
+                    continue;
+                }
                 // Each point of an edge is worth working out once. A curve on a free-form surface costs a search for each, and
                 // the next point looked up will want the same ones again.
                 let mut known = self.chart_points.borrow_mut();

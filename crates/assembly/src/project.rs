@@ -4,6 +4,7 @@ use coreshape::export::step::StepPart;
 use crate::solver::{self, Contact, Coupling, Dof, Drive, Goal, Joint, Limit, MateKind, Problem, Report, Touching};
 use crate::overlap::{overlap, Overlap};
 use crate::{Anchor, Assembly, Connector, Mate, PatternAxis, PatternKind, Position, RelationKind, Source};
+use coreshape::distance::{nearest, Nearest};
 use coreshape::error::{Error, Result};
 use coreshape::math::*;
 use coreshape::topo::Body;
@@ -172,6 +173,15 @@ pub struct Interference {
     /// The most that `volume` can be off by, where a part had to be moved by a few rounding errors to work it out. Zero if
     /// none was.
     pub off_by: f64,
+}
+
+/// How near two parts come to each other.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Distance {
+    pub a: Vec<u32>,
+    pub b: Vec<u32>,
+    /// The distance, and the point of each part that it's between, in the assembly.
+    pub nearest: Nearest,
 }
 
 /// One line of a bill of materials.
@@ -1101,6 +1111,56 @@ impl Project {
                 }
             }
         }
+        Ok((found, unknown))
+    }
+
+    /// The least distance between parts, nearest first, and the pairs it couldn't tell about, with why: between `a` and `b`,
+    /// between one of them and every other part, or between all parts if neither is given. An assembly's instance stands
+    /// for every part in it. Pairs farther apart than `cutoff` are left out, and all parts together need one.
+    pub fn distances(&mut self, id: TabId, a: Option<&[u32]>, b: Option<&[u32]>, cutoff: Option<f64>) -> Result<(Vec<Distance>, Vec<String>)> {
+        if a.is_none() && b.is_none() && cutoff.is_none() {
+            return Err(Error::InvalidInput("the distances between all parts need a cutoff: how far apart they can be to count".into()));
+        }
+        if let Some(c) = cutoff.filter(|c| !(c.is_finite() && *c >= 0.0)) {
+            return Err(Error::InvalidInput(format!("a cutoff is a length, not {c}")));
+        }
+        let solved = self.solve(id)?;
+        for path in [a, b].into_iter().flatten() {
+            if path.is_empty() || !solved.placed.iter().any(|p| p.path.starts_with(path)) {
+                return Err(Error::InvalidInput(format!("there's no part placed at instance {path:?}")));
+            }
+        }
+        if let (Some(a), Some(b)) = (a, b) {
+            if a.starts_with(b) || b.starts_with(a) {
+                return Err(Error::InvalidInput("a distance is between two different instances, and one of these is the other or in it".into()));
+            }
+        }
+        let on = |path: &[u32], side: Option<&[u32]>| side.is_none_or(|s| path.starts_with(s));
+        let bodies: Vec<Body> = solved.placed.iter().map(|p| p.body.transformed(&p.at)).collect();
+        let (mut found, mut unknown) = (Vec::new(), Vec::new());
+        for i in 0..bodies.len() {
+            for j in i + 1..bodies.len() {
+                let (p, q) = (&solved.placed[i], &solved.placed[j]);
+                // The first of a pair is the one asked about.
+                let (i, j) = if on(&p.path, a) && on(&q.path, b) {
+                    (i, j)
+                } else if on(&q.path, a) && on(&p.path, b) {
+                    (j, i)
+                } else {
+                    continue;
+                };
+                // Two parts of the one assembly that was asked about.
+                if a.xor(b).is_some_and(|s| p.path.starts_with(s) && q.path.starts_with(s)) {
+                    continue;
+                }
+                match nearest(&bodies[i], &bodies[j], cutoff) {
+                    Ok(None) => {}
+                    Ok(Some(nearest)) => found.push(Distance { a: solved.placed[i].path.clone(), b: solved.placed[j].path.clone(), nearest }),
+                    Err(why) => unknown.push(format!("\"{}\" and \"{}\": {why}", solved.placed[i].name, solved.placed[j].name)),
+                }
+            }
+        }
+        found.sort_by(|x, y| x.nearest.distance.total_cmp(&y.nearest.distance));
         Ok((found, unknown))
     }
 

@@ -721,19 +721,18 @@ fn raise_knot(degree: usize, knots: &mut Vec<f64>, x: f64, lines: &mut [Vec<Hom>
     let mut multiplicity = knots.iter().filter(|k| **k == x).count();
     while multiplicity < degree {
         let k = knots.iter().rposition(|u| *u <= x).unwrap();
+        // Only the few points whose span the knot falls in change, and the rest move along by one. In place, from the last
+        // one down, as copying whole lines for each knot takes a time that grows with the square of their length.
+        let (from, to) = (k + 1 - degree, k - multiplicity);
+        let alphas: Vec<f64> = (from..=to).map(|i| (x - knots[i]) / (knots[i + degree] - knots[i])).collect();
         for line in lines.iter_mut() {
-            let mut next = Vec::with_capacity(line.len() + 1);
-            for i in 0..=line.len() {
-                next.push(if i + degree <= k {
-                    line[i]
-                } else if i + multiplicity > k {
-                    line[i - 1]
-                } else {
-                    let alpha = (x - knots[i]) / (knots[i + degree] - knots[i]);
-                    line[i - 1].lerp(line[i], alpha)
-                });
+            let mut after = line[to];
+            line.insert(to, after);
+            for i in (from..=to).rev() {
+                let before = line[i - 1];
+                line[i] = before.lerp(after, alphas[i - from]);
+                after = before;
             }
-            *line = next;
         }
         knots.insert(k + 1, x);
         multiplicity += 1;
@@ -2474,6 +2473,64 @@ mod tests {
                 w += q.w * f;
             }
             assert!((a - values[k].a).norm() < 1e-11 && (w - values[k].w).abs() < 1e-11);
+        }
+    }
+
+    /// Knots put in one after the other in place come out as they do by copying whole lines, bit for bit: saved imports and
+    /// every fitted face depend on them.
+    #[test]
+    fn knots_go_in_as_by_the_plain_formula() {
+        fn plain(degree: usize, knots: &mut Vec<f64>, x: f64, line: &mut Vec<Hom>) {
+            let mut multiplicity = knots.iter().filter(|k| **k == x).count();
+            while multiplicity < degree {
+                let k = knots.iter().rposition(|u| *u <= x).unwrap();
+                *line = (0..=line.len())
+                    .map(|i| {
+                        if i + degree <= k {
+                            line[i]
+                        } else if i + multiplicity > k {
+                            line[i - 1]
+                        } else {
+                            line[i - 1].lerp(line[i], (x - knots[i]) / (knots[i + degree] - knots[i]))
+                        }
+                    })
+                    .collect();
+                knots.insert(k + 1, x);
+                multiplicity += 1;
+            }
+        }
+        let mut rng = Rng::new(11);
+        for degree in 1..=5 {
+            for case in 0..60 {
+                // Knots some of which are there more than once, up to as often as the degree.
+                let mut knots = vec![0.0; degree + 1];
+                let mut at = 0.0;
+                for _ in 0..case % 9 {
+                    at += rng.range(0.1, 2.0);
+                    let times = 1 + (rng.range(0.0, degree as f64) as usize).min(degree - 1);
+                    knots.extend(vec![at; times]);
+                }
+                let last = at + 1.0;
+                knots.extend(vec![last; degree + 1]);
+                let mut point = || Hom { a: v3(rng.range(-9.0, 9.0), rng.range(-9.0, 9.0), rng.range(-9.0, 9.0)), w: rng.range(0.2, 2.0) };
+                let mut lines: Vec<Vec<Hom>> = (0..2).map(|_| (0..knots.len() - degree - 1).map(|_| point()).collect()).collect();
+                let mut want = lines.clone();
+                // At every knot inside, and at a place between knots.
+                let mut places: Vec<f64> = knots.iter().copied().filter(|k| *k > 0.0 && *k < last).collect();
+                places.dedup();
+                places.push(last * 0.37);
+                let (mut here, mut there) = (knots.clone(), knots);
+                for x in places {
+                    let before = there.clone();
+                    raise_knot(degree, &mut here, x, &mut lines);
+                    for line in &mut want {
+                        there = before.clone();
+                        plain(degree, &mut there, x, line);
+                    }
+                }
+                assert_eq!(here, there);
+                assert_eq!(lines, want, "degree {degree}, case {case}");
+            }
         }
     }
 }
