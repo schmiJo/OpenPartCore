@@ -247,12 +247,15 @@ pub struct Drawing {
     pub title: Title,
     /// What its labels and title block are written in.
     pub language: Language,
+    /// Boxes on the sheet that the layout keeps its views off, as for a parts list or notes an app draws there: left, bottom,
+    /// right and top, in millimetres from the sheet's bottom left. A view with an `at` goes where that says all the same.
+    pub keep_clear: Vec<[f64; 4]>,
     pub next_id: u32,
 }
 
 impl Default for Drawing {
     fn default() -> Drawing {
-        Drawing { sheet: "A3".into(), projection: Projection::FirstAngle, scale: None, views: Vec::new(), dimensions: Vec::new(), auto_dimensions: true, title: Title::default(), language: Language::English, next_id: 1 }
+        Drawing { sheet: "A3".into(), projection: Projection::FirstAngle, scale: None, views: Vec::new(), dimensions: Vec::new(), auto_dimensions: true, title: Title::default(), language: Language::English, keep_clear: Vec::new(), next_id: 1 }
     }
 }
 
@@ -713,16 +716,20 @@ pub fn page_of_parts(drawing: &Drawing, shown: &Shown, parts: &[PlacedPart]) -> 
             p.scale = s * r;
         }
         let over: Vec<Overhang> = (0..placed.len()).map(|i| overhang(&marks(drawing, &placed, i, &ready), &placed[i])).collect();
-        place::grid(&placed.iter().map(Placed::half).collect::<Vec<_>>(), &over, &cells)
+        let halves: Vec<Vec2> = placed.iter().map(Placed::half).collect();
+        let (size, middles) = place::grid(&halves, &over, &cells);
+        // What each view that the layout places takes up, from the grid's top left corner.
+        let taken: Vec<(Vec2, Vec2)> = (0..placed.len()).filter(|i| placed[*i].view.at.is_none()).map(|i| (middles[i] - halves[i] - v2(over[i][0], over[i][2]), middles[i] + halves[i] + v2(over[i][1], over[i][3]))).collect();
+        let corner = place::corner_clear_of(area, size, &taken, &drawing.keep_clear);
+        (size, middles, corner)
     };
-    let fits = |size: Vec2| size.x <= area.1.x - area.0.x && size.y <= area.1.y - area.0.y;
-    let (scale, (grid, middles)) = match drawing.scale {
+    let (scale, (grid, middles, clear)) = match drawing.scale {
         Some(s) => (s, lay(s)),
         None => {
             let mut last = None;
             for &s in SCALES {
                 let made = lay(s);
-                let done = fits(made.0);
+                let done = made.2.is_some();
                 last = Some((s, made));
                 if done {
                     break;
@@ -733,7 +740,12 @@ pub fn page_of_parts(drawing: &Drawing, shown: &Shown, parts: &[PlacedPart]) -> 
     };
     page.scale = scale;
     // Where each view goes: on the grid, centered in the space, or where it's told.
-    let corner = v2((area.0.x + area.1.x - grid.x) / 2.0, (area.0.y + area.1.y + grid.y) / 2.0);
+    let corner = clear.unwrap_or_else(|| {
+        if !drawing.keep_clear.is_empty() {
+            page.notes.push("there's no place on the sheet where the views fit off what's to be kept clear: use a larger sheet, a smaller scale, or places of their own for the views".into());
+        }
+        place::centered(area, grid)
+    });
     for (p, m) in placed.iter_mut().zip(middles) {
         p.at = p.view.at.map_or(corner + m, |a| v2(a[0], a[1]));
     }
@@ -1294,6 +1306,17 @@ pub fn read_view_kind(v: &Value) -> Result<ViewKind> {
     Ok(kind)
 }
 
+/// A drawing's `keep_clear`: boxes on the sheet, each its left, bottom, right and top.
+pub fn read_keep_clear(v: &Value) -> Result<Vec<[f64; 4]>> {
+    let one = |x: &Value| -> Option<[f64; 4]> {
+        let list: Vec<f64> = x.as_array()?.iter().map(Value::as_f64).collect::<Option<_>>()?;
+        <[f64; 4]>::try_from(list).ok().filter(|b| b.iter().all(|c| c.is_finite()) && b[2] > b[0] && b[3] > b[1])
+    };
+    v.as_array()
+        .and_then(|list| list.iter().map(one).collect())
+        .ok_or_else(|| Error::InvalidInput("\"keep_clear\" is a list of boxes on the sheet, each [left, bottom, right, top] in millimetres from its bottom left, as in [[230, 200, 410, 287]]".into()))
+}
+
 /// A section's `whole`: instances' ids, or lists of ids down into sub-assemblies.
 pub fn read_whole(v: &Value) -> Result<Vec<Vec<u32>>> {
     let id = |x: &Value| x.as_f64().filter(|n| n.fract() == 0.0 && *n >= 0.0 && *n < 4e9).map(|n| n as u32);
@@ -1552,6 +1575,9 @@ impl Drawing {
         if self.language != Language::English {
             items.push(("language", Value::str(self.language.code())));
         }
+        if !self.keep_clear.is_empty() {
+            items.push(("keep_clear", Value::Arr(self.keep_clear.iter().map(|b| Value::Arr(b.map(num).to_vec())).collect())));
+        }
         Value::obj(items)
     }
 
@@ -1568,6 +1594,7 @@ impl Drawing {
             d.language = Language::parse(l.as_str().ok_or_else(|| bad("language"))?)?;
         }
         d.auto_dimensions = v.get("auto_dimensions").and_then(Value::as_bool).unwrap_or(true);
+        d.keep_clear = v.get("keep_clear").map_or(Ok(Vec::new()), read_keep_clear)?;
         let id_of = |x: &Value, what: &str| x.get("id").and_then(Value::as_f64).filter(|n| n.fract() == 0.0 && *n >= 1.0 && *n < 4e9).map(|n| n as u32).ok_or_else(|| bad(what));
         for x in v.get("views").and_then(Value::as_array).unwrap_or(&[]) {
             let at = match x.get("at").and_then(Value::as_array) {

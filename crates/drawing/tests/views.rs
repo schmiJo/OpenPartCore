@@ -749,3 +749,40 @@ fn many_lines_under_one_another_are_drawn_once() {
     let l = hlr::project(&comb, &view, 0.01, true).unwrap();
     assert_eq!((l.visible.len(), l.hidden.len()), (comb.edges.len() / 3, 0));
 }
+
+/// What a page draws of its views, dimensions and labels, less the border and the title block.
+fn clear_of(page: &Page, b: [f64; 4]) -> bool {
+    let inside = |p: Vec2| p.x > b[0] && p.x < b[2] && p.y > b[1] && p.y < b[3];
+    let crossed = page.lines.iter().any(|(_, l)| l.windows(2).any(|w| (0..=50).any(|k| inside(w[0].lerp(w[1], k as f64 / 50.0)))));
+    !crossed && !page.texts.iter().any(|t| inside(t.at))
+}
+
+#[test]
+fn the_layout_keeps_views_off_what_is_kept_clear() {
+    let body = block();
+    let usual = made(&Drawing::standard(), &body);
+    // A parts list in the top right corner, in the way of the views as they'd lie.
+    let list = [300.0, 180.0, 410.0, 287.0];
+    assert!(!clear_of(&usual, list));
+    let with = |keep: Vec<[f64; 4]>, scale: Option<f64>| Drawing { keep_clear: keep, scale, ..Drawing::standard() };
+    let d = with(vec![list], None);
+    let page = made(&d, &body);
+    assert!(clear_of(&page, list) && page.notes.is_empty(), "{:?}", page.notes);
+    assert!(page.scale <= usual.scale && page.scale >= usual.scale / 5.0, "{}", page.scale);
+    // The views still line up with each other.
+    near(view(&page, 1).at.x, view(&page, 2).at.x, 1e-9, "the top view under the front one");
+    near(view(&page, 1).at.y, view(&page, 3).at.y, 1e-9, "the side view beside it");
+    // A box in no view's way changes nothing.
+    assert_eq!(made(&with(vec![[11.0, 286.0, 12.0, 287.0]], None), &body).views, usual.views);
+    // At a scale that's given it moves the views and not the scale, or says that it can't.
+    let small = made(&with(vec![[200.0, 60.0, 410.0, 287.0]], Some(0.5)), &body);
+    assert!(clear_of(&small, [200.0, 60.0, 410.0, 287.0]) && small.scale == 0.5 && small.notes.is_empty(), "{:?}", small.notes);
+    let full = made(&with(vec![[0.0, 0.0, 420.0, 297.0]], Some(1.0)), &body);
+    assert!(full.notes.iter().any(|n| n.contains("kept clear")), "{:?}", full.notes);
+    // It's saved, and what isn't a box is refused.
+    assert_eq!(Drawing::from_json(&d.to_json()).unwrap(), d);
+    assert!(!Drawing::standard().to_json().to_text().contains("keep_clear"));
+    for bad in ["[[1,2,3]]", "[[10,10,5,20]]", "[1,2,3,4]", r#"[["a",0,1,1]]"#] {
+        assert!(read_keep_clear(&parse(bad).unwrap()).is_err(), "{bad}");
+    }
+}

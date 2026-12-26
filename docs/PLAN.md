@@ -64,6 +64,7 @@ progress happens on the `next` branch in `.worktrees/next`, so the main working 
 
 | Commit | Change | What to do |
 |---|---|---|
+| Notes, and room on a drawing | Nothing in old files changes meaning. A step's `notes` now say when a feature changed nothing, and which copies of a cut are where there's nothing to remove. MCP's own note, "left no faces on the solid", is gone. `Drawing` gained `keep_clear`, boxes that the layout keeps its views off | Show a step's `notes`. Code that builds a `Drawing` field by field adds `keep_clear: Vec::new()` |
 | Distances | Nothing breaking. The kernel gained `coreshape::distance`, projects `Project::distances`, and MCP `distance_check`: the least distance between parts, and the points it's between | Nothing |
 | Drawings with whole parts and true arcs | Nothing in old files changes meaning, but they draw differently. A section's `whole` leaves parts uncut, and older readers refuse a drawing with it. Lines over one another are drawn once, round edges seen square on are arcs and circles where they were short lines, and hidden holes get no center lines | To draw a section with `whole`, call `page_of_parts` with each part's path, and not `page_of` |
 | Shells of a rounded loft | Nothing breaking. An offset or shell with a fillet that narrows to nothing, as along a rectangle-to-circle loft's side, works where the radius is above the wall's thickness, and was refused (`reblend.rs`). A shell opening a face with a rounded rim says to shell first | Nothing |

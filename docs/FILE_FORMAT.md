@@ -1053,6 +1053,12 @@ point has gone, or is in what a break or a detail's circle leaves out, is left o
 whose plane misses the part on either side. `auto_dimensions` adds each of the six views' overall width and height, and each
 whole circle's diameter that isn't dimensioned already.
 
+**Keeping part of the sheet free.** `keep_clear` is a list of boxes, each `[left, bottom, right, top]` in millimetres from the
+sheet's bottom left, such as where an app puts a parts list. The layout then moves its views, all together, to the nearest place
+to the middle where none of them, with its dimensions and labels, is on a box, and picks a smaller scale if there's no such place
+at this one. Where the scale is given and there's none, the views stay in the middle and a note says so. A view with an `at`
+goes there whatever is kept clear. Older readers ignore the field.
+
 **Where the views went.** A laid out page says it for each view, in Rust as `Page::views` and in the MCP tools' answers as
 `views`: its `id` and `type`; `at`, its middle on the sheet; `scale`, millimetres on the sheet to one in the model; `right`, `up`
 and `toward`, the directions in the model that go right and up on the sheet and to the reader; `center`, the model point at its

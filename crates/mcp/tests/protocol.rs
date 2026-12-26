@@ -230,7 +230,7 @@ fn a_failing_feature_reports_why_and_keeps_the_last_good_solid() {
     // A cut that misses isn't an error, and the answer points it out.
     c.ok("feature_delete", r#"{"id":2}"#);
     let text = c.ok("feature_add", r#"{"feature":{"type":"solid","shape":"sphere","radius":1,"at":{"origin":[100,0,0]},"mode":"remove"}}"#);
-    assert!(text.contains("left no faces"), "{text}");
+    assert!(text.contains("it changed nothing: there's nothing where it removes"), "{text}");
     c.ok("feature_delete", r#"{"id":3}"#);
     c.ok("feature_add", r#"{"feature":{"type":"fillet","edges":{"on_face":"f1:end"},"radius":50}}"#);
     // Bad input is refused and leaves the document alone.
@@ -1384,9 +1384,9 @@ fn planes_list_gives_where_each_plane_is_and_sketch_tools_take_one() {
     c.ok("feature_add", r#"{"feature":{"type":"solid","shape":"box","dx":10,"dy":20,"dz":30}}"#);
     let added = c.ok("feature_add", r#"{"feature":{"type":"plane","plane_type":"offset","plane":"top","distance":12}}"#);
     // A plane makes no faces by design, and that's not worth a note.
-    assert!(!added.contains("left no faces"), "{added}");
+    assert!(!added.contains("changed nothing"), "{added}");
     c.ok("feature_add", r#"{"feature":{"type":"sketch","plane":{"on_plane":2},"regions":[{"outer":{"type":"circle","r":1}}]}}"#);
-    assert!(!c.ok("rebuild", "{}").contains("left no faces"));
+    assert!(!c.ok("rebuild", "{}").contains("changed nothing"));
     let list = parsed(&c.ok("planes_list", "{}"));
     let list = list.as_array().unwrap();
     let names: Vec<&str> = list.iter().map(|p| p.get("name").and_then(Value::as_str).unwrap()).collect();
@@ -1496,7 +1496,7 @@ fn holes_list_says_what_each_hole_is() {
     let mut c = Client::start(&root);
     c.ok("feature_add", r#"{"feature":{"type":"solid","shape":"box","dx":40,"dy":30,"dz":12}}"#);
     let added = c.ok("feature_add", r#"{"feature":{"type":"hole","plane":"f1:end","points":[[10,15],[30,15]],"size":"M6","tapped":{"depth":8},"depth":9}}"#);
-    assert!(!added.contains("left no faces"), "{added}");
+    assert!(!added.contains("changed nothing"), "{added}");
     let list = parsed(&c.ok("holes_list", "{}"));
     let list = list.as_array().unwrap();
     assert_eq!(list.len(), 2);
@@ -1535,7 +1535,7 @@ fn gears_list_says_what_each_gear_is_and_how_two_mesh() {
     let mut c = Client::start(&root);
     assert!(parsed(&c.ok("gears_list", "{}")).as_array().unwrap().is_empty());
     let added = c.ok("feature_add", r#"{"feature":{"type":"gear","module":2,"teeth":12,"width":6,"bore":5,"profile_shift":0.2,"helix_angle":15,"mode":"new_body"}}"#);
-    assert!(added.contains("undercut") && !added.contains("left no faces"), "{added}");
+    assert!(added.contains("undercut") && !added.contains("changed nothing"), "{added}");
     c.ok("feature_add", r#"{"feature":{"type":"gear","module":2,"teeth":30,"width":6,"center":[60,0],"profile_shift":0.3,"helix_angle":15,"hand":"left","mode":"new_body"}}"#);
     c.ok("feature_add", r#"{"feature":{"type":"gear","module":2,"teeth":50,"width":6,"center":[0,200],"internal":true,"rim":4,"mode":"new_body"}}"#);
     let list = parsed(&c.ok("gears_list", "{}"));

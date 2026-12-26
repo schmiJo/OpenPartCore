@@ -126,7 +126,7 @@ An app can get the same with `Session::solved`, which gives each part's `Body` a
 `scripts/mcp_session.py <folder>` runs such a session against the real binary and saves what it sees.
 
 A failed feature comes back with its reason and leaves the last good solid in place. A cut in the wrong place isn't an error, so
-the answer carries a note when a feature left no faces on the solid. An unexpected kernel failure comes back as a failed
+the answer carries a note when a feature changed nothing, and says which copies of a cut are where there's nothing to remove. An unexpected kernel failure comes back as a failed
 result and the server carries on.
 
 ## What's been checked
