@@ -3096,6 +3096,9 @@ pub struct Document {
     cache: HashMap<FeatureId, Cached>,
     /// What deleted features built, latest last, for putting one back under its id: see `delete`.
     deleted: Vec<(FeatureId, Cached)>,
+    /// Why features failed, each by its step's key and those of all the bodies there were, so that a failure that took long
+    /// isn't worked out again until something it could depend on changes.
+    failures: HashMap<FeatureId, (u64, String)>,
     /// The bodies side by side, as the last rebuild left them.
     whole: Whole,
     /// Saved imports the next rebuild can take in place of reading a file.
@@ -3620,6 +3623,7 @@ impl Document {
             )));
         }
         self.features.remove(at);
+        self.failures.remove(&id);
         // What it built is kept for a while, so that putting it back under its id, as an undo does, needn't build it again.
         if let Some(built) = self.cache.remove(&id) {
             self.deleted.retain(|(d, _)| *d != id);
@@ -3931,6 +3935,13 @@ impl Document {
                 steps.push(Step { notes: c.notes.clone(), ..step(StepState::Reused) });
                 continue;
             }
+            // What it says of why it failed can name any body, not only those that a result would depend on.
+            let failure_key = held.iter().fold(key, |sum, h| hash_text(sum ^ h.key, &h.id.text()));
+            if let Some((_, why)) = self.failures.get(&feature.id).filter(|f| f.0 == failure_key) {
+                failed = Some(i);
+                steps.push(step(StepState::Failed(why.clone())));
+                continue;
+            }
             coreshape::progress::feature(Some(feature.id.0));
             coreshape::progress::report("rebuild", i, last);
             let ran = self.run(&feature, &env, &scope, &held, &listed);
@@ -3938,6 +3949,7 @@ impl Document {
             match ran {
                 Ok(mut result) => {
                     keys.insert(feature.id, key);
+                    self.failures.remove(&feature.id);
                     let nothing = did_nothing(&feature.op, feature.id, &held, &result);
                     result.notes.extend(nothing);
                     if result.sketch.is_none() {
@@ -3972,6 +3984,10 @@ impl Document {
                 // earlier inputs reuses it.
                 Err(e) => {
                     failed = Some(i);
+                    // An import can be offered what it needs by the next time.
+                    if !matches!(feature.op.plain(), Op::ImportStep { .. } | Op::ImportStepParts { .. }) {
+                        self.failures.insert(feature.id, (failure_key, e.to_string()));
+                    }
                     steps.push(step(StepState::Failed(e.to_string())));
                 }
             }

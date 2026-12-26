@@ -788,3 +788,24 @@ fn a_web_running_tangent_into_its_bosses() {
         close(sound(&done, "the rod's web rounded into its bosses"), want, 1e-8, "the rod's web rounded into its bosses");
     }
 }
+
+#[test]
+fn an_edge_that_goes_with_its_neighbours_is_refused_and_not_left_out() {
+    // The upright edges are too short for the ball, so they're rounded first, and at more than half the shorter side that takes
+    // the ends of the box away with the edges round them, which were to be rounded too.
+    for (x, y, z, radii) in [(40.0, 20.0, 10.0, [10.5, 15.0, 19.0, 20.5, 30.0]), (60.0, 40.0, 20.0, [20.5, 25.0, 30.0, 40.5, 45.0])] {
+        let b = extrude(&Profile::new(Wire::polygon(&[v2(0.0, 0.0), v2(x, 0.0), v2(x, y), v2(0.0, y)])), &Frame::WORLD, z, 1).unwrap();
+        let all: Vec<usize> = (0..b.edges.len()).collect();
+        for r in radii {
+            let why = fillet(&b, &all, r, 2).expect_err(&format!("{x} {y} {z} at {r}")).to_string();
+            assert!(why.contains("doesn't fit") && why.contains(&r.to_string()), "{why}");
+        }
+    }
+    // The same with a radius of their own for the edges that go first.
+    let b = extrude(&Profile::new(Wire::polygon(&[v2(0.0, 0.0), v2(40.0, 0.0), v2(40.0, 20.0), v2(0.0, 20.0)])), &Frame::WORLD, 10.0, 1).unwrap();
+    let (upright, round): (Vec<usize>, Vec<usize>) = (0..b.edges.len()).partition(|e| (b.edges[*e].eval_mid().z - 5.0).abs() < 1.0);
+    let by = |r: f64| coreshape::radii::fillet_radii(&b, &[(upright.clone(), coreshape::radii::Radius::Constant(r)), (round.clone(), coreshape::radii::Radius::Constant(2.0))], 2);
+    sound(&by(8.0).unwrap(), "uprights of 8 and rims of 2");
+    let why = by(15.0).unwrap_err().to_string();
+    assert!(why.contains("leaves nothing of the edge at"), "{why}");
+}

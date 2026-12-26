@@ -124,10 +124,7 @@ pub fn fillet_with(body: &Body, edges: &[usize], radius: f64, options: BlendOpti
     if !first.is_empty() && first.len() < selected.len() {
         let rest: Vec<usize> = selected.iter().copied().filter(|e| !first.contains(e)).collect();
         let done = fillet_route(body, &first, &first, radius, feature)?;
-        let left = same_edges_in(body, &rest, &done);
-        if left.is_empty() {
-            return Ok(done);
-        }
+        let left = edges_left_in(body, &rest, &done, radius)?;
         // They now run around what was just done, whether or not this was asked to follow tangents.
         let chain = propagate_tangents(&done, &left)?;
         return fillet_route(&done, &chain, &left, radius, feature);
@@ -174,10 +171,11 @@ fn mixed_corners(body: &Body, selected: &[usize], radius: f64, feature: u32) -> 
     let chain = propagate_tangents(body, &concave)?;
     let first: Vec<usize> = chain.iter().copied().filter(|e| selected.contains(e)).collect();
     let done = fillet_route(body, &chain, &first, radius, feature)?;
-    let rest = same_edges_in(body, &selected.iter().copied().filter(|e| !first.contains(e)).collect::<Vec<_>>(), &done);
-    if rest.is_empty() {
+    let others: Vec<usize> = selected.iter().copied().filter(|e| !first.contains(e)).collect();
+    if others.is_empty() {
         return Ok(Some(done));
     }
+    let rest = edges_left_in(body, &others, &done, radius)?;
     // The arcs at the concave blends' ends that the rest runs on into: edges of a face that blend made, smooth with them.
     let reach = propagate_tangents(&done, &rest)?;
     let new_uses = done.edge_uses();
@@ -334,6 +332,25 @@ pub(crate) fn odd_ones_at_corners(body: &Body, selected: &[usize], radius: f64) 
         }
     }
     odd
+}
+
+/// Where the edges still to be filleted have got to once those that go first are done. One there's nothing left of was asked for
+/// like the others, and can't be left out without a word: the radius is too big for it.
+pub(crate) fn edges_left_in(body: &Body, rest: &[usize], done: &Body, radius: f64) -> Result<Vec<usize>> {
+    let mut left = Vec::new();
+    for &e in rest {
+        let pieces = same_edges_in(body, &[e], done);
+        if pieces.is_empty() {
+            let p = body.edges[e].eval_mid();
+            return Err(Error::InvalidInput(format!(
+                "a fillet of radius {radius} doesn't fit: rounding the edges at its corners first leaves nothing of the edge at ({:.4}, {:.4}, {:.4})",
+                p.x, p.y, p.z
+            )));
+        }
+        left.extend(pieces.into_iter().filter(|g| !left.contains(g)).collect::<Vec<_>>());
+    }
+    left.sort_unstable();
+    Ok(left)
 }
 
 /// Where edges of one body have got to in another made from it: whatever lies along them, between the same faces.

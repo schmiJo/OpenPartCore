@@ -7,7 +7,7 @@
 //! exception is an edge that's the odd one out at a corner, convex among concave or the other way round, which always goes
 //! first, as nothing else can run around a corner like that.
 
-use crate::blend::{edge_is_convex, fillet_route, odd_ones_at_corners, propagate_tangents, same_edges_in};
+use crate::blend::{edge_is_convex, edges_left_in, fillet_route, odd_ones_at_corners, propagate_tangents, same_edges_in};
 use crate::error::{Error, Result};
 use crate::math::*;
 use crate::rolling::{along_spans, blend_varying, fillet_running_out, opposites_meet, Varying};
@@ -172,6 +172,9 @@ pub fn fillet_radii(body: &Body, sets: &[(Vec<usize>, Radius)], feature: u32) ->
         // into each other now.
         for s in left.iter_mut().filter(|s| matches!(s.radius, Radius::Along { .. }) && s.spans.is_none()) {
             s.spans = Some(s.spans_on(&work)?);
+        }
+        for s in &left {
+            edges_left_in(&work, &s.edges, &done, s.radius.largest())?;
         }
         left = left.iter().map(|s| s.moved_to(&work, &done)).filter(|s| !s.edges.is_empty()).collect();
         work = done;
