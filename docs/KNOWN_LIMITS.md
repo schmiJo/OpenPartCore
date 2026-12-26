@@ -539,7 +539,7 @@ These move a body's surfaces, so they are exact.
   checked with a test's own distances to the outside's mesh. Still refused:
   - **Opening a face whose rim is rounded.** The face runs smoothly into the fillet, which leaves no edge for the wall to end
     at. The refusal says to shell first and round the edge afterwards, by less than the wall's thickness. That worked in all
-    24 cases tried with a wall of 3 and radii of 1 and 2, and it can't with a radius above the wall's thickness.
+    36 cases tried with a radius below the wall's thickness, and in none with one above it.
   - **Some closed shells with the round end's rim filleted,** 16 of the 27 tried: the fillet there is four faces in a ring,
     which are given up together or not at all.
 - **An offset or shell of a loft whose side edges go from sharp to smooth is right, since 2026-12-23.** The `nozzle` demo's
