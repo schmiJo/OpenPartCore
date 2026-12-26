@@ -72,7 +72,7 @@ use hole::{listed_on, CopyMove, HoleId, Listed};
 use keys::Keys;
 pub use file_text::FileText;
 pub use rib::RibDirection;
-pub use hole::{on_cylinder, Fit, HoleAt, HoleCallout, HoleEnd, HoleFace, HoleSize, HoleSpec, HoleStyle, Tapped, ThreadCallout};
+pub use hole::{on_cylinder, Fit, HoleAt, HoleCallout, HoleEnd, HoleFace, HoleNumbers, HoleSize, HoleSpec, HoleStyle, Tapped, ThreadCallout};
 pub use planes::{default_x, line_ref_value, plane_ref_value, point_ref_value, read_line_ref, read_plane_ref, read_point_ref, AlongEdge, LineRef, PlaneDef, PlaneRef, PointRef, TangentAt};
 use planes::{Geo, Looker};
 pub use hole_tables::hole_sizes;
@@ -1079,7 +1079,7 @@ pub enum Op {
     /// its axis first meets the parts, or at the sketch's plane with `from_sketch`. Its faces are named for its hole:
     /// `f9:bore.3`, `f9:cbore.3`, `f9:cbore_floor.3`, `f9:csink.3`, `f9:tip.3` and `f9:floor.3`. The outcome's
     /// `holes` say what each is, with its thread.
-    Hole { at: HoleAt, spec: HoleSpec, end: HoleEnd, from_sketch: bool, opposite: bool },
+    Hole { at: HoleAt, spec: HoleSpec, end: HoleEnd, from_sketch: bool, opposite: bool, numbers: HoleNumbers },
     /// A spur or helical gear, or a ring gear with its teeth inside: see `GearSpec`. Its faces are `start`, on its plane, `end`,
     /// `tip`, all its teeth's tips together, `bore` or a ring's `rim`, and by tooth `left.3`, `right.3` and `root.3`. The outcome's `gears`
     /// say what each is.
@@ -3402,6 +3402,10 @@ impl Document {
             let n = self.features.iter().filter(|f| f.op.label() == label).count();
             format!("{label} {}", n + 1)
         });
+        let mut op = op;
+        if let Op::Hole { at, numbers, .. } = &mut op {
+            *numbers = HoleNumbers { given: false, ..std::mem::take(numbers) }.plainly(at);
+        }
         self.features.insert(at, Feature { id, name, suppressed: false, scope: Vec::new(), app: None, op });
         Ok(id)
     }
@@ -3533,6 +3537,11 @@ impl Document {
             }
         }
         Self::check_sketch_refs(&op, &self.features[..at])?;
+        let mut op = op;
+        // Holes that stay keep their numbers, which their faces are named by.
+        if let (Op::Hole { at: was, numbers: had, .. }, Op::Hole { at: is, numbers, .. }) = (&self.features[at].op, &mut op) {
+            *numbers = HoleNumbers::carried((was, had), (is, numbers))?;
+        }
         self.features[at].op = op;
         Ok(())
     }
@@ -4563,11 +4572,11 @@ impl Document {
             }
             Op::Pattern { of, along } => {
                 let moves: Vec<CopyMove> = pattern_moves(along, env, &look)?.into_iter().map(CopyMove::Moved).collect();
-                self.copied(scope, of, tag, &moves, listed)
+                self.copied(scope, !feature.scope.is_empty(), of, tag, &moves, listed)
             }
             Op::Mirror { of, plane } => {
                 let f = look.plane(plane)?;
-                self.copied(scope, of, tag, &[CopyMove::Mirrored(Mirror::new(f.origin, f.z))], listed)
+                self.copied(scope, !feature.scope.is_empty(), of, tag, &[CopyMove::Mirrored(Mirror::new(f.origin, f.z))], listed)
             }
             Op::ImportStep { text, mode: Mode::Surface } => sheets(coreshape::import::step::read_step_sheets(text, tag)?),
             Op::ImportStep { text, mode } => {
@@ -4889,8 +4898,8 @@ impl Document {
                 }
                 Ok(out.done(None))
             }
-            Op::Hole { at, spec, end, from_sketch, opposite } => {
-                let drilled = hole::drill(self, &look, at, spec, end, *from_sketch, *opposite, scope, all, env, feature.id)?;
+            Op::Hole { at, spec, end, from_sketch, opposite, numbers } => {
+                let drilled = hole::drill(self, &look, at, numbers, spec, end, *from_sketch, *opposite, scope, all, env, feature.id)?;
                 let done = combined(scope, drilled.tools.clone(), Mode::Remove, tag)?;
                 if done.changed.is_empty() {
                     return Err(Error::InvalidInput("the holes don't go into any part".into()));
@@ -5157,9 +5166,26 @@ impl Document {
         Ok(out.done(None))
     }
 
+    /// The bodies a feature acts on, if it says: for copies of others, those that they do, if that's the same for all of them.
+    fn acts_on(&self, id: FeatureId) -> Result<Option<Vec<BodyId>>> {
+        let Some(f) = self.feature(id) else { return Ok(None) };
+        if !f.scope.is_empty() {
+            return Ok(Some(f.scope.clone()));
+        }
+        let (Op::Pattern { of, .. } | Op::Mirror { of, .. }) = &f.op else { return Ok(None) };
+        let mut each = of.iter().map(|o| self.acts_on(*o)).collect::<Result<Vec<_>>>()?;
+        each.dedup();
+        if each.len() > 1 {
+            return Err(Error::InvalidInput(format!("f{} copies features that act on different parts, so its copies can't be copied as one: copy those features themselves, or say with \"bodies\" what the copies act on", id.0)));
+        }
+        Ok(each.pop().flatten())
+    }
+
     /// Copies added: of listed features' solids, applied as they were, or of each body acted on if none are listed.
     /// `copies` makes the images of one solid. A copy that doesn't touch what it was copied from is a body of its own.
-    fn copied(&self, scope: &[(BodyId, Arc<Body>)], of: &[FeatureId], feature: u32, places: &[CopyMove], listed: &Listed) -> Result<RunResult> {
+    /// Each feature's copies act on the bodies that one acts on, unless the feature that copies names its own (`named`).
+    #[allow(clippy::too_many_arguments)]
+    fn copied(&self, scope: &[(BodyId, Arc<Body>)], named: bool, of: &[FeatureId], feature: u32, places: &[CopyMove], listed: &Listed) -> Result<RunResult> {
         // Copies of sheets come out as sheets, whatever else is there or isn't.
         let only_sheets = !of.is_empty() && of.iter().all(|id| self.cache.get(id).and_then(|c| c.tools.as_ref()).is_some_and(|(tools, _)| tools.iter().all(|b| b.sheet)));
         if scope.is_empty() && !only_sheets {
@@ -5192,6 +5218,7 @@ impl Document {
         let mut current: Vec<(BodyId, Arc<Body>)> = scope.to_vec();
         let mut gone: Vec<BodyId> = Vec::new();
         let mut touched: Vec<BodyId> = Vec::new();
+        let mut notes: Vec<String> = Vec::new();
         let (mut modes, mut all_made, mut mixed): (Vec<Mode>, Vec<Arc<Body>>, bool) = (Vec::new(), Vec::new(), false);
         for id in of {
             if self.feature(*id).is_some_and(|f| f.suppressed) {
@@ -5217,7 +5244,18 @@ impl Document {
                 out.added.extend(made);
                 continue;
             }
-            let step = combined(&current, made.iter().map(|b| b.as_ref().clone()).collect(), mode, feature)?;
+            let on = if named { None } else { self.acts_on(*id)? };
+            let mut within = current.clone();
+            if let Some(on) = &on {
+                within.retain(|(c, _)| on.contains(c));
+                if within.is_empty() {
+                    // Joined into another by now, say. A document saved like that goes on as it did.
+                    within = current.clone();
+                    let gone = on.iter().map(|b| b.text()).collect::<Vec<_>>().join(", ");
+                    notes.push(format!("f{} acts on {gone}, which isn't there any more, so its copies act on every part: \"bodies\" says which they should", id.0));
+                }
+            }
+            let step = combined(&within, made.iter().map(|b| b.as_ref().clone()).collect(), mode, feature)?;
             for (changed, now) in step.changed {
                 match now {
                     Some(body) => {
@@ -5244,7 +5282,7 @@ impl Document {
         out.changed.extend(gone.into_iter().map(|id| (id, None)));
         // Patterns of a cut and an add together can't be copied as one, and that's refused when something tries.
         let tools = modes.first().filter(|_| !mixed).map(|mode| (Arc::new(all_made), *mode));
-        Ok(RunResult { listed: copied, ..out.done(tools) })
+        Ok(RunResult { listed: copied, notes, ..out.done(tools) })
     }
 
     // ----- Saving and loading -----
@@ -6633,7 +6671,7 @@ pub fn op_value(op: &Op) -> Value {
         Op::MutualTrim { tool, keep, keep_tool } => {
             Value::obj(vec![("type", Value::str("mutual_trim")), ("tool", Value::str(tool.text())), ("keep", keep_value(keep)), ("keep_tool", keep_value(keep_tool))])
         }
-        Op::Hole { at, spec, end, from_sketch, opposite } => {
+        Op::Hole { at, spec, end, from_sketch, opposite, numbers } => {
             let mut items = vec![("type", Value::str("hole"))];
             match at {
                 HoleAt::Sketch { sketch, points } => {
@@ -6651,6 +6689,7 @@ pub fn op_value(op: &Op) -> Value {
                     items.push(("points", Value::Arr(points.iter().map(point2_value).collect())));
                 }
             }
+            items.extend(numbers.to_json());
             items.push((
                 "style",
                 Value::str(match spec.style {
@@ -7241,7 +7280,7 @@ fn read_plain_op(v: &Value, extra: &[&str]) -> Result<Op> {
         "hole" => {
             with(&[
                 "type", "sketch", "plane", "face", "points", "style", "size", "fit", "tapped", "diameter", "cbore_diameter", "cbore_depth", "csink_diameter", "csink_angle", "tip_angle",
-                "end", "depth", "from_sketch", "opposite",
+                "end", "depth", "from_sketch", "opposite", "numbers", "gone",
             ])?;
             let flag = |key: &str| -> Result<bool> {
                 match v.get(key) {
@@ -7324,7 +7363,7 @@ fn read_plain_op(v: &Value, extra: &[&str]) -> Result<Op> {
             if !matches!(end, HoleEnd::Blind(_)) && v.get("depth").is_some() {
                 return Err(Error::InvalidInput("a hole's \"depth\" is for a blind hole".into()));
             }
-            Ok(Op::Hole { at, spec, end, from_sketch: flag("from_sketch")?, opposite: flag("opposite")? })
+            Ok(Op::Hole { at, spec, end, from_sketch: flag("from_sketch")?, opposite: flag("opposite")?, numbers: HoleNumbers::read(v)? })
         }
         "split" => {
             with(&["type", "plane", "face", "tool", "keep_tool"])?;

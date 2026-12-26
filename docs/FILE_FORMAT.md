@@ -91,7 +91,7 @@ Common fields: `id`, `name`, `suppressed` (default false), `bodies` (default all
 | `helix` | `sketch`, `pitch` (how far along the axis one turn goes), `turns`, `point` (default origin) and `axis` (default +z) for the axis, or `axis` alone naming any [line](#planes), which it then follows, `left_handed` (default false), `mode`. The sketch can hold the axis, for a spring or a thread, or lie across it, for a twisted bar |
 | `solid` | `shape`, its dimensions, `at` (default XY), `mode` |
 | `pattern` | `of` (feature ids, which can be other patterns and mirrors; leave out for the whole body), and `direction`, `count`, `spacing`, or `center` (default origin), `axis` (default +z), `count`, `degrees` (default 360). `count` includes the original. `direction` is `[x, y, z]` or any [line](#planes), whose direction it takes, and `axis` is `[x, y, z]` through `center`, or a line, which gives the center too, so there's no `center` with one: `{"axis": {"axis_of": "f4:side.0"}, "count": 6}` goes round a boss. A circular pattern turns right-handed about the axis's direction |
-| `mirror` | `of` (as above), and `plane`, any [plane](#planes), or `point` (default origin) and `normal` |
+| `mirror` | `of` (as above), and `plane`, any [plane](#planes), or `point` (default origin) and `normal`. Copies of features act on the bodies that the feature they're of acts on, for a pattern too, unless this one has `bodies` of its own |
 | `fillet` | `edges`, `radius`, `propagate` (default true: follow tangent neighbours) |
 | `chamfer` | `edges`, `distance`, `propagate` (default true: follow tangent neighbours) |
 | `fillet_radii` | `sets`: a list of `{"edges": ..., "radius": r}`, or `{"edges": ..., "along": [{"at": 0, "radius": 2}, {"at": 1, "radius": 5}], "start": [x, y, z]}` for a radius going in straight lines between places along the chain of edges, from 0 to 1, measured from the end nearest `start`, or without one from the end with the lowest x, then y, then z. Round a closed chain, such as a whole rim, it's measured from the point nearest `start`, or the lowest, the way the chain runs, and goes on from the last place back to the first. Different radii can meet at a corner: see [KNOWN_LIMITS.md](KNOWN_LIMITS.md#fillets-and-chamfers) |
@@ -675,7 +675,14 @@ parts it acts on.
   of the hole's top has to be on one side of it, and it isn't cut from the part it goes up to. If that's where the material ends, the
   callout says `through`.
 - **Names.** Holes are numbered by their point's entity id when the feature takes every point of a sketch, so that deleting
-  one doesn't renumber the others, and otherwise by their place in `points`. Hole 7's faces are `bore.7` (its own diameter),
+  one doesn't renumber the others, and otherwise by their place in `points`, from 0, as first given.
+  When an edit changes `points`, the holes that stay keep their numbers, and a new one gets a number that none has had. The feature
+  then says so itself: `numbers` is `{"1": 0, "3": 2}` for a sketch's points, those that have gone among them, in case they come
+  back. For points on a plane or a cylinder it's a list, one for each point, and `gone` has the others, as
+  `{"at": [30, 10], "number": 1}`. There, a point with other coordinates is the same hole moved if the list is as long as it was, and
+  a new hole otherwise. An app that keeps features itself has to keep these two fields. An edit that leaves both
+  out carries the numbers over. One that gives either is taken as it says, and `null` stands for none, which is how to take an edit
+  back exactly. Neither is written while the numbers are only the holes' places in the list. Hole 7's faces are `bore.7` (its own diameter),
   `cbore.7` and `cbore_floor.7` (a spot face's too, and a counterdrill's wall), `csink.7` (its cone, and the cylinder carried back
   from it, or a counterdrill's cone), `tip.7` (a drill point),
   `floor.7` (a flat bottom, or the end of one that goes up to something) and `top.7` (the end of the top carried back, which shows only where something stands over the
