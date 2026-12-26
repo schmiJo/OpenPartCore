@@ -21,6 +21,17 @@ use std::sync::Arc;
 /// Within the kernel's tolerance, and far above the solver's.
 const JOIN: f64 = 1e-7;
 
+/// A profile takes no piece shorter than this, which is the kernel's `MIN_FEATURE`, with room for rounding. So the junctions at
+/// the two ends of one are made one.
+const SHORTEST: f64 = 1.001e-6;
+
+/// A curve that comes back to a junction made of several within this hasn't been anywhere: the smallest loop with an area that
+/// counts is ten times as long.
+const BACK_AT_ONCE: f64 = 1e-5;
+
+/// How far from a junction the curves leaving it are put in order, where they may only touch there.
+const LOOK: f64 = 1e-3;
+
 /// A walk enclosing less than this is treated as having no area.
 const MIN_AREA: f64 = 1e-9;
 
@@ -72,6 +83,30 @@ impl Seg {
             SegKind::Spline { ref shape, t0, t1 } => SegKind::Spline { shape: shape.clone(), t0: t1, t1: t0 },
         };
         Seg { entity: self.entity, kind }
+    }
+
+    /// The direction from a junction it starts at to where it's first this far away, which is before it's halfway.
+    fn toward(&self, from: P2, reach: f64) -> Option<f64> {
+        let (t0, t1) = match self.kind {
+            SegKind::Line { .. } => (0.0, 1.0),
+            SegKind::Arc { a0, a1, .. } | SegKind::Ellipse { a0, a1, .. } => (a0, a1),
+            SegKind::Spline { t0, t1, .. } => (t0, t1),
+        };
+        let at = |f: f64| point_at(&self.kind, t0 + (t1 - t0) * f);
+        let (mut lo, mut hi) = (0.0, 0.5);
+        if !(reach > 0.0) {
+            return None;
+        }
+        for _ in 0..50 {
+            let m = (lo + hi) / 2.0;
+            if dist(at(m), at(0.0)) < reach {
+                lo = m;
+            } else {
+                hi = m;
+            }
+        }
+        let p = at(hi);
+        Some((p[1] - from[1]).atan2(p[0] - from[0]))
     }
 
     /// The point halfway along.
@@ -509,6 +544,9 @@ fn crossings_numeric(s: &SegKind, t: &SegKind) -> Vec<P2> {
                     break;
                 }
             }
+            if let Some(touch) = touching_beside(s, t, u, v) {
+                (u, v) = touch;
+            }
             let (p, q) = (point_at(s, u), point_at(t, v));
             if dist(p, q) <= JOIN && !out.iter().any(|&o| dist(o, p) <= JOIN / 2.0) {
                 out.push(p);
@@ -516,6 +554,42 @@ fn crossings_numeric(s: &SegKind, t: &SegKind) -> Vec<P2> {
         }
     }
     out
+}
+
+/// Where two curves touch, from close by. Looking for where they meet gets slower the nearer it comes to a touch, and stops
+/// short of it by enough to put the curves in the wrong order there. Where they run side by side is well settled, though, so
+/// that's found instead, and it's where they touch if they're as good as in one place.
+fn touching_beside(s: &SegKind, t: &SegKind, u: f64, v: f64) -> Option<(f64, f64)> {
+    const TOUCH: f64 = 1e-9;
+    let across = |u: f64, v: f64| {
+        let v = param_beside(t, v, point_at(s, u));
+        let (a, b) = (velocity_at(s, u), velocity_at(t, v));
+        ((a[0] * b[1] - a[1] * b[0]) / (a[0].hypot(a[1]) * b[0].hypot(b[1])), v)
+    };
+    let (mut f0, v0) = across(u, v);
+    let speed = velocity_at(s, u).map(f64::abs).iter().sum::<f64>();
+    if !(f0.abs() < 1e-3 && speed > 0.0) {
+        return None;
+    }
+    let (mut u0, mut u1, mut v1) = (u, u + 1e-5 / speed, v0);
+    for _ in 0..30 {
+        let (f1, now) = across(u1, v1);
+        v1 = now;
+        let step = f1 * (u1 - u0) / (f1 - f0);
+        if !step.is_finite() || f1 == 0.0 {
+            break;
+        }
+        (u0, f0) = (u1, f1);
+        u1 -= step;
+        if ((u1 - u) * speed).abs() > 0.1 {
+            return None;
+        }
+        if (step * speed).abs() < 1e-11 {
+            break;
+        }
+    }
+    let (f, v1) = across(u1, v1);
+    (f.abs() < 1e-9 && dist(point_at(s, u1), point_at(t, v1)) <= TOUCH).then_some((u1, v1))
 }
 
 /// Where two curves cross or touch, leaving out where they run together: the ends of an overlap are
@@ -642,6 +716,168 @@ fn cluster(points: &[P2]) -> Vec<usize> {
     (0..points.len()).map(|i| find(&mut parent, i)).collect()
 }
 
+/// Where a curve is nearest a point that's next to where it is at `t`. Past the ends of an arc it goes on round, and a spline
+/// stops.
+fn param_beside(kind: &SegKind, t: f64, p: P2) -> f64 {
+    match *kind {
+        SegKind::Line { a, b } => line_param(a, b, p),
+        SegKind::Arc { center, .. } => {
+            let round = ((p[1] - center[1]).atan2(p[0] - center[0]) - t).rem_euclid(TAU);
+            t + if round > PI { round - TAU } else { round }
+        }
+        SegKind::Ellipse { .. } | SegKind::Spline { .. } => {
+            let mut u = t;
+            for _ in 0..16 {
+                let (q, v) = (point_at(kind, u), velocity_at(kind, u));
+                let speed = v[0] * v[0] + v[1] * v[1];
+                if speed <= 0.0 {
+                    break;
+                }
+                let step = ((p[0] - q[0]) * v[0] + (p[1] - q[1]) * v[1]) / speed;
+                u += step;
+                if let SegKind::Spline { t0, t1, .. } = *kind {
+                    u = u.clamp(t0, t1);
+                }
+                if step.abs() < 1e-15 * (1.0 + u.abs()) {
+                    break;
+                }
+            }
+            u
+        }
+    }
+}
+
+/// How long a short stretch of a curve is. One that goes round and comes back is longer than its ends are apart.
+fn length_of(kind: &SegKind, t0: f64, t1: f64) -> f64 {
+    let at = |i: usize| point_at(kind, t0 + (t1 - t0) * i as f64 / 8.0);
+    (0..8).map(|i| dist(at(i), at(i + 1))).sum()
+}
+
+/// What each curve passes through, and which of those places are one junction.
+struct Junctions<'a> {
+    curves: &'a [(EntityId, SegKind, bool)],
+    points: &'a [P2],
+    /// Each curve's places in order: how far along it, and which point.
+    marks: &'a [Vec<(f64, usize)>],
+    /// Each point's junction, by the lowest point in it.
+    node_of: Vec<usize>,
+    /// Where each junction is, by the same.
+    at: Vec<P2>,
+    /// Those that were made of several, further apart than counts as one place.
+    joined: Vec<bool>,
+}
+
+impl<'a> Junctions<'a> {
+    fn new(curves: &'a [(EntityId, SegKind, bool)], points: &'a [P2], marks: &'a [Vec<(f64, usize)>]) -> Junctions<'a> {
+        let mut out = Junctions { curves, points, marks, node_of: cluster(points), at: points.to_vec(), joined: vec![false; points.len()] };
+        out.join_short_pieces();
+        out
+    }
+
+    /// Where a curve stops for a junction, in order and each once. One that's closed ends where it began, a turn on, and has
+    /// no stops at all if nothing touches it. An open one can be left with a single stop, both its ends in one junction.
+    fn stops(&self, c: usize) -> Vec<(f64, usize)> {
+        let (_, kind, closed) = &self.curves[c];
+        let speed = match *kind {
+            // The slowest it goes, roughly: its length over its range, which a stop near another is measured by.
+            SegKind::Spline { ref shape, t0, t1 } => {
+                let d = shape.eval((t0 + t1) / 2.0).1;
+                d[0].hypot(d[1]).max(1e-9)
+            }
+            SegKind::Line { a, b } => dist(a, b),
+            SegKind::Arc { radius, .. } => radius,
+            SegKind::Ellipse { major, minor, .. } => major.min(minor),
+        };
+        let near = 4.0 * JOIN / speed;
+        let same = |(t, m): (f64, usize), (u, n): (f64, usize)| m == n && (u - t <= near || self.joined[m] && length_of(kind, t, u) < BACK_AT_ONCE);
+        let mut stops: Vec<(f64, usize)> = Vec::new();
+        for &(t, p) in &self.marks[c] {
+            let stop = (t, self.node_of[p]);
+            if stops.last().is_none_or(|&last| !same(last, stop)) {
+                stops.push(stop);
+            }
+        }
+        let Some(&first) = stops.first() else { return stops };
+        if *closed {
+            if stops.len() > 1 && same(stops[stops.len() - 1], (first.0 + TAU, first.1)) {
+                stops.pop();
+            }
+        } else if let Some(last) = stops.last_mut() {
+            last.0 = match *kind {
+                SegKind::Line { .. } => 1.0,
+                SegKind::Arc { a1, .. } | SegKind::Ellipse { a1, .. } | SegKind::Spline { t1: a1, .. } => a1,
+            };
+        }
+        // A junction made of several is somewhere else than some of them were.
+        for stop in &mut stops {
+            if self.joined[stop.1] {
+                stop.0 = param_beside(kind, stop.0, self.at[stop.1]);
+            }
+        }
+        if *closed {
+            stops.push((stops[0].0 + TAU, stops[0].1));
+        }
+        stops
+    }
+
+    /// Makes the junctions at the ends of every piece that's too short one.
+    fn join_short_pieces(&mut self) {
+        let mut again = true;
+        while again {
+            again = false;
+            for c in 0..self.curves.len() {
+                let stops = self.stops(c);
+                for w in stops.windows(2) {
+                    let ((t0, _), (t1, _)) = (w[0], w[1]);
+                    // As they are by now.
+                    let (n0, n1) = (self.node_of[w[0].1], self.node_of[w[1].1]);
+                    let kind = &self.curves[c].1;
+                    let length = if matches!(kind, SegKind::Line { .. }) { dist(self.at[n0], self.at[n1]) } else { length_of(kind, t0, t1) };
+                    if n0 != n1 && length < SHORTEST {
+                        again |= self.join(n0, n1);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Makes two junctions one, at the first of their points that every arc and spline through either goes by, as only a line
+    /// can be moved over to where it ends. If there's none, they stay two.
+    fn join(&mut self, a: usize, b: usize) -> bool {
+        let members: Vec<usize> = (0..self.points.len()).filter(|&p| self.node_of[p] == a || self.node_of[p] == b).collect();
+        let mut through: Vec<(usize, f64)> = Vec::new();
+        for (c, list) in self.marks.iter().enumerate() {
+            if !matches!(self.curves[c].1, SegKind::Line { .. }) {
+                through.extend(list.iter().filter(|(_, p)| members.contains(p)).map(|&(t, _)| (c, t)));
+            }
+        }
+        let goes_by = |p: P2| {
+            through.iter().all(|&(c, t)| {
+                let kind = &self.curves[c].1;
+                dist(point_at(kind, param_beside(kind, t, p)), p) <= JOIN / 2.0
+            })
+        };
+        let Some(at) = members.iter().map(|&p| self.points[p]).find(|&p| goes_by(p)) else { return false };
+        let node = a.min(b);
+        for p in members {
+            self.node_of[p] = node;
+        }
+        self.at[node] = at;
+        self.joined[node] = true;
+        true
+    }
+
+    /// Which junctions are more than one place, however near each other. A curve's direction at one of those can be out by
+    /// enough to put curves that only touch there in the wrong order.
+    fn spread(&self) -> Vec<bool> {
+        let mut out = vec![false; self.points.len()];
+        for (p, &n) in self.node_of.iter().enumerate() {
+            out[n] |= self.points[p] != self.at[n];
+        }
+        out
+    }
+}
+
 /// A stretch of one curve between two junctions.
 struct Piece {
     curve: usize,
@@ -650,6 +886,14 @@ struct Piece {
     seg: Seg,
     from: usize,
     to: usize,
+}
+
+impl Piece {
+    /// How far off a point halfway along it is at least, from either end.
+    fn reach(&self) -> f64 {
+        let m = self.seg.middle();
+        dist(self.seg.start(), m).min(dist(self.seg.end(), m))
+    }
 }
 
 /// Half-edge `h` walks piece `h / 2`, forward if `h` is even.
@@ -886,47 +1130,21 @@ impl Sketch {
                 }
             }
         }
-        let node_of = cluster(&points);
+        for list in &mut marks {
+            list.sort_by(|a, b| a.0.total_cmp(&b.0));
+        }
+        let junctions = Junctions::new(&curves, &points, &marks);
+        let points = &junctions.at;
 
         // Cut each curve at its junctions.
         let mut pieces: Vec<Piece> = Vec::new();
         let mut free_circles: Vec<usize> = Vec::new();
         for (c, (entity, kind, closed)) in curves.iter().enumerate() {
-            let (entity, closed) = (*entity, *closed);
-            let mut list = std::mem::take(&mut marks[c]);
-            list.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let speed = match *kind {
-                // The slowest it goes, roughly: its length over its range, which a stop near another is measured by.
-                SegKind::Spline { ref shape, t0, t1 } => {
-                    let d = shape.eval((t0 + t1) / 2.0).1;
-                    d[0].hypot(d[1]).max(1e-9)
-                }
-                SegKind::Line { a, b } => dist(a, b),
-                SegKind::Arc { radius, .. } => radius,
-                SegKind::Ellipse { major, minor, .. } => major.min(minor),
-            };
-            let near = 4.0 * JOIN / speed;
-            let mut stops: Vec<(f64, usize)> = Vec::new();
-            for (t, p) in list {
-                let node = node_of[p];
-                if stops.last().is_none_or(|&(q, m)| m != node || t - q > near) {
-                    stops.push((t, node));
-                }
-            }
-            if closed {
-                if stops.is_empty() {
-                    free_circles.push(c);
-                    continue;
-                }
-                let (first, last) = (stops[0], stops[stops.len() - 1]);
-                if stops.len() > 1 && first.1 == last.1 && first.0 + TAU - last.0 <= near {
-                    stops.pop();
-                }
-                stops.push((stops[0].0 + TAU, stops[0].1));
-            } else if let (&SegKind::Arc { a1, .. } | &SegKind::Ellipse { a1, .. } | &SegKind::Spline { t1: a1, .. }, Some(last)) = (kind, stops.last_mut()) {
-                last.0 = a1;
-            } else if let Some(last) = stops.last_mut() {
-                last.0 = 1.0;
+            let entity = *entity;
+            let stops = junctions.stops(c);
+            if *closed && stops.is_empty() {
+                free_circles.push(c);
+                continue;
             }
             if stops.len() < 2 {
                 // Both its ends fell into one junction.
@@ -943,6 +1161,7 @@ impl Sketch {
                 pieces.push(Piece { curve: c, start: t0, seg: Seg { entity, kind: seg_kind }, from: n0, to: n1 });
             }
         }
+        let spread = junctions.spread();
 
         // A stretch drawn twice counts once. The first curve to reach it keeps it.
         let mut alive = vec![true; pieces.len()];
@@ -995,7 +1214,14 @@ impl Sketch {
                 }
             }
             let mut clockwise = vec![usize::MAX; half];
-            for (_, out) in leaving {
+            for (node, mut out) in leaving {
+                if spread[node] && out.len() > 2 {
+                    // By where each is a little way off, nearer than halfway along any.
+                    let reach = out.iter().map(|o| pieces[o.0 / 2].reach()).fold(LOOK, f64::min);
+                    for o in &mut out {
+                        o.1 = walked(&pieces, o.0).toward(points[node], reach).unwrap_or(o.1);
+                    }
+                }
                 let order = in_angular_order(out);
                 for (k, &h) in order.iter().enumerate() {
                     clockwise[h] = order[(k + order.len() - 1) % order.len()];
