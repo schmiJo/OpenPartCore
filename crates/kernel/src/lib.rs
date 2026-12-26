@@ -28,6 +28,7 @@ mod loft_match;
 mod loft_sheet;
 mod loft_tip;
 pub mod mass;
+pub mod memory;
 pub mod math;
 pub mod multi;
 mod necks;

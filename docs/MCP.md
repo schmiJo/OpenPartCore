@@ -82,7 +82,8 @@ them before `document_open`, and `import_sources()` says where each import's par
 - `set_build(name)`, once at the start, names the program's build. It has to be another name whenever anything in the program
   is, so the SHA-256 of the `.wasm` is a good one. Without it no step can be saved or offered.
 - `coreshape_mcp::set_clock(f)`, once on the thread that calls the tools, where `f: fn() -> f64` gives milliseconds from any
-  start, as `performance.now()` does. Only WebAssembly in a browser needs it, and without it there `ms` is left out.
+  start, as `performance.now()` does. Only WebAssembly in a browser needs it, and without it there `ms` is left out, and slow
+  steps' earlier results aren't kept for [going back to](KNOWN_LIMITS.md#documents).
 - `offer_saved_step(bytes: Vec<u8>) -> Result<StepHeader, SavedError>`, any number of times before `document_open`. It looks
   at the first bytes only, and gives the `feature`, `key` and `ms` they're for. A step whose key is the same is taken from them.
   When `document_open` answers, all of them are let go of, used or not.

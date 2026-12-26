@@ -921,8 +921,11 @@ are no faster than before. 400 holes: 0.44 s at once, 7.9 s one by one, and 19.7
 
 ## Documents
 
-- Each feature keeps one cached result, so switching back and forth between two states recomputes
-  whatever changed each time.
+- **Going back and forth between states:** a step that took 100 ms or more keeps the last two results it had besides the one it has
+  now, as long as all of those take no more than about 200 MB, so undoing a change or trying a dimension both ways builds only quick
+  steps again. The same goes for opening the document again in the other state. What was put away longest ago goes first. On a part of
+  147 features a change near its start took 91 s, and then 0.1 to 0.2 s each way. A quick step keeps one result, and so do sketches,
+  imports, and every step where no clock is set: see [MCP.md](MCP.md#keeping-whats-built-between-sessions).
 - **Saved steps, measured** on 2026-12-26 on a part of 147 features, one thread on a busy desktop computer, natively. 41 of its
   steps took over 200 ms, 107 of its 109 s. Their bytes are 35 MB together, 33 KB to 1.9 MB each, as each holds the whole of the bodies
   it changed. Writing one takes up to 0.9 s, most of it checking the bodies, and all of them 13 s. With them the rebuild takes 0.4 s

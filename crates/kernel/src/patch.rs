@@ -776,6 +776,15 @@ pub(crate) fn cut_lines(degree: usize, knots: &[f64], (a, b): (f64, f64), lines:
 impl Patch {
     /// All of it as bits, with what was worked out from the control points, but not its id, which is a new one each time, nor
     /// the leaves of its cells, which are worked out when first wanted. For `saved`'s comparisons.
+    /// About how many bytes it takes in memory, with what's been worked out so far. The leaves are most of it.
+    pub(crate) fn memory(&self) -> usize {
+        let grid = |r: usize, c: usize, each: usize| r * c * each;
+        let leaf = |l: &Leaf| size_of::<Leaf>() + grid(l.cs.r, l.cs.c, 8) + grid(l.ct.r, l.ct.c, 8) + grid(l.vs.r, l.vs.c, 24) + grid(l.vt.r, l.vt.c, 24);
+        let cell = |c: &BezierCell| size_of::<BezierCell>() + c.h.len() * size_of::<Hom>() + c.leaves.get().map_or(0, |list| list.iter().map(leaf).sum());
+        let sides: usize = self.sides.iter().flatten().map(|(s, ..)| s.memory()).sum();
+        size_of::<Patch>() + self.points.len() * 32 + self.cells.iter().map(cell).sum::<usize>() + sides
+    }
+
     pub(crate) fn every_bit(&self, out: &mut Vec<u64>) {
         let Patch { id: _, degree, knots, count, points, weights, cells, breaks, sides, poles, scale, lo, hi, min_radius, offset, moved_poles, pole_normals } = self;
         let put = |out: &mut Vec<u64>, p: &Vec3| out.extend([p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]);

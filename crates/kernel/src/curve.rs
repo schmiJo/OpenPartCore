@@ -38,6 +38,11 @@ impl SampledCurve {
         SampledCurve { points, tangents, surfaces, hints: std::sync::OnceLock::new() }
     }
 
+    /// About how many bytes it takes in memory, without its surfaces' own.
+    pub(crate) fn memory(&self) -> usize {
+        size_of::<SampledCurve>() + (self.points.len() + self.tangents.len()) * 24 + self.hints.get().map_or(0, |h| h.len() * size_of::<Hints>())
+    }
+
     pub fn touches_free_form(&self) -> bool {
         matches!(self.surfaces.0, Surface::Free { .. }) || matches!(self.surfaces.1, Surface::Free { .. })
     }

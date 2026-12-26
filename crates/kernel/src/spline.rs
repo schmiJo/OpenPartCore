@@ -457,6 +457,12 @@ impl Spline {
         Spline::new(2, knots, points, weights)
     }
 
+    /// About how many bytes it takes in memory.
+    pub(crate) fn memory(&self) -> usize {
+        let span = |s: &Span| size_of::<Span>() + s.h.len() * size_of::<Hom>() + (s.n.len() + s.v.len()) * 24 + s.c.len() * 8;
+        size_of::<Spline>() + self.knots.len() * 8 + self.points.len() * 32 + self.spans.iter().map(span).sum::<usize>()
+    }
+
     pub fn degree(&self) -> usize {
         self.degree
     }

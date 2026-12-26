@@ -1,0 +1,219 @@
+//! Results that a step has had before, kept for a while in memory, so that going back and forth between two states of a
+//! document, by undoing or trying a dimension both ways, doesn't build the slow steps again.
+
+use crate::{Cached, Document, FeatureId};
+use coreshape::memory::body_memory;
+use std::collections::HashSet;
+use std::sync::Arc;
+
+/// Only a step that took this long, in milliseconds, is worth keeping. One whose time isn't known isn't kept.
+const SLOW_MS: f64 = 100.0;
+/// How many results of one step are kept besides the one it has now.
+const PER_STEP: usize = 2;
+/// How much all of them may take, in megabytes, beyond what the document's present results take anyway.
+const LIMIT_MB: usize = 200;
+
+/// A result a step had, and which rebuild put it away.
+#[derive(Clone)]
+pub(crate) struct Earlier {
+    feature: FeatureId,
+    built: Cached,
+    turn: u64,
+}
+
+impl Earlier {
+    pub(crate) fn is_of(&self, id: FeatureId) -> bool {
+        self.feature == id
+    }
+}
+
+fn worth_keeping(c: &Cached) -> bool {
+    // An import can be hundreds of megabytes by itself, and there are saved ones for that.
+    c.ms.is_some_and(|ms| ms >= SLOW_MS) && c.sketch.is_none() && c.import.is_none()
+}
+
+/// About how much a result takes, but for what's in `seen` already.
+fn memory(c: &Cached, seen: &mut HashSet<usize>) -> usize {
+    let bodies = c.changed.iter().filter_map(|(_, b)| b.as_ref()).chain(&c.added).chain(c.tools.iter().flat_map(|(list, _)| list.iter()));
+    let mut sum = 0;
+    for b in bodies {
+        if seen.insert(Arc::as_ptr(b) as usize) {
+            sum += body_memory(b, seen);
+        }
+    }
+    sum
+}
+
+impl Document {
+    /// Makes this a step's result, and puts away the one it had, if that's for something else and was slow.
+    pub(crate) fn take_up(&mut self, id: FeatureId, built: Cached) {
+        let key = built.key;
+        let Some(old) = self.cache.insert(id, built) else { return };
+        if old.key != key && worth_keeping(&old) {
+            self.put_away(id, old);
+            self.keep_within(LIMIT_MB << 20);
+        }
+    }
+
+    fn put_away(&mut self, id: FeatureId, built: Cached) {
+        self.earlier.retain(|e| !e.is_of(id) || e.built.key != built.key);
+        self.earlier.push(Earlier { feature: id, built, turn: self.turn });
+        // They're in the order they were put away in, the latest last.
+        while self.earlier.iter().filter(|e| e.is_of(id)).count() > PER_STEP {
+            let first = self.earlier.iter().position(|e| e.is_of(id)).expect("there are some");
+            self.earlier.remove(first);
+        }
+    }
+
+    /// The result a step had for this key, if it's still kept. It's the step's own again, and the one it had is put away.
+    pub(crate) fn bring_back(&mut self, id: FeatureId, key: u64) -> Option<Cached> {
+        let at = self.earlier.iter().position(|e| e.is_of(id) && e.built.key == key)?;
+        let found = self.earlier.remove(at).built;
+        // Changing places takes no more memory than there was.
+        if let Some(old) = self.cache.insert(id, found.clone()).filter(worth_keeping) {
+            self.put_away(id, old);
+        }
+        Some(found)
+    }
+
+    /// Lets go of what was put away longest ago, and of the quickest among those from one rebuild, until the rest takes no
+    /// more than this.
+    fn keep_within(&mut self, bytes: usize) {
+        let mut seen = HashSet::new();
+        for c in self.cache.values() {
+            memory(c, &mut seen);
+        }
+        let mut order: Vec<usize> = (0..self.earlier.len()).collect();
+        let ms = |e: &Earlier| e.built.ms.unwrap_or(0.0);
+        order.sort_by(|a, b| {
+            let (a, b) = (&self.earlier[*a], &self.earlier[*b]);
+            b.turn.cmp(&a.turn).then(ms(b).total_cmp(&ms(a)))
+        });
+        let mut sum = 0;
+        let mut keep = vec![false; self.earlier.len()];
+        for k in order {
+            sum += memory(&self.earlier[k].built, &mut seen);
+            if sum > bytes {
+                break;
+            }
+            keep[k] = true;
+        }
+        let mut keep = keep.into_iter();
+        self.earlier.retain(|_| keep.next() == Some(true));
+    }
+
+    /// Takes over what another document had put away, and what it had that isn't for this one as it is now.
+    pub(crate) fn take_over(&mut self, earlier: Vec<Earlier>, rest: Vec<(FeatureId, Cached)>, turn: u64) {
+        self.turn = turn;
+        self.earlier = earlier;
+        self.earlier.retain(|e| self.features.iter().any(|f| f.id == e.feature));
+        for (id, built) in rest {
+            if worth_keeping(&built) && self.features.iter().any(|f| f.id == id) {
+                self.put_away(id, built);
+            }
+        }
+        self.keep_within(LIMIT_MB << 20);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::*;
+
+    thread_local!(static STEP: std::cell::Cell<(f64, f64)> = const { std::cell::Cell::new((0.0, 0.0)) });
+
+    /// Has every step from now on take this long, going by the clock.
+    fn each_takes(ms: f64) {
+        STEP.with(|s| s.set((s.get().0, ms)));
+        set_clock(|| {
+            STEP.with(|s| {
+                let (now, ms) = s.get();
+                s.set((now + ms, ms));
+                now
+            })
+        });
+    }
+
+    /// A block with a rounded edge, and a ball that has nothing to do with it.
+    fn block() -> Document {
+        let mut doc = Document::new();
+        doc.set_parameter("w", 10.0).unwrap();
+        let at = |x: f64| Placement::at(point3(x, 0.0, 0.0));
+        let f = doc.with(Op::solid(Primitive::Box { dx: "w".into(), dy: 10.0.into(), dz: 10.0.into() }, at(0.0), Mode::NewBody));
+        let round = doc.with(Op::fillet(EdgeSelect::Near { point: point3(0.0, 0.0, 5.0), tolerance: 0.1.into() }, 1.0));
+        doc.set_scope(round, vec![BodyId { feature: f, index: 0 }]).unwrap();
+        doc.with(Op::solid(Primitive::Sphere { radius: 2.0.into() }, at(50.0), Mode::NewBody));
+        doc
+    }
+
+    fn built(doc: &mut Document, w: f64) -> usize {
+        doc.set_parameter("w", w).unwrap();
+        let o = doc.rebuild(None);
+        // Whatever is brought back is what it would be from nothing.
+        let mut fresh = Document::load_text(&doc.save_text()).unwrap();
+        let bits = |o: &Outcome| o.bodies.iter().map(|b| (b.id, coreshape::saved::body_bits(&b.body))).collect::<Vec<_>>();
+        assert!(bits(&o) == bits(&fresh.rebuild(None)));
+        o.rebuilt_count()
+    }
+
+    #[test]
+    fn going_back_and_forth_builds_nothing_again() {
+        each_takes(500.0);
+        let mut doc = block();
+        assert_eq!([10.0, 12.0, 10.0, 12.0, 14.0, 10.0, 12.0, 14.0].map(|w| built(&mut doc, w)), [3, 2, 0, 0, 2, 0, 0, 0]);
+        // A fourth state pushes out the one that was left longest ago, which is 10 by then.
+        assert_eq!([16.0, 12.0, 14.0, 10.0].map(|w| built(&mut doc, w)), [2, 0, 0, 2]);
+    }
+
+    #[test]
+    fn quick_steps_and_deleted_ones_arent_kept() {
+        each_takes(20.0);
+        let mut doc = block();
+        assert_eq!([10.0, 12.0, 10.0].map(|w| built(&mut doc, w)), [3, 2, 2]);
+        each_takes(500.0);
+        assert_eq!([13.0, 14.0, 13.0].map(|w| built(&mut doc, w)), [2, 2, 0]);
+        assert_eq!(doc.earlier.len(), 2);
+        doc.delete(FeatureId(2)).unwrap();
+        assert_eq!(doc.earlier.len(), 1);
+    }
+
+    #[test]
+    fn the_same_document_opened_in_another_state_goes_back_too() {
+        each_takes(500.0);
+        let mut doc = block();
+        built(&mut doc, 10.0);
+        for (w, count) in [(12.0, 2), (10.0, 0), (12.0, 0)] {
+            let mut next = block();
+            next.set_parameter("w", w).unwrap();
+            next.keep_built_from(doc);
+            assert_eq!(built(&mut next, w), count);
+            doc = next;
+        }
+        assert_eq!(doc.earlier.len(), 2);
+        // One with nothing in common keeps nothing.
+        let mut other = Document::new();
+        other.with(Op::solid(Primitive::Sphere { radius: 3.0.into() }, Placement::xy(0.0), Mode::NewBody));
+        other.keep_built_from(doc);
+        assert!(other.earlier.is_empty() && other.cache.is_empty());
+    }
+
+    #[test]
+    fn no_more_is_kept_than_there_is_room_for() {
+        each_takes(500.0);
+        let mut doc = block();
+        for w in [10.0, 12.0, 14.0] {
+            built(&mut doc, w);
+        }
+        assert_eq!(doc.earlier.iter().map(|e| (e.feature.0, e.turn)).collect::<Vec<_>>(), [(1, 2), (2, 2), (1, 3), (2, 3)]);
+        let mut seen = HashSet::new();
+        let latest: usize = doc.earlier[2..].iter().map(|e| memory(&e.built, &mut seen)).sum();
+        assert!(latest > 2000, "{latest}");
+        doc.keep_within(latest);
+        assert_eq!(doc.earlier.iter().map(|e| (e.feature.0, e.turn)).collect::<Vec<_>>(), [(1, 3), (2, 3)]);
+        assert_eq!(built(&mut doc, 12.0), 0);
+        doc.keep_within(0);
+        assert!(doc.earlier.is_empty());
+        assert_eq!(built(&mut doc, 14.0), 2);
+    }
+}

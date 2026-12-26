@@ -41,6 +41,7 @@ pub use coreshape_sketch::json::{self, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+mod earlier;
 #[doc(hidden)]
 pub mod follow;
 mod file_text;
@@ -3118,6 +3119,10 @@ pub struct Document {
     step_offers: Vec<Arc<SavedStep>>,
     /// The features whose results are what the last rebuild that got to them left.
     standing: HashSet<FeatureId>,
+    /// Results slow steps had before the ones they have now, in the order they were put away in: see `earlier`.
+    earlier: Vec<earlier::Earlier>,
+    /// How many rebuilds there have been.
+    turn: u64,
 }
 
 /// How many deleted features' results are kept.
@@ -3639,6 +3644,7 @@ impl Document {
         }
         self.features.remove(at);
         self.failures.remove(&id);
+        self.earlier.retain(|e| !e.is_of(id));
         // What it built is kept for a while, so that putting it back under its id, as an undo does, needn't build it again.
         if let Some(built) = self.cache.remove(&id) {
             self.deleted.retain(|(d, _)| *d != id);
@@ -3652,16 +3658,24 @@ impl Document {
 
     /// Takes over what `old` built for the features this document has too, with the same ids and the same inputs of their
     /// own, so that opening a document in place of another, or of itself, builds only what differs, and a deleted feature
-    /// that's back comes back as it was. What else `old` built is let go of here, before anything is built. A rebuild still
-    /// checks each result's key, which covers everything it depends on.
+    /// that's back comes back as it was. If any of it is the same, `old` was this document in another state, and slow results
+    /// of features that differ are kept for a while too, in case it goes back to that one. What else `old` built is let go of
+    /// here, before anything is built. A rebuild still checks each result's key, which covers everything it depends on.
     pub fn keep_built_from(&mut self, old: Document) {
         let Ok(env) = self.environment() else { return };
         let own: HashMap<FeatureId, u64> = self.features.iter().filter_map(|f| Self::own_text(f, &env).ok().map(|t| (f.id, hash_text(7, &t)))).collect();
-        let Document { cache, deleted, .. } = old;
+        let Document { cache, deleted, earlier, turn, .. } = old;
+        let (mut related, mut rest) = (false, Vec::new());
         for (id, built) in cache.into_iter().chain(deleted) {
             if own.get(&id) == Some(&built.own) && !self.cache.contains_key(&id) {
                 self.cache.insert(id, built);
+                related = true;
+            } else {
+                rest.push((id, built));
             }
+        }
+        if related {
+            self.take_over(earlier, rest, turn);
         }
     }
 
@@ -3795,6 +3809,7 @@ impl Document {
         // Each feature's key, for what depends on it.
         let mut keys: HashMap<FeatureId, Key> = HashMap::new();
         let mut pool = coreshape::streams::Pool::default();
+        self.turn += 1;
         for i in 0..n {
             let feature = self.features[i].clone();
             let kind = feature.op.kind();
@@ -3939,9 +3954,12 @@ impl Document {
             if let Some(k) = self.deleted.iter().position(|(d, _)| *d == feature.id) {
                 let (_, built) = self.deleted.remove(k);
                 if cached.is_none() && built.key == key {
-                    self.cache.insert(feature.id, built.clone());
+                    self.take_up(feature.id, built.clone());
                     cached = Some(built);
                 }
+            }
+            if cached.is_none() {
+                cached = self.bring_back(feature.id, key);
             }
             // What's built already keeps the strong key it was built with, so there's nothing to hash for it.
             let strong = cached.as_ref().map_or_else(|| parts.strong(), |c| c.strong);
@@ -3949,7 +3967,7 @@ impl Document {
                 if let Some(c) = self.take_offered(feature.id, &strong, &mut pool) {
                     let c = Cached { key, own: own_hash, ..c };
                     self.failures.remove(&feature.id);
-                    self.cache.insert(feature.id, c.clone());
+                    self.take_up(feature.id, c.clone());
                     cached = Some(c);
                 }
             }
@@ -3993,7 +4011,7 @@ impl Document {
                     }
                     listed.take(&result.listed_gone, &result.listed);
                     let notes = result.notes.clone();
-                    self.cache.insert(
+                    self.take_up(
                         feature.id,
                         Cached {
                             key,
