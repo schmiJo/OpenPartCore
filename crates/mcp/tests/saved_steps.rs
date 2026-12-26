@@ -3,7 +3,7 @@
 use coreshape::saved::{body_bits, SavedError};
 use coreshape_document::json::{self, Value};
 use coreshape_document::{FeatureId, StepState};
-use coreshape_mcp::{Session, StepFrom};
+use coreshape_mcp::{set_clock, Session, StepFrom, EARLIER_LIMIT};
 use std::path::PathBuf;
 
 fn session(build: &str) -> Session {
@@ -269,6 +269,53 @@ fn offers_go_with_the_document_they_were_for() {
         open(&mut s, &text);
         assert!(from_bytes(&s).is_empty(), "{args}");
     }
+}
+
+#[test]
+fn how_much_is_kept_of_earlier_results_is_the_apps_to_say() {
+    thread_local!(static NOW: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) });
+    set_clock(|| NOW.with(|n| n.replace(n.get() + 500.0)));
+    // How many steps are built when a dimension of the plate is changed, and when it's changed back.
+    let there_and_back = |s: &mut Session| {
+        [64, 60].map(|w| {
+            call(s, "parameter_set", &format!(r#"{{"name": "w", "value": {w}}}"#));
+            s.outcome().rebuilt_count()
+        })
+    };
+    let (text, _) = three_studios();
+    let mut s = session("a");
+    open(&mut s, &text);
+    assert_eq!(there_and_back(&mut s), [6, 1]);
+    // It holds at once, for each Part Studio, and for those opened after.
+    call(&mut s, "parameter_set", r#"{"name": "w", "value": 64}"#);
+    s.set_earlier_limit(0);
+    call(&mut s, "parameter_set", r#"{"name": "w", "value": 60}"#);
+    assert_eq!(s.outcome().rebuilt_count(), 6);
+    for how in 0..3 {
+        match how {
+            0 => select(&mut s, 3),
+            1 => drop(open(&mut s, &text)),
+            _ => {
+                call(&mut s, "document_new", "{}");
+                open(&mut s, &text);
+                select(&mut s, 3);
+            }
+        }
+        s.outcome();
+        assert_eq!(there_and_back(&mut s), [6, 6], "{how}");
+    }
+    let block = |s: &mut Session| {
+        call(s, "tab_new", r#"{"type": "part_studio"}"#);
+        call(s, "parameter_set", r#"{"name": "w", "value": 60}"#);
+        call(s, "feature_add", r#"{"feature": {"type": "solid", "shape": "box", "dx": "w", "dy": 20, "dz": 20, "mode": "new_body"}}"#);
+        there_and_back(s)
+    };
+    assert_eq!(block(&mut s), [1, 1]);
+    s.set_earlier_limit(EARLIER_LIMIT);
+    assert_eq!(block(&mut s), [1, 0]);
+    select(&mut s, 1);
+    s.outcome();
+    assert_eq!(there_and_back(&mut s), [6, 1]);
 }
 
 #[test]

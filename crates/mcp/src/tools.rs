@@ -415,6 +415,8 @@ pub struct Session {
     build: Option<String>,
     /// Saved steps for the next document that's opened. Those of the open one are with its Part Studios.
     step_offers: Vec<Arc<SavedStep>>,
+    /// See `set_earlier_limit`.
+    earlier_limit: usize,
 }
 
 /// Saved imports and steps, for one document to take in place of building.
@@ -452,7 +454,7 @@ impl Session {
     pub fn new(root: PathBuf) -> Session {
         let project = Project::new();
         let studio = project.tabs[0].id;
-        Session { doc: Document::new(), outcome: None, root, project, studio, active: studio, meshes: Vec::new(), facts: Default::default(), bounds: Default::default(), offers: Vec::new(), build: None, step_offers: Vec::new() }
+        Session { doc: Document::new(), outcome: None, root, project, studio, active: studio, meshes: Vec::new(), facts: Default::default(), bounds: Default::default(), offers: Vec::new(), build: None, step_offers: Vec::new(), earlier_limit: EARLIER_LIMIT }
     }
 
     /// A built import as bytes, for `offer_saved_import` when the document is opened again. It's of the Part Studio being
@@ -511,6 +513,20 @@ impl Session {
     pub fn drop_saved_offers(&mut self) {
         self.step_offers = Vec::new();
         self.each_studio(Document::drop_step_offers);
+    }
+
+    /// How many bytes each Part Studio may take for the results its slow steps had before, which are kept for going back to:
+    /// `EARLIER_LIMIT`, 200 MB, until it's set, and none are kept at 0. It's beyond what the present results take. What's over
+    /// a lower limit is let go of at once. It holds for whatever is opened or added later too.
+    pub fn set_earlier_limit(&mut self, bytes: usize) {
+        self.earlier_limit = bytes;
+        self.settle();
+    }
+
+    /// Passes what's been set for all Part Studios on to each, for those that are new.
+    fn settle(&mut self) {
+        let limit = self.earlier_limit;
+        self.each_studio(|doc| doc.set_earlier_limit(limit));
     }
 
     /// Each step in the Part Studio being worked on that's built: what it goes by, what it took to build, and where it came

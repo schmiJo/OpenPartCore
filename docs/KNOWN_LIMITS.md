@@ -922,7 +922,7 @@ are no faster than before. 400 holes: 0.44 s at once, 7.9 s one by one, and 19.7
 ## Documents
 
 - **Going back and forth between states:** a step that took 100 ms or more keeps the last two results it had besides the one it has
-  now, as long as all of those take no more than about 200 MB, so undoing a change or trying a dimension both ways builds only quick
+  now, as long as all of those in one Part Studio take no more than about 200 MB, or what `set_earlier_limit` says, so undoing a change or trying a dimension both ways builds only quick
   steps again. The same goes for opening the document again in the other state. What was put away longest ago goes first. On a part of
   147 features a change near its start took 91 s, and then 0.1 to 0.2 s each way. A quick step keeps one result, and so do sketches,
   imports, and every step where no clock is set: see [MCP.md](MCP.md#keeping-whats-built-between-sessions).

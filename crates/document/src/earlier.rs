@@ -10,8 +10,8 @@ use std::sync::Arc;
 const SLOW_MS: f64 = 100.0;
 /// How many results of one step are kept besides the one it has now.
 const PER_STEP: usize = 2;
-/// How much all of them may take, in megabytes, beyond what the document's present results take anyway.
-const LIMIT_MB: usize = 200;
+/// How much all of them may take, in bytes, beyond what the document's present results take anyway, unless it's told otherwise.
+pub const EARLIER_LIMIT: usize = 200 << 20;
 
 /// A result a step had, and which rebuild put it away.
 #[derive(Clone)]
@@ -45,13 +45,27 @@ fn memory(c: &Cached, seen: &mut HashSet<usize>) -> usize {
 }
 
 impl Document {
+    /// How many bytes the results that slow steps had before may take, beyond what the present ones do: `EARLIER_LIMIT` until
+    /// it's set, and none are kept at 0. What's over a lower limit is let go of at once. It's an app's setting and not saved.
+    pub fn set_earlier_limit(&mut self, bytes: usize) {
+        let lower = bytes < self.earlier_limit();
+        self.earlier_limit = Some(bytes);
+        if lower {
+            self.keep_within(bytes);
+        }
+    }
+
+    fn earlier_limit(&self) -> usize {
+        self.earlier_limit.unwrap_or(EARLIER_LIMIT)
+    }
+
     /// Makes this a step's result, and puts away the one it had, if that's for something else and was slow.
     pub(crate) fn take_up(&mut self, id: FeatureId, built: Cached) {
         let key = built.key;
         let Some(old) = self.cache.insert(id, built) else { return };
         if old.key != key && worth_keeping(&old) {
             self.put_away(id, old);
-            self.keep_within(LIMIT_MB << 20);
+            self.keep_within(self.earlier_limit());
         }
     }
 
@@ -79,6 +93,10 @@ impl Document {
     /// Lets go of what was put away longest ago, and of the quickest among those from one rebuild, until the rest takes no
     /// more than this.
     fn keep_within(&mut self, bytes: usize) {
+        if bytes == 0 || self.earlier.is_empty() {
+            self.earlier = Vec::new();
+            return;
+        }
         let mut seen = HashSet::new();
         for c in self.cache.values() {
             memory(c, &mut seen);
@@ -112,7 +130,7 @@ impl Document {
                 self.put_away(id, built);
             }
         }
-        self.keep_within(LIMIT_MB << 20);
+        self.keep_within(self.earlier_limit());
     }
 }
 
@@ -209,11 +227,21 @@ mod tests {
         let mut seen = HashSet::new();
         let latest: usize = doc.earlier[2..].iter().map(|e| memory(&e.built, &mut seen)).sum();
         assert!(latest > 2000, "{latest}");
-        doc.keep_within(latest);
+        // A lower limit holds at once, and a higher one brings nothing back.
+        doc.set_earlier_limit(latest);
         assert_eq!(doc.earlier.iter().map(|e| (e.feature.0, e.turn)).collect::<Vec<_>>(), [(1, 3), (2, 3)]);
         assert_eq!(built(&mut doc, 12.0), 0);
-        doc.keep_within(0);
+        doc.set_earlier_limit(0);
         assert!(doc.earlier.is_empty());
-        assert_eq!(built(&mut doc, 14.0), 2);
+        assert_eq!([14.0, 12.0, 14.0].map(|w| built(&mut doc, w)), [2; 3]);
+        // The same document opened again goes by the limit it had, unless it has its own.
+        let mut next = block();
+        next.keep_built_from(doc);
+        assert_eq!([10.0, 14.0].map(|w| built(&mut next, w)), [2; 2]);
+        assert!(next.earlier.is_empty());
+        let mut last = block();
+        last.set_earlier_limit(EARLIER_LIMIT);
+        last.keep_built_from(next);
+        assert_eq!([10.0, 14.0, 10.0].map(|w| built(&mut last, w)), [2, 0, 0]);
     }
 }

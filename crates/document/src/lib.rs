@@ -42,6 +42,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 mod earlier;
+pub use earlier::EARLIER_LIMIT;
 #[doc(hidden)]
 pub mod follow;
 mod file_text;
@@ -3121,6 +3122,8 @@ pub struct Document {
     standing: HashSet<FeatureId>,
     /// Results slow steps had before the ones they have now, in the order they were put away in: see `earlier`.
     earlier: Vec<earlier::Earlier>,
+    /// How many bytes those may take, if it's been set.
+    earlier_limit: Option<usize>,
     /// How many rebuilds there have been.
     turn: u64,
 }
@@ -3662,6 +3665,7 @@ impl Document {
     /// of features that differ are kept for a while too, in case it goes back to that one. What else `old` built is let go of
     /// here, before anything is built. A rebuild still checks each result's key, which covers everything it depends on.
     pub fn keep_built_from(&mut self, old: Document) {
+        self.earlier_limit = self.earlier_limit.or(old.earlier_limit);
         let Ok(env) = self.environment() else { return };
         let own: HashMap<FeatureId, u64> = self.features.iter().filter_map(|f| Self::own_text(f, &env).ok().map(|t| (f.id, hash_text(7, &t)))).collect();
         let Document { cache, deleted, earlier, turn, .. } = old;

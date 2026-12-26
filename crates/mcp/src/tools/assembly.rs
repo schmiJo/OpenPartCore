@@ -159,6 +159,8 @@ impl Session {
         self.swap_studio();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&mut self.project)));
         self.swap_studio();
+        // There can be new ones.
+        self.settle();
         match result {
             Ok(value) => value,
             Err(cause) => std::panic::resume_unwind(cause),
@@ -208,6 +210,7 @@ impl Session {
         self.outcome = None;
         for tab in self.project.tabs.iter_mut() {
             if let (TabContent::PartStudio(doc), Ok(was)) = (&mut tab.content, old.studio_mut(tab.id)) {
+                doc.set_earlier_limit(self.earlier_limit);
                 doc.keep_built_from(std::mem::take(was));
             }
         }
@@ -221,6 +224,7 @@ impl Session {
             offers.imports.iter().for_each(|o| doc.offer_import(o.clone()));
             offers.steps.iter().for_each(|o| doc.offer_step(o.clone()));
         });
+        self.settle();
         self.forget_unheld();
     }
 
@@ -384,6 +388,7 @@ impl Session {
                     "part_studio" => {
                         let id = self.project.add_studio(given.unwrap_or(&format!("Part Studio {count}")));
                         self.work_on_studio(id)?;
+                        self.settle();
                         id
                     }
                     "assembly" => self.project.add_assembly(given.unwrap_or(&format!("Assembly {count}"))),

@@ -110,6 +110,11 @@ A `key` is a SHA-256 of everything the result depends on, the build and the kind
 under it, and those whose key no Part Studio's `step_sources` has any more thrown away. In the opened document a step from bytes is
 `reused`.
 
+**Earlier results.** Slow steps keep the last results they had in memory, for [going back to](KNOWN_LIMITS.md#documents).
+`set_earlier_limit(bytes: usize)` says how much each Part Studio may take for them beyond its present results: 200 MB
+(`EARLIER_LIMIT`) until it's called, and 0 keeps none. What's over a lower limit is let go of at once. It holds for documents
+and Part Studios opened later too.
+
 ## Several bodies
 
 A body is a part, as in Onshape: one connected solid. A feature acts on all of them unless it lists `"bodies": ["f3.2"]`, and leaves alone any it doesn't reach. `"mode": "new_body"` makes parts that stay separate, and `import_step` with that mode makes one for each solid in the file. `transform`, `delete_bodies` and `boolean` are features too. `bodies_list` gives the names, and `render` tints each body differently unless told otherwise with `colors`, and takes `body` to show just one. `app_set` keeps data for an app with a feature or the document, without touching the model. See the format guide for the details.
