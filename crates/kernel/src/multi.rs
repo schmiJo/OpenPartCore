@@ -331,7 +331,7 @@ impl PathCurve {
                 // n . (center + c cos t + (axis x c) sin t - o), with c from the center to the start.
                 let c = from - center;
                 let (p, q, r) = (n.dot(c), n.dot(axis.cross(c)), n.dot(center - o));
-                let amp = p.hypot(q);
+                let amp = p.hypotenuse(q);
                 if amp > 0.0 && r.abs() <= amp {
                     let base = q.atan2(p);
                     let spread = (-r / amp).acos();

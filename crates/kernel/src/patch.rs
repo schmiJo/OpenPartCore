@@ -244,55 +244,63 @@ type Basis = [f64; MAX_DEGREE + 1];
 fn bernstein_values(degree: usize, s: f64) -> Basis {
     let mut b = [0.0; MAX_DEGREE + 1];
     b[0] = 1.0;
-    let r = 1.0 - s;
     for n in 1..=degree {
-        let mut carried = 0.0;
-        for x in b.iter_mut().take(n) {
-            let old = *x;
-            *x = carried + old * r;
-            carried = old * s;
-        }
-        b[n] = carried;
+        raise_bernstein(&mut b, n, s);
     }
     b
 }
 
-/// Bernstein basis values and their first derivatives.
-fn bernstein_first(degree: usize, s: f64) -> (Basis, Basis) {
+/// One degree's Bernstein basis values, made into the next degree's.
+fn raise_bernstein(b: &mut Basis, degree: usize, s: f64) {
+    let r = 1.0 - s;
+    let mut carried = 0.0;
+    for x in &mut b[..degree] {
+        let old = *x;
+        *x = carried + old * r;
+        carried = old * s;
+    }
+    b[degree] = carried;
+}
+
+/// The first derivatives of a degree's basis, from the values of the degree below.
+fn first_from(degree: usize, l: &Basis) -> Basis {
     let mut d = [0.0; MAX_DEGREE + 1];
-    let l = bernstein_values(degree - 1, s);
     let n = degree as f64;
     d[0] = -n * l[0];
     for i in 1..degree {
         d[i] = n * (l[i - 1] - l[i]);
     }
     d[degree] = n * l[degree - 1];
-    (bernstein_values(degree, s), d)
+    d
+}
+
+/// Bernstein basis values and their first derivatives.
+fn bernstein_first(degree: usize, s: f64) -> (Basis, Basis) {
+    let mut b = bernstein_values(degree - 1, s);
+    let d = first_from(degree, &b);
+    raise_bernstein(&mut b, degree, s);
+    (b, d)
 }
 
 /// Bernstein basis values and their first two derivatives.
 fn bernstein(degree: usize, s: f64) -> (Basis, Basis, Basis) {
-    let (mut d1, mut d2) = ([0.0; MAX_DEGREE + 1], [0.0; MAX_DEGREE + 1]);
-    if degree >= 1 {
-        let l = bernstein_values(degree - 1, s);
-        let n = degree as f64;
-        d1[0] = -n * l[0];
-        for i in 1..degree {
-            d1[i] = n * (l[i - 1] - l[i]);
-        }
-        d1[degree] = n * l[degree - 1];
+    let mut d2 = [0.0; MAX_DEGREE + 1];
+    if degree < 2 {
+        let (b, d1) = bernstein_first(degree, s);
+        return (b, d1, d2);
     }
-    if degree >= 2 {
-        let l = bernstein_values(degree - 2, s);
-        let n = (degree * (degree - 1)) as f64;
-        for i in 0..=degree {
-            let a = if i >= 2 { l[i - 2] } else { 0.0 };
-            let b = if i >= 1 && i - 1 <= degree - 2 { l[i - 1] } else { 0.0 };
-            let c = if i <= degree - 2 { l[i] } else { 0.0 };
-            d2[i] = n * (a - 2.0 * b + c);
-        }
+    let mut l = bernstein_values(degree - 2, s);
+    let n = (degree * (degree - 1)) as f64;
+    for i in 0..=degree {
+        let a = if i >= 2 { l[i - 2] } else { 0.0 };
+        let b = if i >= 1 && i - 1 <= degree - 2 { l[i - 1] } else { 0.0 };
+        let c = if i <= degree - 2 { l[i] } else { 0.0 };
+        d2[i] = n * (a - 2.0 * b + c);
     }
-    (bernstein_values(degree, s), d1, d2)
+    raise_bernstein(&mut l, degree - 1, s);
+    let d1 = first_from(degree, &l);
+    raise_bernstein(&mut l, degree, s);
+    (l, d1, d2)
 }
 
 /// A point of a surface with its derivatives, in the cell's own `s` and `t`.
@@ -304,6 +312,13 @@ struct Local {
     dss: Vec3,
     dst: Vec3,
     dtt: Vec3,
+}
+
+/// Where one coordinate of a chart position is: in which cell, and the basis there. See `Patch::chart_place`.
+pub(crate) struct ChartPlace {
+    cell: usize,
+    width: f64,
+    basis: (Basis, Basis),
 }
 
 /// How many times a cell is halved each way ahead of time. Most searches then open a leaf or two and find
@@ -498,15 +513,15 @@ impl BezierCell {
             sum.w += q.w * f;
         };
         let width = self.n + 1;
-        for i in 0..=self.m {
-            for j in 0..=self.n {
-                let q = self.h[i * width + j];
-                add(&mut a, q, bs[i] * bt[j]);
-                add(&mut as_, q, ds[i] * bt[j]);
-                add(&mut at, q, bs[i] * dt[j]);
-                add(&mut ass, q, dds[i] * bt[j]);
-                add(&mut ast, q, ds[i] * dt[j]);
-                add(&mut att, q, bs[i] * ddt[j]);
+        for (i, row) in self.h.chunks_exact(width).enumerate() {
+            let (bs, ds, dds) = (bs[i], ds[i], dds[i]);
+            for (((&q, bt), dt), ddt) in row.iter().zip(&bt).zip(&dt).zip(&ddt) {
+                add(&mut a, q, bs * bt);
+                add(&mut as_, q, ds * bt);
+                add(&mut at, q, bs * dt);
+                add(&mut ass, q, dds * bt);
+                add(&mut ast, q, ds * dt);
+                add(&mut att, q, bs * ddt);
             }
         }
         let w = a.w;
@@ -521,14 +536,16 @@ impl BezierCell {
 
     /// The point and its first derivatives alone.
     fn first(&self, s: f64, t: f64) -> (Vec3, Vec3, Vec3) {
-        let (bs, ds) = bernstein_first(self.m, s);
-        let (bt, dt) = bernstein_first(self.n, t);
+        self.first_by(&bernstein_first(self.m, s), &bernstein_first(self.n, t))
+    }
+
+    /// The same, from the values and slopes of the basis along `s` and along `t`.
+    fn first_by(&self, (bs, ds): &(Basis, Basis), (bt, dt): &(Basis, Basis)) -> (Vec3, Vec3, Vec3) {
         let (mut a, mut a_s, mut a_t) = (Hom::ZERO, Hom::ZERO, Hom::ZERO);
         let width = self.n + 1;
-        for i in 0..=self.m {
-            for j in 0..=self.n {
-                let q = self.h[i * width + j];
-                let (f, fs, ft) = (bs[i] * bt[j], ds[i] * bt[j], bs[i] * dt[j]);
+        for ((row, bs), ds) in self.h.chunks_exact(width).zip(bs).zip(ds) {
+            for ((q, bt), dt) in row.iter().zip(bt).zip(dt) {
+                let (f, fs, ft) = (bs * bt, ds * bt, bs * dt);
                 a.a += q.a * f;
                 a.w += q.w * f;
                 a_s.a += q.a * fs;
@@ -545,10 +562,9 @@ impl BezierCell {
         let (bs, bt) = (bernstein_values(self.m, s), bernstein_values(self.n, t));
         let (mut a, mut w) = (Vec3::ZERO, 0.0);
         let width = self.n + 1;
-        for i in 0..=self.m {
-            for j in 0..=self.n {
-                let q = self.h[i * width + j];
-                let f = bs[i] * bt[j];
+        for (row, bs) in self.h.chunks_exact(width).zip(&bs) {
+            for (q, bt) in row.iter().zip(&bt) {
+                let f = bs * bt;
                 a += q.a * f;
                 w += q.w * f;
             }
@@ -1156,18 +1172,24 @@ impl Patch {
 
     /// The normal at these parameters. At a pole there isn't one, so it's the limit from a little way in.
     fn normal_at(&self, u: f64, v: f64) -> Vec3 {
-        let (du, dv) = self.base_derivs(u, v);
+        self.point_and_normal(u, v).1
+    }
+
+    /// The same with the point, on the surface as its control points have it, that it's at.
+    fn point_and_normal(&self, u: f64, v: f64) -> (Vec3, Vec3) {
+        let (cell, s, t) = self.cell_at(u, v);
+        let (at, ds, dt) = cell.first(s, t);
+        let (du, dv) = (ds / (cell.u.1 - cell.u.0), dt / (cell.v.1 - cell.v.0));
         let n = du.cross(dv);
-        let at = self.base_point(u, v);
         if n.norm() > 1e-12 * du.norm().max(dv.norm()).max(1e-300) * du.norm().max(dv.norm()) && !self.base_at_pole(at) {
-            return n.normalized();
+            return (at, n.normalized());
         }
         if let Some((_, known)) = self.pole_normals.iter().find(|(q, _)| q.dist(at) <= 1e-7) {
-            return *known;
+            return (at, *known);
         }
         let ((u0, u1), (v0, v1)) = self.domain();
         let (a, b) = self.base_derivs(u + (0.5 * (u0 + u1) - u) * 1e-6, v + (0.5 * (v0 + v1) - v) * 1e-6);
-        a.cross(b).normalized()
+        (at, a.cross(b).normalized())
     }
 
     fn base_point(&self, u: f64, v: f64) -> Vec3 {
@@ -1441,14 +1463,13 @@ impl Patch {
         // that close aren't something this kernel can have. This is how every point on the surface goes, such as
         // those along a face's own edges, and it's most queries while building something.
         if root.is_some() && best.0 < TOL {
-            let at = self.base_point(best.1, best.2);
-            return PatchFoot { u: best.1, v: best.2, at, normal: self.normal_at(best.1, best.2), distance: best.0, boundary: false };
+            let (at, normal) = self.point_and_normal(best.1, best.2);
+            return PatchFoot { u: best.1, v: best.2, at, normal, distance: best.0, boundary: false };
         }
         // The same for a surface moved by a distance: a point on it is that far straight off the unmoved one. A nearer part
         // of the unmoved surface would mean the moved one had run into itself.
         if root.is_some() && self.offset != 0.0 && (best.0 - self.offset.abs()).abs() < TOL {
-            let at = self.base_point(best.1, best.2);
-            let normal = self.normal_at(best.1, best.2);
+            let (at, normal) = self.point_and_normal(best.1, best.2);
             // Close to a pole, every direction around it is about the same distance away, so only a true minimum will do.
             if minimum && (p - at).dot(normal) * self.offset > 0.0 {
                 return PatchFoot { u: best.1, v: best.2, at, normal, distance: best.0, boundary: false };
@@ -1652,11 +1673,10 @@ impl Patch {
             let moved = (nu - u).abs() / (u1 - u0) + (nv - v).abs() / (v1 - v0);
             (u, v) = (nu, nv);
             if moved < 1e-12 {
-                let at = self.base_point(u, v);
+                let (at, normal) = self.point_and_normal(u, v);
                 if self.base_at_pole(at) {
                     return None;
                 }
-                let normal = self.normal_at(u, v);
                 let r = p - at;
                 // A foot has the point straight off the surface, or else it's at a side, off to one side of it.
                 let boundary = (r - normal * r.dot(normal)).norm() > 1e-9 * (1.0 + r.norm());
@@ -1772,6 +1792,31 @@ impl Patch {
             along_v = dv + (self.carries_on(cu, b).0 - self.carries_on(cu, a).0) / (b - a) * over_u;
         }
         (at, along_u / self.scale.0, along_v / self.scale.1)
+    }
+
+    /// What `from_chart` needs to know about a chart position's x, or its y, on its own. Nothing past the boundary or on a
+    /// moved surface, where the two don't come apart.
+    pub(crate) fn chart_place(&self, x: f64, is_x: bool) -> Option<ChartPlace> {
+        let (domain, breaks, scale, degree) = if is_x {
+            (self.domain().0, &self.breaks.0, self.scale.0, self.degree.0)
+        } else {
+            (self.domain().1, &self.breaks.1, self.scale.1, self.degree.1)
+        };
+        let u = x / scale;
+        if self.offset != 0.0 || u - u.clamp(domain.0, domain.1) != 0.0 {
+            return None;
+        }
+        let u = u.clamp(domain.0, domain.1);
+        let cell = breaks.partition_point(|b| *b <= u).clamp(1, breaks.len() - 1) - 1;
+        let width = breaks[cell + 1] - breaks[cell];
+        Some(ChartPlace { cell, width, basis: bernstein_first(degree, (u - breaks[cell]) / width) })
+    }
+
+    /// `from_chart` of the position with this x and this y, to the last bit. A sum over a grid of positions saves working each
+    /// row's and each column's share out again.
+    pub(crate) fn from_places(&self, x: &ChartPlace, y: &ChartPlace) -> (Vec3, Vec3, Vec3) {
+        let (q, ds, dt) = self.cells[x.cell * (self.breaks.1.len() - 1) + y.cell].first_by(&x.basis, &y.basis);
+        (q, ds / x.width / self.scale.0, dt / y.width / self.scale.1)
     }
 
     /// The knots strictly inside the range, along `u` and along `v`.
@@ -2360,6 +2405,33 @@ mod tests {
     }
 
     #[test]
+    fn a_chart_position_by_its_places_is_the_same_to_the_last_bit() {
+        let mut rng = Rng::new(31);
+        for p in [wavy(), wavy_rational()] {
+            let ((u0, u1), (v0, v1)) = p.domain();
+            for k in 0..500 {
+                // At the ends and on knots too.
+                let along = |rng: &mut Rng, a: f64, b: f64, knots: &[f64]| match k % 5 {
+                    0 => a,
+                    1 => b,
+                    2 if !knots.is_empty() => knots[k % knots.len()],
+                    _ => rng.range(a, b),
+                };
+                let [ku, kv] = p.interior_knots();
+                let at = p.chart_of(along(&mut rng, u0, u1, ku), rng.range(v0, v1));
+                let at = if k % 2 == 0 { at } else { p.chart_of(rng.range(u0, u1), along(&mut rng, v0, v1, kv)) };
+                // Rounding can put an end a hair past itself, and that's for `from_chart`.
+                if let (Some(x), Some(y)) = (p.chart_place(at.x, true), p.chart_place(at.y, false)) {
+                    assert_eq!(p.from_places(&x, &y), p.from_chart(at));
+                } else {
+                    assert!(k % 5 < 2, "{at:?}");
+                }
+            }
+            assert!(p.chart_place(p.chart_of(u1 + 0.1, v0).x, true).is_none());
+        }
+    }
+
+    #[test]
     fn a_reflected_patch_has_the_reflected_normal() {
         let p = wavy_rational();
         let m = p.reflected_y().unwrap();
@@ -2445,7 +2517,7 @@ mod tests {
         // Off it, the distance is the true cone's, and the side it's on is right.
         let cone = crate::surface::Surface::Cone { frame: Frame { origin: apex, x: -Vec3::X, y: Vec3::Y, z: -Vec3::Z }, radius: 0.0, half_angle: (r / h).atan() };
         let _ = cone;
-        let slant = r.hypot(h);
+        let slant = r.hypotenuse(h);
         let outward = v3(h / slant * std::f64::consts::FRAC_1_SQRT_2, h / slant * std::f64::consts::FRAC_1_SQRT_2, r / slant);
         for t in [0.2, 0.5, 0.8] {
             let on = p.eval(0.5, t);

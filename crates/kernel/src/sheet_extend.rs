@@ -140,7 +140,7 @@ pub(crate) fn natural_wall(surface: &Surface, edge: &Edge, size: f64) -> Result<
 pub(crate) fn travel(s: &Surface, p: Vec3, way: Vec3, d: f64) -> Option<Vec3> {
     let frame = *s.frame();
     let l = frame.to_local(p);
-    let rho = l.x.hypot(l.y);
+    let rho = l.x.hypotenuse(l.y);
     match s {
         Surface::Plane(_) => Some(p + way * d),
         Surface::Cylinder { radius, .. } => {
@@ -159,7 +159,7 @@ pub(crate) fn travel(s: &Surface, p: Vec3, way: Vec3, d: f64) -> Option<Vec3> {
             let along = (p - apex) / slant;
             let radial = (frame.x * l.x + frame.y * l.y) / rho;
             let (x, y) = (slant + way.dot(along) * d, way.dot(frame.z.cross(radial)) * d);
-            let far = x.hypot(y);
+            let far = x.hypotenuse(y);
             if far < 1e-6 || (x <= 0.0 && y.abs() < 1e-6) {
                 return None;
             }
@@ -855,7 +855,7 @@ pub(crate) fn cut_across(sheet: &Body, wide: usize, tube: bool) -> Vec<Result<(B
                     .iter()
                     .flatten()
                     .flat_map(|c| (0..8).map(|i| frame.to_local(sheet.coedge_point(*c, i as f64 / 8.0))).collect::<Vec<_>>())
-                    .map(|l| l.z.atan2(l.x.hypot(l.y) - major))
+                    .map(|l| l.z.atan2(l.x.hypotenuse(l.y) - major))
                     .collect();
                 let mean = around.iter().fold(v2(0.0, 0.0), |s, a| s + v2(a.cos(), a.sin()));
                 let mean = mean.y.atan2(mean.x);

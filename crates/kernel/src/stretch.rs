@@ -190,7 +190,7 @@ fn revolution_patch(s: &Surface, near: &[Vec3]) -> Result<Patch> {
         b
     });
     let tiny = 1e-9 * size.diagonal().max(1.0);
-    let (lo, hi) = arc_of(local.iter().filter(|l| l.x.hypot(l.y) > tiny).map(|l| l.y.atan2(l.x)))
+    let (lo, hi) = arc_of(local.iter().filter(|l| l.x.hypotenuse(l.y) > tiny).map(|l| l.y.atan2(l.x)))
         .ok_or_else(|| refuse("a face on its axis has no way round it to be stretched by".into()))?;
     let round = [lo, hi];
     let span = hi - lo;
@@ -201,7 +201,7 @@ fn revolution_patch(s: &Surface, near: &[Vec3]) -> Result<Patch> {
         )));
     }
     let (a0, a1) = widened(&round, 1e-3, Some(TAU));
-    let flat = |l: &Vec3| v2(l.x.hypot(l.y), l.z);
+    let flat = |l: &Vec3| v2(l.x.hypotenuse(l.y), l.z);
     let meridian = match *s {
         Surface::Cylinder { radius, .. } => {
             let (h0, h1) = widened(&local.iter().map(|l| l.z).collect::<Vec<_>>(), tiny, None);

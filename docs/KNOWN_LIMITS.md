@@ -1105,6 +1105,15 @@ farthest points to the surface's top. Over the rover's 273 shapes their boxes ar
 and over its 2,218 placed copies, many turned, by at most 2.1e-4 of a part's size, inside the fine mesh's own 4e-4. Balls,
 tori and circles are bounded exactly. The volumes are still most of measuring, 19 s of 29 s on one core.
 
+**Fillets in WebAssembly, since 2026-12-26.** A 60 x 40 x 20 box with all 12 edges rounded at 3 mm took 63 ms at best on one thread
+there and takes 27 ms, where OpenCASCADE takes about 9. A fitted fillet along the rib of a housing, whose document takes 6.5 s of
+processor time to build and measure, takes 3.7 s. Every result is the same to the last bit. What was slow: a length, which the
+standard library works out there with whole numbers for want of a fused multiply-add, a third of the time on the box; whether a
+point is on a face, by adding up angles, now by counting crossings of the same polygon; and measuring a free-form face, which
+worked out the surface's basis again at each point of a grid. **What's left** on the box is 50-odd small Booleans, each ball
+corner taking six, with no one thing in them that stands out. Fewer Booleans would be the way on, which would move results in their
+last digits. A build with WebAssembly's `simd128` takes another tenth off fitted fillets and nothing off the box.
+
 ## Slider speed
 
 Measured in Chrome as WebAssembly on this desktop, for one step of a slider, in milliseconds. The two figures are the last and the first

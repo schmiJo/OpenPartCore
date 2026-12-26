@@ -232,7 +232,7 @@ impl Wire {
     /// The same wire moved by an offset.
     /// Turned by an angle around the origin, then moved. Directions and winding don't change.
     pub fn turned_and_moved(&self, angle: f64, by: Vec2) -> Wire {
-        let (s, c) = angle.sin_cos();
+        let (s, c) = angle.sine_cosine();
         let at = |p: Vec2| v2(c * p.x - s * p.y + by.x, s * p.x + c * p.y + by.y);
         Wire {
             segs: self

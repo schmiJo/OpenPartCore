@@ -39,6 +39,7 @@ use crate::boolean::ssi::sampled_from_points;
 use crate::build::SLOT_SEG_BASE;
 use crate::curve::Curve;
 use crate::error::{Error, Result};
+use crate::hash::HashMap;
 use crate::math::*;
 use crate::patch::{interpolation_knots, Collocation, Patch};
 use crate::spline::{Hom, Spline};
@@ -46,6 +47,7 @@ use crate::surface::{refine_on_two, Surface};
 use crate::tess::{tessellate, TessParams};
 use crate::topo::{Body, Coedge, Edge, Face, FaceOrigin, FaceTag};
 use crate::validate::validate;
+use std::cell::RefCell;
 use std::sync::Arc;
 
 mod gap;
@@ -573,24 +575,32 @@ impl<'a> Solver<'a> {
         // chain carried on round a corner brings faces from far along it, and past where its own face ends near an end,
         // the ball goes on with that face's surface.
         let reach = 4.0 * self.kind.size();
-        let within: Vec<usize> = list.iter().copied().filter(|f| faces[*f].surface.foot_within(p) && faces[*f].surface.sdf(p).abs() <= reach).collect();
+        let mut within: Vec<(usize, f64)> = Vec::with_capacity(list.len());
+        for &f in list {
+            if faces[f].surface.foot_within(p) {
+                let off = faces[f].surface.sdf(p).abs();
+                if off <= reach {
+                    within.push((f, off));
+                }
+            }
+        }
         let holds = |f: usize| self.index.locate_on_face(f, faces[f].surface.project(p), 1e-6) != FaceLoc::Outside;
         match within.as_slice() {
             [] => list[0],
             // One that doesn't hold it either, where the element's own face is out of reach only because the foot is
             // past its surface's edge: the ball goes on with that surface carried on, as a ball much like the one its
             // face was made by does by a mitre, where where it touches races ahead of its centre.
-            [only] if *only != list[0] && !holds(*only) && faces[list[0]].surface.sdf(p).abs() <= reach => list[0],
-            [only] => *only,
+            [(only, _)] if *only != list[0] && faces[list[0]].surface.sdf(p).abs() <= reach && !holds(*only) => list[0],
+            [(only, _)] => *only,
             // Pieces of one surface, as two halves of a cylinder are: whichever it's on, it's the same surface.
-            [first, rest @ ..] if rest.iter().all(|f| faces[*f].surface == faces[*first].surface && faces[*f].flipped == faces[*first].flipped) => *first,
-            // The nearest that holds it: the foot on a wall across the way can be on that wall too.
-            several => several
-                .iter()
-                .copied()
-                .filter(|f| self.index.locate_on_face(*f, faces[*f].surface.project(p), 1e-6) != FaceLoc::Outside)
-                .min_by(|a, b| faces[*a].surface.sdf(p).abs().total_cmp(&faces[*b].surface.sdf(p).abs()))
-                .unwrap_or(several[0]),
+            [(first, _), rest @ ..] if rest.iter().all(|(f, _)| faces[*f].surface == faces[*first].surface && faces[*f].flipped == faces[*first].flipped) => *first,
+            // The nearest that holds it: the foot on a wall across the way can be on that wall too. Asked from the nearest on,
+            // since looking whether a face holds a point is far slower than how far off it is, and the first is nearly always it.
+            several => {
+                let or_else = several[0].0;
+                within.sort_by(|a, b| a.1.total_cmp(&b.1));
+                within.iter().map(|w| w.0).find(|f| holds(*f)).unwrap_or(or_else)
+            }
         }
     }
 
@@ -612,8 +622,8 @@ impl<'a> Solver<'a> {
 
     fn fillet_station(&self, p: Vec3, n: Vec3, r: f64, near: Option<Vec3>) -> Option<Station> {
         let target = self.side * r;
-        let c = self.ball_center(p, n, r, near)?;
-        let (pa, pb) = (c - out_normal(self.holding(&self.lefts, c), c) * target, c - out_normal(self.holding(&self.rights, c), c) * target);
+        let (c, left, right) = self.ball_between(p, n, r, near)?;
+        let (pa, pb) = (c - out_normal(left, c) * target, c - out_normal(right, c) * target);
         let (a, b) = ((pa - c).normalized(), (pb - c).normalized());
         let half = 0.5 * a.dot(b).clamp(-1.0, 1.0).acos();
         // Close to a half turn, the faces nearly face each other and there's no sensible arc.
@@ -628,6 +638,11 @@ impl<'a> Solver<'a> {
 
     /// The centre of a ball of radius `r` touching both sides, in the plane through `p` with normal `n`.
     fn ball_center(&self, p: Vec3, n: Vec3, r: f64, near: Option<Vec3>) -> Option<Vec3> {
+        self.ball_between(p, n, r, near).map(|b| b.0)
+    }
+
+    /// The same, with the faces it touches on either side.
+    fn ball_between(&self, p: Vec3, n: Vec3, r: f64, near: Option<Vec3>) -> Option<(Vec3, &'a Face, &'a Face)> {
         let target = self.side * r;
         let mut c = match near {
             Some(c) => c + n * n.dot(p - c),
@@ -636,20 +651,18 @@ impl<'a> Solver<'a> {
                 p + solve3(na, nb, n, target, target, 0.0)?
             }
         };
-        let mut converged = false;
         for _ in 0..24 {
             let (left, right) = (self.holding(&self.lefts, c), self.holding(&self.rights, c));
             let (fa, fb, fc) = (out_sdf(left, c) - target, out_sdf(right, c) - target, n.dot(c - p));
             if fa.abs().max(fb.abs()).max(fc.abs()) < 1e-11 {
-                converged = true;
-                break;
+                return Some((c, left, right));
             }
             c -= solve3(out_normal(left, c), out_normal(right, c), n, fa, fb, fc)?;
             if !c.is_finite() || c.dist(p) > 8.0 * r + 8.0 * p.dist(near.unwrap_or(p)) {
                 return None;
             }
         }
-        converged.then_some(c)
+        None
     }
 
     /// Whether a section's two sides are on the faces that hold them, not out on those faces' surfaces carried on.
@@ -763,10 +776,16 @@ fn past_edges(patch: &Patch, local: Vec3) -> u8 {
 fn knot_crossings(body: &Body, e: &Element, solver: &Solver, kind_at: &dyn Fn(f64) -> Kind, plane: &dyn Fn(f64) -> Plane) -> Vec<f64> {
     const SAMPLES: usize = 48;
     let mut out = Vec::new();
+    // Each of the looks below goes over the same places, and finding a section is most of the work.
+    let known: RefCell<HashMap<u64, Option<(Vec3, Vec3)>>> = RefCell::default();
     let contact = |s: f64| -> Option<(Vec3, Vec3)> {
+        if let Some(found) = known.borrow().get(&s.to_bits()) {
+            return *found;
+        }
         let (p, n, near) = plane(s);
-        let st = solver.station_as(kind_at(s), p, n, near)?;
-        Some((st.section[0].point(), st.section[st.section.len() - 1].point()))
+        let found = solver.station_as(kind_at(s), p, n, near).map(|st| (st.section[0].point(), st.section[st.section.len() - 1].point()));
+        known.borrow_mut().insert(s.to_bits(), found);
+        found
     };
     // Where a side goes from one face to the next away from the joint, as across a slanted seam, the surface it's fitted to
     // changes, and so does how it bends.
@@ -3086,9 +3105,20 @@ fn fit_chain(
             }
             // Where a side runs off its face part of the way along, the ball rides on that face's edge instead. Where riding
             // starts and ends, the contact is just on the edge, and the fit starts afresh there.
+            // Looking for such places finds most of the stations that are then used, from the same ones before them.
+            let known: RefCell<HashMap<[u64; 4], Option<Station>>> = RefCell::default();
             let regular = |s: f64, near: Option<Vec3>| {
                 let (p, n, hint) = plane_at(i, s);
-                solver.station_as(kind_at(i, s), p, n, near.or(hint))
+                let near = near.or(hint);
+                let from = near.map(|c| [s.to_bits(), c.x.to_bits(), c.y.to_bits(), c.z.to_bits()]);
+                if let Some(found) = from.and_then(|k| known.borrow().get(&k).cloned()) {
+                    return found;
+                }
+                let found = solver.station_as(kind_at(i, s), p, n, near);
+                if let Some(k) = from {
+                    known.borrow_mut().insert(k, found.clone());
+                }
+                found
             };
             let chain_edges: Vec<usize> = els.iter().map(|x| x.edge).collect();
             let chain_ends: Vec<usize> = if chain.closed { Vec::new() } else { vec![els[0].start, els[els.len() - 1].end] };

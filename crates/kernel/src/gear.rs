@@ -325,7 +325,7 @@ fn work_out(g: &GearShape) -> Result<Worked> {
         ring => {
             // As long as clears the feet a rack leaves on a gear with the usual sizes, whatever its teeth.
             let flat = (rp * a.sin() - (1.0 - x) * m / a.sin()).max(0.0);
-            let clear = ((rp + x * m - rb.hypot(flat)) / m).min(1.0);
+            let clear = ((rp + x * m - rb.hypotenuse(flat)) / m).min(1.0);
             let addendum = g.addendum.unwrap_or(clear);
             let (tip, root) = (rp + (x - addendum) * m, rp + (x + g.dedendum) * m);
             if !(tip >= rb * (1.0 - 1e-12)) {
@@ -352,7 +352,7 @@ fn work_out(g: &GearShape) -> Result<Worked> {
             if r > most {
                 return bad(format!("root fillet of {} has no room: it can be at most {} mm here", said(r), said((most * 1000.0).floor() / 1000.0)));
             }
-            let touches = if r > 0.0 { rb.hypot(((root - r).powi(2) - rb * rb).max(0.0).sqrt() + r) } else { root };
+            let touches = if r > 0.0 { rb.hypotenuse(((root - r).powi(2) - rb * rb).max(0.0).sqrt() + r) } else { root };
             if !(touches > tip + 1e-3 * m) {
                 return bad("root fillet leaves nothing of its flanks: take a smaller \"root_fillet\"".into());
             }
@@ -413,7 +413,7 @@ fn work_out(g: &GearShape) -> Result<Worked> {
     };
     let polar = |t: f64| {
         let (x, y, by) = place(Jet::of(t));
-        (x.0.hypot(y.0), x.0.atan2(y.0) - by.0)
+        (x.0.hypotenuse(y.0), x.0.atan2(y.0) - by.0)
     };
     // How far the foot is past where an involute would be, at the same radius.
     let past = |t: f64| {

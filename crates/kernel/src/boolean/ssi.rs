@@ -358,7 +358,7 @@ fn plane_cone(f: &Frame, cone: &Surface, region: &Aabb) -> Ssi {
     let nr_vec = n - a * nz;
     let nr = nr_vec.norm();
     let e = nr_vec / nr;
-    let (sa, ca) = half_angle.sin_cos();
+    let (sa, ca) = half_angle.sine_cosine();
     let offset = (f.origin - apex).dot(n);
 
     if offset.abs() <= TOL {
@@ -447,7 +447,7 @@ fn plane_on_torus_waist(f: &Frame, frame: &Frame, major: f64, minor: f64, size: 
         points.push(touching);
         for k in 1..SAMPLES {
             // From the waist, round the tube and back.
-            let (sin, cos) = (TAU * k as f64 / SAMPLES as f64).sin_cos();
+            let (sin, cos) = (TAU * k as f64 / SAMPLES as f64).sine_cosine();
             let radius = major - minor * cos;
             let y = (radius * radius - d * d).max(0.0).sqrt();
             points.push(frame.origin + toward * d + along * (sign * y) + a * (minor * sin));
@@ -715,7 +715,7 @@ fn tangent_cylinders(f: &Frame, r: f64, g: &Frame, s: f64) -> Option<Ssi> {
         let mut points = Vec::with_capacity(SAMPLES + 1);
         points.push(touching);
         for k in 1..SAMPLES {
-            let (sin, cos) = (TAU * k as f64 / SAMPLES as f64).sin_cos();
+            let (sin, cos) = (TAU * k as f64 / SAMPLES as f64).sine_cosine();
             let q = foot + (u * cos + v * sin) * small_r;
             let b = flat(q - big.origin);
             let (qa, qb, qc) = (along.dot(along), along.dot(b), b.dot(b) - big_r * big_r);
@@ -946,7 +946,7 @@ fn contour_at(
 
     // A quadtree over the grid. The certificate discards cells the contour cannot
     // enter, since 3D distance never exceeds chart distance.
-    let region = region.inflated(dx.hypot(dy));
+    let region = region.inflated(dx.hypotenuse(dy));
     let mut active: Vec<(i64, i64)> = Vec::new();
     let levels = (nx.max(ny) as f64).log2().ceil() as u32;
     let top = 1i64 << levels;
@@ -956,7 +956,7 @@ fn contour_at(
             continue;
         }
         let centre = corner(i, j) + v2(dx * n as f64 / 2.0, dy * n as f64 / 2.0);
-        let radius = (dx * n as f64).hypot(dy * n as f64) / 2.0;
+        let radius = (dx * n as f64).hypotenuse(dy * n as f64) / 2.0;
         let q = a.from_chart(chart, centre);
         if b.sdf(q).abs() > radius || !region.inflated(radius).contains(q) {
             continue;
@@ -1014,7 +1014,7 @@ fn contour_at(
                 // the point is on the faces being intersected. Elsewhere, any pairing
                 // will do, because those pieces get discarded.
                 let centre = corner(i, j) + v2(dx / 2.0, dy / 2.0);
-                let at = critical_point(a, chart, b, centre, 2.0 * dx.hypot(dy)).map_or(centre, |(uv, _)| uv);
+                let at = critical_point(a, chart, b, centre, 2.0 * dx.hypotenuse(dy)).map_or(centre, |(uv, _)| uv);
                 if relevant(b.project(a.from_chart(chart, at))) {
                     return Err(Trouble::TooCoarse(format!("{} and {} intersect near a tangency", a.name(), b.name())));
                 }
@@ -1033,7 +1033,7 @@ fn contour_at(
     // distance dips through zero inside. Look for the dip directly.
     for &((i, j), corner_value) in &quiet_cells {
         let centre = corner(i, j) + v2(dx / 2.0, dy / 2.0);
-        if let Some((uv, f0)) = critical_point(a, chart, b, centre, 2.0 * dx.hypot(dy)) {
+        if let Some((uv, f0)) = critical_point(a, chart, b, centre, 2.0 * dx.hypotenuse(dy)) {
             // Within tolerance of zero it is a touching point, with no loop to find.
             if f0 * corner_value < 0.0 && f0.abs() > TOL && relevant(b.project(a.from_chart(chart, uv))) {
                 return Err(Trouble::TooCoarse(format!(
@@ -1111,7 +1111,7 @@ fn contour_at(
             let after = if i + 1 < points.len() { sines[i + 1] } else { f64::INFINITY };
             if sines[i] < 0.6 && sines[i] <= before && sines[i] <= after {
                 let start = a.to_chart(chart, points[i]);
-                if let Some((uv, f0)) = critical_point(a, chart, b, start, 4.0 * dx.hypot(dy)) {
+                if let Some((uv, f0)) = critical_point(a, chart, b, start, 4.0 * dx.hypotenuse(dy)) {
                     if f0.abs() <= resolvable_gap && relevant(b.project(a.from_chart(chart, uv))) {
                         return Err(Trouble::TooCoarse(format!(
                             "{} and {} are tangent at a point on their intersection",

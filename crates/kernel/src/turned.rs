@@ -154,7 +154,7 @@ fn axis_of(body: &Body) -> Option<Frame> {
 fn outline(body: &Body, axis: &Frame) -> Result<Vec<Piece>> {
     let flat = |p: Vec3| {
         let l = axis.to_local(p);
-        v2(l.x.hypot(l.y), l.z)
+        v2(l.x.hypotenuse(l.y), l.z)
     };
     let index = Index::new(body);
     let size = body.rough_size().max(1.0);

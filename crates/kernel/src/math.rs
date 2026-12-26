@@ -42,6 +42,123 @@ pub const fn v3(x: f64, y: f64, z: f64) -> Vec3 {
     Vec3 { x, y, z }
 }
 
+/// The length of the hypotenuse, to the last bit what `f64::hypot` gives.
+pub(crate) trait Hypotenuse {
+    fn hypotenuse(self, other: f64) -> f64;
+}
+
+impl Hypotenuse for f64 {
+    /// WebAssembly has no fused multiply-add, and the standard library's `hypot` there works one out from whole numbers
+    /// several times over, which came to a third of the time a fillet took. So there, a quicker way comes first.
+    #[inline]
+    fn hypotenuse(self, other: f64) -> f64 {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(h) = nearest_hypot(self, other) {
+            return h;
+        }
+        self.hypot(other)
+    }
+}
+
+/// The double nearest to `sqrt(x^2 + y^2)`, which is what a correctly rounded `hypot` gives. None where that isn't certain:
+/// for lengths so big or small that a square would lose digits, and for one all but halfway between two doubles.
+#[cfg(any(test, target_arch = "wasm32"))]
+#[inline]
+fn nearest_hypot(x: f64, y: f64) -> Option<f64> {
+    let (x, y) = (x.abs(), y.abs());
+    let (a, b) = if x < y { (y, x) } else { (x, y) };
+    if b == 0.0 && a < f64::INFINITY {
+        return Some(a);
+    }
+    if !(a < 1e100 && b > 1e-100) {
+        return None;
+    }
+    // A square as a double and exactly what that leaves out, by halves of the number (Dekker).
+    let squared = |v: f64| {
+        let c = 134217729.0 * v;
+        let high = c - (c - v);
+        let low = v - high;
+        let p = v * v;
+        (p, ((high * high - p) + 2.0 * high * low) + low * low)
+    };
+    let h = (a * a + b * b).sqrt();
+    let ((pa, ea), (pb, eb), (ph, eh)) = (squared(a), squared(b), squared(h));
+    // What `h` is short of the true length by. The squares are close enough to each other that they subtract exactly.
+    let short = (((pa - ph) + pb) + (ea + eb - eh)) / (2.0 * h);
+    // Adding that on rounds to the nearest, if it does the same with what it can be off by either way.
+    let room = 1e-24 * h;
+    let (low, high) = (h + (short - room), h + (short + room));
+    (low == high).then_some(low)
+}
+
+/// Both the sine and the cosine, to the last bit what `f64::sin_cos` gives.
+pub(crate) trait SineCosine {
+    fn sine_cosine(self) -> (f64, f64);
+}
+
+impl SineCosine for f64 {
+    /// WebAssembly has neither, and the standard library's there work out each on its own, though most of the work is the same.
+    #[inline]
+    fn sine_cosine(self) -> (f64, f64) {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(both) = both_near_zero(self) {
+            return both;
+        }
+        self.sin_cos()
+    }
+}
+
+/// The sine and cosine the way the standard library finds them in WebAssembly (FreeBSD's, by Sun), for angles up to a little over a
+/// turn either way: the angle less its nearest quarter turn, exactly to far past a double, and a polynomial for each there.
+/// None for bigger angles, and for those so close to a quarter turn that the difference needs more care.
+#[cfg(any(test, target_arch = "wasm32"))]
+#[inline]
+#[allow(clippy::excessive_precision)]
+fn both_near_zero(x: f64) -> Option<(f64, f64)> {
+    // A quarter turn's first 33 bits, and the rest.
+    const QUARTER: f64 = 1.57079632673412561417e+00;
+    const REST: f64 = 6.07710050650619224932e-11;
+    let high = (x.to_bits() >> 32) as u32 & 0x7fff_ffff;
+    let (n, y, tail) = if high <= 0x3fe9_21fb {
+        // So small that the polynomials are left out.
+        if high < 0x3e50_0000 {
+            return None;
+        }
+        (0, x, 0.0)
+    } else {
+        if high > 0x401c_463b || high & 0xf_ffff == 0x9_21fb || high == 0x4012_d97c {
+            return None;
+        }
+        let quarters = match high {
+            0..=0x4002_d97c => 1.0,
+            ..=0x400f_6a7a => 2.0,
+            ..=0x4015_fdbc => 3.0,
+            _ => 4.0,
+        };
+        let turned = if x < 0.0 { -quarters } else { quarters };
+        let z = x - turned * QUARTER;
+        let y = z - turned * REST;
+        (turned as i32, y, (z - y) - turned * REST)
+    };
+    let z = y * y;
+    let w = z * z;
+    let r = 8.33333333332248946124e-03 + z * (-1.98412698298579493134e-04 + z * 2.75573137070700676789e-06) + z * w * (-2.50507602534068634195e-08 + z * 1.58969099521155010221e-10);
+    let v = z * y;
+    const THIRD: f64 = -1.66666666666666324348e-01;
+    let sine = if n == 0 { y + v * (THIRD + z * r) } else { y - ((z * (0.5 * tail - v * r) - tail) - v * THIRD) };
+    let r = z * (4.16666666666666019037e-02 + z * (-1.38888888888741095749e-03 + z * 2.48015872894767294178e-05))
+        + w * w * (-2.75573143513906633035e-07 + z * (2.08757232129817482790e-09 + z * -1.13596475577881948265e-11));
+    let half = 0.5 * z;
+    let w = 1.0 - half;
+    let cosine = w + (((1.0 - w) - half) + (z * r - y * tail));
+    Some(match n & 3 {
+        0 => (sine, cosine),
+        1 => (cosine, -sine),
+        2 => (-sine, -cosine),
+        _ => (-cosine, sine),
+    })
+}
+
 impl Vec2 {
     pub fn dot(self, o: Vec2) -> f64 {
         self.x * o.x + self.y * o.y
@@ -50,7 +167,7 @@ impl Vec2 {
         self.x * o.y - self.y * o.x
     }
     pub fn norm(self) -> f64 {
-        self.x.hypot(self.y)
+        self.x.hypotenuse(self.y)
     }
     pub fn normalized(self) -> Vec2 {
         self / self.norm()
@@ -431,6 +548,43 @@ impl Rng {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sine_and_cosine_found_together_are_right() {
+        let mut rng = Rng::new(11);
+        let mut found = 0;
+        for k in 0..200_000 {
+            let x = if k % 4 == 0 { (k % 33 - 16) as f64 * PI / 8.0 } else { rng.range(-7.0, 7.0) };
+            let Some((s, c)) = both_near_zero(x) else { continue };
+            found += 1;
+            assert!((s - x.sin()).abs() <= 2.3e-16 && (c - x.cos()).abs() <= 2.3e-16, "{x} {s} {c}");
+        }
+        assert!(found > 160_000, "{found}");
+        assert!([f64::NAN, f64::INFINITY, 0.0, 8.0, PI / 2.0].iter().all(|x| both_near_zero(*x).is_none()));
+    }
+
+    /// With whole numbers this big, the length is a whole number of its last digit, and whether it's the nearest one can be
+    /// checked with nothing rounded: the sum of the squares has to be between the squares of the halfway points beside it.
+    #[test]
+    fn a_quick_hypotenuse_is_the_nearest_double() {
+        let mut rng = Rng::new(7);
+        let mut certain = 0;
+        for k in 0..400_000 {
+            let x = rng.range(4503599627370496.0, 9007199254740992.0).floor();
+            let y = (rng.range(0.0, 1.0) * f64::powi(2.0, k % 53 + 1)).floor();
+            let Some(h) = nearest_hypot(if k % 2 == 0 { x } else { -y }, if k % 2 == 0 { y } else { x }) else { continue };
+            certain += 1;
+            let last = f64::from_bits(h.to_bits() + 1) - h;
+            let (n, h2, last) = ((x as u128).pow(2) + (y as u128).pow(2), 2 * h as u128, last as u128);
+            assert!((h2 - last).pow(2) <= 4 * n && 4 * n <= (h2 + last).pow(2), "{x} {y} {h}");
+        }
+        assert!(certain > 399_000, "{certain}");
+        assert_eq!(nearest_hypot(3.0, -4.0), Some(5.0));
+        assert_eq!(nearest_hypot(0.0, -0.0), Some(0.0));
+        for (x, y) in [(1e200, 1.0), (1.0, 1e-200), (f64::NAN, 1.0), (1.0, f64::NAN), (f64::INFINITY, 0.0), (f64::NAN, 0.0)] {
+            assert_eq!(nearest_hypot(x, y), None);
+        }
+    }
 
     #[test]
     fn angular_center_contains_all() {

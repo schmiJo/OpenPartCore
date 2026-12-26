@@ -358,7 +358,7 @@ impl File {
 
     fn direction(&self, id: usize) -> Result<Vec3> {
         let c = File::numbers(self.part(id, "DIRECTION")?.get(1))?;
-        if c.len() != 3 || !(c[0].hypot(c[1]).hypot(c[2]) > 0.0) {
+        if c.len() != 3 || !(c[0].hypotenuse(c[1]).hypotenuse(c[2]) > 0.0) {
             return Err(bad(format!("#{id} isn't a 3D direction")));
         }
         Ok(v3(c[0], c[1], c[2]).normalized())
@@ -778,7 +778,7 @@ fn on_axis(surface: &Surface, family: Family, p: Vec3) -> bool {
         return patch.at_pole(frame.to_local(p));
     }
     let l = surface.frame().to_local(p);
-    family == Family::AroundAxis && l.x.hypot(l.y) <= 1e-7
+    family == Family::AroundAxis && l.x.hypotenuse(l.y) <= 1e-7
 }
 
 /// A closed free-form surface's direction: its parameter, as an angle, which is what its cuts work in.
@@ -803,7 +803,7 @@ fn phase(surface: &Surface, family: Family, p: Vec3) -> f64 {
         return free_phase(patch, family, l);
     }
     match (family, surface) {
-        (Family::AroundTube, Surface::Torus { major, .. }) => l.z.atan2(l.x.hypot(l.y) - major),
+        (Family::AroundTube, Surface::Torus { major, .. }) => l.z.atan2(l.x.hypotenuse(l.y) - major),
         _ => l.y.atan2(l.x),
     }
 }
@@ -1625,7 +1625,7 @@ fn split_extruded(b: &mut Builder, faces: Vec<RawFace>) -> Result<Vec<RawFace>> 
                 let middle = line.eval((w[0].0 + w[1].0) / 2.0);
                 let on_tube = |p: Vec3| {
                     let (l, m) = (frame.to_local(p), frame.to_local(middle));
-                    (l.z - m.z).abs() + 100.0 * (l.x - m.x).hypot(l.y - m.y)
+                    (l.z - m.z).abs() + 100.0 * (l.x - m.x).hypotenuse(l.y - m.y)
                 };
                 let (far, inside) = nearest_boundary(b, &face, &face.surface, &seams, middle, on_tube);
                 if inside && far > 8.0 * TOL {
@@ -1680,7 +1680,7 @@ fn move_phase(surface: &Surface, family: Family, p: Vec3, h: f64) -> Vec3 {
     }
     match (family, surface) {
         (Family::AroundTube, Surface::Torus { major, .. }) => {
-            let rho = l.x.hypot(l.y);
+            let rho = l.x.hypotenuse(l.y);
             let radial = if rho > 1e-300 { v3(l.x / rho, l.y / rho, 0.0) } else { Vec3::X };
             let (a, c) = (rho - major, l.z);
             let (ca, sa) = (h.cos(), h.sin());
