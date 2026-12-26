@@ -12,6 +12,7 @@ A sketch is plain data: entities and constraints with permanent ids, written to 
 |---|---|
 | `solve` | A new sketch, with remaining freedom, what can still move, and what's redundant |
 | `analyze` | The same report, at the geometry as it stands |
+| `analysis.redundant[]` | Each `constraint` with equations others already imply, and the ones they follow `with`. `partial` says the rest of it still does something, such as `concentric` on two centers that are already level: that one is worth keeping |
 | `drag`, `DragSession` | Moves what was grabbed and disturbs the rest as little as possible |
 | `arrangement` | Every closed region the curves make, split at crossings and T-junctions, each with a stable id, plus the curves that make none and why. It never refuses. |
 | `regions` | The regions to build from: those picked with `pick_regions`, or by default every other level of nesting. These become kernel profiles through `profiles_from_regions`. |

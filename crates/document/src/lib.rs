@@ -5875,7 +5875,7 @@ pub fn select_edges(query: &EdgeSelect, body: &Body, env: &Env) -> Result<Vec<us
         one => vec![one],
     };
     let mut list = Vec::new();
-    for q in &parts {
+    for (i, q) in parts.iter().enumerate() {
         let mut found = Vec::new();
         for e in 0..body.edges.len() {
             if q.matches(body, e, &uses, env, &keys)? {
@@ -5885,9 +5885,9 @@ pub fn select_edges(query: &EdgeSelect, body: &Body, env: &Env) -> Result<Vec<us
         trace::record(body, trace::Kind::Edge, || edge_select_value(q).to_text(), &found);
         if found.is_empty() && parts.len() > 1 && q.is_pick() {
             return Err(Error::InvalidInput(format!(
-                "one of the {} edges picked, {}, no longer exists in the model, and leaving it out would change what this does without saying: pick it again, or take it off the list",
-                parts.len(),
-                edge_select_value(q).to_text()
+                "number {} of the {} edges picked no longer exists in the model, and leaving it out would change what this does without saying: pick it again, or take it off the list",
+                i + 1,
+                parts.len()
             )));
         }
         // Two places where the same faces meet, told apart by where they end, are one place each.

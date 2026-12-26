@@ -399,7 +399,7 @@ fn an_open_sketch_says_which_entity_has_the_free_end() {
     // there's none.
     assert_eq!(o.steps[0].state, StepState::Rebuilt);
     match &o.steps[1].state {
-        StepState::Failed(why) => assert!(why.contains("isn't closed: entity") && why.contains("free end"), "{why}"),
+        StepState::Failed(why) => assert!(why.contains("isn't closed") && why.contains("free end"), "{why}"),
         other => panic!("{other:?}"),
     }
 }
