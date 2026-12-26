@@ -132,7 +132,7 @@ fn a_pick_that_has_gone_is_refused_and_not_left_out() {
     let Some(i) = outcome.failed else { panic!("the fillet built without the rim it was given") };
     let StepState::Failed(why) = &outcome.steps[i].state else { unreachable!() };
     assert_eq!(outcome.steps[i].id, FeatureId(7));
-    assert!(why.contains("f6:side.0") && why.contains("no longer exists") && why.contains("pick it again"), "{why}");
+    assert!(why.contains("number 2 of the 2 edges picked") && why.contains("no longer exists") && why.contains("pick it again"), "{why}");
 }
 
 #[test]

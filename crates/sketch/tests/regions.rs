@@ -855,3 +855,12 @@ fn two_splines_crossing_make_their_lens() {
     assert!(a.region_at([10.0, 0.0]).is_some());
     assert_eq!(a.ignored.len(), 4, "the ends past the crossings are left over: {:?}", a.ignored);
 }
+
+#[test]
+fn an_open_sketch_says_where_in_plain_numbers() {
+    let mut s = Sketch::new();
+    s.line([-50.0, 23.0], [-0.0, 0.0]);
+    s.line([0.0, 0.0], [10.0, 0.25]);
+    let said = s.regions().unwrap_err().message;
+    assert!(said.contains("a free end at (-50, 23), of the line with id 1"), "{said}");
+}

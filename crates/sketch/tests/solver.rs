@@ -210,6 +210,24 @@ fn half_of_a_coincidence_can_be_redundant() {
     assert!(solved.analysis.redundant[0].partial);
 }
 
+/// It still moves them, so it isn't one to turn down.
+#[test]
+fn concentric_circles_that_were_level_are_only_partly_redundant() {
+    let mut s = Sketch::new();
+    let (a, b) = (s.circle([0.0, 0.0], 3.0), s.circle([5.0, 0.0], 2.0));
+    s.constrain(Rule::Horizontal { a: Ref { entity: a, part: Part::Center }, b: Some(Ref { entity: b, part: Part::Center }) });
+    let before = s.solve().unwrap().analysis.dof;
+    let c = s.constrain(Rule::Concentric { a, b });
+    let solved = s.solve().unwrap();
+    assert_eq!(solved.analysis.dof, before - 1);
+    let [only] = &solved.analysis.redundant[..] else { panic!("{:?}", solved.analysis.redundant) };
+    assert!(only.constraint == c && only.partial);
+    // A second one does nothing at all.
+    let again = s.constrain(Rule::Concentric { a, b });
+    let twice = s.solve().unwrap().analysis;
+    assert!(twice.redundant.iter().any(|d| d.constraint == again && !d.partial));
+}
+
 #[test]
 fn two_lengths_for_one_line_are_named_and_the_sketch_is_left_alone() {
     let mut s = Sketch::new();

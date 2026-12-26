@@ -255,3 +255,11 @@ fn a_thin_ring_meshes_in_long_triangles_and_stays_within_its_tolerances() {
     let exact = 2.0 * PI * PI * major * minor * minor;
     assert!((mesh.volume() - exact).abs() / exact < 3e-2, "{} against {exact}", mesh.volume());
 }
+
+/// Angles are typed in degrees, so that's how they're spoken of.
+#[test]
+fn a_revolve_past_a_full_turn_is_refused_in_degrees() {
+    let wire = PathBuilder::new(v2(5.0, 0.0)).line_to(v2(8.0, 0.0)).line_to(v2(8.0, 2.0)).line_to(v2(5.0, 2.0)).close();
+    let why = revolve(&Profile::new(wire), &Frame::WORLD, 400f64.to_radians(), 1).unwrap_err().to_string();
+    assert!(why.contains("at most 360 degrees, and this one is 400"), "{why}");
+}

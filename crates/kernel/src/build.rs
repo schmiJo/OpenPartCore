@@ -159,7 +159,8 @@ pub fn revolve(profile: &Profile, frame: &Frame, angle: f64, feature: u32) -> Re
 pub(crate) fn revolve_faces(profile: &Profile, frame: &Frame, angle: f64, feature: u32) -> Result<Body> {
     check_frame(frame)?;
     if !(angle > 1e-6 && angle <= TAU + 1e-9) {
-        return Err(Error::InvalidInput(format!("revolve angle {angle} is out of range")));
+        let degrees = (angle.to_degrees() * 1e6).round() / 1e6;
+        return Err(Error::InvalidInput(format!("a revolve goes round by more than 0 and at most 360 degrees, and this one is {degrees}")));
     }
     let full = (angle - TAU).abs() < 1e-9;
     let angle = if full { TAU } else { angle };

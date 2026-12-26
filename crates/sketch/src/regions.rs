@@ -1442,7 +1442,10 @@ impl Sketch {
             _ => None,
         });
         if let Some((entity, at)) = free {
-            return Err(refusal(format!("the sketch isn't closed: entity {} has a free end at ({:.6}, {:.6})", entity.0, at[0], at[1]), vec![entity]));
+            let kind = self.entity(entity).map_or("curve", |e| e.geometry.kind());
+            // Without zeros at the end, or a minus before a zero.
+            let [x, y] = at.map(|v| (v * 1e6).round() / 1e6 + 0.0);
+            return Err(refusal(format!("the sketch isn't closed: a free end at ({x}, {y}), of the {kind} with id {}", entity.0), vec![entity]));
         }
         if let Some(i) = found.ignored.first() {
             let who: Vec<EntityId> = found.ignored.iter().map(|g| g.entity).collect();
