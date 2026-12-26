@@ -272,6 +272,31 @@ fn offers_go_with_the_document_they_were_for() {
 }
 
 #[test]
+fn a_build_named_late_is_for_what_was_built_before_too() {
+    let text = plate();
+    let mut first = session("a");
+    open(&mut first, &text);
+    let keys = |s: &Session| s.step_sources().iter().map(|x| x.key.clone()).collect::<Vec<_>>();
+    let mut s = Session::new(PathBuf::from("."));
+    open(&mut s, &text);
+    s.set_build("a");
+    let sources = s.step_sources();
+    assert!(sources[1..].iter().all(|x| x.key.is_none() && matches!(&x.from, StepFrom::NotSaveable(why) if why.contains("after the next rebuild"))));
+    assert!(matches!(s.saved_step(FeatureId(3)), Err(SavedError::NotSaveable(_))));
+    // The next rebuild gives everything its key, and builds nothing for it.
+    s.outcome_upto(Some(2));
+    assert_eq!(keys(&s).iter().flatten().count(), 2);
+    call(&mut s, "rebuild", "{}");
+    assert_eq!(s.outcome().rebuilt_count(), 0);
+    assert_eq!(keys(&s), keys(&first));
+    assert_eq!(keys(&s).iter().flatten().count(), 5);
+    let mut second = session("a");
+    offer(&mut second, &save_all(&s));
+    open(&mut second, &text);
+    assert_eq!(from_bytes(&second), [2, 3, 4, 5, 6]);
+}
+
+#[test]
 fn how_much_is_kept_of_earlier_results_is_the_apps_to_say() {
     thread_local!(static NOW: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) });
     set_clock(|| NOW.with(|n| n.replace(n.get() + 500.0)));

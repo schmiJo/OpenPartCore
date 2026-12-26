@@ -28,7 +28,17 @@ pub fn digest(data: &[u8]) -> [u8; 32] {
         tail.push(0);
     }
     tail.extend_from_slice(&((data.len() as u64).wrapping_mul(8)).to_be_bytes());
-    for block in data.chunks_exact(64).chain(tail.chunks_exact(64)) {
+    data.chunks_exact(4096).for_each(|some| blocks(&mut h, some));
+    blocks(&mut h, data.chunks_exact(4096).remainder());
+    blocks(&mut h, &tail);
+    std::array::from_fn(|k| h[k / 4].to_be_bytes()[k % 4])
+}
+
+/// Takes in the whole blocks of 64 bytes there are. It's called for a few at a time, and never put in line, as a browser runs a
+/// function slowly at first and has the quick one ready only for the next call: 100 MB in one call took 3.7 s and not 0.7.
+#[inline(never)]
+fn blocks(h: &mut [u32; 8], data: &[u8]) {
+    for block in data.chunks_exact(64) {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([block[4 * i], block[4 * i + 1], block[4 * i + 2], block[4 * i + 3]]);
@@ -38,7 +48,7 @@ pub fn digest(data: &[u8]) -> [u8; 32] {
             let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
             w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
         }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
         for i in 0..64 {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ (!e & g);
@@ -52,7 +62,6 @@ pub fn digest(data: &[u8]) -> [u8; 32] {
             *x = x.wrapping_add(y);
         }
     }
-    std::array::from_fn(|k| h[k / 4].to_be_bytes()[k % 4])
 }
 
 #[cfg(test)]
@@ -67,6 +76,7 @@ mod tests {
         assert_eq!(hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"), "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
         assert_eq!(hex(&[b'a'; 1_000_000]), "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
         assert_eq!(hex(&[b'a'; 55]), "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318");
+        assert_eq!(hex(&[b'a'; 4096]), "c93eee2d0db02f10acc7460d9576e122dcf8cd53c4bf8dfcae1b3e74ebcfff5a");
         assert_eq!(hex(&[b'a'; 56]), "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a");
     }
 }

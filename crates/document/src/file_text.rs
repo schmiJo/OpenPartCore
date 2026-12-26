@@ -42,6 +42,11 @@ impl FileText {
         self.0.sha256.get_or_init(|| crate::sha256::hex(self.0.text.as_bytes()))
     }
 
+    #[cfg(test)]
+    pub(crate) fn knows_sha256(&self) -> bool {
+        self.0.sha256.get().is_some()
+    }
+
     /// Whether the two are one text, shared, rather than equal texts.
     pub fn same(&self, other: &FileText) -> bool {
         Arc::ptr_eq(&self.0, &other.0)

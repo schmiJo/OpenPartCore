@@ -46,6 +46,7 @@ fn main() {
         let open = || Document::load_text(&text);
         let Ok(mut doc) = open() else { continue };
         documents += 1;
+        doc.keep_step_keys(true);
         let (built, from_nothing) = timed(|| doc.rebuild(None));
         let want = all_of(&built);
         let kind = |id: FeatureId| doc.feature(id).unwrap().op.kind();

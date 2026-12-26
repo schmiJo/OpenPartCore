@@ -2009,8 +2009,8 @@ fn shared(list: Vec<Body>) -> Arc<Vec<Arc<Body>>> {
 #[derive(Clone)]
 struct Cached {
     key: u64,
-    /// The key for keeping it as bytes, of the same things as `key`: see `saved_steps`.
-    strong: [u8; 32],
+    /// The key for keeping it as bytes, of the same things as `key`, if it has been wanted: see `saved_steps`.
+    strong: Option<[u8; 32]>,
     /// A hash of the feature's own inputs, without what it depends on: see `Document::keep_built_from`.
     own: u64,
     /// What it took to build, in milliseconds, if there was a clock. A result from bytes has what it took back then.
@@ -3118,6 +3118,8 @@ pub struct Document {
     offers: Vec<Arc<SavedImport>>,
     /// Saved steps that rebuilds can take in place of building them, each once.
     step_offers: Vec<Arc<SavedStep>>,
+    /// Whether steps' keys are worked out for keeping them as bytes: see `keep_step_keys`.
+    step_keys: bool,
     /// The features whose results are what the last rebuild that got to them left.
     standing: HashSet<FeatureId>,
     /// Results slow steps had before the ones they have now, in the order they were put away in: see `earlier`.
@@ -3813,6 +3815,7 @@ impl Document {
         // Each feature's key, for what depends on it.
         let mut keys: HashMap<FeatureId, Key> = HashMap::new();
         let mut pool = coreshape::streams::Pool::default();
+        let strong_wanted = self.step_keys || !self.step_offers.is_empty();
         self.turn += 1;
         for i in 0..n {
             let feature = self.features[i].clone();
@@ -3965,17 +3968,21 @@ impl Document {
             if cached.is_none() {
                 cached = self.bring_back(feature.id, key);
             }
-            // What's built already keeps the strong key it was built with, so there's nothing to hash for it.
-            let strong = cached.as_ref().map_or_else(|| parts.strong(), |c| c.strong);
-            if cached.is_none() {
-                if let Some(c) = self.take_offered(feature.id, &strong, &mut pool) {
+            // It takes the SHA-256 of an import's whole text, so it's only worked out if it's wanted, and what's built already
+            // keeps its own. When it's wanted, all the steps before have theirs by now, those built before that too.
+            let strong = cached.as_ref().and_then(|c| c.strong).or_else(|| strong_wanted.then(|| parts.strong()));
+            if let (Some(c), Some(strong)) = (self.cache.get_mut(&feature.id).filter(|_| cached.is_some()), strong) {
+                c.strong = Some(strong);
+            }
+            if let (None, Some(strong)) = (&cached, &strong) {
+                if let Some(c) = self.take_offered(feature.id, strong, &mut pool) {
                     let c = Cached { key, own: own_hash, ..c };
                     self.failures.remove(&feature.id);
                     self.take_up(feature.id, c.clone());
                     cached = Some(c);
                 }
             }
-            let keyed = Key { short: key, strong };
+            let keyed = Key { short: key, strong: strong.unwrap_or_default() };
             if let Some(c) = cached {
                 keys.insert(feature.id, keyed);
                 if !feature.op.is_sketch() {

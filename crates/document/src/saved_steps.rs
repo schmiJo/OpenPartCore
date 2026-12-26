@@ -241,7 +241,10 @@ fn why_not(f: &Feature, c: &Cached) -> Option<&'static str> {
     if c.sketch.is_some() {
         return Some("a sketch isn't saved, as it's quick to solve");
     }
-    c.copies.iter().any(Option::is_some).then_some("it holds copies of parts, which share those parts")
+    if c.copies.iter().any(Option::is_some) {
+        return Some("it holds copies of parts, which share those parts");
+    }
+    c.strong.is_none().then_some("it was built before saved steps were wanted, and can be saved after the next rebuild")
 }
 
 impl Document {
@@ -252,13 +255,20 @@ impl Document {
         self.step_offers.push(saved.into());
     }
 
+    /// Whether rebuilds work out what each step goes by as bytes, which `step_sources` and `saved_step` need. They don't until
+    /// it's asked for, as it takes the SHA-256 of an import's whole text: most of a second for 100 MB. They always do while
+    /// steps are on offer. What was built before has its key after the next rebuild, which builds nothing again for it.
+    pub fn keep_step_keys(&mut self, wanted: bool) {
+        self.step_keys = wanted;
+    }
+
     /// Lets go of every saved step that was offered and not taken.
     pub fn drop_step_offers(&mut self) {
         self.step_offers = Vec::new();
     }
 
     /// Each step that the last rebuild got to and that's still as it was then, and where its result came from. `build` names
-    /// the program's build, which has to change whenever anything in it does.
+    /// the program's build, which has to change whenever anything in it does. It needs `keep_step_keys`.
     pub fn step_sources(&self, build: &str) -> Vec<StepSource> {
         let build = sha256::digest(build.as_bytes());
         let Ok(env) = self.environment() else { return Vec::new() };
@@ -274,7 +284,7 @@ impl Document {
             };
             out.push(StepSource {
                 feature: f.id,
-                key: saveable.then(|| sha256::digits(&saved_key(&c.strong, &build))),
+                key: c.strong.filter(|_| saveable).map(|strong| sha256::digits(&saved_key(&strong, &build))),
                 ms: c.ms,
                 bytes: c.written.get().and_then(|w| w.as_ref().ok().copied()),
                 from,
@@ -310,7 +320,7 @@ impl Document {
         while let Some(k) = self.step_offers.iter().position(|o| o.header.feature == id && o.key == saved_key(strong, &o.build)) {
             let offer = self.step_offers.swap_remove(k);
             if let Ok(mut c) = read(&offer.bytes, pool) {
-                c.strong = *strong;
+                c.strong = Some(*strong);
                 c.ms = offer.header.ms;
                 let _ = c.written.set(Ok(offer.bytes.len()));
                 return Some(c);
@@ -335,8 +345,8 @@ fn mode_number(m: Mode) -> usize {
 fn write(id: FeatureId, c: &Cached, build: &[u8; 32]) -> Result<Vec<u8>, SavedError> {
     let bad = |why: String| SavedError::NotSaveable(why);
     // Everything there is in a result is named here, so that a new field can't be forgotten.
-    let Cached { key: _, strong, own: _, ms, from_bytes: _, written: _, notes, names, copies, changed, added, sketch: None, tools, plane, listed, listed_gone, import: None } = c else {
-        return Err(bad("it's a sketch or an import".into()));
+    let Cached { key: _, strong: Some(strong), own: _, ms, from_bytes: _, written: _, notes, names, copies, changed, added, sketch: None, tools, plane, listed, listed_gone, import: None } = c else {
+        return Err(bad("it's a sketch or an import, or has no key".into()));
     };
     if copies.iter().any(Option::is_some) {
         return Err(bad("it holds copies of parts".into()));
@@ -534,7 +544,7 @@ fn contents(r: &mut Reader) -> Option<Cached> {
     let notes = list(r, |r| r.text())?;
     Some(Cached {
         key: 0,
-        strong: [0; 32],
+        strong: None,
         own: 0,
         ms: None,
         from_bytes: true,
@@ -619,6 +629,7 @@ mod tests {
     fn block() -> Document {
         let mut doc = Document::new();
         doc.with(Op::solid(Primitive::Box { dx: 2.0.into(), dy: 2.0.into(), dz: 2.0.into() }, Placement::at(point3(0.0, 0.0, 0.0)), Mode::NewBody));
+        doc.keep_step_keys(true);
         doc.rebuild(None);
         doc
     }
@@ -671,5 +682,35 @@ mod tests {
         for (k, x) in all.iter().enumerate() {
             assert!(all[..k].iter().all(|y| x != y), "{k}");
         }
+    }
+
+    /// 100 MB of an import's text take a while, so they're not gone through for nothing.
+    #[test]
+    fn a_files_text_is_hashed_only_if_a_step_could_be_saved_or_taken() {
+        let step = {
+            let mut doc = Document::new();
+            doc.with(Op::solid(Primitive::Box { dx: 9.0.into(), dy: 8.0.into(), dz: 7.0.into() }, Placement::at(point3(0.0, 0.0, 0.0)), Mode::NewBody));
+            coreshape::export::step::write_step(doc.rebuild(None).body.as_ref().unwrap(), "block")
+        };
+        let text = FileText::from(step);
+        let open = || {
+            let mut doc = Document::new();
+            doc.with(Op::ImportStep { text: text.clone(), mode: Mode::Add });
+            doc.with(Op::fillet(crate::EdgeSelect::All, 1.0));
+            doc
+        };
+        let mut doc = open();
+        assert_eq!(doc.rebuild(None).failed, None);
+        assert!(!text.knows_sha256());
+        assert!(doc.step_sources("b").iter().all(|s| s.key.is_none()));
+        doc.keep_step_keys(true);
+        assert_eq!(doc.rebuild(None).rebuilt_count(), 0);
+        assert!(text.knows_sha256());
+        let bytes = doc.saved_step(FeatureId(2), "b").unwrap();
+        // While steps are on offer, it's what they're found by.
+        let mut other = open();
+        other.offer_step(SavedStep::new(bytes, "b").unwrap());
+        assert_eq!(other.rebuild(None).rebuilt_count(), 1);
+        assert_eq!(other.step_sources("b")[1].from, StepFrom::Saved);
     }
 }

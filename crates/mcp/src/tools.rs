@@ -487,11 +487,13 @@ impl Session {
 
     /// Names the program's build, which saved steps go by, so that what one build saved another never takes: the SHA-256 of
     /// the `.wasm` it's in, say. It has to be another whenever anything in the program is. Until it's set, no step can be
-    /// saved or offered. Another name lets go of what was offered under the last.
+    /// saved or offered. Another name lets go of what was offered under the last. What was built before the first name was set
+    /// can be saved after the next rebuild, as what a step goes by isn't worked out before it's needed.
     pub fn set_build(&mut self, name: &str) {
         if self.build.as_deref() != Some(name) {
             self.drop_saved_offers();
             self.build = Some(name.to_string());
+            self.settle();
         }
     }
 
@@ -525,8 +527,11 @@ impl Session {
 
     /// Passes what's been set for all Part Studios on to each, for those that are new.
     fn settle(&mut self) {
-        let limit = self.earlier_limit;
-        self.each_studio(|doc| doc.set_earlier_limit(limit));
+        let (limit, named) = (self.earlier_limit, self.build.is_some());
+        self.each_studio(|doc| {
+            doc.set_earlier_limit(limit);
+            doc.keep_step_keys(named);
+        });
     }
 
     /// Each step in the Part Studio being worked on that's built: what it goes by, what it took to build, and where it came

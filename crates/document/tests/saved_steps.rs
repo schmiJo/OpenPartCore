@@ -10,7 +10,9 @@ use std::sync::Arc;
 const BUILD: &str = "a build";
 
 fn open(text: &str) -> Document {
-    Document::load_text(text).unwrap()
+    let mut doc = Document::load_text(text).unwrap();
+    doc.keep_step_keys(true);
+    doc
 }
 
 /// Everything an outcome says, but whether a step was built or taken.
