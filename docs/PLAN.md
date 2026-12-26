@@ -64,6 +64,7 @@ progress happens on the `next` branch in `.worktrees/next`, so the main working 
 
 | Commit | Change | What to do |
 |---|---|---|
+| Blends round slight kinks | Some fillets and chamfers that built come out different, because they were wrong. Two straight ones that meet at an angle other than a right one, with the third edge left sharp, as along the foot of a hexagonal boss, had a notch between them, and now meet in a mitre. An arc's with `propagate` false stops at its end, where it ran on into what follows. Those refused where a line leaves an arc a hair beside tangent now build | Expect small changes of volume at such corners |
 | Ends on free-form faces | Nothing breaking. An extrude's `up_to_next`, `up_to_part` and `up_to_face` can end on a spline or free-form face of a solid, which was refused | None |
 | Where a fillet was refused | Nothing in old files changes. A refused fillet or chamfer says where, after what it said before: "a fillet of radius 3 doesn't fit on this edge at (45.0000, 12.5000, 4.0000), on the edge between f3:side.0 and f3:start". In Rust, `Error::place` gives that point, and `blend::refused_edges` the edges through it | Code that compares a whole message, not just its beginning, has to change |
 | Fillets that only just failed | Nothing breaking. More fitted fillets and chamfers build: those refused with "only came within 2.1e-7 of them with 1024 stations", and some with "doesn't fit on this edge". Those that built before come out the same to the last digit | Nothing |
