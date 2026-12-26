@@ -218,3 +218,41 @@ fn what_it_refuses() {
     let why = thicken(&b, &[0, 1], -20.5, 5).unwrap_err().to_string();
     assert!(why.contains("sharp"), "{why}");
 }
+
+/// Two upright walls that meet at a fold, standing on a slope that ends part of the way along one of them, so that the wall's
+/// straight foot is in two pieces: on the slope, and hanging over beside it. The feet of both are in the slope's plane, and
+/// so is what the thickness adds to them.
+#[test]
+fn walls_at_a_fold_whose_straight_foot_is_in_two_pieces() {
+    for turn in [15.0f64, 40.0, -15.0, -40.0] {
+        let (c, s) = (turn.to_radians().cos(), turn.to_radians().sin());
+        // Seen from above: along x to the fold at the origin, 15 mm, and on at the turn, 12 mm. The part is on the left.
+        let outline = [v2(-15.0, 0.0), v2(0.0, 0.0), v2(12.0 * c, 12.0 * s), v2(12.0 * c, 30.0), v2(-15.0, 30.0)];
+        let prism = extrude(&Profile::new(Wire::polygon(&outline)), &z_at(0.0, 0.0, -60.0), 80.0, 1).unwrap();
+        let up = v3(-0.8, -0.2, 1.0).normalized();
+        let low = Frame::from_z(Vec3::ZERO, up);
+        let below = box_solid(&Frame { origin: low.point(-200.0, -200.0, -200.0), ..low }, 400.0, 400.0, 200.0, 2).unwrap();
+        let standing = subtract(&prism, &below).unwrap();
+        // The slope from x = -7 on, and well past the walls everywhere else.
+        let ground = extrude(&Profile::new(Wire::polygon(&[v2(-7.0, -40.0), v2(40.0, -40.0), v2(40.0, 40.0), v2(-7.0, 40.0)])), &z_at(0.0, 0.0, -80.0), 160.0, 3).unwrap();
+        let part = union(&standing, &intersect(&ground, &below).unwrap()).unwrap();
+        let wall = |p: Vec3| faces_where(&part, |f| matches!(f, Surface::Plane(at) if at.z.z.abs() < 1e-9) && f.sdf(p).abs() < 1e-9);
+        let (one, two) = (wall(v3(-10.0, 0.0, 15.0)), wall(v3(6.0 * c, 6.0 * s, 15.0)));
+        assert_eq!((one.len(), two.len()), (1, 1));
+        assert!(part.faces[one[0]].loops[0].len() > 4, "its foot is in two pieces");
+        for d in [2.0, 0.5, -0.5, -2.0] {
+            let done = thicken(&part, &[one[0], two[0]], d, 9).unwrap_or_else(|e| panic!("turn {turn}, {d}: {e}"));
+            validate(&done).unwrap();
+            // The band the walls make seen from above, as triangles, each as high as it is on average above the slope.
+            let miter = v2((turn.to_radians() / 2.0).tan() * d, -d);
+            let end = v2(12.0 * c + d * s, 12.0 * s - d * c);
+            let height = |p: Vec2| 20.0 - (0.8 * p.x + 0.2 * p.y);
+            let mut want = 0.0;
+            for t in [[v2(-15.0, 0.0), v2(0.0, 0.0), miter], [v2(-15.0, 0.0), miter, v2(-15.0, -d)], [v2(0.0, 0.0), outline[2], end], [v2(0.0, 0.0), end, miter]] {
+                let (a, b) = (t[1] - t[0], t[2] - t[0]);
+                want += (a.x * b.y - a.y * b.x).abs() / 2.0 * t.iter().map(|p| height(*p)).sum::<f64>() / 3.0;
+            }
+            close(volume(&done), want, 1e-6, &format!("turn {turn}, {d}"));
+        }
+    }
+}

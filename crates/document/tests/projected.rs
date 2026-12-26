@@ -235,9 +235,15 @@ fn what_has_gone_fails_the_sketch_saying_which_entity() {
     let edge = s.project(from(r#"{"edge": {"between": ["f1:end", "f1:side.0"]}}"#));
     doc.add(Op::ConstrainedSketch { plane: Placement::xy(4.0), sketch: with_region(s) }).unwrap();
     ok(&mut doc);
-    doc.edit(FeatureId(1), Op::solid(Primitive::Cylinder { radius: 3.0.into(), height: 4.0.into() }, Placement::xy(0.0), Mode::Add)).unwrap();
+    doc.edit(FeatureId(1), Op::solid(Primitive::Sphere { radius: 3.0.into() }, Placement::xy(0.0), Mode::Add)).unwrap();
     let why = failure(&mut doc);
     assert!(why.contains(&format!("entity {} is projected from", edge.0)), "{why}");
+    // A cylinder has those faces too, and the edge between them is its rim, whose two halves come in as a circle.
+    doc.edit(FeatureId(1), Op::solid(Primitive::Cylinder { radius: 3.0.into(), height: 4.0.into() }, Placement::xy(0.0), Mode::Add)).unwrap();
+    ok(&mut doc);
+    let Geometry::Circle { center, radius } = placed(&doc, FeatureId(2), edge) else { panic!("a circle") };
+    near(center, [0.0, 0.0], "its center");
+    assert!((radius - 3.0).abs() < 1e-9);
 }
 
 #[test]
@@ -285,5 +291,65 @@ fn the_sketch_tools_place_it_from_where_the_sketch_goes() {
     match there.entity(corner).unwrap().geometry {
         Geometry::Point { at } => near(at, [32.0, 2.0], "seen from the top face's plane"),
         ref other => panic!("{other:?}"),
+    }
+}
+
+// ----- An edge in pieces -----
+
+/// What an extrude of these sketch entities, 20 deep, gives for a projection of these edges onto a sketch on the same plane.
+fn projected_from(entities: &str, edge: &str) -> std::result::Result<Geometry, String> {
+    let text = format!(
+        r#"{{"format":"coreshape-document","version":1,"units":"mm","next_id":9,"parameters":[],"features":[
+        {{"id":1,"name":"Sketch","type":"constrained_sketch","sketch":{{"format":"coreshape-sketch","version":1,"entities":[{entities}],"constraints":[]}}}},
+        {{"id":2,"name":"Extrude","type":"extrude","sketch":1,"length":20,"mode":"new_body"}}]}}"#
+    );
+    let mut doc = Document::load_text(&text).unwrap();
+    let mut s = Sketch::new();
+    let id = s.project(from(&format!(r#"{{"edge": {edge}}}"#)));
+    let sketch = doc.add(Op::ConstrainedSketch { plane: Placement::xy(0.0), sketch: with_region(s) }).unwrap();
+    let o = doc.rebuild(None);
+    match o.failed {
+        Some(i) => match &o.steps[i].state {
+            StepState::Failed(why) => Err(why.clone()),
+            other => panic!("{other:?}"),
+        },
+        None => Ok(placed(&doc, sketch, id)),
+    }
+}
+
+#[test]
+fn an_arc_in_pieces_comes_in_as_one() {
+    // A line that leaves its circle a hair beside the lowest point, so that the circle's rim is in two pieces.
+    let (off, r) = (0.06f64, 10.0f64);
+    let low = -(r * r - off * off).sqrt();
+    let entities = format!(
+        r#"{{"id":1,"type":"circle","center":[0,0],"radius":{r}}},{{"id":2,"type":"line","start":[{},{low}],"end":[18,{low}]}},
+        {{"id":3,"type":"line","start":[18,{low}],"end":[18,{r}]}},{{"id":4,"type":"line","start":[18,{r}],"end":[0,{r}]}}"#,
+        -off
+    );
+    let Geometry::Arc { center, radius, start, end } = projected_from(&entities, r#"{"between":["f2:end","f2:side.1"]}"#).unwrap() else { panic!("an arc") };
+    near(center, [0.0, 0.0], "its center");
+    assert!((radius - r).abs() < 1e-9);
+    // Counter-clockwise from the top round the left to where the line comes out of the circle.
+    near(start, [0.0, r], "its start");
+    near(end, [off, low], "its end");
+}
+
+#[test]
+fn pieces_that_go_all_the_way_round_come_in_as_a_circle() {
+    let halves = r#"{"id":1,"type":"arc","center":[3,2],"radius":5,"start":[8,2],"end":[-2,2]},{"id":2,"type":"arc","center":[3,2],"radius":5,"start":[-2,2],"end":[8,2]}"#;
+    let Geometry::Circle { center, radius } = projected_from(halves, r#"{"any":[{"between":["f2:end","f2:side.1"]},{"between":["f2:end","f2:side.2"]}]}"#).unwrap() else { panic!("a circle") };
+    near(center, [3.0, 2.0], "its center");
+    assert!((radius - 5.0).abs() < 1e-9);
+}
+
+#[test]
+fn edges_that_arent_pieces_of_one_curve_are_refused() {
+    let square = r#"{"id":1,"type":"line","start":[0,0],"end":[9,0]},{"id":2,"type":"line","start":[9,0],"end":[9,9]},{"id":3,"type":"line","start":[9,9],"end":[0,9]},{"id":4,"type":"line","start":[0,9],"end":[0,0]}"#;
+    let pair = |a: u32, b: u32| format!(r#"{{"any":[{{"between":["f2:end","f2:side.{a}"]}},{{"between":["f2:end","f2:side.{b}"]}}]}}"#);
+    // Round a corner, and apart.
+    for (a, b) in [(1, 2), (1, 3)] {
+        let why = projected_from(square, &pair(a, b)).unwrap_err();
+        assert!(why.contains("picks 2 edges") && why.contains("meet end to end"), "{why}");
     }
 }

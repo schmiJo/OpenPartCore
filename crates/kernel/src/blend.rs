@@ -50,6 +50,9 @@ impl Kind {
     }
 }
 
+/// How a refusal starts where the wall at the end of a circular edge is too nearly in line with it to end on.
+const IN_LINE: &str = "the wall where this edge ends";
+
 /// A face's trace in the cross-section plane, near the corner.
 #[derive(Clone, Copy, Debug)]
 enum Trace {
@@ -125,8 +128,85 @@ pub fn fillet(body: &Body, edges: &[usize], radius: f64, feature: u32) -> Result
     fillet_with(body, edges, radius, BlendOptions { propagate: true }, feature)
 }
 
-/// Rounds edges to a radius, with control over tangent propagation.
+/// Rounds edges to a radius, with control over tangent propagation. Where that can't be done because an edge runs into rounds
+/// of the same radius made before, they're all made at once, which is what they'd be if they had been picked together.
 pub fn fillet_with(body: &Body, edges: &[usize], radius: f64, options: BlendOptions, feature: u32) -> Result<Body> {
+    fillet_alone(body, edges, radius, options, feature).or_else(|why| joined_to_earlier(body, edges, radius, options, feature).ok_or(why))
+}
+
+/// Takes the rounds of this radius that the picked edges end at off again, and rounds their edges and these together. `None`
+/// where there are none, or where putting them back doesn't give the body as it is, so that it isn't known what they were.
+fn joined_to_earlier(body: &Body, edges: &[usize], radius: f64, options: BlendOptions, feature: u32) -> Option<Body> {
+    if edges.is_empty() || edges.iter().any(|&e| e >= body.edges.len()) {
+        return None;
+    }
+    let is_round = |f: usize| {
+        let face = &body.faces[f];
+        face.origin.between.len() >= 2 && crate::tweak::blend_radius(&face.surface).is_some_and(|r| (r - radius).abs() < 1e-9)
+    };
+    let ends: Vec<usize> = edges.iter().flat_map(|&e| [body.edges[e].v0, body.edges[e].v1]).collect();
+    let at_an_end = |f: usize| body.faces[f].loops.iter().flatten().any(|c| ends.contains(&body.start_vertex(*c)));
+    let mut rounds: Vec<usize> = (0..body.faces.len()).filter(|&f| is_round(f) && at_an_end(f)).collect();
+    // And those they join up with, as at the corners of a rim.
+    let uses = body.edge_uses();
+    let mut k = 0;
+    while k < rounds.len() {
+        for c in body.faces[rounds[k]].loops.iter().flatten() {
+            for u in &uses[c.edge] {
+                if !rounds.contains(&u.0) && is_round(u.0) {
+                    rounds.push(u.0);
+                }
+            }
+        }
+        k += 1;
+    }
+    if rounds.is_empty() {
+        return None;
+    }
+    let bare = crate::delete::delete_faces(body, &rounds).ok()?;
+    let bare_uses = bare.edge_uses();
+    let sorted = |mut tags: Vec<FaceTag>| {
+        tags.sort_unstable();
+        tags
+    };
+    let sides = |b: &Body, list: &[(usize, usize, usize, bool)]| sorted(list.iter().map(|u| b.faces[u.0].tag).collect());
+    let lay_between: Vec<(Vec<FaceTag>, FaceTag)> = rounds.iter().map(|&f| (sorted(body.faces[f].origin.between.clone()), body.faces[f].tag)).collect();
+    let earlier: Vec<usize> = (0..bare.edges.len()).filter(|&g| { let own = sides(&bare, &bare_uses[g]); lay_between.iter().any(|(b, _)| *b == own) }).collect();
+    let volume = |b: &Body| crate::mass::mass_properties(b).volume;
+    let as_it_is = |again: &Body| again.faces.len() == body.faces.len() && (volume(again) - volume(body)).abs() <= 1e-9 * volume(body).abs().max(1.0);
+    if earlier.is_empty() || ![false, true].iter().any(|&propagate| fillet_alone(&bare, &earlier, radius, BlendOptions { propagate }, feature).is_ok_and(|again| as_it_is(&again))) {
+        return None;
+    }
+    // The picked edges, which are longer without the rounds they ended at.
+    let mut all = earlier.clone();
+    for &e in edges {
+        let (old, own) = (&body.edges[e], sides(body, &uses[e]));
+        let on = |a: &Edge, b: &Edge| b.curve.closest(a.eval_mid(), b.t0, b.t1).1 < 1e-7;
+        let now: Vec<usize> = (0..bare.edges.len()).filter(|&g| sides(&bare, &bare_uses[g]) == own && (on(old, &bare.edges[g]) || on(&bare.edges[g], old))).collect();
+        if now.is_empty() {
+            return None;
+        }
+        all.extend(now);
+    }
+    all.sort_unstable();
+    all.dedup();
+    if all.len() == earlier.len() {
+        return None;
+    }
+    let mut done = fillet_alone(&bare, &all, radius, options, feature).ok()?;
+    // The earlier ones keep their names.
+    for f in &mut done.faces {
+        if f.tag.feature == feature {
+            let own = sorted(f.origin.between.clone());
+            if let Some((_, tag)) = lay_between.iter().find(|(b, _)| *b == own) {
+                f.tag = *tag;
+            }
+        }
+    }
+    Some(done)
+}
+
+fn fillet_alone(body: &Body, edges: &[usize], radius: f64, options: BlendOptions, feature: u32) -> Result<Body> {
     body.needs_solid("a fillet")?;
     if !(radius.is_finite() && radius >= MIN_FEATURE) {
         return Err(Error::InvalidInput(format!("fillet radius {radius} is too small")));
@@ -149,7 +229,21 @@ pub fn fillet_with(body: &Body, edges: &[usize], radius: f64, options: BlendOpti
         let chain = propagate_tangents(&done, &left)?;
         return fillet_route(&done, &chain, &left, radius, feature);
     }
+    if let Some(done) = stopping_there(body, &selected, Kind::Fillet(radius), options, feature) {
+        return Ok(done);
+    }
     fillet_route(body, &selected, edges, radius, feature)
+}
+
+/// A blend that isn't to follow on, where the fitted route would go round a slight kink at its end: it stops square there.
+fn stopping_there(body: &Body, selected: &[usize], kind: Kind, options: BlendOptions, feature: u32) -> Option<Body> {
+    if options.propagate {
+        return None;
+    }
+    match blend(body, selected, kind, feature, false) {
+        Err(why) if ends_in_line(&why) => blend(body, selected, kind, feature, true).ok(),
+        _ => None,
+    }
 }
 
 /// A convex blend and a concave one meeting at a corner with the third edge there left sharp, as an L's inside corner and
@@ -232,8 +326,14 @@ pub(crate) fn fillet_route(body: &Body, selected: &[usize], asked: &[usize], rad
 /// The exact route, and the fitted one where that can't. An end on a curved wall goes to the fitted route, which cuts the
 /// blend by the wall; where that can't either, the exact route stops square there, as it always did.
 fn exact_then_fitted(body: &Body, selected: &[usize], asked: &[usize], kind: Kind, feature: u32) -> Result<Body> {
+    let mut in_line = false;
     let why = match blend(body, selected, kind, feature, false) {
         Ok(done) => return Ok(done),
+        // Neither of the two ways after this one has an end for that. What does comes last, below.
+        Err(why @ Error::Unsupported(_)) if ends_in_line(&why) => {
+            in_line = true;
+            why
+        }
         Err(Error::Unsupported(_)) => match crate::rolling::blend(body, asked, kind, feature) {
             Ok(done) => return Ok(done),
             Err(why) => match blend(body, selected, kind, feature, true) {
@@ -249,9 +349,22 @@ fn exact_then_fitted(body: &Body, selected: &[usize], asked: &[usize], kind: Kin
     };
     // At a corner of four or more edges with some left sharp, where they can't just end, they run out along those.
     match crate::rolling::blend_running_out(body, selected, kind, feature) {
-        Some(Ok(done)) => Ok(done),
-        _ => Err(why),
+        Some(Ok(done)) => return Ok(done),
+        _ => {}
     }
+    // Round a slight kink, and where that can't be, stopping square at it.
+    if let Ok(done) = crate::rolling::blend_round_slight_corners(body, asked, kind, feature) {
+        return Ok(done);
+    }
+    if in_line {
+        return blend(body, selected, kind, feature, true).map_err(|_| why);
+    }
+    Err(why)
+}
+
+/// Whether a refusal is for a wall at the edge's end too nearly in line with it to end on.
+fn ends_in_line(why: &Error) -> bool {
+    matches!(why, Error::Unsupported(text) if text.contains(IN_LINE))
 }
 
 /// Whether an edge is convex, with the material inside the angle its faces make.
@@ -468,6 +581,9 @@ pub fn chamfer_with(body: &Body, edges: &[usize], distance: f64, options: BlendO
     let selected = if options.propagate { propagate_tangents(body, edges)? } else { edges.to_vec() };
     if let Some(done) = opposite_corners(body, &selected, Kind::Chamfer(distance), feature) {
         return done;
+    }
+    if let Some(done) = stopping_there(body, &selected, Kind::Chamfer(distance), options, feature) {
+        return Ok(done);
     }
     exact_then_fitted(body, &selected, edges, Kind::Chamfer(distance), feature)
 }
@@ -1137,6 +1253,16 @@ fn end_condition(
     blockers.retain(|f| !run.faces.iter().any(|g| coincident(&body.faces[*f].surface, &body.faces[*g].surface, size).is_some()));
     blockers.dedup_by(|a, b| coincident(&body.faces[*a].surface, &body.faces[*b].surface, size).is_some());
 
+    // Whether the edge carries on smoothly into one that isn't being blended, as with propagation turned off: stopping square
+    // at the end of the edge is what that asks for.
+    let carries_on = body.edges.iter().enumerate().any(|(g, e)| {
+        if run.members.contains(&g) || (e.v0 != v && e.v1 != v) {
+            return false;
+        }
+        let away = if e.v0 == v { e.curve.derivative(e.t0) } else { -e.curve.derivative(e.t1) };
+        away.normalized().dot(dir) > 1.0 - 1e-6
+    });
+
     let plane_of = |f: usize| match body.faces[f].surface {
         Surface::Plane(frame) => Some(frame),
         _ => None,
@@ -1160,7 +1286,28 @@ fn end_condition(
     if let [only] = blockers.as_slice() {
         if let Some(plane) = plane_of(*only) {
             if plane.z.cross(dir).norm() > 1e-6 {
-                // An oblique wall: the tool has to end along it, not square across. Which side of it to keep is the side the
+                // An oblique wall that another blend runs along from here: the two meet in a mitre, not on each other's walls,
+                // which would leave a notch between them. Two straight ones stop square, and what's between them is made of
+                // both going on. Where one goes round a circle, the fitted route cuts them by each other.
+                let square_on = plane.z.cross(dir).norm() < 1e-6;
+                let others: Vec<&Run> = runs.iter().filter(|other| !std::ptr::eq(*other, run) && !other.closed && (other.v0 == v || other.v1 == v)).collect();
+                if let (false, [other], 3) = (square_on, others.as_slice(), body.edges.iter().filter(|e| e.v0 == v || e.v1 == v).count()) {
+                    let uses = body.edge_uses();
+                    if edge_is_convex(body, &uses, other.members[0]) == Some(convex) {
+                        if matches!((&run.curve, &other.curve), (Curve::Line { .. }, Curve::Line { .. })) {
+                            // Round a corner sharper than a right angle there's more of each past its square end, up to the
+                            // other's wall, where only its own height counts.
+                            let inward = section.lift(c, section.station);
+                            let side = |p: Vec3| (p - plane.origin).dot(plane.z) * (inward - plane.origin).dot(plane.z).signum();
+                            if points.iter().all(|&q| side(section.lift(q, station)) >= -TOL) {
+                                return Ok(End::Clip { plane, keep: inward, reach: reach_section * 3.0 + margin, back: 0.0 });
+                            }
+                            return Ok(End::Flush);
+                        }
+                        return Err(Error::Unsupported(format!("{IN_LINE}, at ({:.4}, {:.4}, {:.4}), has another blend along it, at a slant", vertex.x, vertex.y, vertex.z)));
+                    }
+                }
+                // Otherwise the tool has to end along it, not square across. Which side of it to keep is the side the
                 // middle of the run is on. Right at the end, the section can already be on the other side of a slanted wall.
                 let reach = reach_section * 3.0 + margin;
                 let Curve::Circle { radius, .. } = run.curve else {
@@ -1174,16 +1321,22 @@ fn end_condition(
                 // as where a web runs tangent into a boss, it never crosses.
                 let sense = if v == run.v1 { 1.0 } else { -1.0 };
                 let other = other_crossing(&section.frame, radius, &plane, station, sense);
+                if other.is_none() && carries_on {
+                    // Going on round past where it only touches the wall would cut into what's behind it.
+                    return Ok(End::Flush);
+                }
                 let back = other.unwrap_or(TAU).min(run.t1 - run.t0) / 2.0;
                 let keep = section.lift(v2(radius, 0.0), station - sense * back);
                 // Where trimming starts, all of the section has to be on that side, or the trim would notch the tool there.
                 let side = |p: Vec3| (p - plane.origin).dot(plane.z);
                 let on = side(keep).signum();
                 if points.iter().any(|&q| side(section.lift(q, station - sense * back)) * on <= 0.0) {
-                    return Err(Error::InvalidInput(format!(
-                        "the wall where this edge ends, at ({:.4}, {:.4}, {:.4}), crosses the blend's way before the edge gets there",
-                        vertex.x, vertex.y, vertex.z
-                    )));
+                    // A wall nearly in line with the edge, as at a slight kink, can't be what a blend ends on. One that takes
+                    // material away can stop square there, as it does coming the other way, unless another blend goes on from there.
+                    if square_on_curves && convex && others.is_empty() {
+                        return Ok(End::Flush);
+                    }
+                    return Err(Error::Unsupported(format!("{IN_LINE}, at ({:.4}, {:.4}, {:.4}), crosses the blend's way before the edge gets there", vertex.x, vertex.y, vertex.z)));
                 }
                 // Going on round far enough would bring the tool back to the side it came from, past where this trim acts.
                 let reach = other.map_or(reach, |o| reach.min(0.9 * (TAU - o) * radius));
@@ -1194,15 +1347,6 @@ fn end_condition(
     // One curved wall across the end: a swept tool can't follow it, and stopping square would leave a step. The fitted route
     // cuts its blend by the wall itself. Where more than one face is across it, as where a rib's slope comes down to the
     // plate, stopping square is what's wanted.
-    // Nor where the edge carries on smoothly into one that isn't being blended, as with propagation turned off: stopping
-    // square at the end of the edge is what that asks for.
-    let carries_on = body.edges.iter().enumerate().any(|(g, e)| {
-        if run.members.contains(&g) || (e.v0 != v && e.v1 != v) {
-            return false;
-        }
-        let away = if e.v0 == v { e.curve.derivative(e.t0) } else { -e.curve.derivative(e.t1) };
-        away.normalized().dot(dir) > 1.0 - 1e-6
-    });
     if let [only] = blockers.as_slice() {
         if plane_of(*only).is_none() && !carries_on && !square_on_curves {
             return Err(Error::Unsupported(format!("a blend ending on a {} isn't something a swept tool can follow", body.faces[*only].surface.name())));
@@ -1555,13 +1699,14 @@ fn blend_runs(body: &Body, edges: &[usize], kind: Kind, feature: u32, square_on_
 
     // Two blended edges that meet at an angle with their tools stopped short: in a reflex corner, say, where going on would
     // cut what the other doesn't. Where the tools would both have gone, they meet in a mitre.
+    let stops = |e: &End| matches!(e, End::Flush | End::Clip { .. });
     for v in 0..body.vertices.len() {
         let here: Vec<(usize, usize)> = runs.iter().enumerate().filter(|(_, run)| !run.closed).flat_map(|(i, run)| [(i, 0, run.v0), (i, 1, run.v1)]).filter(|x| x.2 == v).map(|x| (x.0, x.1)).collect();
         let [(a, ea), (b, eb)] = here.as_slice() else {
             continue;
         };
         let valence = body.edges.iter().filter(|e| e.v0 == v || e.v1 == v).count();
-        if a == b || valence != 3 || corners[*a].2.convex != corners[*b].2.convex || !matches!(made[*a].1[*ea], End::Flush) || !matches!(made[*b].1[*eb], End::Flush) {
+        if a == b || valence != 3 || corners[*a].2.convex != corners[*b].2.convex || !stops(&made[*a].1[*ea]) || !stops(&made[*b].1[*eb]) {
             continue;
         }
         let leaving = |i: usize, end: usize| -> Vec3 {

@@ -495,9 +495,9 @@ These four refuse a region picked twice.
 |---|---|
 | `"blind"` | At `length`. This is the default |
 | `"through_all"` | Past every part it acts on. A new solid stops flush with the furthest |
-| `"up_to_next"` | At the nearest surface in the way among the parts it acts on. A cut goes on through the material to its far side |
+| `"up_to_next"` | At what's in the way among the parts it acts on, on every face it meets. Where that's one surface, it's followed past its edges and over a hole through it. A cut goes on through the material to the nearest surface of its far side |
 | `{"type": "up_to_face", "face": "f1:end"}` | At that face's surface, extended as far as it needs to be, if it's a plane, cylinder, cone, sphere or torus. A spline or free-form face of a solid isn't extended: the whole outline has to meet that face, and nothing else of its part before it. `face` can also be a [plane](#planes): `"top"`, `"front"`, `"right"`, a plane feature's id, like `4`, or `{"point": [x, y, z], "normal": [x, y, z]}` |
-| `{"type": "up_to_part", "part": "f3"}` | At that part's nearest surface, going on past anything else |
+| `{"type": "up_to_part", "part": "f3"}` | At that part, on every face of it that's in the way, going on past anything else |
 | `{"type": "up_to_vertex", "vertex": {"faces": [...], "near": [x, y, z]}}` | At a plane through the vertex those faces share, square to the direction. `near` says which if they share several. `edges_list` gives these for each edge's ends as `start_vertex` and `end_vertex` |
 | `{"type": "up_to_vertex", "vertex": {"point": [x, y, z]}}` | The same, through a place |
 
@@ -1176,11 +1176,11 @@ before the sketch, so whatever holds to it follows the part when the part change
 ```
 
 - **`from`** is a vertex, as `vertices_list` gives it and an extrude's `up_to_vertex` takes it, or an edge selection that picks
-  one edge, as `edges_list` gives it in `select`.
+  one edge, as `edges_list` gives it in `select`, or all the pieces of one line, circle or ellipse, if they meet end to end.
 - **What it becomes:** a vertex is a `point`. An edge is whatever its projection is: a `line`, an `arc` or `circle`, an `ellipse`
   or `elliptical_arc`, or a `spline`. An edge seen end on is a `point`, and a round edge seen edge on is a `line` over as far as
-  it reaches. A round edge is never a whole circle, as the kernel splits one into halves, so a hole's rim is two arcs, each
-  projected on its own. An intersection curve the kernel only holds as samples comes in as a spline within 2e-8 mm of it.
+  it reaches. The kernel splits a whole circle into halves, so one half of a hole's rim is an arc, and
+  both picked together, as with `between` alone, are a `circle`. An intersection curve the kernel only holds as samples comes in as a spline within 2e-8 mm of it.
 - **It's fixed.** It takes no freedom, nothing in the sketch moves it, and `sketch_drag` refuses to drag it. A constraint between
   two of them that doesn't already hold can't be met, and says so.
 - **Constraints use it like anything else,** with its parts: `"10"`, `"10.start"`, `"10.end"`, `"10.center"`. So a point
