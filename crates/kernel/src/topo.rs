@@ -143,7 +143,7 @@ pub(crate) fn conic_box(frame: &Frame, a: f64, b: f64, t0: f64, t1: f64) -> Aabb
         let (mut low, mut high) = (f(t0).min(f(t1)), f(t0).max(f(t1)));
         // `p cos t + q sin t` is at its most at atan2(q, p), and its least half a turn on.
         let peak = q.atan2(p);
-        let amplitude = p.hypot(q);
+        let amplitude = p.hypotenuse(q);
         let first = ((t0 - peak) / std::f64::consts::PI).ceil() as i64;
         let last = ((t1 - peak) / std::f64::consts::PI).floor() as i64;
         for k in first..=last.min(first + 4) {
@@ -613,7 +613,7 @@ impl Body {
                     b.add(face.surface.from_chart(&face.chart, uv));
                 }
             }
-            b = b.inflated(dx.hypot(dy) / 2.0);
+            b = b.inflated(dx.hypotenuse(dy) / 2.0);
         }
         // A free-form face can bulge past its edges as well. Its control points bound it, over the part of the
         // surface its boundary reaches, with room for what points along that boundary can miss.

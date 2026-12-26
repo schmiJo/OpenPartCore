@@ -9,7 +9,6 @@ use crate::math::*;
 use crate::surface::{Chart, Surface};
 use crate::topo::{Coedge, Edge};
 use crate::validate::polygon_area;
-use crate::hash::HashMap;
 
 /// What the tracer needs to know about the face being built.
 pub struct FaceChart<'a> {
@@ -147,7 +146,7 @@ fn polygon_of(fc: &FaceChart, edges: &[Edge], lp: &[Coedge]) -> Vec<Vec2> {
 }
 
 fn polygon_with(fc: &FaceChart, edges: &[Edge], lp: &[Coedge], per_curve: usize) -> Vec<Vec2> {
-    let mut pts = Vec::new();
+    let mut pts = Vec::with_capacity(lp.len() * per_curve);
     for &c in lp {
         let e = &edges[c.edge];
         let n = match &e.curve {
@@ -177,16 +176,18 @@ fn winding_of(poly: &[Vec2], p: Vec2) -> f64 {
 /// They divide nothing, so they only arise from touching contacts.
 fn prune_dangling(edges: &[Edge], half: &mut Vec<Coedge>) {
     loop {
-        let mut degree: HashMap<usize, usize> = HashMap::default();
-        let mut seen = crate::hash::HashSet::default();
-        for &c in half.iter() {
-            if seen.insert(c.edge) {
-                *degree.entry(edges[c.edge].v0).or_insert(0) += 1;
-                *degree.entry(edges[c.edge].v1).or_insert(0) += 1;
-            }
-        }
+        // Each edge once, by the vertices it has ends at.
+        let mut once: Vec<usize> = half.iter().map(|c| c.edge).collect();
+        once.sort_unstable();
+        once.dedup();
+        let mut ends: Vec<usize> = once.iter().flat_map(|&e| [edges[e].v0, edges[e].v1]).collect();
+        ends.sort_unstable();
+        let alone = |v: usize| {
+            let k = ends.partition_point(|x| *x < v);
+            ends.get(k + 1) != Some(&v)
+        };
         let before = half.len();
-        half.retain(|c| degree[&edges[c.edge].v0] > 1 && degree[&edges[c.edge].v1] > 1);
+        half.retain(|c| !alone(edges[c.edge].v0) && !alone(edges[c.edge].v1));
         if half.len() == before {
             return;
         }
@@ -207,10 +208,17 @@ pub fn trace_faces(
         return Ok(Vec::new());
     }
 
+    // The vertices these edges run between, and which of them each one leaves and arrives at.
+    let mut ends: Vec<usize> = half.iter().flat_map(|c| [edges[c.edge].v0, edges[c.edge].v1]).collect();
+    ends.sort_unstable();
+    ends.dedup();
+    let place = |v: usize| ends.partition_point(|x| *x < v);
+    let (starts, stops): (Vec<usize>, Vec<usize>) = half.iter().map(|&c| (place(start_of(edges, c)), place(end_of(edges, c)))).unzip();
+
     // The sampling distance at each vertex is a fraction of its shortest edge, so
     // that samples land before anything else happens along any edge.
-    let mut reach: HashMap<usize, f64> = HashMap::default();
-    for &c in &half {
+    let mut reach: Vec<f64> = vec![f64::INFINITY; ends.len()];
+    for (i, &c) in half.iter().enumerate() {
         let l = edge_length(&edges[c.edge]);
         // Two vertices with nothing between them: both were taken to be on a curve, and are nearest to it at one place.
         // There's no telling which way such an edge leaves either, and looking for how far out it does would never end.
@@ -221,49 +229,49 @@ pub fn trace_faces(
                 fc.surface.name(), p.x, p.y, p.z
             )));
         }
-        for v in [edges[c.edge].v0, edges[c.edge].v1] {
-            let r = reach.entry(v).or_insert(f64::INFINITY);
-            *r = r.min(l);
+        for v in [starts[i], stops[i]] {
+            reach[v] = reach[v].min(l);
         }
     }
-    let angle_leaving = |c: Coedge| -> f64 {
-        let v = start_of(edges, c);
-        let q = near_start(&edges[c.edge], c, reach[&v] * 0.25);
-        let d = fc.view(q) - fc.view(vertices[v]);
+    let middles: Vec<Vec2> = ends.iter().map(|&v| fc.view(vertices[v])).collect();
+    let angle_leaving = |c: Coedge, v: usize| -> f64 {
+        let q = near_start(&edges[c.edge], c, reach[v] * 0.25);
+        let d = fc.view(q) - middles[v];
         d.y.atan2(d.x)
     };
 
     // Every coedge leaving each vertex, including the way back along each that arrives, with its angle.
-    let mut around: HashMap<usize, Vec<(Coedge, f64)>> = HashMap::default();
-    for c in half.iter().flat_map(|&c| [c, c.flipped()]) {
-        let here = around.entry(start_of(edges, c)).or_default();
-        if !here.iter().any(|(d, _)| *d == c) {
-            here.push((c, angle_leaving(c)));
+    let mut around: Vec<Vec<(Coedge, f64)>> = vec![Vec::new(); ends.len()];
+    for (i, &c) in half.iter().enumerate() {
+        for (c, v) in [(c, starts[i]), (c.flipped(), stops[i])] {
+            if !around[v].iter().any(|(d, _)| *d == c) {
+                around[v].push((c, angle_leaving(c, v)));
+            }
         }
     }
-    let mut angles: HashMap<(usize, bool), f64> = HashMap::default();
     let mut together: Vec<usize> = Vec::new();
-    for (&v, here) in &mut around {
-        if !set_apart(fc, edges, vertices[v], here, reach[&v]) {
+    for (v, here) in around.iter_mut().enumerate() {
+        if !set_apart(fc, edges, vertices[ends[v]], here, reach[v]) {
             together.push(v);
         }
-        angles.extend(here.iter().map(|(c, angle)| ((c.edge, c.reversed), *angle)));
     }
+    let angle_of = |c: Coedge, v: usize| around[v].iter().find(|(d, _)| *d == c).map_or(f64::NAN, |x| x.1);
 
-    let mut leaving: HashMap<usize, Vec<(usize, f64)>> = HashMap::default();
+    let mut leaving: Vec<Vec<(usize, f64)>> = vec![Vec::new(); ends.len()];
     for (i, &c) in half.iter().enumerate() {
-        leaving.entry(start_of(edges, c)).or_default().push((i, angles[&(c.edge, c.reversed)]));
+        leaving[starts[i]].push((i, angle_of(c, starts[i])));
     }
 
     // For each arriving edge, leave by the nearest edge clockwise from its reverse.
     let mut next = vec![usize::MAX; half.len()];
     let mut claimed = vec![false; half.len()];
     for (i, &c) in half.iter().enumerate() {
-        let v = end_of(edges, c);
-        let back = angles[&(c.edge, !c.reversed)];
-        let Some(options) = leaving.get(&v) else {
+        let v = stops[i];
+        let back = angle_of(c.flipped(), v);
+        let options = &leaving[v];
+        if options.is_empty() {
             return Err(Error::Internal(format!("edge {} ends at a vertex with no way out", c.edge)));
-        };
+        }
         let mut best = None;
         let mut best_turn = f64::INFINITY;
         for &(j, angle) in options {
@@ -282,7 +290,7 @@ pub fn trace_faces(
         }
         let j = best.unwrap();
         if claimed[j] {
-            let p = vertices[v];
+            let p = vertices[ends[v]];
             if together.contains(&v) {
                 return Err(Error::NearDegenerate(format!(
                     "two outlines on one {} nearly touch at ({:.4}, {:.4}, {:.4}): they leave it so close together that which is on which side can't be told",
@@ -378,7 +386,12 @@ pub fn interior_points(
     if !curved {
         return found;
     }
+    let outlines: Option<Vec<super::winding::Outline>> = loops.iter().map(|l| super::winding::Outline::new(surface, chart, edges, l)).collect();
     let inside = |q: &Vec2| {
+        let counted: Option<i32> = outlines.as_ref().and_then(|all| all.iter().map(|o| o.turns(surface, chart, edges, *q, &|_| false, &mut |_, t, exact| exact(t))).sum());
+        if let Some(turns) = counted {
+            return turns != 0;
+        }
         let mut memo = |t: f64, exact: &dyn Fn(f64) -> Vec2| {
             let _ = t;
             exact(t)
@@ -415,38 +428,67 @@ fn points_at_resolution(
     samples: usize,
 ) -> Vec<Vec2> {
     let fc = FaceChart { surface, chart, flipped: false };
-    // Each loop with its bounds, so that far-away loops cost one comparison.
-    let polys: Vec<(Vec<Vec2>, Vec2, Vec2)> = loops
+    // Each loop with its bounds, so that far-away loops cost one comparison, and so do far-away stretches of a near one.
+    let grow = |(lo, hi): (Vec2, Vec2), p: &Vec2| (v2(lo.x.min(p.x), lo.y.min(p.y)), v2(hi.x.max(p.x), hi.y.max(p.y)));
+    let nothing = (v2(f64::INFINITY, f64::INFINITY), v2(f64::NEG_INFINITY, f64::NEG_INFINITY));
+    const STRETCH: usize = 8;
+    #[allow(clippy::type_complexity)]
+    let polys: Vec<(Vec<Vec2>, Vec2, Vec2, Vec<(Vec2, Vec2)>)> = loops
         .iter()
         .map(|l| {
             let poly = polygon_with(&fc, edges, l, samples);
-            let (mut lo, mut hi) = (v2(f64::INFINITY, f64::INFINITY), v2(f64::NEG_INFINITY, f64::NEG_INFINITY));
-            for p in &poly {
-                lo = v2(lo.x.min(p.x), lo.y.min(p.y));
-                hi = v2(hi.x.max(p.x), hi.y.max(p.y));
-            }
-            (poly, lo, hi)
+            let (lo, hi) = poly.iter().fold(nothing, grow);
+            // The box of each stretch of sides, up to the point the next one starts from.
+            let stretches = (0..poly.len()).step_by(STRETCH).map(|i| (i..=(i + STRETCH).min(poly.len())).map(|k| &poly[k % poly.len()]).fold(nothing, grow)).collect();
+            (poly, lo, hi, stretches)
         })
         .collect();
     let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-    for (_, a, b) in &polys {
+    for (_, a, b, _) in &polys {
         lo = lo.min(a.y);
         hi = hi.max(b.y);
     }
+    let nearest = std::cell::Cell::new((0, 0));
     let clearance = |q: Vec2| {
-        let mut best = f64::INFINITY;
-        for (poly, a, b) in &polys {
+        // Only a step that might be nearer than the nearest so far has its distance worked out exactly, as its square says
+        // so for less.
+        let (mut best, mut near2) = (f64::INFINITY, f64::INFINITY);
+        let further = |a: &Vec2, b: &Vec2, near2: f64| {
             let dx = (a.x - q.x).max(q.x - b.x).max(0.0);
             let dy = (a.y - q.y).max(q.y - b.y).max(0.0);
-            if dx.hypot(dy) >= best {
-                continue;
-            }
-            for i in 0..poly.len() {
-                let (p0, p1) = (poly[i], poly[(i + 1) % poly.len()]);
+            dx * dx + dy * dy > near2
+        };
+        let mut look = |poly: &[Vec2], k: usize, near2: &mut f64| {
+            for i in k * STRETCH..((k + 1) * STRETCH).min(poly.len()) {
+                let (p0, p1) = (poly[i], poly[if i + 1 < poly.len() { i + 1 } else { 0 }]);
                 let d = p1 - p0;
                 let len2 = d.dot(d);
                 let t = if len2 > 0.0 { ((q - p0).dot(d) / len2).clamp(0.0, 1.0) } else { 0.0 };
-                best = best.min(q.dist(p0 + d * t));
+                let off = q - (p0 + d * t);
+                if !(off.dot(off) > *near2) {
+                    best = best.min(off.norm());
+                    *near2 = best * best * (1.0 + 1e-12);
+                }
+            }
+        };
+        // First the stretch that was the nearest to the last point, as it's often near this one too and then rules out the rest.
+        let was = nearest.get();
+        if let Some((poly, ..)) = polys.get(was.0) {
+            look(poly, was.1, &mut near2);
+        }
+        for (l, (poly, a, b, stretches)) in polys.iter().enumerate() {
+            if further(a, b, near2) {
+                continue;
+            }
+            for (k, (a, b)) in stretches.iter().enumerate() {
+                if (l, k) == was || further(a, b, near2) {
+                    continue;
+                }
+                let before = near2;
+                look(poly, k, &mut near2);
+                if near2 < before {
+                    nearest.set((l, k));
+                }
             }
         }
         best
@@ -457,7 +499,7 @@ fn points_at_resolution(
             // The offset keeps scan lines off vertices and symmetry planes.
             let y = lo + (hi - lo) * ((k as f64 + 0.5) / scans as f64) + (hi - lo) * 1.37e-5;
             let mut xs = Vec::new();
-            for (poly, a, b) in &polys {
+            for (poly, a, b, _) in &polys {
                 if y < a.y || y > b.y {
                     continue;
                 }

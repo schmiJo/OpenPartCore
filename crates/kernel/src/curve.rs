@@ -104,11 +104,11 @@ impl Curve {
         match self {
             Curve::Line { origin, dir } => *origin + *dir * t,
             Curve::Circle { frame, radius } => {
-                let (s, c) = t.sin_cos();
+                let (s, c) = t.sine_cosine();
                 frame.origin + frame.x * (radius * c) + frame.y * (radius * s)
             }
             Curve::Ellipse { frame, major, minor } => {
-                let (s, c) = t.sin_cos();
+                let (s, c) = t.sine_cosine();
                 frame.origin + frame.x * (major * c) + frame.y * (minor * s)
             }
             Curve::Sampled(c) => c.eval(t),
@@ -121,11 +121,11 @@ impl Curve {
         match self {
             Curve::Line { dir, .. } => *dir,
             Curve::Circle { frame, radius } => {
-                let (s, c) = t.sin_cos();
+                let (s, c) = t.sine_cosine();
                 frame.y * (radius * c) - frame.x * (radius * s)
             }
             Curve::Ellipse { frame, major, minor } => {
-                let (s, c) = t.sin_cos();
+                let (s, c) = t.sine_cosine();
                 frame.y * (minor * c) - frame.x * (major * s)
             }
             Curve::Sampled(c) => c.derivative(t),
@@ -154,11 +154,28 @@ impl Curve {
         matches!(self, Curve::Circle { .. } | Curve::Ellipse { .. })
     }
 
-    /// Parameter of the closest point within `[t0, t1]`, and the distance to it.
-    /// False if the curve clearly isn't within `tol` of a point. Only a traced curve has a short way of saying so, by its
-    /// chords, which matters since each of its points costs a solve. A piece of one stays within a chord's length of it.
+    /// False if the curve clearly isn't within `tol` of a point, where there's a short way of telling. A traced curve has
+    /// one by its chords, which matters since each of its points costs a solve: a piece of one stays within a chord's length
+    /// of it. A circle or an ellipse has one by how far off the whole of it the point is at the least, with `TOL` to spare for
+    /// rounding.
     pub fn could_be_within(&self, p: Vec3, t0: f64, t1: f64, tol: f64) -> bool {
-        let Curve::Sampled(c) = self else { return true };
+        let c = match self {
+            Curve::Circle { frame, radius } => {
+                let l = frame.to_local(p);
+                let (off, reach) = ((l.x * l.x + l.y * l.y).sqrt() - radius, tol + TOL);
+                return !(off * off + l.z * l.z > reach * reach);
+            }
+            Curve::Ellipse { frame, major, minor } => {
+                // How many times too big or small the ellipse is to go through it changes by no more than one over the
+                // shorter half axis for each unit of the way there.
+                let l = frame.to_local(p);
+                let (x, y) = (l.x / major, l.y / minor);
+                let (off, reach) = (((x * x + y * y).sqrt() - 1.0) * major.min(*minor), tol + TOL);
+                return !(off * off + l.z * l.z > reach * reach);
+            }
+            Curve::Sampled(c) => c,
+            Curve::Line { .. } | Curve::Spline(_) => return true,
+        };
         let (lo, hi) = (t0.max(0.0), t1.min((c.points.len() - 1) as f64));
         let first = lo.floor() as usize;
         let last = (hi.ceil() as usize).min(c.points.len() - 1);
@@ -171,6 +188,7 @@ impl Curve {
         })
     }
 
+    /// Parameter of the closest point within `[t0, t1]`, and the distance to it.
     pub fn closest(&self, p: Vec3, t0: f64, t1: f64) -> (f64, f64) {
         let best = |t: f64| {
             let t = t.clamp(t0, t1);
@@ -362,5 +380,23 @@ mod tests {
         // Interval above 2*PI: the angle has to wrap into it.
         let (t, d) = c.closest(v3(2.0, 0.0, 0.0), TAU - 0.5, TAU + 0.5);
         assert!((t - TAU).abs() < 1e-12 && d < 1e-12);
+    }
+
+    #[test]
+    fn a_curve_within_reach_is_never_ruled_out() {
+        let mut rng = Rng::new(17);
+        let frame = Frame::new(v3(40.0, -20.0, 7.0), v3(0.2, 0.3, 1.0), Vec3::X);
+        for c in [Curve::Circle { frame, radius: 3.0 }, Curve::Ellipse { frame, major: 5.0, minor: 0.4 }, Curve::Ellipse { frame, major: 5.0, minor: 4.0 }] {
+            let mut out = 0;
+            for _ in 0..2000 {
+                let tol = 10f64.powf(rng.range(-7.0, -1.0));
+                let p = c.eval(rng.range(0.0, TAU)) + rng.unit_vector() * (tol * rng.range(0.0, 3.0));
+                if !c.could_be_within(p, 0.0, TAU, tol) {
+                    out += 1;
+                    assert!(c.closest(p, 0.0, TAU).1 > tol);
+                }
+            }
+            assert!(out > 300, "{out}");
+        }
     }
 }

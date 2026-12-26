@@ -742,7 +742,7 @@ fn patch_turned(frame: &Frame, patch: &Patch) -> Option<Turned> {
         let axis = Frame::new(centre, n, a - centre);
         let flat = |p: Vec3| {
             let l = axis.to_local(p);
-            v2(l.x.hypot(l.y), l.z)
+            v2(l.x.hypotenuse(l.y), l.z)
         };
         for j in 0..=12 {
             let first = flat(at(round_u, 0.0, j as f64 / 12.0));
@@ -753,7 +753,7 @@ fn patch_turned(frame: &Frame, patch: &Patch) -> Option<Turned> {
         // One line of it along the axis lies in a half-plane through that, so its control points flatten as it does.
         let line = patch.iso_curve(if round_u { u0 } else { v0 }, round_u).ok()?;
         let line = line.mapped(|p| frame.to_world(p));
-        let start = line.points().iter().map(|p| axis.to_local(*p)).max_by(|a, b| a.x.hypot(a.y).total_cmp(&b.x.hypot(b.y)))?;
+        let start = line.points().iter().map(|p| axis.to_local(*p)).max_by(|a, b| a.x.hypotenuse(a.y).total_cmp(&b.x.hypotenuse(b.y)))?;
         let out = v2(start.x, start.y).normalized();
         let there = |p: Vec3| {
             let l = axis.to_local(p);
@@ -928,7 +928,7 @@ fn to_a_point(out: &mut Closed, cut: usize, moves: &dyn Fn(usize) -> f64, moved:
         }
         let up = t.axis.z.dot(into).signum();
         let l = t.axis.to_local(on_cut);
-        let start = v2(l.x.hypot(l.y), l.z);
+        let start = v2(l.x.hypotenuse(l.y), l.z);
         // Outward in the half-plane, off the wall there.
         let radial = (t.axis.x * l.x + t.axis.y * l.y).normalized();
         let flat = |n: Vec3| v2(n.dot(radial), n.dot(t.axis.z));

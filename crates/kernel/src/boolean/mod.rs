@@ -25,6 +25,7 @@ mod sheets;
 pub mod simplify;
 pub mod ssi;
 pub mod trace;
+mod winding;
 
 use crate::curve::Curve;
 use crate::error::{Error, Result};
@@ -78,10 +79,11 @@ impl Arrangement {
     }
 
     fn vertex(&mut self, p: Vec3) -> usize {
-        let (x, y, z) = Self::cell(p);
-        for i in x - 1..=x + 1 {
-            for j in y - 1..=y + 1 {
-                for k in z - 1..=z + 1 {
+        // Only the cells that a point close enough could be in, which is nearly always the one.
+        let (from, to) = (Self::cell(p - Vec3::splat(1.25 * MERGE)), Self::cell(p + Vec3::splat(1.25 * MERGE)));
+        for i in from.0..=to.0 {
+            for j in from.1..=to.1 {
+                for k in from.2..=to.2 {
                     if let Some(list) = self.grid.get(&(i, j, k)) {
                         for &v in list {
                             if self.vertices[v].dist(p) <= MERGE {
@@ -94,7 +96,7 @@ impl Arrangement {
         }
         self.vertices.push(p);
         let id = self.vertices.len() - 1;
-        self.grid.entry((x, y, z)).or_default().push(id);
+        self.grid.entry(Self::cell(p)).or_default().push(id);
         id
     }
 
@@ -878,7 +880,7 @@ fn intersect_faces(
                 let e1 = n.any_perpendicular();
                 let e2 = n.cross(e1);
                 (0..24).any(|k| {
-                    let (s, c) = (k as f64 * TAU / 24.0).sin_cos();
+                    let (s, c) = (k as f64 * TAU / 24.0).sine_cosine();
                     let q = qa + (e1 * c + e2 * s) * reach;
                     index[0].locate_on_face(fa, face_a.surface.project(q), 2.0 * TOL) == FaceLoc::Inside
                         && index[1].locate_on_face(fb, face_b.surface.project(q), 2.0 * TOL) == FaceLoc::Inside

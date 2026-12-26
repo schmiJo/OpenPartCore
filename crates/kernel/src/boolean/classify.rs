@@ -1,6 +1,7 @@
 //! Point queries: where is a point relative to a face, and relative to a body?
 
 use super::roots::{curve_surface_contact, Contact};
+use super::winding::{is_straight, step_count, Outline};
 use crate::curve::Curve;
 use crate::math::*;
 use crate::surface::{Chart, Surface};
@@ -46,6 +47,8 @@ pub struct Index<'a> {
     /// face when a point is first looked for on it, as most faces of a big body never are.
     loop_boxes: Vec<std::cell::OnceCell<Vec<(Vec2, Vec2)>>>,
     pub bounds: Aabb,
+    /// Each loop of each face as it's followed round a point, made when a point is first inside its bounds.
+    outlines: Vec<std::cell::OnceCell<Vec<std::cell::OnceCell<Option<Outline>>>>>,
     /// Chart positions already worked out along edges, by face, edge and parameter.
     chart_points: std::cell::RefCell<crate::hash::HashMap<(u32, u32, u64), Vec2>>,
     /// Whether each free-form face stays on its patch, so that the patch's own boxes can rule things out. One that runs off
@@ -90,15 +93,8 @@ pub(crate) fn edge_winding(surface: &Surface, chart: &Chart, e: &Edge, reversed:
             piece(at, ta, tm, a, m, target, depth + 1) + piece(at, tm, tb, m, b, target, depth + 1)
         }
     }
-    let straight = matches!(e.curve, Curve::Line { .. }) && matches!(surface, Surface::Plane(_));
-    let pieces = if straight {
-        1
-    } else {
-        match &e.curve {
-            Curve::Sampled(_) => ((e.t1 - e.t0).ceil() as usize).clamp(1, 256),
-            _ => 8,
-        }
-    };
+    let straight = is_straight(surface, &e.curve);
+    let pieces = if straight { 1 } else { step_count(e) };
     // Where an edge runs into a pole of a free-form surface, its chart position jumps along the side that shrank to a point,
     // however close it gets. No amount of refining can close that up, so that last sliver is one straight step in the chart.
     let at_pole = |t: f64| match surface {
@@ -189,6 +185,7 @@ impl<'a> Index<'a> {
             }
         }
         let loop_boxes = (0..body.faces.len()).map(|_| std::cell::OnceCell::new()).collect();
+        let outlines = (0..body.faces.len()).map(|_| std::cell::OnceCell::new()).collect();
         let on_patch = body
             .faces
             .iter()
@@ -205,7 +202,7 @@ impl<'a> Index<'a> {
                 _ => false,
             })
             .collect();
-        Index { body, edge_boxes, quick_boxes, face_boxes, loop_boxes, bounds, chart_points: Default::default(), on_patch }
+        Index { body, edge_boxes, quick_boxes, face_boxes, loop_boxes, bounds, outlines, chart_points: Default::default(), on_patch }
     }
 
     /// A face's box, as `Body::face_aabb` makes it.
@@ -242,11 +239,8 @@ impl<'a> Index<'a> {
             return FaceLoc::Outside;
         }
         let flat = matches!(face.surface, Surface::Plane(_));
-        let mut winding = 0.0;
-        for (l, lp) in face.loops.iter().enumerate() {
-            if l > 0 && !in_box(l) {
-                continue;
-            }
+        let near_loops = || face.loops.iter().enumerate().filter(|(l, _)| *l == 0 || in_box(*l));
+        for (_, lp) in near_loops() {
             for c in lp {
                 if self.edge_boxes[c.edge].inflated(tol).contains(p) {
                     let e = &self.body.edges[c.edge];
@@ -255,6 +249,22 @@ impl<'a> Index<'a> {
                     }
                 }
             }
+        }
+        let outlines = self.outlines[f].get_or_init(|| face.loops.iter().map(|_| std::cell::OnceCell::new()).collect());
+        let counted: Option<i32> = near_loops()
+            .map(|(l, lp)| {
+                let outline = outlines[l].get_or_init(|| Outline::new(&face.surface, &face.chart, &self.body.edges, lp)).as_ref()?;
+                let apart = |e: usize| flat && !self.edge_boxes[e].inflated(tol).contains(p);
+                let mut known = |e: usize, t: f64, exact: &dyn Fn(f64) -> Vec2| *self.chart_points.borrow_mut().entry((f as u32, e as u32, t.to_bits())).or_insert_with(|| exact(t));
+                outline.turns(&face.surface, &face.chart, &self.body.edges, target, &apart, &mut known)
+            })
+            .sum();
+        if let Some(turns) = counted {
+            return if (if face.flipped { -turns } else { turns }) > 0 { FaceLoc::Inside } else { FaceLoc::Outside };
+        }
+        // Where the turns can't be counted, the angles are added up.
+        let mut winding = 0.0;
+        for (_, lp) in near_loops() {
             for c in lp {
                 // In a plane, an edge goes round a point outside its box by just what the straight line between its ends does, as
                 // both are in the box, and nothing in a box goes round what's outside it.

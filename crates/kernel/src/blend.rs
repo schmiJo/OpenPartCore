@@ -551,7 +551,7 @@ impl Section {
     /// 3D point of a 2D section point at a station (distance or angle along the run).
     fn lift(&self, q: Vec2, station: f64) -> Vec3 {
         if self.circular {
-            let (s, c) = station.sin_cos();
+            let (s, c) = station.sine_cosine();
             self.frame.origin + (self.frame.x * c + self.frame.y * s) * q.x + self.frame.z * q.y
         } else {
             self.frame.to_world(v3(q.x, q.y, station))
@@ -561,7 +561,7 @@ impl Section {
     fn project(&self, p: Vec3) -> Vec2 {
         let l = self.frame.to_local(p);
         if self.circular {
-            v2(l.x.hypot(l.y), l.z)
+            v2(l.x.hypotenuse(l.y), l.z)
         } else {
             v2(l.x, l.y)
         }
@@ -570,7 +570,7 @@ impl Section {
     /// 2D form of a 3D direction at the measuring station.
     fn project_dir(&self, d: Vec3) -> Vec2 {
         if self.circular {
-            let (s, c) = self.station.sin_cos();
+            let (s, c) = self.station.sine_cosine();
             let r = self.frame.x * c + self.frame.y * s;
             v2(d.dot(r), d.dot(self.frame.z))
         } else {
@@ -752,7 +752,7 @@ fn profile_of(corner: &Corner, kind: Kind, circular: bool, far: [Option<Vec2>; 2
                         let u = p - centre;
                         // Turn the way `into` points.
                         let sign = if u.cross(side.into) > 0.0 { 1.0 } else { -1.0 };
-                        let (s, co) = (angle * sign).sin_cos();
+                        let (s, co) = (angle * sign).sine_cosine();
                         centre + v2(u.x * co - u.y * s, u.x * s + u.y * co)
                     }
                 }
@@ -1178,7 +1178,7 @@ fn end_condition(
 /// signed distance a + b cos t + c sin t from the plane, it's on the plane at angles phi +- w. None if it only touches it.
 fn other_crossing(circle: &Frame, radius: f64, plane: &Frame, station: f64, sense: f64) -> Option<f64> {
     let (a, b, c) = ((circle.origin - plane.origin).dot(plane.z), radius * circle.x.dot(plane.z), radius * circle.y.dot(plane.z));
-    let m = b.hypot(c);
+    let m = b.hypotenuse(c);
     if m <= 1e-12 {
         return None;
     }
@@ -1216,7 +1216,7 @@ fn sweep(profile: &Profile, run: &Run, section: &Section, ends: [End; 2], featur
             let (a0, a1) = (e0 / radius, e1 / radius);
             let start = run.t0 - a0;
             let sweep_angle = ((run.t1 + a1) - start).min(TAU - 1e-3);
-            let (s, c) = start.sin_cos();
+            let (s, c) = start.sine_cosine();
             let x = f.x * c + f.y * s;
             let frame = Frame { origin: f.origin, x, y: f.z.cross(x), z: f.z };
             revolve(profile, &frame, sweep_angle, feature)?
@@ -1265,7 +1265,7 @@ fn wedge(frame: &Frame, from: f64, to: f64, radius: f64, height: f64, feature: u
     let r = radius / (step / 2.0).cos();
     let mut points = vec![v2(0.0, 0.0)];
     points.extend((0..=n).map(|k| {
-        let (s, c) = (from + step * k as f64).sin_cos();
+        let (s, c) = (from + step * k as f64).sine_cosine();
         v2(r * c, r * s)
     }));
     let base = Frame { origin: frame.origin - frame.z * height, ..*frame };

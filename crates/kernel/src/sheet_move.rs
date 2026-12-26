@@ -384,7 +384,7 @@ impl Move<'_> {
                             .iter()
                             .map(|p| {
                                 let l = frame.to_local(*p);
-                                let rho = l.x.hypot(l.y).max(1e-12);
+                                let rho = l.x.hypotenuse(l.y).max(1e-12);
                                 frame.point(l.x / rho * (major + minor), l.y / rho * (major + minor), 0.0)
                             })
                             .collect();
@@ -638,7 +638,7 @@ fn on_whole_curves(mut body: Body) -> Result<Body> {
         for c in body.faces[f].loops.iter().flatten() {
             for i in 0..=16 {
                 let l = frame.to_local(body.coedge_point(*c, i as f64 / 16.0));
-                let t = curve.foot(if turned { v2(l.x.hypot(l.y), l.z) } else { v2(l.x, l.y) }).t;
+                let t = curve.foot(if turned { v2(l.x.hypotenuse(l.y), l.z) } else { v2(l.x, l.y) }).t;
                 lo = lo.min(t);
                 hi = hi.max(t);
             }

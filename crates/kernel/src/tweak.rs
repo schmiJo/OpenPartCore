@@ -405,9 +405,9 @@ fn swept_as_patch(s: &Surface, reach: &[Vec3]) -> Result<(Frame, Patch)> {
         Surface::Revolved { frame, curve } => {
             // The angles it covers, measured from the middle of them, as a face is at most half a turn and a measure from
             // one of its ends could land on either side of the half turn away.
-            let locals: Vec<Vec3> = reach.iter().map(|p| frame.to_local(*p)).filter(|l| l.x.hypot(l.y) > 1e-9).collect();
+            let locals: Vec<Vec3> = reach.iter().map(|p| frame.to_local(*p)).filter(|l| l.x.hypotenuse(l.y) > 1e-9).collect();
             let sum = locals.iter().fold((0.0f64, 0.0f64), |m, l| {
-                let r = l.x.hypot(l.y);
+                let r = l.x.hypotenuse(l.y);
                 (m.0 + l.y / r, m.1 + l.x / r)
             });
             let middle = sum.0.atan2(sum.1);

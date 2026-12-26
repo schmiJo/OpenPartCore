@@ -47,7 +47,7 @@ pub(crate) fn within_half_turn(surface: &Surface, points: &[Vec3]) -> bool {
                 .iter()
                 .filter_map(|&p| {
                     let l = frame.to_local(p);
-                    (l.x.hypot(l.y) > 1e-9).then(|| l.y.atan2(l.x))
+                    (l.x.hypotenuse(l.y) > 1e-9).then(|| l.y.atan2(l.x))
                 })
                 .collect();
             span(&us) <= limit
@@ -64,7 +64,7 @@ pub(crate) fn within_half_turn(surface: &Surface, points: &[Vec3]) -> bool {
                 .iter()
                 .map(|&p| {
                     let l = frame.to_local(p);
-                    l.z.atan2(l.x.hypot(l.y) - major)
+                    l.z.atan2(l.x.hypotenuse(l.y) - major)
                 })
                 .collect();
             span(&us) <= limit && span(&vs) <= limit
