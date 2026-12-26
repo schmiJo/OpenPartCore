@@ -82,7 +82,7 @@ fn face_of<'a>(key: &FaceKey, all: &'a [Held]) -> Result<(&'a Body, usize)> {
             return Ok((&h.body, *f));
         }
     }
-    Err(Error::InvalidInput(format!("the face {} no longer exists in the model", key.text())))
+    Err(key.gone())
 }
 
 /// Where a hole ends, up to something.

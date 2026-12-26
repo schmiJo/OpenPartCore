@@ -469,7 +469,7 @@ impl<'a> Looker<'a> {
 
     /// The faces a key picks, which have to be there.
     fn faces(&self, key: &FaceKey) -> Result<(&Arc<Body>, Vec<usize>)> {
-        let gone = || bad(format!("the face {} no longer exists in the model", key.text()));
+        let gone = || key.gone();
         let body = self.whole.get_or_init(|| whole_of(self.all)).as_ref().ok_or_else(gone)?;
         Ok((body, crate::keys::find_one(body, key)?))
     }

@@ -72,6 +72,13 @@ impl FaceKey {
         FaceKey { touching: Vec::new(), nth: None, piece: None, ..self.clone() }
     }
 
+    /// The refusal for a face that was picked and isn't there. It's read by people, so it says which in words.
+    pub fn gone(&self) -> Error {
+        let piece = !self.between.is_empty() || !self.touching.is_empty() || self.nth.is_some();
+        let copy = if self.copies.is_empty() { "" } else { "a copy of " };
+        Error::InvalidInput(format!("{}{copy}{} no longer exists in the model: pick it again", if piece { "a piece of " } else { "" }, self.face.in_words()))
+    }
+
     pub fn text(&self) -> String {
         let mut out = self.face.name();
         if !self.between.is_empty() {
@@ -380,7 +387,7 @@ pub fn find_faces(body: &Body, key: &FaceKey) -> Vec<usize> {
 pub fn find_one(body: &Body, key: &FaceKey) -> Result<Vec<usize>> {
     let found = find_faces(body, key);
     if found.is_empty() {
-        return Err(Error::InvalidInput(format!("the face {} no longer exists in the model", key.text())));
+        return Err(key.gone());
     }
     Keys::default().one_piece(body, key, &found)?;
     Ok(found)

@@ -203,7 +203,7 @@ fn distances_angles_and_ordinates_name_faces_edges_and_corners() {
         (1, format!(r#"{{"a":{left},"b":{right},"along":"vertical"}}"#), "leave \"along\" out"),
         (1, format!(r#"{{"a":{left},"b":{left}}}"#), "are in line"),
         (1, r#"{"type":"diameter","near":{"face":"f1:end"}}"#.to_string(), "is flat, so it has no diameter"),
-        (1, r#"{"type":"diameter","near":{"face":"f9:end"}}"#.to_string(), "the face f9:end no longer exists"),
+        (1, r#"{"type":"diameter","near":{"face":"f9:end"}}"#.to_string(), "the end face of feature 9 no longer exists"),
         (1, r#"{"type":"diameter","near":{"face":"f2:bore.0","instance":1}}"#.to_string(), "only for a drawing of an assembly"),
     ] {
         let said = says(&mut p, tab, view, &text);

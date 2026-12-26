@@ -425,7 +425,7 @@ fn what_a_plane_names_has_to_be_there_and_fit() {
     is(&mut doc, p, [0.0, 0.0, 7.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
     doc.suppress(boss, true).unwrap();
     let why = failure(&mut doc);
-    assert!(why.contains(&format!("the face f{}:end no longer exists", boss.0)), "{why}");
+    assert!(why.contains(&format!("the end face of feature {} no longer exists", boss.0)), "{why}");
     doc.suppress(boss, false).unwrap();
     // A number names a plane feature, and nothing else.
     let op = read_op(&json::parse(&format!(r#"{{"type": "plane", "plane_type": "offset", "plane": {}, "distance": 1}}"#, boss.0)).unwrap(), &[]).unwrap();

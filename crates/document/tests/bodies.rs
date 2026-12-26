@@ -532,7 +532,7 @@ fn a_sketch_on_a_face_follows_it() {
     doc.suppress(plate, true).unwrap();
     let o = doc.rebuild(None);
     let StepState::Failed(why) = &o.steps[o.failed.unwrap()].state else { panic!() };
-    assert!(why.contains("f2:end"), "{why}");
+    assert!(why.contains("the end face of feature 2"), "{why}");
     // A curved face isn't one it can follow.
     let mut doc = Document::new();
     let c = doc.with(Op::solid(Primitive::Cylinder { radius: 5.0.into(), height: 5.0.into() }, Placement::xy(0.0), Mode::Add));

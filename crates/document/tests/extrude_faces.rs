@@ -243,7 +243,7 @@ fn what_cant_be_extruded_says_which_face() {
     block(&mut doc, 10.0, 6.0, 4.0, [0.0; 3], Mode::Add);
     doc.add(Op::extrude_faces(keys(&["f1:side.7"]), 2.0, Mode::Add)).unwrap();
     let why = failure(&mut doc);
-    assert!(why.contains("f1:side.7") && why.contains("no longer exists"), "{why}");
+    assert!(why.contains("the face side 7 of feature 1") && why.contains("no longer exists"), "{why}");
 }
 
 #[test]

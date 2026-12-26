@@ -48,7 +48,7 @@ pub fn find_on(body: &Body, v: &Value, env: &Env) -> Option<Result<Found>> {
     v.get("edge").map(|query| {
         let found = select_edges(&read_edge_select(query)?, body, env)?;
         if found.is_empty() {
-            return Err(Error::InvalidInput(format!("the edge {} no longer exists in the model", query.to_text())));
+            return Err(Error::InvalidInput("the edge picked no longer exists in the model: pick it again".into()));
         }
         Ok(Found::Edges(found))
     })

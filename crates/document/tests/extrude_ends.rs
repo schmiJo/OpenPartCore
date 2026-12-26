@@ -481,7 +481,7 @@ fn up_to_a_face_refuses_what_it_cant_do_and_says_why() {
     with_plate(&mut doc);
     let s = sketch_on(&mut doc, Placement::xy(0.0), circle_sketch(20.0, 20.0, 5.0));
     doc.add(extrude_to(s, ExtrudeEnd::UpToFace(key("f1:side.77")), Mode::NewBody)).unwrap();
-    assert!(failure(&mut doc).contains("f1:side.77"));
+    assert!(failure(&mut doc).contains("the face side 77 of feature 1"));
     // A wall running along the direction.
     let mut doc = Document::new();
     let plate = with_plate(&mut doc);

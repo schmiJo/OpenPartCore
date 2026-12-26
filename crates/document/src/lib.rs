@@ -168,6 +168,18 @@ impl FaceRef {
         FaceRef { feature: FeatureId(tag.feature), slot: tag.slot }
     }
 
+    /// The name as people read it in a message: "the end face of feature 9", or "the face side 7 of feature 1".
+    pub(crate) fn in_words(self) -> String {
+        let name = self.name();
+        let feature = self.feature.0;
+        match name.split_once(':').map_or("", |(_, face)| face) {
+            "start" => format!("the start face of feature {feature}"),
+            "end" => format!("the end face of feature {feature}"),
+            face if face.is_empty() || face.starts_with("slot.") => format!("a face of feature {feature}"),
+            face => format!("the face {} of feature {feature}", face.replace(['.', '_'], " ")),
+        }
+    }
+
     /// The name used in files and tools: `f2:end`, `f2:side.3`, `f2:hole.0.side.1`,
     /// `f2:region.1.side.0`, `f2:wall.0` for an extruded face's walls, and for a thin wall `f2:inner.side.3`,
     /// `f2:start_of.side.0` and `f2:end_of.side.4`. A gear's are `f2:tip`, `f2:bore`, `f2:rim`, and `f2:left.3`, `f2:right.3`,
@@ -5838,7 +5850,7 @@ fn named_faces(body: &Body, names: &[FaceRef]) -> Result<Vec<usize>> {
         let before = out.len();
         out.extend(body.faces.iter().enumerate().filter(|(_, f)| f.tag == name.tag()).map(|(i, _)| i));
         if out.len() == before {
-            return Err(Error::InvalidInput(format!("the face {} no longer exists in the model", name.name())));
+            return Err(Error::InvalidInput(format!("{} no longer exists in the model: pick it again", name.in_words())));
         }
     }
     Ok(out)

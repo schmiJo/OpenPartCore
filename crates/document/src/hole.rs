@@ -857,7 +857,7 @@ pub(super) fn drill(
             if from_sketch {
                 return Err(Error::InvalidInput("from_sketch is for holes at a sketch's or a plane's points, and these are on a face".into()));
             }
-            let body = all.iter().map(|h| &h.body).find(|b| !find_faces(b, face).is_empty()).ok_or_else(|| Error::InvalidInput(format!("the face {} no longer exists in the model", face.text())))?;
+            let body = all.iter().map(|h| &h.body).find(|b| !find_faces(b, face).is_empty()).ok_or_else(|| face.gone())?;
             let round = Round::of(body, face)?;
             let at = |(k, p): (usize, &Point2)| -> Result<(u32, Vec3, Vec3)> {
                 let (along, degrees) = (num(&p[0], env)?, num(&p[1], env)?);
@@ -1076,7 +1076,7 @@ impl Round {
                 }
             }
         }
-        out.ok_or_else(|| Error::InvalidInput(format!("the face {} no longer exists in the model", key.text())))
+        out.ok_or_else(|| key.gone())
     }
 
     fn outward(&self, degrees: f64) -> Vec3 {
