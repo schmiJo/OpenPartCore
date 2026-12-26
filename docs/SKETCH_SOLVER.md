@@ -116,6 +116,12 @@ dragging, dimension changes, reordering and edits elsewhere. A new hole doesn't 
 does a spur added from outside. Splitting a region gives its parts new ids. Lobes with the same curves around them are told
 apart by their order along the first curve, which could shift if a change carries a lobe past where a whole circle starts.
 
+**Curves that only touch** can come out of the arithmetic as crossing twice, a hair apart, or as an end just beside a
+crossing. The kernel takes no profile piece shorter than 1e-6 mm, so junctions at the ends of a piece shorter than that are
+made one, if every arc and spline through them still goes by it to within half the 1e-7 mm tolerance. The gap an end may
+leave to another curve is still 1e-7 mm. A region whose outline had such a piece can get a new id from this, and so can one
+beside it that has other corners a few 1e-6 mm long. `crates/document/tests/tangent_regions.rs` extrudes regions made this way.
+
 **Picking.** `region_at(point)` finds what was clicked. `pick_regions(&[id])` stores the choice in the sketch, and it's saved
 as `picked_regions`. If a picked region stops existing, `regions` refuses and lists what's there, so a part can't silently
 turn into something else. Regions sharing an edge and both in use merge into one solid when extruded.

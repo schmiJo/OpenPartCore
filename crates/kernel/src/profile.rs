@@ -378,7 +378,7 @@ impl Wire {
                         continue;
                     }
                     let side_by_side = (first.end() - second.start()).norm() <= TOL || (first.start() - second.end()).norm() <= TOL;
-                    if j == i + 1 || side_by_side {
+                    if j == i + 1 || side_by_side || (si != sj && first.only_touches(&second)) {
                         continue;
                     }
                 }
@@ -435,6 +435,9 @@ impl Wire {
                 let (c, d, sj) = flat[j];
                 let curved = |k: usize| matches!(self.segs[k].geom, SegGeom::Spline(_));
                 if (si == sj || si + 1 == sj) && (!(curved(si) || curved(sj)) || j == i + 1) {
+                    continue;
+                }
+                if si + 1 == sj && Piece::Line(a, b).only_touches(&Piece::Line(c, d)) {
                     continue;
                 }
                 if segments_cross(a, b, c, d) {
@@ -548,6 +551,22 @@ impl Piece {
             let (u, v) = (q - c0, q - c1);
             Piece::along_arc(a0.0, a0.1, u.y.atan2(u.x)) && Piece::along_arc(a1.0, a1.1, v.y.atan2(v.x))
         })
+    }
+
+    /// Whether a straight piece is no further than the tolerance from another anywhere, as a curve is for a way where it goes
+    /// off a line it touches. The pieces there are so short that rounding alone can put them on either side.
+    fn only_touches(&self, other: &Piece) -> bool {
+        let along = |a: Vec2, b: Vec2, on: &Piece| {
+            [a, b].iter().all(|&p| match *on {
+                Piece::Line(c, d) => {
+                    let (u, w) = (d - c, p - c);
+                    let f = (w.dot(u) / u.dot(u)).clamp(0.0, 1.0);
+                    (w - u * f).norm() <= TOL
+                }
+                Piece::Arc { center, radius, .. } => (p.dist(center) - radius).abs() <= TOL,
+            })
+        };
+        matches!(*self, Piece::Line(a, b) if along(a, b, other)) || matches!(*other, Piece::Line(a, b) if along(a, b, self))
     }
 
     fn crosses(&self, other: &Piece) -> bool {
