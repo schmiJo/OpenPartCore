@@ -211,6 +211,12 @@ fn fillet_alone(body: &Body, edges: &[usize], radius: f64, options: BlendOptions
     if !(radius.is_finite() && radius >= MIN_FEATURE) {
         return Err(Error::InvalidInput(format!("fillet radius {radius} is too small")));
     }
+    // Over a slight kink whichever side of it was picked. Where that can't be, it goes as far as it's smooth.
+    if let Some(all) = over_slight_kinks(body, edges, options) {
+        if let Ok(done) = fillet_alone(body, &all, radius, options, feature) {
+            return Ok(done);
+        }
+    }
     let selected = if options.propagate { propagate_tangents(body, edges)? } else { edges.to_vec() };
     if let Some(done) = opposite_corners(body, &selected, Kind::Fillet(radius), feature) {
         return done;
@@ -512,6 +518,23 @@ pub(crate) fn same_edges_in(old: &Body, edges: &[usize], new: &Body) -> Vec<usiz
 /// Adds every edge reachable from the selection through tangent continuation. An edge
 /// that is itself smooth, or that can't be blended, ends the chain.
 pub(crate) fn propagate_tangents(body: &Body, selected: &[usize]) -> Result<Vec<usize>> {
+    follow(body, selected, 1.0 - 1e-9)
+}
+
+/// The most an outline can turn at a kink that a blend still goes round when it's to follow on, in degrees.
+const SLIGHT_KINK: f64 = 0.8;
+
+/// The edges a blend goes on to over slight kinks as well, or `None` if there are no more of them that way.
+fn over_slight_kinks(body: &Body, edges: &[usize], options: BlendOptions) -> Option<Vec<usize>> {
+    if !options.propagate {
+        return None;
+    }
+    let all = follow(body, edges, SLIGHT_KINK.to_radians().cos()).ok()?;
+    (all.len() > propagate_tangents(body, edges).ok()?.len()).then_some(all)
+}
+
+/// Adds every edge that carries on from the selection, where the cosine of the turn is over `straight`.
+fn follow(body: &Body, selected: &[usize], straight: f64) -> Result<Vec<usize>> {
     let uses = body.edge_uses();
     let mut at_vertex: Vec<Vec<usize>> = vec![Vec::new(); body.vertices.len()];
     for (i, e) in body.edges.iter().enumerate() {
@@ -555,7 +578,7 @@ pub(crate) fn propagate_tangents(body: &Body, selected: &[usize]) -> Result<Vec<
             for &g in &at_vertex[v] {
                 // Continuing means leaving the vertex in the direction we arrived, and being convex if that was: where steps
                 // of one height meet at a corner, a convex edge has a concave one straight on from it.
-                if !seen[g] && leaving(g, v).dot(out_dir) > 1.0 - 1e-9 && is_corner(g) && edge_is_convex(body, &uses, g) == edge_is_convex(body, &uses, e) {
+                if !seen[g] && leaving(g, v).dot(out_dir) > straight && is_corner(g) && edge_is_convex(body, &uses, g) == edge_is_convex(body, &uses, e) {
                     seen[g] = true;
                     out.push(g);
                     stack.push(g);
@@ -577,6 +600,11 @@ pub fn chamfer_with(body: &Body, edges: &[usize], distance: f64, options: BlendO
     body.needs_solid("a chamfer")?;
     if !(distance.is_finite() && distance >= MIN_FEATURE) {
         return Err(Error::InvalidInput(format!("chamfer distance {distance} is too small")));
+    }
+    if let Some(all) = over_slight_kinks(body, edges, options) {
+        if let Ok(done) = chamfer_with(body, &all, distance, options, feature) {
+            return Ok(done);
+        }
     }
     let selected = if options.propagate { propagate_tangents(body, edges)? } else { edges.to_vec() };
     if let Some(done) = opposite_corners(body, &selected, Kind::Chamfer(distance), feature) {

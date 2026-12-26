@@ -132,8 +132,8 @@ fn round_a_kink_at_the_foot_of_a_boss() {
     assert!(bad.is_empty(), "{} of {}:\n{}", bad.len(), KINKS.len() * 6, bad.join("\n"));
 }
 
-/// Picked on one side of the kink only. From the arc it goes on round a slight one and stops square at others, and it stops at
-/// any where it's not to follow. From the line it stops, as it always has.
+/// Picked on one side of the kink only, whichever it is: it goes on round a slight one and stops square at others, and it stops
+/// at any where it's not to follow.
 #[test]
 fn from_one_side_of_a_kink() {
     for a in KINKS.into_iter().filter(|a| *a < 40.0) {
@@ -145,15 +145,23 @@ fn from_one_side_of_a_kink() {
             let round = HIGH * area(a, true, 0.0) - integral(size, |t| area(a, true, 0.0) - area(a, true, way_in(fillet, size, t)));
             let arc_alone = section * (R - middle) * (PI + a.to_radians());
             let stops = volume(&b) - arc_alone - section * W;
-            for from in [&arc, &top] {
+            // The bottom line starts where it leaves the circle.
+            let start = R * a.to_radians().sin();
+            // At a kink large enough to end on, it ends along the circle's wall, which leans over it, and not square.
+            let leaning = |d: f64| (R * R - (R * a.to_radians().cos() - d).powi(2)).sqrt() - start;
+            let over = if a < 10.0 { 0.0 } else { integral(size, |t| { let w = way_in(fillet, size, t); (0..400).map(|k| leaning(w * (k as f64 + 0.5) / 400.0)).sum::<f64>() * w / 400.0 }) };
+            let line_alone = volume(&b) - section * (W - start) + over;
+            for from in [&arc, &top, &line] {
+                // From the line, a larger kink stops it at its own end.
+                let stops = if std::ptr::eq(from, &line) { line_alone } else { stops };
                 let done = blended(&b, from, fillet, size, true).unwrap();
                 let want = if a < 0.8 { round } else { stops };
                 assert!((volume(&done) - want).abs() < 1e-5, "{a} {fillet}: {} for {want}", volume(&done));
             }
             let done = blended(&b, &arc, fillet, size, false).unwrap();
             assert!((volume(&done) - (volume(&b) - arc_alone)).abs() < 1e-5, "{a} {fillet} not following: {}", volume(&done));
-            let done = blended(&b, &line, fillet, size, true).unwrap();
-            assert!(volume(&done) > round + 1.0, "{a} {fillet}: the line's went round");
+            let done = blended(&b, &line, fillet, size, false).unwrap();
+            assert!((volume(&done) - line_alone).abs() < 1e-5, "{a} {fillet} the line's not following: {} for {line_alone}", volume(&done));
         }
     }
 }

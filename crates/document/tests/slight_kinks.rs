@@ -39,6 +39,9 @@ fn a_blend_goes_round_a_line_a_hair_beside_tangent() {
             // A third of a degree at most, so what's taken off is within a hundredth of the smooth outline's.
             let got = taken(off, 1, blend);
             assert!((got - smooth).abs() < 0.01 * smooth, "{off} beside, {blend}: {got} where the smooth one is {smooth}");
+            // The same from the straight side.
+            let other = taken(off, 2, blend);
+            assert!((got - other).abs() < 1e-6, "{off} beside, {blend}: {other} from the straight side, {got} from the round one");
         }
     }
 }

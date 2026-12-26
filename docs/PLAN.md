@@ -64,6 +64,7 @@ progress happens on the `next` branch in `.worktrees/next`, so the main working 
 
 | Commit | Change | What to do |
 |---|---|---|
+| Slight kinks from either side | A fillet or chamfer that follows on also goes over a kink of less than 0.8° when it's picked on the straight side of it, or between two straight pieces, where it stopped | Parts with such a kink in a blended outline get a longer blend. `propagate` false stops at it as before |
 | Edges in pieces | Nothing breaking. A `projected` entity can be from an edge selection that picks all the pieces of one line, circle or ellipse that meet end to end, and comes in as one, or as a circle or ellipse where they close. It was refused with "picks 2 edges, where a projection takes one" | None |
 | Thickening at a fold | Nothing breaking. Faces that meet at a fold can be thickened together where one's straight foot is in several pieces, which was refused with "the walls standing on the sheet's boundary don't meet at a fold" | None |
 | Fillets that join | Nothing breaking. A fillet refused because it runs into an earlier one of the same radius is made together with it, as if both had been picked at once | None |
