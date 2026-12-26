@@ -12,7 +12,7 @@ use crate::gear::GearCallout;
 use crate::hole::{HoleCallout, HoleId, Listed, ThreadCallout};
 use crate::{sha256, BodyId, Cached, Document, Feature, FeatureId, FileText, Mode, Op};
 use coreshape::gear::{GearBody, GearShape, GearSizes};
-use coreshape::saved::{body_bits, SavedError};
+use coreshape::saved::{body_sum, SavedError};
 use coreshape::streams::{pack, unpack, Pool, Reader, Writer, TARGET};
 use coreshape::topo::{Body, CopyStep};
 use std::cell::Cell;
@@ -356,14 +356,14 @@ fn write(id: FeatureId, c: &Cached, build: &[u8; 32]) -> Result<Vec<u8>, SavedEr
     // made of are two that are the same, and are one from then on.
     let mut place: HashMap<usize, usize> = HashMap::new();
     let mut bodies: Vec<&Arc<Body>> = Vec::new();
-    let mut bits: Vec<Vec<u64>> = Vec::new();
+    let mut sums: Vec<[u64; 2]> = Vec::new();
     let made = changed.iter().filter_map(|(_, b)| b.as_ref()).chain(added).chain(tools.iter().flat_map(|(list, _)| list.iter()));
     for b in made {
         place.entry(Arc::as_ptr(b) as usize).or_insert_with(|| {
-            let its = body_bits(b);
-            bits.iter().position(|x| *x == its).unwrap_or_else(|| {
+            let its = body_sum(b);
+            sums.iter().position(|x| *x == its).unwrap_or_else(|| {
                 bodies.push(b);
-                bits.push(its);
+                sums.push(its);
                 bodies.len() - 1
             })
         });
@@ -428,7 +428,7 @@ fn write(id: FeatureId, c: &Cached, build: &[u8; 32]) -> Result<Vec<u8>, SavedEr
     let mut seen = vec![false; bodies.len()];
     for (was, is) in all_of(c).iter().zip(&all_of(&back)) {
         let k = number(was);
-        if !std::mem::replace(&mut seen[k], true) && body_bits(is) != bits[k] {
+        if !std::mem::replace(&mut seen[k], true) && body_sum(is) != sums[k] {
             return Err(bad("a body of it doesn't come back from its bytes as it was".into()));
         }
     }

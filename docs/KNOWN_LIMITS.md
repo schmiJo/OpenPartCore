@@ -931,7 +931,25 @@ are no faster than before. 400 holes: 0.44 s at once, 7.9 s one by one, and 19.7
   it changed. Writing one takes up to 0.9 s, most of it checking the bodies, and all of them 13 s. With them the rebuild takes 0.4 s
   if the quick steps are saved too. `document_open` with only those 41 takes 7.3 s in place of 125 s, nearly all of it the quick steps
   and measuring the part for the summary, which isn't saved. `cargo run --release -p coreshape-document --example saved_steps --
-  document.json --each` gives this for any document, and compares what comes out to the last bit. None of it was measured in a browser.
+  document.json --each` gives this for any document, and compares what comes out to the last bit.
+- **The same in WebAssembly,** in Node 22 on the same busy computer, on 2026-12-26, with `set_clock` set. The memory is what the engine
+  has grown to, as it never shrinks:
+
+  | | Time | Memory |
+  |---|---|---|
+  | `document_open` without offers | 113 to 139 s | 598 MB |
+  | with the 48 steps over 200 ms on offer, 35.5 MB | 9.7 s | 110 MB |
+  | with all 94 on offer, 36 MB | 8.5 s | 104 MB |
+  | a change near the start, opened without offers | about 130 s | 1,180 MB |
+  | the same, opened with offers | about 120 to 130 s | 690 to 700 MB |
+  | `saved_step`, one | 0.2 to 0.3 s in the middle, 0.8 to 1.8 s for the largest | |
+  | all 94, in the engine that built them | 15 s | from 598 to 707 MB |
+
+  Most of what a built step takes is what its fitted surfaces worked out while it was built, which stays with them: 582 MB are in use
+  after building everything, and 97 MB with the same results from bytes. That's why going back after that change took 4 to 6 s, most of it
+  measuring the part, if the document was opened with offers, but 91 s if it was built: one state's results alone come to more than the
+  200 MB for earlier ones. With `set_earlier_limit(600000000)` it took 4 s then too, and the memory came to the same 1,180 MB, as
+  a rebuild holds both states for a while anyway.
 - **A saved step from another computer** is taken if the build and the kind of processor are the same. A native program takes its sines
   from the system it runs on, so two computers can differ in the last bit there. WebAssembly brings its own.
 - **A face name is stable but not unique.** No feature renames a face, but a name means every face that has it:

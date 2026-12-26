@@ -355,6 +355,26 @@ pub(crate) fn curve_bits(c: &Curve, out: &mut Vec<u64>) {
 /// Everything in a body as bits, with what splines and patches keep to themselves, for comparing two. Left out: a patch's id,
 /// which is a new one each time, and what's only worked out when first wanted.
 pub fn body_bits(b: &Body) -> Vec<u64> {
+    let mut all = Vec::new();
+    bits_in_parts(b, &mut |part| all.append(part));
+    all
+}
+
+/// A 128-bit hash of `body_bits`, for telling whether two bodies are the same without holding all of that, which can be a
+/// hundred megabytes. A difference in one place always shows.
+pub fn body_sum(b: &Body) -> [u64; 2] {
+    let mut sum = [0x243f6a8885a308d3u64, 0x13198a2e03707344];
+    bits_in_parts(b, &mut |part| {
+        for x in part.drain(..) {
+            sum[0] = (sum[0] ^ x).wrapping_mul(0x9e3779b97f4a7c15).rotate_left(29);
+            sum[1] = (sum[1].rotate_left(23) ^ x).wrapping_mul(0xc2b2ae3d27d4eb4f);
+        }
+    });
+    sum
+}
+
+/// Hands over the bits of an edge or a face at a time, for `each` to take out of what it's given.
+fn bits_in_parts(b: &Body, each: &mut dyn FnMut(&mut Vec<u64>)) {
     let mut out = Vec::new();
     out.push(b.vertices.len() as u64);
     b.vertices.iter().for_each(|p| put(&mut out, *p));
@@ -362,6 +382,7 @@ pub fn body_bits(b: &Body) -> Vec<u64> {
     for e in &b.edges {
         curve_bits(&e.curve, &mut out);
         out.extend([e.t0.to_bits(), e.t1.to_bits(), e.v0 as u64, e.v1 as u64]);
+        each(&mut out);
     }
     out.push(b.faces.len() as u64);
     for f in &b.faces {
@@ -377,6 +398,7 @@ pub fn body_bits(b: &Body) -> Vec<u64> {
         f.origin.copies.iter().for_each(|c| out.extend([c.feature as u64, c.index as u64]));
         out.push(f.origin.between.len() as u64);
         f.origin.between.iter().for_each(|t| out.extend([t.feature as u64, t.slot as u64]));
+        each(&mut out);
     }
     out.push(b.shells.len() as u64);
     for s in &b.shells {
@@ -384,5 +406,5 @@ pub fn body_bits(b: &Body) -> Vec<u64> {
         out.extend(s.iter().map(|f| *f as u64));
     }
     out.extend([b.tolerance.to_bits(), b.sheet as u64]);
-    out
+    each(&mut out);
 }
