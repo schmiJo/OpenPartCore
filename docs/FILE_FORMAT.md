@@ -1158,11 +1158,11 @@ before the sketch, so whatever holds to it follows the part when the part change
 ```
 
 - **`from`** is a vertex, as `vertices_list` gives it and an extrude's `up_to_vertex` takes it, or an edge selection that picks
-  one edge, as `edges_list` gives it in `select`.
+  one edge, as `edges_list` gives it in `select`, or all the pieces of one line, circle or ellipse, if they meet end to end.
 - **What it becomes:** a vertex is a `point`. An edge is whatever its projection is: a `line`, an `arc` or `circle`, an `ellipse`
   or `elliptical_arc`, or a `spline`. An edge seen end on is a `point`, and a round edge seen edge on is a `line` over as far as
-  it reaches. A round edge is never a whole circle, as the kernel splits one into halves, so a hole's rim is two arcs, each
-  projected on its own. An intersection curve the kernel only holds as samples comes in as a spline within 2e-8 mm of it.
+  it reaches. The kernel splits a whole circle into halves, so one half of a hole's rim is an arc, and
+  both picked together, as with `between` alone, are a `circle`. An intersection curve the kernel only holds as samples comes in as a spline within 2e-8 mm of it.
 - **It's fixed.** It takes no freedom, nothing in the sketch moves it, and `sketch_drag` refuses to drag it. A constraint between
   two of them that doesn't already hold can't be met, and says so.
 - **Constraints use it like anything else,** with its parts: `"10"`, `"10.start"`, `"10.end"`, `"10.center"`. So a point
