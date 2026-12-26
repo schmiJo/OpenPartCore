@@ -400,6 +400,7 @@ Supported, but fitted and not exact, which makes them the only results in this k
 
 - Traced intersection curves, ellipses, and any edge on a spline or free-form face, such as the rim of a hole through a cylinder or a tee's saddle.
 - The surface is a cubic through exact sections of the true rolling-ball surface, with stations added until its two long sides are within 1.5e-7 mm of the faces they lie on. Between stations its middle is a fit too, and isn't measured directly.
+- Stations go evenly along the edge first, twice as many each time. Where 1,024 of those aren't enough, since 2026-12-26 it's done again with the stations placed by length, and more of them only where the fit is off. In the sharp angle where a pipe leaves another at a slant, the ball's centre hardly moves while its sides sweep round, so nearly all the error is there; and a traced edge can have samples a hair's breadth apart, where stations placed by its own count bunch up and make the cubic swing. Both used to end in "only came within 2.1e-7 of them with 1024 stations", or in "doesn't fit on this edge". About 450 stations now do for most of those. Measured against the ball's own definition, all over the new faces and not only at their sides, they're within 1.5e-7 of it. Where the ball's centre turns more tightly than the ball itself, the true surface folds over, and that's still refused.
 
 Not supported, returning an error:
 

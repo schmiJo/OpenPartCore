@@ -58,6 +58,9 @@ pub(crate) use runout::{blend_running_out, fillet_running_out, opposites_meet};
 /// How far the patch's long sides may be from the faces they lie on. The validator allows 5e-7.
 pub const FIT: f64 = 1.5e-7;
 const MAX_STATIONS: usize = 1024;
+/// How close stations go where more are put in one place, in the blend's radius or distance. Closer than this, what they're
+/// solved to starts to show in how a fit bends between them.
+const SHORTEST: f64 = 1e-4;
 /// How far off the way its sides head may be where it ends at a corner that's filled, in radians.
 const TURN: f64 = 1e-5;
 
@@ -1017,6 +1020,96 @@ impl Guide {
         let c = self.centers[k - 1] + (self.centers[k] - self.centers[k - 1]) * w;
         let n = (self.headings[k - 1] * (1.0 - w) + self.headings[k] * w).normalized();
         (c, n, Some(c))
+    }
+}
+
+/// How far along an element each place on it is, by length. A traced edge counts by its samples, which can be a hair's
+/// breadth apart in one place and half a radius in the next, so even steps of that count are nothing like even steps along
+/// the edge. By where along the element, from 0 to 1, and the length up to there.
+struct Lengths {
+    at: Vec<(f64, f64)>,
+}
+
+impl Lengths {
+    /// Along a guide, where along it already goes by length.
+    fn new(body: &Body, e: &Element, guided: bool) -> Lengths {
+        const PIECES: usize = 64;
+        let edge = &body.edges[e.edge];
+        let mut places: Vec<f64> = match &edge.curve {
+            _ if guided => vec![0.0, 1.0],
+            Curve::Sampled(_) => {
+                let (first, last) = (edge.t0.ceil() as i64, edge.t1.floor() as i64);
+                let along = |t: f64| (t - edge.t0) / (edge.t1 - edge.t0);
+                let inner = (first..=last).map(|t| along(t as f64)).map(|s| if e.forward { s } else { 1.0 - s });
+                inner.filter(|s| *s > 0.0 && *s < 1.0).chain([0.0, 1.0]).collect()
+            }
+            _ => (0..=PIECES).map(|k| k as f64 / PIECES as f64).collect(),
+        };
+        places.sort_by(f64::total_cmp);
+        let mut at = Vec::with_capacity(places.len());
+        let (mut length, mut before) = (0.0, e.point(body, 0.0));
+        for s in places {
+            let p = e.point(body, s);
+            length += p.dist(before);
+            before = p;
+            at.push((s, length));
+        }
+        Lengths { at }
+    }
+
+    /// The length up to `s`.
+    fn up_to(&self, s: f64) -> f64 {
+        let k = self.at.partition_point(|x| x.0 <= s).clamp(1, self.at.len() - 1);
+        let ((a, la), (b, lb)) = (self.at[k - 1], self.at[k]);
+        la + (lb - la) * ((s - a) / (b - a)).clamp(0.0, 1.0)
+    }
+
+    fn between(&self, a: f64, b: f64) -> f64 {
+        self.up_to(b) - self.up_to(a)
+    }
+
+    /// The place `share` of the way from `a` to `b`, by length.
+    fn share(&self, a: f64, b: f64, share: f64) -> f64 {
+        let (la, lb) = (self.up_to(a), self.up_to(b));
+        let want = la + (lb - la) * share;
+        let k = self.at.partition_point(|x| x.1 <= want).clamp(1, self.at.len() - 1);
+        let ((s0, l0), (s1, l1)) = (self.at[k - 1], self.at[k]);
+        let s = if l1 > l0 { s0 + (s1 - s0) * ((want - l0) / (l1 - l0)).clamp(0.0, 1.0) } else { s0 };
+        // Where there's no length to speak of, by the count.
+        if s > a && s < b { s } else { a + (b - a) * share }
+    }
+}
+
+/// Puts a station halfway along each of these stretches between two others, and then along any left over three times as
+/// long as the one beside it, as a cubic through stations at very uneven steps swings between them. Not across `stops`,
+/// where a fit starts afresh. False if there was nothing to put in, as every stretch is too short already.
+fn split_stretches(places: &mut Vec<f64>, stops: &[f64], lengths: &Lengths, stretches: &[(f64, f64)], shortest: f64) -> bool {
+    const UNEVEN: f64 = 3.0;
+    let before = places.len();
+    for &(a, b) in stretches {
+        if lengths.between(a, b) >= 2.0 * shortest {
+            places.push(lengths.share(a, b, 0.5));
+        }
+    }
+    places.sort_by(f64::total_cmp);
+    places.dedup();
+    loop {
+        let steps: Vec<f64> = places.windows(2).map(|w| lengths.between(w[0], w[1])).collect();
+        let stopped = |k: usize| stops.contains(&places[k]);
+        let uneven: Vec<f64> = (0..steps.len())
+            .filter(|&k| {
+                let left = (k > 0 && !stopped(k)).then(|| steps[k - 1]);
+                let right = (k + 1 < steps.len() && !stopped(k + 1)).then(|| steps[k + 1]);
+                let beside = left.unwrap_or(f64::INFINITY).min(right.unwrap_or(f64::INFINITY));
+                steps[k] >= 2.0 * shortest && steps[k] > UNEVEN * beside.max(shortest)
+            })
+            .map(|k| lengths.share(places[k], places[k + 1], 0.5))
+            .collect();
+        if uneven.is_empty() || places.len() > MAX_STATIONS {
+            return places.len() > before;
+        }
+        places.extend(uneven);
+        places.sort_by(f64::total_cmp);
     }
 }
 
@@ -3067,9 +3160,44 @@ fn fit_chain(
     let last = els.len() - 1;
     let headings = [heading(&start_end, 0, bounds[0].0, 1e-4), heading(&finish_end, last, bounds[last].1, -1e-4)];
     let mut last_error = f64::INFINITY;
+    // Evenly spaced by each edge's own count, and doubled all along, is enough for nearly every blend. It isn't where the
+    // ball hardly moves while its sides sweep round, as at the sharp end of where a slanted grip meets a barrel, since
+    // there a fit needs far closer stations than elsewhere; nor where a traced edge has samples a hair's breadth apart,
+    // since stations bunched there with wide gaps beside them make a cubic swing. Then it's done again with the stations
+    // placed by length, and more only in the stretches where the fit is off.
+    let coarse = per_element.clone();
+    let by_length = || -> (Vec<Lengths>, Vec<Vec<f64>>) {
+        let along: Vec<Lengths> = els.iter().zip(&guides).map(|(e, g)| Lengths::new(body, e, g.is_some())).collect();
+        let places = (0..els.len())
+            .map(|i| {
+                let (lo, hi) = bounds[i];
+                let whole = along[i].between(lo, hi);
+                let mut list = vec![lo];
+                let mut from = lo;
+                for to in crossings[i].iter().copied().filter(|x| *x > lo + 1e-6 && *x < hi - 1e-6).chain([hi]) {
+                    let count = ((coarse[i] as f64 * along[i].between(from, to) / whole.max(1e-300)).ceil() as usize).clamp(3, coarse[i].max(3));
+                    list.extend((1..count).map(|j| along[i].share(from, to, j as f64 / count as f64)));
+                    list.push(to);
+                    from = to;
+                }
+                list
+            })
+            .collect();
+        (along, places)
+    };
+    let mut placed_by_length: Option<(Vec<Lengths>, Vec<Vec<f64>>)> = None;
+    // Stations found so far, by what they were found from. Placed by length, most of them are the same ones each time.
+    let known: RefCell<HashMap<[u64; 5], Option<Station>>> = RefCell::default();
     loop {
-        let total: usize = per_element.iter().sum();
+        let total: usize = match &placed_by_length {
+            None => per_element.iter().sum(),
+            Some((_, places)) => places.iter().map(|p| p.len() - 1).sum(),
+        };
         if total > MAX_STATIONS {
+            if placed_by_length.is_none() {
+                placed_by_length = Some(by_length());
+                continue;
+            }
             return Err(Error::NearDegenerate(format!("a blend on these surfaces only came within {last_error:.1e} of them with {MAX_STATIONS} stations")));
         }
         let mut stations: Vec<Station> = Vec::with_capacity(total + 1);
@@ -3080,6 +3208,8 @@ fn fit_chain(
         // Which station each element starts at, and which element each stretch between stations belongs to.
         let mut joints: Vec<usize> = Vec::with_capacity(els.len() + 1);
         let mut owner: Vec<usize> = Vec::with_capacity(total);
+        // And from where to where along that element.
+        let mut stretches: Vec<(f64, f64)> = Vec::with_capacity(total);
         // Stations where a fit starts afresh: at joints, and where a side crosses a knot line.
         let mut stops: Vec<usize> = Vec::new();
         for (i, e) in els.iter().enumerate() {
@@ -3092,7 +3222,11 @@ fn fit_chain(
             let mut from = lo;
             // Where a fit starts afresh, by where along the element: made station numbers once all are placed.
             let mut stop_at: Vec<f64> = Vec::new();
-            for (k, &to) in edges.iter().enumerate() {
+            if let Some((_, places)) = &placed_by_length {
+                fractions.clone_from(&places[i]);
+                stop_at.extend(&edges[..edges.len() - 1]);
+            }
+            for (k, &to) in edges.iter().enumerate().filter(|_| placed_by_length.is_none()) {
                 let count = ((per_element[i] as f64 * (to - from)).ceil() as usize).max(3);
                 // The last one is the crossing itself, exactly, as it's found again among them by value.
                 for j in 1..=count {
@@ -3106,11 +3240,10 @@ fn fit_chain(
             // Where a side runs off its face part of the way along, the ball rides on that face's edge instead. Where riding
             // starts and ends, the contact is just on the edge, and the fit starts afresh there.
             // Looking for such places finds most of the stations that are then used, from the same ones before them.
-            let known: RefCell<HashMap<[u64; 4], Option<Station>>> = RefCell::default();
             let regular = |s: f64, near: Option<Vec3>| {
                 let (p, n, hint) = plane_at(i, s);
                 let near = near.or(hint);
-                let from = near.map(|c| [s.to_bits(), c.x.to_bits(), c.y.to_bits(), c.z.to_bits()]);
+                let from = near.map(|c| [i as u64, s.to_bits(), c.x.to_bits(), c.y.to_bits(), c.z.to_bits()]);
                 if let Some(found) = from.and_then(|k| known.borrow().get(&k).cloned()) {
                     return found;
                 }
@@ -3267,6 +3400,7 @@ fn fit_chain(
                 }
             }
             owner.extend(std::iter::repeat_n(i, fractions.len() - 1));
+            stretches.extend(fractions.windows(2).map(|w| (w[0], w[1])));
         }
         joints.push(stations.len() - 1);
         if chain.closed {
@@ -3277,16 +3411,28 @@ fn fit_chain(
             stations = (0..=last).map(|k| stations[(k + turn) % last].clone()).collect();
             marks = (0..=last).map(|k| marks[(k + turn) % last]).collect();
             owner = (0..last).map(|k| owner[(k + turn) % last]).collect();
+            stretches = (0..last).map(|k| stretches[(k + turn) % last]).collect();
             for j in joints.iter_mut().chain(stops.iter_mut()) {
                 *j = (*j + last - turn) % last;
             }
         }
+        // How far apart stations are at an open end.
+        let step_at = |i: usize| -> f64 {
+            match &placed_by_length {
+                None => lengths[i] / per_element[i] as f64,
+                Some((along, places)) => {
+                    let p = &places[i];
+                    let k = if i == 0 { 0 } else { p.len() - 2 };
+                    along[i].between(p[k], p[k + 1])
+                }
+            }
+        };
         // Past open ends, far enough that the end's third face cuts the whole section.
         let mut before: Vec<Station> = Vec::new();
         let mut after: Vec<Station> = Vec::new();
         let (mut breaks_before, mut breaks_after): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
         if let Some(Finish::Cut(a) | Finish::Mitre(_, a) | Finish::Pyramid(_, a)) = &start_end {
-            let step = lengths[0] / per_element[0] as f64;
+            let step = step_at(0);
             let solver = solver_past(&els[0], kind_at(0, 0.0));
             // Into a mitre, as far as it might take to reach where the other chain's side crosses this one's, which at a
             // reflex corner is past the corner.
@@ -3295,7 +3441,7 @@ fn fit_chain(
         }
         if let Some(Finish::Cut(z) | Finish::Mitre(_, z) | Finish::Pyramid(_, z)) = &finish_end {
             let l = els.len() - 1;
-            let step = lengths[l] / per_element[l] as f64;
+            let step = step_at(l);
             let solver = solver_past(&els[l], kind_at(l, 1.0));
             let at_least = if matches!(finish_end, Some(Finish::Mitre(..) | Finish::Pyramid(..))) { 4.0 * size } else { 0.0 };
             (after, breaks_after) = extend(body, &solver, els[l].point(body, 1.0), els[l].tangent(body, 1.0), step.min(size * 0.5).max(size * 0.05), z.third, stations[stations.len() - 1].clone(), els[l].point(body, 0.5), kind, at_least)?;
@@ -3307,6 +3453,11 @@ fn fit_chain(
         all.extend(stations.iter().cloned());
         all.extend(after);
         let mut params = vec![0.0f64];
+        // Stations on top of each other can be a traced edge's samples a hair's breadth apart, which by length they aren't.
+        if placed_by_length.is_none() && all.windows(2).any(|w| !(w[0].mid.dist(w[1].mid) > 1e-9)) {
+            placed_by_length = Some(by_length());
+            continue;
+        }
         for w in all.windows(2) {
             let gap = w[0].mid.dist(w[1].mid);
             if !(gap > 1e-9) {
@@ -3344,25 +3495,37 @@ fn fit_chain(
             vec![(0, all.len() - 1)]
         };
         let mut patches = Vec::with_capacity(cuts.len());
+        let mut folded = false;
         let mut worst = 0.0f64;
         // Which elements the fit is off on.
         let mut off_on = vec![false; els.len()];
+        // And between which stations, where more go only there.
+        let mut off_between: Vec<usize> = Vec::new();
         for &(a, b) in &cuts {
             let mut breaks: Vec<usize> = joints.iter().chain(stops.iter()).map(|j| lead + j).chain(past_breaks.iter().copied()).filter(|j| *j > a && *j < b).map(|j| j - a).collect();
             breaks.sort_unstable();
             breaks.dedup();
-            let patch = patch_through(&all[a..=b], &params[a..=b], &breaks).map_err(|e| match e {
-                Error::InvalidInput(why) if why.contains("fold") || why.contains("pole") => Error::InvalidInput(too_big(kind)),
-                other => other,
-            })?;
+            let patch = match patch_through(&all[a..=b], &params[a..=b], &breaks) {
+                Ok(patch) => patch,
+                // It can be too few stations, or their uneven steps, that make a cubic swing so far it folds over. One that
+                // really does still does with twice as many.
+                Err(_) if placed_by_length.is_none() || 2 * total <= MAX_STATIONS => {
+                    folded = true;
+                    break;
+                }
+                Err(Error::InvalidInput(why)) if why.contains("fold") || why.contains("pole") => return Err(Error::InvalidInput(too_big(kind))),
+                Err(other) => return Err(other),
+            };
             // Halfway between stations, where a fit is at its worst, measured on the faces themselves. What's past
             // an open end gets cut off, so it doesn't count, except into a mitre or where chamfers meet at a point, where
             // what's past the end can be where it meets the other.
             let keeps = |end: &Option<Finish>| matches!(end, Some(Finish::Mitre(..) | Finish::Pyramid(..)));
             let first = if keeps(&start_end) { a } else { a.max(lead) };
             let last = if keeps(&finish_end) { b } else { b.min(lead + stations.len() - 1) };
-            for j in first..last {
-                let v = (params[j] + params[j + 1]) / 2.0;
+            // With stations placed only where they're needed, a quarter of the way either side as well.
+            let looks: &[f64] = if placed_by_length.is_some() { &[0.5, 0.25, 0.75] } else { &[0.5] };
+            for (j, look) in (first..last).flat_map(|j| looks.iter().map(move |x| (j, *x))) {
+                let v = if look == 0.5 { (params[j] + params[j + 1]) / 2.0 } else { params[j] + (params[j + 1] - params[j]) * look };
                 // Past an end, only as far as a corner usually reaches: where it meets the other further out, that's
                 // checked once it's known.
                 if (j < lead && params[lead] - v > PAST_CHECKED * size) || (j >= lead + stations.len() - 1 && v - params[lead + stations.len() - 1] > PAST_CHECKED * size) {
@@ -3390,10 +3553,23 @@ fn fit_chain(
                 let here = off(0, pa, &solver.lefts).max(off(1, pb, &solver.rights));
                 if here > FIT {
                     off_on[if j < lead { 0 } else { owner.get(j - lead).copied().unwrap_or(els.len() - 1) }] = true;
+                    off_between.push(j.saturating_sub(lead).min(owner.len() - 1));
                 }
                 worst = worst.max(here);
             }
             patches.push(patch);
+        }
+        if folded {
+            match &mut placed_by_length {
+                None => placed_by_length = Some(by_length()),
+                Some((along, places)) => {
+                    for (i, list) in places.iter_mut().enumerate() {
+                        let whole: Vec<(f64, f64)> = list.windows(2).map(|w| (w[0], w[1])).collect();
+                        split_stretches(list, &crossings[i], &along[i], &whole, 0.0);
+                    }
+                }
+            }
+            continue;
         }
         last_error = worst;
         // Where a corner is filled, the surface there carries on from this one, so its sides have to head the right way there as
@@ -3404,11 +3580,28 @@ fn fit_chain(
             for (u, d) in [(0.0, want[0]), (1.0, want[1])] {
                 if patch.derivs(u, v).2.normalized().cross(d).norm() > TURN {
                     off_on[e] = true;
+                    off_between.push(if there == 0 { 0 } else { owner.len() - 1 });
                     square = false;
                 }
             }
         }
         if !square && worst <= FIT && 2 * total > MAX_STATIONS {
+            square = true;
+        }
+        if let (true, Some((along, places))) = (worst > FIT || !square, &mut placed_by_length) {
+            off_between.sort_unstable();
+            off_between.dedup();
+            let mut more = false;
+            for (i, list) in places.iter_mut().enumerate() {
+                let off: Vec<(f64, f64)> = off_between.iter().filter(|k| owner[**k] == i).map(|k| stretches[*k]).collect();
+                more |= !off.is_empty() && split_stretches(list, &crossings[i], &along[i], &off, SHORTEST * size);
+            }
+            if more {
+                continue;
+            }
+            if worst > FIT {
+                return Err(Error::NearDegenerate(format!("a blend on these surfaces only came within {last_error:.1e} of them, however close its stations")));
+            }
             square = true;
         }
         if worst > FIT || !square {
