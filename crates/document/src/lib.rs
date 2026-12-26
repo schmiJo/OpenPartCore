@@ -38,6 +38,7 @@ use coreshape::thicken::thicken;
 use coreshape::tweak::{draft, offset, shell};
 pub use coreshape_sketch::expr::{self, Env, Expr};
 pub use coreshape_sketch::json::{self, Value};
+use coreshape_sketch::EntityId;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -70,7 +71,7 @@ pub use sheet_flat::{FlatBend, FlatEdge, FlatPattern};
 pub use sheet_metal::{Alignment, BendPosition, Corner, CornerRelief, HemKind, ReliefKind};
 pub use sheet_table::BendRow;
 pub use sweep::{SweepHow, SweepTurning};
-use sweep::{how_items, path_from_sketch, read_how, surface_to_keep_to, HOW_FIELDS};
+use sweep::{how_items, path_from_sketch, path_of_curves, read_curves, read_how, surface_to_keep_to, HOW_FIELDS};
 use hole::{listed_on, CopyMove, HoleId, Listed};
 use keys::Keys;
 pub use file_text::FileText;
@@ -951,12 +952,15 @@ pub enum Op {
     Loft { sections: Vec<LoftSection>, mode: Mode, thin: Option<Thin>, shape: LoftShape },
     /// Sweeps a sketch along a path: steps from the sketch plane, heading along its normal, or a sketch's curves, or a
     /// part's edges, of any kind and with corners, which are mitred. See `SweepPath`. With `thin` it sweeps a wall along the sketch's outlines and
-    /// open curves in place of its regions: see `Thin`.
-    Sweep { sketch: FeatureId, path: SweepPath, mode: Mode, thin: Option<Thin> },
+    /// open curves in place of its regions: see `Thin`. With `regions` it takes those, from any sketches, and otherwise whatever
+    /// `sketch` gives. Each goes from its own sketch's plane, as an extrude's do: along the steps from there, or along the
+    /// curves of the path from their end in that plane.
+    Sweep { sketch: FeatureId, path: SweepPath, mode: Mode, regions: Vec<RegionPick>, thin: Option<Thin> },
     /// Sweeps a sketch along a helix around an axis: a spring, a thread or a twisted bar. `pitch` is how far along the axis
     /// one turn goes. The axis can be given as numbers or name a line, which it then follows. The sides are named from
     /// the sketch, and the ends are the start and end caps.
-    Helix { sketch: FeatureId, axis: LineRef, pitch: Expr, turns: Expr, left_handed: bool, mode: Mode },
+    /// With `regions` it takes those, from any sketches, each from its own sketch's plane and about the one axis.
+    Helix { sketch: FeatureId, axis: LineRef, pitch: Expr, turns: Expr, left_handed: bool, mode: Mode, regions: Vec<RegionPick> },
     /// Deletes faces, picked by name or key, and closes the gap by letting their neighbours grow. It adds no faces, and
     /// what's left keeps its names.
     DeleteFace { faces: Vec<FaceKey> },
@@ -995,7 +999,8 @@ pub enum Op {
     /// `Subtract` cuts the `tools` from the bodies the feature names, its targets. Without `keep_tools` the tools go.
     BooleanBodies { operation: BodyBoolean, tools: Vec<BodyId>, keep_tools: bool },
     /// Flat sheets filling a sketch's regions, facing along its normal, and named as this feature's end cap.
-    Fill { sketch: FeatureId },
+    /// With `regions` it fills those, from any sketches, each in its own sketch's plane.
+    Fill { sketch: FeatureId, regions: Vec<RegionPick> },
     /// Copies of faces, as a sheet. The bodies they're on stay as they are, and a copy keeps its face's name.
     CopyFaces { faces: Vec<FaceKey> },
     /// Joins sheets along the boundaries they have in common, those it names or all of them. If that closes them, it's a solid.
@@ -1032,6 +1037,8 @@ pub enum Op {
         flip: bool,
         minimal_gap: Option<Expr>,
         corner: Corner,
+        /// The one region to make a plate from, of any sketch, where `sketch` has more in it than that. Empty for all of `sketch`.
+        regions: Vec<RegionPick>,
     },
     /// A bend and a wall along each edge picked, where a sheet metal wall's face meets its side. It bends toward the face
     /// the edge is on, by `degrees` (default 90), or the other way with `flip`; `length` is from the outer virtual sharp;
@@ -1312,6 +1319,9 @@ pub enum SweepPath {
     Steps(Vec<SweepStep>),
     /// The curves of a sketch, end to end: its open curves, or else the outline of its one region.
     Sketch(FeatureId),
+    /// These curves of a constrained sketch, by their entities' ids, end to end, in any order. Each is taken whole, and can be
+    /// construction geometry.
+    Curves { sketch: FeatureId, curves: Vec<EntityId> },
     /// Edges of a part, end to end.
     Edges(EdgeSelect),
     /// One of those, with the profile turning along it other than by staying square to it.
@@ -1503,12 +1513,13 @@ impl Op {
     fn uses_open_curves_of(&self, id: FeatureId) -> bool {
         self.surface_from() == Some(id)
             || matches!(self, Op::Extrude { sketch: Some(sketch), regions, thin: Some(_), .. } | Op::Revolve { sketch, regions, thin: Some(_), .. } if *sketch == id && regions.is_empty())
-            || matches!(self, Op::Sweep { sketch, thin: Some(_), .. } if *sketch == id)
+            || matches!(self, Op::Sweep { sketch, regions, thin: Some(_), .. } if *sketch == id && regions.is_empty())
             || matches!(self, Op::Loft { sections, thin: Some(_), .. } if sections.iter().any(|s| s.sketch == id && s.region.is_none()))
             || matches!(self, Op::Loft { sections, mode: Mode::Surface, .. } if sections.iter().any(|s| s.sketch == id && s.region.is_none()))
             || matches!(self, Op::Loft { shape, .. } if shape.guides.contains(&id))
-            || matches!(self, Op::Sweep { path, .. } if path.sketches().contains(&id))
-            || matches!(self.plain(), Op::SheetMetal { sketch, .. } | Op::Bend { sketch, .. } | Op::Rip { sketch, .. } | Op::Rib { sketch, .. } if *sketch == id)
+            || matches!(self, Op::Sweep { path, .. } if path.uses_open_curves_of(id))
+            || matches!(self.plain(), Op::SheetMetal { sketch, regions, .. } if *sketch == id && regions.is_empty())
+            || matches!(self.plain(), Op::Bend { sketch, .. } | Op::Rip { sketch, .. } | Op::Rib { sketch, .. } if *sketch == id)
     }
 
     /// The sketch this makes a surface from, whose open curves it can use.
@@ -1578,15 +1589,16 @@ impl Op {
                 }
                 end.references(&mut out);
             }
-            Op::Revolve { sketch, regions, .. } => {
+            Op::Revolve { sketch, regions, .. } | Op::Helix { sketch, regions, .. } | Op::Fill { sketch, regions } | Op::SheetMetal { sketch, regions, .. } => {
                 out.push(*sketch);
                 out.extend(regions.iter().map(|r| r.sketch));
             }
-            Op::Sweep { sketch, path, .. } => {
+            Op::Sweep { sketch, path, regions, .. } => {
                 out.push(*sketch);
+                out.extend(regions.iter().map(|r| r.sketch));
                 path.references(&mut out);
             }
-            Op::Helix { sketch, .. } | Op::Fill { sketch } | Op::SheetMetal { sketch, .. } | Op::Tab { sketch } | Op::Bend { sketch, .. } | Op::Rip { sketch, .. } | Op::Rib { sketch, .. } => out.push(*sketch),
+            Op::Tab { sketch } | Op::Bend { sketch, .. } | Op::Rip { sketch, .. } | Op::Rib { sketch, .. } => out.push(*sketch),
             Op::Loft { sections, shape, .. } => {
                 out.extend(sections.iter().map(|s| s.sketch));
                 out.extend(shape.guides.iter().copied());
@@ -3557,12 +3569,11 @@ impl Document {
     fn check_sketch_refs(op: &Op, before: &[Feature]) -> Result<()> {
         let list: Vec<FeatureId> = match op.plain() {
             Op::Extrude { sketch, regions, .. } => sketch.iter().copied().chain(regions.iter().map(|r| r.sketch)).collect(),
-            Op::Revolve { sketch, regions, .. } => std::iter::once(*sketch).chain(regions.iter().map(|r| r.sketch)).collect(),
-            Op::Sweep { sketch, path, .. } => std::iter::once(*sketch).chain(path.sketches()).collect(),
-            Op::Helix { sketch, .. }
-            | Op::Fill { sketch }
-            | Op::Trim { tool: TrimTool::Sketch(sketch), .. }
-            | Op::SheetMetal { sketch, .. }
+            Op::Revolve { sketch, regions, .. } | Op::Helix { sketch, regions, .. } | Op::Fill { sketch, regions } | Op::SheetMetal { sketch, regions, .. } => {
+                std::iter::once(*sketch).chain(regions.iter().map(|r| r.sketch)).collect()
+            }
+            Op::Sweep { sketch, path, regions, .. } => std::iter::once(*sketch).chain(regions.iter().map(|r| r.sketch)).chain(path.sketches()).collect(),
+            Op::Trim { tool: TrimTool::Sketch(sketch), .. }
             | Op::Tab { sketch }
             | Op::Bend { sketch, .. }
             | Op::Rip { sketch, .. } => vec![*sketch],
@@ -3968,12 +3979,11 @@ impl Document {
             }
             let used: Vec<FeatureId> = match feature.op.plain() {
                 Op::Extrude { sketch, regions, .. } => sketch.iter().copied().chain(regions.iter().map(|r| r.sketch)).collect(),
-                Op::Revolve { sketch, regions, .. } => std::iter::once(*sketch).chain(regions.iter().map(|r| r.sketch)).collect(),
-                Op::Sweep { sketch, path, .. } => std::iter::once(*sketch).chain(path.sketches()).collect(),
-                Op::Helix { sketch, .. }
-                | Op::Fill { sketch }
-                | Op::Trim { tool: TrimTool::Sketch(sketch), .. }
-                | Op::SheetMetal { sketch, .. }
+                Op::Revolve { sketch, regions, .. } | Op::Helix { sketch, regions, .. } | Op::Fill { sketch, regions } | Op::SheetMetal { sketch, regions, .. } => {
+                    std::iter::once(*sketch).chain(regions.iter().map(|r| r.sketch)).collect()
+                }
+                Op::Sweep { sketch, path, regions, .. } => std::iter::once(*sketch).chain(regions.iter().map(|r| r.sketch)).chain(path.sketches()).collect(),
+                Op::Trim { tool: TrimTool::Sketch(sketch), .. }
                 | Op::Tab { sketch }
                 | Op::Bend { sketch, .. }
                 | Op::Rip { sketch, .. }
@@ -4536,23 +4546,24 @@ impl Document {
                 };
                 applied(vec![coreshape::loft::loft_through(&through, &options, tag)?], *mode)
             }
-            Op::Sweep { sketch, path, mode, thin } => {
+            Op::Sweep { sketch, path, mode, regions, thin } => {
                 if thin.is_some() && *mode == Mode::Surface {
                     return Err(Error::InvalidInput("a thin sweep makes a wall with a thickness, and a surface has none".into()));
                 }
-                let out = sketch_output(sketch)?;
-                // With a thin wall, what goes along the path is the wall, named as its faces will be.
-                let (list, regions): (Arc<Vec<Profile>>, Vec<u32>) = match thin {
-                    Some(t) => {
-                        let (left, right) = t.sides(env)?;
-                        let walls = thin_walls(*sketch, 0, &out, &[], left, right, "a thin sweep")?;
-                        let regions = walls.iter().map(|w| w.1).collect();
-                        (Arc::new(walls.into_iter().map(|w| w.0).collect()), regions)
-                    }
-                    None if *mode == Mode::Surface => (out.profiles.clone(), Vec::new()),
-                    None => (out.closed(*sketch, "a sweep")?, Vec::new()),
-                };
-                let SketchOutput { frame, by_entity, .. } = out;
+                // From each sketch, what goes along the path and the number its faces are named by. With a thin wall, that's the
+                // wall.
+                let mut taken: Vec<(FeatureId, Frame, Vec<(Profile, u32)>)> = Vec::new();
+                for (order, id) in sketches_of(*sketch, regions)?.iter().enumerate() {
+                    let out = sketch_output(id)?;
+                    let list = match thin {
+                        Some(t) => {
+                            let (left, right) = t.sides(env)?;
+                            thin_walls(*id, order, &out, regions, left, right, "a thin sweep")?
+                        }
+                        None => profiles_taken(*id, order, &out, regions, *mode == Mode::Surface, "a sweep")?,
+                    };
+                    taken.push((*id, out.frame, list));
+                }
                 let (along, how) = path.parts();
                 let from_sketch = |id: &FeatureId, what: &str| -> Result<Vec<PathPiece>> {
                     let out = sketch_output(id)?;
@@ -4576,16 +4587,33 @@ impl Document {
                         })
                     })
                     .collect::<Result<Vec<PathStep>>>()?;
-                let pieces: Option<Vec<PathPiece>> = match along {
-                    SweepPath::Steps(_) if how.is_none() => None,
-                    SweepPath::Steps(_) => Some(path_of_steps(&frame, &steps)?),
+                // A path of curves is where it's drawn, and steps go from the plane of each sketch.
+                let curves: Option<Vec<PathPiece>> = match along {
+                    SweepPath::Steps(_) => None,
                     SweepPath::Sketch(id) => Some(from_sketch(id, "a sweep's path")?),
+                    SweepPath::Curves { sketch: id, curves } => {
+                        if taken.iter().any(|t| t.0 == *id) {
+                            return Err(Error::InvalidInput(format!(
+                                "the sweep's path is drawn in f{0}, and so is a region it takes, so the path runs along the region's plane and would sweep nothing. Take the regions from a sketch on a plane the path leaves",
+                                id.0
+                            )));
+                        }
+                        Some(path_of_curves(*id, &sketch_output(id)?, curves)?)
+                    }
                     SweepPath::Edges(query) => {
                         let body = everything()?;
                         Some(select_edges(query, &body, env)?.into_iter().map(|e| PathPiece::of_edge(&body, e)).collect::<Result<_>>()?)
                     }
                     SweepPath::Turning(_) => return Err(Error::InvalidInput("a sweep's profile can turn in one way, not two".into())),
                 };
+                let paths = taken
+                    .iter()
+                    .map(|(_, frame, _)| match (&curves, how) {
+                        (Some(curves), _) => Ok(Some(curves.clone())),
+                        (None, None) => Ok(None),
+                        (None, Some(_)) => path_of_steps(frame, &steps).map(Some),
+                    })
+                    .collect::<Result<Vec<Option<Vec<PathPiece>>>>>()?;
                 let guide = match how {
                     Some(SweepHow::Guide(id)) => Some(from_sketch(id, "a sweep's guide")?),
                     _ => None,
@@ -4604,33 +4632,37 @@ impl Document {
                     guide: guide.as_deref(),
                     face: face.as_ref(),
                 };
-                let tools = list
-                    .iter()
-                    .enumerate()
-                    .map(|(k, p)| {
-                        let made = match &pieces {
-                            Some(pieces) => sweep_path(p, &frame, pieces, &options, tag),
-                            None => sweep(p, &frame, &steps, tag),
+                let mut tools = Vec::new();
+                for ((id, frame, list), pieces) in taken.iter().zip(&paths) {
+                    for (p, region) in list {
+                        let made = match pieces {
+                            Some(pieces) => sweep_path(p, frame, pieces, &options, tag),
+                            None => sweep(p, frame, &steps, tag),
                         };
-                        if thin.is_some() {
-                            return Ok(thin_tagged(made.map_err(|e| thin_refused(e, "sweep"))?, regions[k], tag));
-                        }
-                        Ok(with_region(made?, if by_entity { 0 } else { k as u32 }))
-                    })
-                    .collect::<Result<Vec<Body>>>()?;
+                        tools.push(if thin.is_some() {
+                            let made = made.map_err(|e| thin_refused(e, "sweep")).map_err(|e| from_another(e, *id, *sketch))?;
+                            thin_tagged(made, *region, tag)
+                        } else {
+                            with_region(made.map_err(|e| from_another(e, *id, *sketch))?, *region)
+                        });
+                    }
+                }
                 applied(tools, *mode)
             }
-            Op::Helix { sketch, axis, pitch, turns, left_handed, mode } => {
-                let out = sketch_output(sketch)?;
-                let list = if *mode == Mode::Surface { out.profiles.clone() } else { out.closed(*sketch, "a helix")? };
-                let SketchOutput { frame, by_entity, .. } = out;
+            Op::Helix { sketch, axis, pitch, turns, left_handed, mode, regions } => {
+                let mut taken: Vec<(FeatureId, Frame, Vec<(Profile, u32)>)> = Vec::new();
+                for (order, id) in sketches_of(*sketch, regions)?.iter().enumerate() {
+                    let out = sketch_output(id)?;
+                    taken.push((*id, out.frame, profiles_taken(*id, order, &out, regions, *mode == Mode::Surface, "a helix")?));
+                }
                 let (origin, axis) = look.line(axis)?;
                 let motion = Helix { origin, axis, pitch: num(pitch, env)?, turns: num(turns, env)?, left_handed: *left_handed };
-                let tools = list
-                    .iter()
-                    .enumerate()
-                    .map(|(k, p)| Ok(with_region(helix(p, &frame, &motion, tag)?, if by_entity { 0 } else { k as u32 })))
-                    .collect::<Result<Vec<Body>>>()?;
+                let mut tools = Vec::new();
+                for (id, frame, list) in &taken {
+                    for (p, region) in list {
+                        tools.push(with_region(helix(p, frame, &motion, tag).map_err(|e| from_another(e, *id, *sketch))?, *region));
+                    }
+                }
                 applied(tools, *mode)
             }
             Op::DeleteFace { faces } => {
@@ -5006,12 +5038,15 @@ impl Document {
                 Ok(out.done(None))
             }
             Op::BooleanBodies { operation, tools, keep_tools } => self.boolean_of_bodies(feature, scope, all, *operation, tools, *keep_tools),
-            Op::Fill { sketch } => {
-                let out = sketch_output(sketch)?;
-                let profiles = out.closed(*sketch, "a fill")?;
-                let made = profiles.iter().map(|p| fill(p, &out.frame, tag)).collect::<Result<Vec<Body>>>()?;
-                let by_entity = out.by_entity;
-                sheets(named_by_region(made, Vec::new(), by_entity))
+            Op::Fill { sketch, regions } => {
+                let mut made = Vec::new();
+                for (order, id) in sketches_of(*sketch, regions)?.iter().enumerate() {
+                    let out = sketch_output(id)?;
+                    for (p, region) in profiles_taken(*id, order, &out, regions, false, "a fill")? {
+                        made.push(with_region(fill(&p, &out.frame, tag).map_err(|e| from_another(e, *id, *sketch))?, region));
+                    }
+                }
+                sheets(made)
             }
             Op::CopyFaces { faces } => {
                 let everything = whole().ok_or_else(|| Error::InvalidInput("copying faces needs a body to take them from".into()))?;
@@ -5157,7 +5192,16 @@ impl Document {
                 Ok(out.done(None))
             }
             Op::Plane { def, flip } => Ok(RunResult { plane: Some(look.def(def, *flip)?), ..RunResult::default() }),
-            Op::SheetMetal { sketch, depth, flip, .. } => {
+            Op::SheetMetal { sketch, depth, flip, regions, .. } => {
+                if let [pick, rest @ ..] = regions.as_slice() {
+                    if !rest.is_empty() {
+                        return Err(Error::InvalidInput(format!("sheet metal is made from one region, and {} are picked. Make a part from each, or add the others as tabs", regions.len())));
+                    }
+                    let out = sketch_output(&pick.sketch)?;
+                    let Sheet { t, .. } = sheet_settings(&feature.op, feature.id, env)?;
+                    let picked = picked_profiles(pick.sketch, &out, regions)?;
+                    return applied(vec![extrude(&picked[0], &out.frame, if *flip { -t } else { t }, tag)?], Mode::NewBody);
+                }
                 let out = sketch_output(sketch)?;
                 let Sheet { t, r, .. } = sheet_settings(&feature.op, feature.id, env)?;
                 let body = match (out.profiles.as_slice(), out.open.as_slice()) {
@@ -5708,6 +5752,47 @@ fn picked_profiles(id: FeatureId, out: &SketchOutput, regions: &[RegionPick]) ->
     Ok(list)
 }
 
+/// The sketches a feature takes its regions from, in the order they first come up: `sketch` alone if it picks none. A region
+/// picked twice is refused, as the feature would make the same thing twice in one place.
+fn sketches_of(sketch: FeatureId, regions: &[RegionPick]) -> Result<Vec<FeatureId>> {
+    let mut sketches = Vec::new();
+    for (i, pick) in regions.iter().enumerate() {
+        if regions[..i].contains(pick) {
+            return Err(Error::InvalidInput(format!("region {} of sketch f{} is picked twice", pick.region.name(), pick.sketch.0)));
+        }
+        if !sketches.contains(&pick.sketch) {
+            sketches.push(pick.sketch);
+        }
+    }
+    if sketches.is_empty() {
+        sketches.push(sketch);
+    }
+    Ok(sketches)
+}
+
+/// What a feature takes from one sketch, the regions it picks or all of them, each with the number its faces are named by:
+/// the sketch's place among those it takes from, `order`, as entities tell a sketch's own regions apart. A `surface` can do
+/// with a sketch that has none.
+fn profiles_taken(id: FeatureId, order: usize, out: &SketchOutput, regions: &[RegionPick], surface: bool, what: &str) -> Result<Vec<(Profile, u32)>> {
+    let list = match (regions.is_empty(), surface) {
+        (true, true) => out.profiles.to_vec(),
+        (true, false) => out.closed(id, what)?.to_vec(),
+        (false, _) => picked_profiles(id, out, regions)?,
+    };
+    Ok(list.into_iter().enumerate().map(|(k, p)| (p, if out.by_entity { order as u32 } else { k as u32 })).collect())
+}
+
+/// A refusal of a region, saying which sketch it's from if that isn't the feature's own.
+fn from_another(e: Error, id: FeatureId, own: FeatureId) -> Error {
+    let say = |m: &str| format!("a region from sketch f{}: {m}", id.0);
+    match e {
+        _ if id == own => e,
+        Error::InvalidProfile(m) => Error::InvalidProfile(say(&m)),
+        Error::InvalidInput(m) => Error::InvalidInput(say(&m)),
+        other => other,
+    }
+}
+
 /// A thin wall's faces moved to the slots of the region or curve they follow: those on the left of it into the thin range.
 /// Only the faces `feature` made move: a rib cut against a part has some of the part's faces too, and they keep theirs.
 fn thin_tagged(mut body: Body, region: u32, feature: u32) -> Body {
@@ -6084,7 +6169,7 @@ fn read_vertex_ref(on: &Value) -> Result<VertexRef> {
     Ok(VertexRef::Faces { faces, near: on.get("near").map(read_point3).transpose()? })
 }
 
-/// An extrude's or a revolve's picks: each a region's id, from `sketch`, or `{"sketch": 4, "region": "r..."}`. `what` is
+/// The regions a feature picks: each a region's id, from `sketch`, or `{"sketch": 4, "region": "r..."}`. `what` is
 /// the feature, "an extrude".
 fn read_region_picks(v: &Value, sketch: Option<FeatureId>, what: &str) -> Result<Vec<RegionPick>> {
     let Some(list) = v.get("regions") else { return Ok(Vec::new()) };
@@ -6123,6 +6208,23 @@ fn region_picks_value(regions: &[RegionPick], sketch: Option<FeatureId>) -> Valu
             })
             .collect(),
     )
+}
+
+/// The `regions` field of a feature that picks some.
+fn regions_item(regions: &[RegionPick], sketch: FeatureId) -> Option<(&'static str, Value)> {
+    (!regions.is_empty()).then(|| ("regions", region_picks_value(regions, Some(sketch))))
+}
+
+/// A feature's `sketch` and `regions`. With `sketch` left out, it's the first region's.
+fn read_sketch_and_regions(v: &Value, what: &str) -> Result<(FeatureId, Vec<RegionPick>)> {
+    let named = v.get("sketch").map(|_| read_sketch_id(v)).transpose()?;
+    let regions = read_region_picks(v, named, what)?;
+    let sketch = match (named, regions.first()) {
+        (Some(id), _) => id,
+        (None, Some(first)) => first.sketch,
+        (None, None) => read_sketch_id(v)?,
+    };
+    Ok((sketch, regions))
 }
 
 fn expr_field(v: &Value, key: &str, what: &str) -> Result<Expr> {
@@ -6714,8 +6816,12 @@ pub fn op_value(op: &Op) -> Value {
         ]),
         Op::ImportStep { text, mode } => Value::obj(vec![("type", Value::str("import_step")), ("text", Value::str(text.as_str())), ("mode", mode_value(*mode))]),
         Op::ImportStepParts { text } => Value::obj(vec![("type", Value::str("import_step_parts")), ("text", Value::str(text.as_str()))]),
-        Op::Fill { sketch } => Value::obj(vec![("type", Value::str("fill")), ("sketch", Value::Num(sketch.0 as f64))]),
-        Op::SheetMetal { sketch, thickness, bend_radius, k_factor, depth, flip, minimal_gap, corner } => {
+        Op::Fill { sketch, regions } => {
+            let mut items = vec![("type", Value::str("fill")), ("sketch", Value::Num(sketch.0 as f64))];
+            items.extend(regions_item(regions, *sketch));
+            Value::obj(items)
+        }
+        Op::SheetMetal { sketch, thickness, bend_radius, k_factor, depth, flip, minimal_gap, corner, regions } => {
             let mut items = vec![("type", Value::str("sheet_metal")), ("sketch", Value::Num(sketch.0 as f64)), ("thickness", expr_value(thickness))];
             for (key, e) in [("bend_radius", bend_radius), ("k_factor", k_factor), ("depth", depth), ("minimal_gap", minimal_gap)] {
                 if let Some(e) = e {
@@ -6728,6 +6834,7 @@ pub fn op_value(op: &Op) -> Value {
             if *corner != Corner::Open {
                 items.push(("corner", Value::str(corner.word())));
             }
+            items.extend(regions_item(regions, *sketch));
             Value::obj(items)
         }
         Op::Flange { edges, length, degrees, alignment, bend_radius, flip, corner, gap } => {
@@ -7038,8 +7145,9 @@ pub fn op_value(op: &Op) -> Value {
             }
             Value::obj(items)
         }
-        Op::Sweep { sketch, path, mode, thin } => {
+        Op::Sweep { sketch, path, mode, regions, thin } => {
             let mut items = vec![("type", Value::str("sweep")), ("sketch", Value::Num(sketch.0 as f64)), ("path", sweep_path_value(path)), ("mode", mode_value(*mode))];
+            items.extend(regions_item(regions, *sketch));
             items.extend(how_items(path.parts().1));
             items.extend(thin.as_ref().map(|t| ("thin", thin_value(t))));
             Value::obj(items)
@@ -7080,10 +7188,11 @@ pub fn op_value(op: &Op) -> Value {
             }
             Value::obj(items)
         }
-        Op::Helix { sketch, axis, pitch, turns, left_handed, mode } => {
+        Op::Helix { sketch, axis, pitch, turns, left_handed, mode, regions } => {
             let mut items = vec![("type", Value::str("helix")), ("sketch", Value::Num(sketch.0 as f64))];
             items.extend(axis_items(axis));
             items.extend([("pitch", expr_value(pitch)), ("turns", expr_value(turns)), ("left_handed", Value::Bool(*left_handed)), ("mode", mode_value(*mode))]);
+            items.extend(regions_item(regions, *sketch));
             Value::obj(items)
         }
         Op::DeleteFace { faces } => Value::obj(vec![("type", Value::str("delete_face")), ("faces", key_list_value(faces))]),
@@ -7156,7 +7265,7 @@ fn face_list_value(list: &[FaceRef]) -> Value {
     Value::Arr(list.iter().map(|f| Value::str(f.name())).collect())
 }
 
-/// A sweep's path: a list of steps, `{"sketch": 5}` or `{"edges": selection}`.
+/// A sweep's path: a list of steps, `{"sketch": 5}`, `{"sketch": 5, "curves": [3, 7]}` or `{"edges": selection}`.
 fn sweep_path_value(path: &SweepPath) -> Value {
     match path {
         SweepPath::Steps(steps) => Value::Arr(
@@ -7171,6 +7280,9 @@ fn sweep_path_value(path: &SweepPath) -> Value {
                 .collect(),
         ),
         SweepPath::Sketch(id) => Value::obj(vec![("sketch", Value::Num(id.0 as f64))]),
+        SweepPath::Curves { sketch, curves } => {
+            Value::obj(vec![("sketch", Value::Num(sketch.0 as f64)), ("curves", Value::Arr(curves.iter().map(|c| Value::Num(c.0 as f64)).collect()))])
+        }
         SweepPath::Edges(edges) => Value::obj(vec![("edges", edge_select_value(edges))]),
         SweepPath::Turning(t) => sweep_path_value(&t.along),
     }
@@ -7305,13 +7417,7 @@ fn read_plain_op(v: &Value, extra: &[&str]) -> Result<Op> {
         }
         "revolve" => {
             with(&["type", "sketch", "degrees", "mode", "axis", "regions", "thin"])?;
-            let named = v.get("sketch").map(|_| read_sketch_id(v)).transpose()?;
-            let regions = read_region_picks(v, named, "a revolve")?;
-            let sketch = match (named, regions.first()) {
-                (Some(id), _) => id,
-                (None, Some(first)) => first.sketch,
-                (None, None) => read_sketch_id(v)?,
-            };
+            let (sketch, regions) = read_sketch_and_regions(v, "a revolve")?;
             let axis = match v.get("axis") {
                 None => None,
                 // Two numbers each is a line in the sketch's plane, and anything else names a line.
@@ -7390,8 +7496,9 @@ fn read_plain_op(v: &Value, extra: &[&str]) -> Result<Op> {
             Ok(Op::ImportStepParts { text: text.into() })
         }
         "fill" => {
-            with(&["type", "sketch"])?;
-            Ok(Op::Fill { sketch: read_sketch_id(v)? })
+            with(&["type", "sketch", "regions"])?;
+            let (sketch, regions) = read_sketch_and_regions(v, "a fill")?;
+            Ok(Op::Fill { sketch, regions })
         }
         "copy_faces" => {
             with(&["type", "faces"])?;
@@ -7669,7 +7776,7 @@ fn read_plain_op(v: &Value, extra: &[&str]) -> Result<Op> {
             Ok(Op::Loft { sections, mode: read_mode(v)?, thin: read_thin(v)?, shape })
         }
         "sweep" => {
-            with(&[&["type", "sketch", "path", "mode", "thin"], HOW_FIELDS.as_slice()].concat())?;
+            with(&[&["type", "sketch", "path", "mode", "regions", "thin"], HOW_FIELDS.as_slice()].concat())?;
             let how = read_how(v)?;
             let turning = |path: SweepPath| match how {
                 Some(how) => path.turning(how),
@@ -7678,15 +7785,20 @@ fn read_plain_op(v: &Value, extra: &[&str]) -> Result<Op> {
             let given = field(v, "path", "a sweep")?;
             if given.as_array().is_none() {
                 let path = if given.get("sketch").is_some() {
-                    known_keys(given, &["sketch"])?;
-                    SweepPath::Sketch(read_sketch_id(given)?)
+                    known_keys(given, &["sketch", "curves"])?;
+                    let sketch = read_sketch_id(given)?;
+                    match given.get("curves") {
+                        Some(list) => SweepPath::Curves { sketch, curves: read_curves(list)? },
+                        None => SweepPath::Sketch(sketch),
+                    }
                 } else if let Some(edges) = given.get("edges") {
                     known_keys(given, &["edges"])?;
                     SweepPath::Edges(read_edge_select(edges)?)
                 } else {
-                    return Err(Error::InvalidInput("a sweep's path is a list of steps, {\"sketch\": 5} or {\"edges\": selection}".into()));
+                    return Err(Error::InvalidInput("a sweep's path is a list of steps, {\"sketch\": 5}, {\"sketch\": 5, \"curves\": [3, 7]} or {\"edges\": selection}".into()));
                 };
-                return Ok(Op::Sweep { sketch: read_sketch_id(v)?, path: turning(path), mode: read_mode(v)?, thin: read_thin(v)? });
+                let (sketch, regions) = read_sketch_and_regions(v, "a sweep")?;
+                return Ok(Op::Sweep { sketch, path: turning(path), mode: read_mode(v)?, regions, thin: read_thin(v)? });
             }
             let mut path = Vec::new();
             for step in given.as_array().unwrap_or_default() {
@@ -7704,7 +7816,8 @@ fn read_plain_op(v: &Value, extra: &[&str]) -> Result<Op> {
                     return Err(Error::InvalidInput("a sweep step is {\"line\": length} or {\"arc_radius\": r, \"degrees\": a, \"toward_degrees\": d}".into()));
                 }
             }
-            Ok(Op::Sweep { sketch: read_sketch_id(v)?, path: turning(SweepPath::Steps(path)), mode: read_mode(v)?, thin: read_thin(v)? })
+            let (sketch, regions) = read_sketch_and_regions(v, "a sweep")?;
+            Ok(Op::Sweep { sketch, path: turning(SweepPath::Steps(path)), mode: read_mode(v)?, regions, thin: read_thin(v)? })
         }
         "pattern" => {
             let of = read_ids(v)?;
@@ -7749,12 +7862,11 @@ fn read_plain_op(v: &Value, extra: &[&str]) -> Result<Op> {
             Ok(Op::Mirror { of: read_ids(v)?, plane })
         }
         "helix" => {
-            with(&["type", "sketch", "point", "axis", "pitch", "turns", "left_handed", "mode"])?;
-            let sketch = field(v, "sketch", "a helix")?
-                .as_f64()
-                .filter(|n| n.fract() == 0.0 && *n >= 1.0 && *n < u32::MAX as f64)
-                .map(|n| FeatureId(n as u32))
-                .ok_or_else(|| Error::InvalidInput("\"sketch\" must be a feature id".into()))?;
+            with(&["type", "sketch", "point", "axis", "pitch", "turns", "left_handed", "mode", "regions"])?;
+            if v.get("regions").is_none() {
+                field(v, "sketch", "a helix")?;
+            }
+            let (sketch, regions) = read_sketch_and_regions(v, "a helix")?;
             Ok(Op::Helix {
                 sketch,
                 axis: read_axis(v, Some(point3(0.0, 0.0, 1.0)), "a helix")?,
@@ -7765,6 +7877,7 @@ fn read_plain_op(v: &Value, extra: &[&str]) -> Result<Op> {
                     Some(b) => b.as_bool().ok_or_else(|| Error::InvalidInput("\"left_handed\" must be true or false".into()))?,
                 },
                 mode: read_mode(v)?,
+                regions,
             })
         }
         "delete_face" => {
@@ -7802,9 +7915,10 @@ fn read_plain_op(v: &Value, extra: &[&str]) -> Result<Op> {
             Ok(Op::Draft { faces: read_face_list(v, "faces")?, neutral, degrees: expr_field(v, "degrees", "a draft")? })
         }
         "sheet_metal" => {
-            with(&["type", "sketch", "thickness", "bend_radius", "k_factor", "depth", "flip", "minimal_gap", "corner"])?;
+            with(&["type", "sketch", "thickness", "bend_radius", "k_factor", "depth", "flip", "minimal_gap", "corner", "regions"])?;
+            let (sketch, regions) = read_sketch_and_regions(v, "sheet metal")?;
             Ok(Op::SheetMetal {
-                sketch: read_sketch_id(v)?,
+                sketch,
                 thickness: expr_field(v, "thickness", "sheet metal")?,
                 bend_radius: v.get("bend_radius").map(read_expr).transpose()?,
                 k_factor: v.get("k_factor").map(read_expr).transpose()?,
@@ -7812,6 +7926,7 @@ fn read_plain_op(v: &Value, extra: &[&str]) -> Result<Op> {
                 flip: read_flip(v)?,
                 minimal_gap: v.get("minimal_gap").map(read_expr).transpose()?,
                 corner: read_corner(v, "sheet metal")?.unwrap_or(Corner::Open),
+                regions,
             })
         }
         "flange" => {

@@ -50,7 +50,7 @@ fn surface_extrude(sketch: FeatureId, length: impl Into<Expr>) -> Op {
 fn a_fill_is_a_flat_sheet_named_as_its_end() {
     let mut doc = Document::new();
     let s = rect_sketch(&mut doc, 10.0, 20.0);
-    let f = doc.with(Op::Fill { sketch: s });
+    let f = doc.with(Op::Fill { sketch: s, regions: Vec::new() });
     let o = ok(&mut doc);
     assert_eq!(o.bodies.len(), 1);
     assert!(o.bodies[0].body.sheet);
@@ -60,7 +60,7 @@ fn a_fill_is_a_flat_sheet_named_as_its_end() {
     // It follows its parameters.
     doc.set_parameter("w", 30.0).unwrap();
     let edited = rect_sketch_with(&mut doc);
-    doc.edit(f, Op::Fill { sketch: edited }).unwrap_err();
+    doc.edit(f, Op::Fill { sketch: edited, regions: Vec::new() }).unwrap_err();
 }
 
 fn rect_sketch_with(doc: &mut Document) -> FeatureId {
@@ -72,7 +72,7 @@ fn a_fill_follows_a_parameter() {
     let mut doc = Document::new();
     doc.set_parameter("w", 30.0).unwrap();
     let s = rect_sketch_with(&mut doc);
-    doc.with(Op::Fill { sketch: s });
+    doc.with(Op::Fill { sketch: s, regions: Vec::new() });
     near(area_of(&ok(&mut doc), 0), 150.0, "first");
     doc.set_parameter("w", 40.0).unwrap();
     near(area_of(&ok(&mut doc), 0), 200.0, "second");
@@ -150,7 +150,7 @@ fn a_sweep_a_loft_and_a_helix_make_sides_without_ends() {
     // A circle along a straight path is a tube.
     let mut doc = Document::new();
     let s = doc.with(Op::sketch(Placement::xy(0.0), vec![Region::new(Shape::circle(0.0, 0.0, 3.0))]));
-    doc.with(Op::Sweep { sketch: s, path: SweepPath::Steps(vec![SweepStep::Line { length: 10.0.into() }]), mode: Mode::Surface, thin: None });
+    doc.with(Op::Sweep { sketch: s, path: SweepPath::Steps(vec![SweepStep::Line { length: 10.0.into() }]), mode: Mode::Surface, thin: None, regions: Vec::new() });
     let o = ok(&mut doc);
     assert!(o.bodies[0].body.sheet);
     near(area_of(&o, 0), TAU * 3.0 * 10.0, "a sweep");
@@ -167,7 +167,7 @@ fn a_sweep_a_loft_and_a_helix_make_sides_without_ends() {
 
     let mut doc = Document::new();
     let s = doc.with(Op::sketch(Placement::new(point3(20.0, 0.0, 0.0), point3(0.0, -1.0, 0.0), point3(1.0, 0.0, 0.0)), vec![Region::new(Shape::circle(0.0, 0.0, 1.0))]));
-    doc.with(Op::Helix { sketch: s, axis: LineRef::along(point3(0.0, 0.0, 1.0)), pitch: 5.0.into(), turns: 1.0.into(), left_handed: false, mode: Mode::Surface });
+    doc.with(Op::Helix { sketch: s, axis: LineRef::along(point3(0.0, 0.0, 1.0)), pitch: 5.0.into(), turns: 1.0.into(), left_handed: false, mode: Mode::Surface, regions: Vec::new() });
     let o = ok(&mut doc);
     assert!(o.bodies[0].body.sheet);
     validate(&o.bodies[0].body).unwrap();
@@ -289,7 +289,7 @@ fn a_sheet_lying_around_doesnt_get_in_a_solids_way() {
     let mut doc = Document::new();
     let block = doc.with(Op::solid(Primitive::Box { dx: 10.0.into(), dy: 10.0.into(), dz: 10.0.into() }, Placement::xy(0.0), Mode::Add));
     let s = rect_sketch(&mut doc, 10.0, 10.0);
-    doc.with(Op::Fill { sketch: s });
+    doc.with(Op::Fill { sketch: s, regions: Vec::new() });
     // A cut through both, with no list, cuts the solid and doesn't try the sheet.
     let hole = doc.with(Op::sketch(Placement::xy(-1.0), vec![Region::new(Shape::circle(5.0, 5.0, 1.0))]));
     doc.with(Op::extrude(hole, 0.0, 20.0, Mode::Remove));
@@ -318,7 +318,7 @@ fn what_needs_a_solid_refuses_a_sheet_it_names() {
     let setup = || {
         let mut doc = Document::new();
         let s = rect_sketch(&mut doc, 10.0, 10.0);
-        let f = doc.with(Op::Fill { sketch: s });
+        let f = doc.with(Op::Fill { sketch: s, regions: Vec::new() });
         (doc, f)
     };
     let id = |f: FeatureId| BodyId { feature: f, index: 0 };
@@ -375,7 +375,7 @@ fn what_needs_a_solid_refuses_a_sheet_it_names() {
 fn a_sheet_moves_copies_and_goes_away_as_any_body_does() {
     let mut doc = Document::new();
     let s = rect_sketch(&mut doc, 10.0, 10.0);
-    let f = doc.with(Op::Fill { sketch: s });
+    let f = doc.with(Op::Fill { sketch: s, regions: Vec::new() });
     // With no list a move takes it along, as it does anything.
     doc.with(Op::Transform { motion: Motion::Translate { by: point3(0.0, 0.0, 5.0) }, copy: false });
     let copied = doc.with(Op::Transform { motion: Motion::Translate { by: point3(0.0, 0.0, 5.0) }, copy: true });
@@ -389,7 +389,7 @@ fn a_sheet_moves_copies_and_goes_away_as_any_body_does() {
     // A pattern of the feature that made it.
     let mut doc = Document::new();
     let s = rect_sketch(&mut doc, 10.0, 10.0);
-    let f = doc.with(Op::Fill { sketch: s });
+    let f = doc.with(Op::Fill { sketch: s, regions: Vec::new() });
     doc.with(Op::Pattern { of: vec![f], along: PatternPath::Linear { direction: LineRef::along(point3(0.0, 0.0, 1.0)), count: 3.0.into(), spacing: 4.0.into() } });
     let o = ok(&mut doc);
     assert_eq!(o.bodies.len(), 3);
@@ -398,7 +398,7 @@ fn a_sheet_moves_copies_and_goes_away_as_any_body_does() {
     // A mirror of it.
     let mut doc = Document::new();
     let s = rect_sketch(&mut doc, 10.0, 10.0);
-    let f = doc.with(Op::Fill { sketch: s });
+    let f = doc.with(Op::Fill { sketch: s, regions: Vec::new() });
     doc.with(Op::Mirror { of: vec![f], plane: PlaneRef::through(point3(0.0, 0.0, 3.0), point3(0.0, 0.0, 1.0)) });
     let o = ok(&mut doc);
     assert_eq!(o.bodies.len(), 2);
@@ -407,7 +407,7 @@ fn a_sheet_moves_copies_and_goes_away_as_any_body_does() {
     // Gone by name.
     let mut doc = Document::new();
     let s = rect_sketch(&mut doc, 10.0, 10.0);
-    let f = doc.with(Op::Fill { sketch: s });
+    let f = doc.with(Op::Fill { sketch: s, regions: Vec::new() });
     let d = doc.with(Op::DeleteBodies);
     doc.set_scope(d, vec![BodyId { feature: f, index: 0 }]).unwrap();
     assert!(ok(&mut doc).bodies.is_empty());
@@ -419,7 +419,7 @@ fn a_sheet_moves_copies_and_goes_away_as_any_body_does() {
 fn a_sheet_thickens_by_its_faces_or_whole() {
     let mut doc = Document::new();
     let s = rect_sketch(&mut doc, 10.0, 20.0);
-    let f = doc.with(Op::Fill { sketch: s });
+    let f = doc.with(Op::Fill { sketch: s, regions: Vec::new() });
     doc.with(Op::Thicken { faces: vec![FaceKey::plain(f.end_cap())], thickness: 2.0.into(), mode: Mode::NewBody });
     let o = ok(&mut doc);
     assert_eq!(o.bodies.len(), 2);
@@ -441,7 +441,7 @@ fn a_sheet_thickens_by_its_faces_or_whole() {
     // With no faces and no names, it can't guess.
     let mut doc = Document::new();
     let s = rect_sketch(&mut doc, 10.0, 20.0);
-    doc.with(Op::Fill { sketch: s });
+    doc.with(Op::Fill { sketch: s, regions: Vec::new() });
     doc.with(Op::Thicken { faces: Vec::new(), thickness: 1.0.into(), mode: Mode::NewBody });
     assert!(fails(&mut doc).contains("at least one face"));
 
@@ -459,8 +459,8 @@ fn sewing_makes_a_box_from_a_tube_and_two_ends() {
     let s = doc.with(Op::sketch(Placement::xy(0.0), vec![Region::new(Shape::circle(0.0, 0.0, 5.0))]));
     let top = doc.with(Op::sketch(Placement::xy(8.0), vec![Region::new(Shape::circle(0.0, 0.0, 5.0))]));
     let tube = doc.with(surface_extrude(s, 8.0));
-    let bottom = doc.with(Op::Fill { sketch: s });
-    let lid = doc.with(Op::Fill { sketch: top });
+    let bottom = doc.with(Op::Fill { sketch: s, regions: Vec::new() });
+    let lid = doc.with(Op::Fill { sketch: top, regions: Vec::new() });
     let sew = doc.with(Op::Sew { tolerance: None });
     let o = ok(&mut doc);
     // With no list it takes all of them, and it's a solid now, under the first one's name.
@@ -481,8 +481,8 @@ fn sewing_makes_a_box_from_a_tube_and_two_ends() {
     let s = doc.with(Op::sketch(Placement::xy(0.0), vec![Region::new(Shape::circle(0.0, 0.0, 5.0))]));
     let top = doc.with(Op::sketch(Placement::xy(8.0), vec![Region::new(Shape::circle(0.0, 0.0, 5.0))]));
     let tube = doc.with(surface_extrude(s, 8.0));
-    let bottom2 = doc.with(Op::Fill { sketch: s });
-    let lid2 = doc.with(Op::Fill { sketch: top });
+    let bottom2 = doc.with(Op::Fill { sketch: s, regions: Vec::new() });
+    let lid2 = doc.with(Op::Fill { sketch: top, regions: Vec::new() });
     let sewn = doc.with(Op::Sew { tolerance: None });
     doc.set_scope(sewn, vec![BodyId { feature: tube, index: 0 }, BodyId { feature: bottom2, index: 0 }]).unwrap();
     let o = ok(&mut doc);
@@ -501,9 +501,9 @@ fn sewing_says_what_it_cant_do() {
 
     let mut doc = Document::new();
     let a = rect_sketch(&mut doc, 10.0, 10.0);
-    doc.with(Op::Fill { sketch: a });
+    doc.with(Op::Fill { sketch: a, regions: Vec::new() });
     let b = doc.with(Op::sketch(Placement::xy(5.0), vec![Region::new(Shape::rect(0.0, 0.0, 10.0, 10.0))]));
-    doc.with(Op::Fill { sketch: b });
+    doc.with(Op::Fill { sketch: b, regions: Vec::new() });
     doc.with(Op::Sew { tolerance: None });
     assert!(fails(&mut doc).contains("nothing to sew"));
 }
@@ -513,7 +513,7 @@ fn sewing_says_what_it_cant_do() {
 /// A 40 by 40 sheet, as the first thing in a document.
 fn wide(doc: &mut Document) -> FeatureId {
     let s = rect_sketch(doc, 40.0, 40.0);
-    doc.with(Op::Fill { sketch: s })
+    doc.with(Op::Fill { sketch: s, regions: Vec::new() })
 }
 
 #[test]
@@ -538,7 +538,7 @@ fn a_trim_by_a_solid_keeps_either_part_or_both() {
 fn a_trim_that_splits_a_sheet_makes_pieces_of_it() {
     let mut doc = Document::new();
     let s = rect_sketch(&mut doc, 40.0, 10.0);
-    let f = doc.with(Op::Fill { sketch: s });
+    let f = doc.with(Op::Fill { sketch: s, regions: Vec::new() });
     let bar = doc.with(Op::solid(Primitive::Box { dx: 10.0.into(), dy: 20.0.into(), dz: 10.0.into() }, Placement::at(point3(15.0, -5.0, -5.0)), Mode::NewBody));
     doc.with(Op::Trim { tool: TrimTool::Body(BodyId { feature: bar, index: 0 }), keep: TrimKeep::Outside });
     let o = ok(&mut doc);
@@ -691,10 +691,10 @@ fn a_trim_says_what_it_cant_do() {
     let mut doc = Document::new();
     let f = wide(&mut doc);
     let other = doc.with(Op::sketch(Placement::new(point3(20.0, -5.0, -5.0), point3(1.0, 0.0, 0.0), point3(0.0, 1.0, 0.0)), vec![Region::new(Shape::rect(0.0, 0.0, 50.0, 10.0))]));
-    let tool = doc.with(Op::Fill { sketch: other });
+    let tool = doc.with(Op::Fill { sketch: other, regions: Vec::new() });
     // Another out of its way, which it leaves alone.
     let far = doc.with(Op::sketch(Placement::xy(300.0), vec![Region::new(Shape::rect(0.0, 0.0, 3.0, 4.0))]));
-    let far = doc.with(Op::Fill { sketch: far });
+    let far = doc.with(Op::Fill { sketch: far, regions: Vec::new() });
     let whole = ok(&mut doc);
     let area = |o: &Outcome, f: FeatureId| mass_properties(&o.bodies.iter().find(|b| b.id == BodyId { feature: f, index: 0 }).unwrap().body).area;
     let (all, of_tool) = (area(&whole, f), area(&whole, tool));
@@ -736,8 +736,8 @@ fn a_trim_says_what_it_cant_do() {
     let mut doc = Document::new();
     let f = wide(&mut doc);
     assert!(doc.add(Op::Trim { tool: TrimTool::Sketch(f), keep: TrimKeep::Outside }).unwrap_err().to_string().contains("not a sketch"));
-    assert!(doc.add(Op::Fill { sketch: f }).unwrap_err().to_string().contains("not a sketch"));
-    assert!(doc.add(Op::Fill { sketch: FeatureId(99) }).is_err());
+    assert!(doc.add(Op::Fill { sketch: f, regions: Vec::new() }).unwrap_err().to_string().contains("not a sketch"));
+    assert!(doc.add(Op::Fill { sketch: FeatureId(99), regions: Vec::new() }).is_err());
 }
 
 // ----- Saving -----
@@ -748,7 +748,7 @@ fn every_new_thing_comes_back_from_the_file_the_same() {
     let s = rect_sketch(&mut doc, 10.0, 20.0);
     let open = open_l(&mut doc);
     let circle = doc.with(Op::sketch(Placement::xy(0.0), vec![Region::new(Shape::circle(3.0, 3.0, 1.0))]));
-    let fill = doc.with(Op::Fill { sketch: s });
+    let fill = doc.with(Op::Fill { sketch: s, regions: Vec::new() });
     let extruded = doc.with(surface_extrude(open, 5.0));
     let cut = doc.with(Op::Trim { tool: TrimTool::Sketch(circle), keep: TrimKeep::Outside });
     doc.set_scope(cut, vec![BodyId { feature: fill, index: 0 }]).unwrap();
@@ -756,7 +756,7 @@ fn every_new_thing_comes_back_from_the_file_the_same() {
     doc.set_scope(plane, vec![BodyId { feature: extruded, index: 0 }]).unwrap();
     let block = doc.with(Op::solid(Primitive::Box { dx: 1.0.into(), dy: 1.0.into(), dz: 1.0.into() }, Placement::at(point3(100.0, 0.0, 0.0)), Mode::NewBody));
     doc.with(Op::CopyFaces { faces: vec![FaceKey::plain(block.end_cap())] });
-    let again = doc.with(Op::Fill { sketch: circle });
+    let again = doc.with(Op::Fill { sketch: circle, regions: Vec::new() });
     let by_body = doc.with(Op::Trim { tool: TrimTool::Body(BodyId { feature: block, index: 0 }), keep: TrimKeep::Inside });
     doc.set_scope(by_body, vec![BodyId { feature: again, index: 0 }]).unwrap();
     let o = doc.rebuild(None);
@@ -823,7 +823,7 @@ fn solids_come_out_the_same_with_sheets_about() {
         let mut doc = Document::new();
         if with_sheets {
             let s = rect_sketch(&mut doc, 10.0, 10.0);
-            doc.with(Op::Fill { sketch: s });
+            doc.with(Op::Fill { sketch: s, regions: Vec::new() });
         }
         let base = doc.with(Op::sketch(Placement::xy(0.0), vec![Region::new(Shape::rect(0.0, 0.0, 30.0, 20.0)).hole(Shape::circle(15.0, 10.0, 4.0))]));
         let block = doc.with(Op::extrude(base, 0.0, 10.0, Mode::Add));

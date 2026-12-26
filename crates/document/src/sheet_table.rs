@@ -60,7 +60,11 @@ impl Document {
 
     /// The feature's sketch as a chain, if that's what it was made from.
     fn made_as_chain(&self, feature: &Feature, env: &Env) -> Result<Option<sheet_metal::Chain>> {
-        let Op::SheetMetal { sketch, .. } = feature.op.plain() else { return Ok(None) };
+        let Op::SheetMetal { sketch, regions, .. } = feature.op.plain() else { return Ok(None) };
+        // A region picked is a plate, whatever else its sketch has in it.
+        if !regions.is_empty() {
+            return Ok(None);
+        }
         let out = self.sketch_output(*sketch)?;
         match (out.profiles.as_slice(), out.open.as_slice()) {
             ([], [wire]) => {

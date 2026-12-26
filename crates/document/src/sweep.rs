@@ -46,13 +46,19 @@ impl SweepPath {
     pub(crate) fn sketches(&self) -> Vec<FeatureId> {
         let (along, how) = self.parts();
         let mut out = Vec::new();
-        if let SweepPath::Sketch(id) = along {
+        if let SweepPath::Sketch(id) | SweepPath::Curves { sketch: id, .. } = along {
             out.push(*id);
         }
         if let Some(SweepHow::Guide(id)) = how {
             out.push(*id);
         }
         out
+    }
+
+    /// Whether it goes by all of a sketch's open curves. A path of some of its curves names them, whatever else is there.
+    pub(crate) fn uses_open_curves_of(&self, id: FeatureId) -> bool {
+        let (along, how) = self.parts();
+        matches!(along, SweepPath::Sketch(s) if *s == id) || matches!(how, Some(SweepHow::Guide(s)) if *s == id)
     }
 
     /// Whether it takes edges or faces from the parts there are.
@@ -110,8 +116,12 @@ pub(crate) fn path_from_sketch(id: FeatureId, frame: &Frame, open: &[Wire], prof
         return Err(Error::InvalidInput(format!("{what} is one chain of curves, and f{} has {outlines} closed outlines", id.0)));
     }
     let wires: Vec<&Wire> = if open.is_empty() { vec![&profiles[0].outer] } else { open.iter().collect() };
-    let f = frame;
-    Ok(wires
+    Ok(pieces_of(&wires, frame))
+}
+
+/// Curves drawn in a frame's plane, as pieces of a path in space.
+fn pieces_of(wires: &[&Wire], f: &Frame) -> Vec<PathPiece> {
+    wires
         .iter()
         .flat_map(|w| &w.segs)
         .map(|seg| match &seg.geom {
@@ -124,7 +134,115 @@ pub(crate) fn path_from_sketch(id: FeatureId, frame: &Frame, open: &[Wire], prof
             },
             SegGeom::Spline(c) => PathPiece::Spline(Arc::new(c.mapped(|p| f.point(p.x, p.y, 0.0)))),
         })
-        .collect())
+        .collect()
+}
+
+/// Curves of a sketch in words: "curve 3", "curves 3 and 7", "curves 3, 7 and 9".
+fn curves_in_words(ids: &[EntityId]) -> String {
+    let names: Vec<String> = ids.iter().map(|c| c.0.to_string()).collect();
+    match names.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("curves {} and {last}", rest.join(", ")),
+        _ => format!("curve {}", names.concat()),
+    }
+}
+
+/// A place in a sketch, without zeros at the end or a minus before a zero.
+fn spot(p: [f64; 2]) -> String {
+    let [x, y] = p.map(|v| (v * 1e4).round() / 1e4 + 0.0);
+    format!("({x}, {y})")
+}
+
+/// The curves of a sketch with these entity ids, put end to end, as a path in space. They can come in any order, and which
+/// that is makes no difference to the path.
+pub(crate) fn path_of_curves(id: FeatureId, out: &SketchOutput, curves: &[EntityId]) -> Result<Vec<PathPiece>> {
+    // The solver meets its equations to 1e-9, so ends this near each other are one.
+    const JOIN: f64 = 1e-6;
+    let refuse = |why: String| Error::InvalidInput(format!("the sweep's path: {why}"));
+    let sketch = out.solved.as_ref().ok_or_else(|| refuse(format!("curves can only be picked from a constrained sketch, and f{} isn't one", id.0)))?;
+    if curves.is_empty() {
+        return Err(refuse(format!("it takes none of the curves of f{}", id.0)));
+    }
+    let mut ids = curves.to_vec();
+    ids.sort_unstable();
+    if let Some(twice) = ids.windows(2).find(|w| w[0] == w[1]) {
+        return Err(refuse(format!("curve {} is picked twice", twice[0].0)));
+    }
+    let mut segs = Vec::with_capacity(ids.len());
+    for &c in &ids {
+        let Some(entity) = sketch.entity(c) else {
+            if sketch.texts.iter().any(|t| t.id == c) {
+                return Err(refuse(format!("{} of sketch f{} is a text, and a path goes along lines, arcs and other curves", c.0, id.0)));
+            }
+            const SHOWN: usize = 20;
+            let there: Vec<String> = sketch.entities.iter().filter(|e| e.geometry.kind() != "point").map(|e| e.id.0.to_string()).collect();
+            let names = if there.is_empty() { "none".to_string() } else { there[..there.len().min(SHOWN)].join(", ") };
+            let more = if there.len() > SHOWN { format!(" and {} more", there.len() - SHOWN) } else { String::new() };
+            return Err(refuse(format!("curve {} isn't in sketch f{}. Its curves are: {names}{more}", c.0, id.0)));
+        };
+        if entity.geometry.kind() == "point" {
+            return Err(refuse(format!("{} of sketch f{} is a point, and a path goes along lines, arcs and other curves", c.0, id.0)));
+        }
+        segs.push(sketch.curve(c).ok_or_else(|| refuse(format!("curve {} of sketch f{} has no length", c.0, id.0)))?);
+    }
+    let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]) <= JOIN;
+    let drawn = |chain: &[coreshape_sketch::Seg], closed: bool| -> Result<Vec<PathPiece>> {
+        let wire = wire_from_segs(chain, closed);
+        if closed {
+            Profile { outer: wire.clone(), holes: Vec::new() }.validate().map_err(|e| refuse(format!("{} don't make a plain loop: {e}", curves_in_words(&ids))))?;
+        } else {
+            wire.check_open().map_err(|e| refuse(e.to_string()))?;
+        }
+        Ok(pieces_of(&[&wire], &out.frame))
+    };
+    // A curve that comes back to its own start is a path by itself.
+    if let Some(ring) = segs.iter().find(|s| near(s.start(), s.end())) {
+        if segs.len() > 1 {
+            return Err(refuse(format!("curve {} is closed by itself, so no other curve can carry on from it", ring.entity.0)));
+        }
+        return drawn(&segs, true);
+    }
+    // Two ends to a curve, `2 * k` its start and `2 * k + 1` its end. Each meets one other, or none at an end of the path.
+    let ends: Vec<[f64; 2]> = segs.iter().flat_map(|s| [s.start(), s.end()]).collect();
+    let meeting = |e: usize| -> Vec<usize> { (0..ends.len()).filter(|&o| o != e && near(ends[o], ends[e])).collect() };
+    for e in 0..ends.len() {
+        let others = meeting(e);
+        if others.len() > 1 {
+            let mut all: Vec<EntityId> = others.iter().chain([&e]).map(|o| segs[o / 2].entity).collect();
+            all.sort_unstable();
+            return Err(refuse(format!("{} all meet at {}, so it branches there", curves_in_words(&all), spot(ends[e]))));
+        }
+    }
+    let free = (0..ends.len()).find(|&e| meeting(e).is_empty());
+    let mut left = vec![true; segs.len()];
+    let mut chain = Vec::with_capacity(segs.len());
+    let mut at = free.unwrap_or(0);
+    loop {
+        left[at / 2] = false;
+        chain.push(if at % 2 == 0 { segs[at / 2].clone() } else { segs[at / 2].reversed() });
+        match meeting(at ^ 1).first() {
+            Some(&next) if left[next / 2] => at = next,
+            _ => break,
+        }
+    }
+    let apart: Vec<EntityId> = segs.iter().zip(&left).filter(|(_, l)| **l).map(|(s, _)| s.entity).collect();
+    if !apart.is_empty() {
+        let mut joined: Vec<EntityId> = chain.iter().map(|s| s.entity).collect();
+        joined.sort_unstable();
+        let how = if apart.len() == 1 { "doesn't" } else { "don't" };
+        let place = match free {
+            Some(_) => format!(", which end at {} and {}", spot(chain[0].start()), spot(chain[chain.len() - 1].end())),
+            None => ", which close by themselves".to_string(),
+        };
+        return Err(refuse(format!("{} {how} join up with {}{place}. Its curves have to go end to end", curves_in_words(&apart), curves_in_words(&joined))));
+    }
+    drawn(&chain, free.is_none())
+}
+
+/// The ids of a sketch's curves in JSON: `[3, 7]`.
+pub(crate) fn read_curves(v: &Value) -> Result<Vec<EntityId>> {
+    let bad = || Error::InvalidInput("a sweep path's \"curves\" is a list of a sketch's entity ids, like [3, 7]. Leave it out for all of the sketch's curves".into());
+    let list = v.as_array().filter(|l| !l.is_empty()).ok_or_else(bad)?;
+    list.iter().map(|n| n.as_f64().filter(|n| n.fract() == 0.0 && *n >= 1.0 && *n < u32::MAX as f64).map(|n| EntityId(n as u32)).ok_or_else(bad)).collect()
 }
 
 /// The fields of a sweep that say how its profile turns, as JSON.
