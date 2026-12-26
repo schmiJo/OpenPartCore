@@ -1,7 +1,7 @@
 //! Shells and offsets of lofted grips joined to other parts, with the joints rounded. Every wall is held against distances to
 //! the outside's own triangles and a ray cast through them, worked out here.
 
-use coreshape::boolean::union;
+use coreshape::boolean::{subtract, union};
 use coreshape::profile::{PathBuilder, Profile};
 use coreshape::spline::Spline;
 use coreshape::surface::Surface;
@@ -207,4 +207,24 @@ fn moving_a_blended_grip_out_and_open_shells() {
     // The end wall is a disk of the cavity's own radius there.
     let (closed, disk) = (volume(&shell(&part, &[], t, SHELL).unwrap()), std::f64::consts::PI * 19.0 * 19.0 * t);
     assert!((closed - disk - volume(&open)).abs() < 1e-6 * closed, "{closed} less {disk} isn't {}", volume(&open));
+}
+
+/// Whatever stops an offset or a shell, the refusal says where.
+#[test]
+fn refusals_name_a_place() {
+    let block = |x: f64, y: f64, z: f64| box_solid(&Frame::WORLD, x, y, z, 1).unwrap();
+    let tray = subtract(&block(40.0, 30.0, 10.0), &box_solid(&Frame { origin: v3(5.0, 5.0, 3.0), ..Frame::WORLD }, 30.0, 20.0, 20.0, 2).unwrap()).unwrap();
+    let ball = sphere(&Frame { origin: v3(20.0, 20.0, 10.0), ..Frame::WORLD }, 8.0, 2).unwrap();
+    let parts = [("a block", block(20.0, 20.0, 20.0)), ("a can", cylinder(&Frame::WORLD, 10.0, 25.0, 1).unwrap()), ("a ball", ball.clone()), ("a tray", tray), ("a dome", union(&block(40.0, 40.0, 10.0), &ball).unwrap()), ("a grip", blended(&on_a_foot(), 2.0))];
+    let mut refused = 0;
+    for (name, part) in &parts {
+        for t in [12.0, 30.0] {
+            for made in [shell(part, &[], t, SHELL), shell(part, &[0], t, SHELL), offset(part, -t)] {
+                let Err(why) = made else { continue };
+                refused += 1;
+                assert!(why.to_string().contains("near ("), "{name}, {t}: {why}");
+            }
+        }
+    }
+    assert!(refused > 20, "only {refused} refused");
 }

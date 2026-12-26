@@ -109,6 +109,14 @@ impl From<Stopped> for Stuck {
     }
 }
 
+/// A point of a face, about the middle of it, or on its edge if the middle is off it.
+fn middle_of(body: &Body, f: usize) -> Vec3 {
+    let around = boundary_samples(body, f);
+    let mean = around.iter().fold(Vec3::ZERO, |sum, p| sum + *p) / around.len().max(1) as f64;
+    let on = body.faces[f].surface.project(mean);
+    if Index::new(body).locate_on_face(f, on, 1e-6) == FaceLoc::Inside { on } else { around.first().copied().unwrap_or(mean) }
+}
+
 /// What a check of a body found wrong with it, with the place and the faces there. The checks name a face or an edge by its
 /// number, which says nothing to whoever asked for the change.
 fn unsound(body: &Body, what: &str, found: &str) -> Stopped {
@@ -119,10 +127,7 @@ fn unsound(body: &Body, what: &str, found: &str) -> Stopped {
     let (edge, face) = (numbered("edge ", body.edges.len()), numbered("face ", body.faces.len()));
     let (at, place) = match (edge, face) {
         (Some(e), _) => (body.edge_uses()[e].iter().map(|u| u.0).collect(), body.edges[e].eval_mid()),
-        (None, Some(f)) => {
-            let around = boundary_samples(body, f);
-            (vec![f], around.iter().fold(Vec3::ZERO, |sum, p| sum + *p) / around.len().max(1) as f64)
-        }
+        (None, Some(f)) => (vec![f], middle_of(body, f)),
         (None, None) => return refuse(format!("{what}: {found}")).into(),
     };
     Stopped { why: refuse(format!("{what} {}: {found}", near(place))), at: Some(at) }
@@ -275,7 +280,8 @@ fn surviving(
             }
         }
     }
-    Err(refuse("too many faces gave way one after the other".to_string()).into())
+    let place = removed.last().and_then(|r| r.1.first()).map_or(String::new(), |p| format!(", the last of them {}", near(*p)));
+    Err(refuse(format!("too many faces gave way one after the other{place}")).into())
 }
 
 /// Refuses walls that have crossed: a point of a moved face that has ended up nearer another face of the part than that
@@ -1908,7 +1914,7 @@ fn offset_directly(body: &Body, distances: &[f64], check: bool) -> std::result::
                     Ok(s) => surfaces.push(Some(s)),
                     Err(why) => {
                         gone.push(i);
-                        first.get_or_insert(why);
+                        first.get_or_insert_with(|| placed(why, &format!("at the {} {}", current.faces[i].surface.name(), near(middle_of(current, i)))));
                         surfaces.push(None);
                     }
                 }
@@ -2011,7 +2017,7 @@ pub fn shell(body: &Body, open: &[usize], thickness: f64, feature: u32) -> Resul
             e.v0 == v || e.v1 == v
         }));
         if !touches_open && index.locate_in_body(*p) != BodyLoc::Inside {
-            return Err(refuse(format!("walls of {thickness} don't fit: the cavity would reach outside the part")));
+            return Err(refuse(format!("walls of {thickness} don't fit: the cavity would reach outside the part {}", near(*p))));
         }
     }
     for f in &mut inner.faces {
