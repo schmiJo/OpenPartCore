@@ -19,8 +19,8 @@ use crate::error::{Error, Result};
 use crate::math::*;
 use crate::spline::{basis_functions, box_distance, find_knot_span, Hom, Spline, MAX_DEGREE};
 use std::cell::Cell as ThreadCell;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak};
 
 /// How many boxes one closest-point search may open. Near the surface a search takes a handful. This only
 /// matters where a great many points are almost equally close, such as at the center of a sphere's patch,
@@ -302,6 +302,69 @@ struct Waiting {
     coefficients: Vec<f64>,
 }
 
+/// Where a cell keeps its leaves.
+#[derive(Default)]
+struct Slot {
+    leaves: RwLock<Option<Arc<Vec<Leaf>>>>,
+    /// How many times any cell's leaves had been made when these were last wanted.
+    used: AtomicU64,
+    bytes: AtomicUsize,
+}
+
+/// How many bytes the leaves of all cells may take together. A browser gives a page 4 GB at most and never takes any back.
+const MOST_LEAVES: usize = if cfg!(target_pointer_width = "32") { 64 << 20 } else { 256 << 20 };
+
+/// Which cells have leaves, all surfaces' together, and about how many bytes they take, with some of it gone since. They only
+/// make a search quicker, and come out the same when they're made again. Kept as long as their surface was, those of a part
+/// with a hundred free-form faces came to half a gigabyte, most of it never looked at again. So once there are too many,
+/// those that haven't been wanted for longest go.
+struct Kept {
+    list: Mutex<Vec<Weak<Slot>>>,
+    bytes: AtomicUsize,
+    made: AtomicU64,
+}
+
+static KEPT: Kept = Kept { list: Mutex::new(Vec::new()), bytes: AtomicUsize::new(0), made: AtomicU64::new(0) };
+
+impl Kept {
+    /// Takes in a cell's new leaves.
+    fn keep(&self, slot: &Arc<Slot>, bytes: usize) {
+        slot.bytes.store(0, Ordering::Relaxed);
+        self.list.lock().unwrap_or_else(PoisonError::into_inner).push(Arc::downgrade(slot));
+        self.more(slot, bytes);
+    }
+
+    /// Counts what's been added to a cell's leaves. Whoever calls this can't be holding a lock on any.
+    fn more(&self, slot: &Slot, bytes: usize) {
+        slot.bytes.fetch_add(bytes, Ordering::Relaxed);
+        if self.bytes.fetch_add(bytes, Ordering::Relaxed) + bytes > MOST_LEAVES {
+            self.let_go(MOST_LEAVES);
+        }
+    }
+
+    /// Lets go of as many as it takes to have some room again under `most`.
+    fn let_go(&self, most: usize) {
+        let mut list = self.list.lock().unwrap_or_else(PoisonError::into_inner);
+        // Many are of surfaces that are gone by now, and one can be on the list twice.
+        let mut there: Vec<Arc<Slot>> = list.iter().filter_map(Weak::upgrade).collect();
+        there.sort_by_key(|s| (s.used.load(Ordering::Relaxed), Arc::as_ptr(s) as usize));
+        there.dedup_by(|a, b| Arc::ptr_eq(a, b));
+        let mut sum: usize = there.iter().map(|s| s.bytes.load(Ordering::Relaxed)).sum();
+        let mut go = 0;
+        while sum > most / 8 * 7 && go + 1 < there.len() {
+            sum -= there[go].bytes.load(Ordering::Relaxed);
+            go += 1;
+        }
+        *list = there[go..].iter().map(Arc::downgrade).collect();
+        self.bytes.store(sum, Ordering::Relaxed);
+        // Only once the list is free again: another thread can be at one of these, waiting to put its own on the list.
+        drop(list);
+        for slot in &there[..go] {
+            *slot.leaves.write().unwrap_or_else(PoisonError::into_inner) = None;
+        }
+    }
+}
+
 /// More rows or columns than any stationary polynomial has: at the highest degree, it's of three times that degree.
 const MOST_LINES: usize = 3 * MAX_DEGREE + 1;
 
@@ -483,9 +546,10 @@ struct Leaf {
     /// axes, and the range of the control points along each, measured from the center.
     axes: [Vec3; 3],
     range: [(f64, f64); 3],
-    along_s: Table,
-    along_t: Table,
     lean: [Lean; 2],
+    /// The polynomials' coefficients, along `s` and along `t`, once a search has had to look at them. Boxes and leans rule
+    /// most leaves out before that, and these take five times the memory of all the rest.
+    tables: OnceLock<[Table; 2]>,
 }
 
 /// A leaf while it's still being cut down to size, with its coefficients as they were worked out.
@@ -497,6 +561,19 @@ struct Growing {
     ct: Grid,
     vt: Grid<Vec3>,
     net: Grid<Hom>,
+}
+
+impl Growing {
+    /// Each way in turn: across whichever side is still longer in its own parameters.
+    fn halves(self) -> [Growing; 2] {
+        let g = self;
+        let along_t = g.t.1 - g.t.0 > g.s.1 - g.s.0;
+        let ((n0, n1), (cs0, cs1), (vs0, vs1), (ct0, ct1), (vt0, vt1)) =
+            (g.net.halves(along_t), g.cs.halves(along_t), g.vs.halves(along_t), g.ct.halves(along_t), g.vt.halves(along_t));
+        let (ms, mt) = ((g.s.0 + g.s.1) / 2.0, (g.t.0 + g.t.1) / 2.0);
+        let ((s0, t0), (s1, t1)) = if along_t { ((g.s, (g.t.0, mt)), (g.s, (mt, g.t.1))) } else { (((g.s.0, ms), g.t), ((ms, g.s.1), g.t)) };
+        [Growing { s: s0, t: t0, cs: cs0, vs: vs0, ct: ct0, vt: vt0, net: n0 }, Growing { s: s1, t: t1, cs: cs1, vs: vs1, ct: ct1, vt: vt1, net: n1 }]
+    }
 }
 
 struct BezierCell {
@@ -511,7 +588,7 @@ struct BezierCell {
     speed: (f64, f64),
     center: Vec3,
     levels: u32,
-    leaves: OnceLock<Vec<Leaf>>,
+    leaves: Arc<Slot>,
     lean: OnceLock<[Lean; 2]>,
 }
 
@@ -523,7 +600,7 @@ impl BezierCell {
             lo = lo.min(p);
             hi = hi.max(p);
         }
-        let mut out = BezierCell { u, v, m, n, h, lo, hi, speed: (0.0, 0.0), center: Vec3::ZERO, levels: 3, leaves: OnceLock::new(), lean: OnceLock::new() };
+        let mut out = BezierCell { u, v, m, n, h, lo, hi, speed: (0.0, 0.0), center: Vec3::ZERO, levels: 3, leaves: Arc::default(), lean: OnceLock::new() };
         out.center = out.point(0.5, 0.5);
         let (ns, nt, _, _) = out.tangent_numerators();
         let least = out.h.iter().fold(f64::INFINITY, |m, q| m.min(q.w));
@@ -606,35 +683,55 @@ impl BezierCell {
         lean.iter().any(|l| l.one_sign(p))
     }
 
-    fn leaves(&self) -> &[Leaf] {
-        self.leaves.get_or_init(|| {
-            let poly = self.stationary();
-            let grid = |(r, c): (usize, usize), a: &[f64]| Grid { r, c, a: a.to_vec() };
-            let grid3 = |(r, c): (usize, usize), a: &[Vec3]| Grid { r, c, a: a.to_vec() };
-            let mut level = vec![Growing {
-                s: (0.0, 1.0),
-                t: (0.0, 1.0),
-                cs: grid(poly.s, &poly.cs),
-                vs: grid3(poly.s, &poly.vs),
-                ct: grid(poly.t, &poly.ct),
-                vt: grid3(poly.t, &poly.vt),
-                net: Grid { r: self.m + 1, c: self.n + 1, a: self.h.clone() },
-            }];
+    /// Its leaves, made the first time they're wanted, and again if they were let go of since.
+    fn leaves(&self) -> Arc<Vec<Leaf>> {
+        self.leaves.used.store(KEPT.made.load(Ordering::Relaxed), Ordering::Relaxed);
+        if let Some(there) = &*self.leaves.leaves.read().unwrap_or_else(PoisonError::into_inner) {
+            return there.clone();
+        }
+        let made = Arc::new(self.make_leaves());
+        *self.leaves.leaves.write().unwrap_or_else(PoisonError::into_inner) = Some(made.clone());
+        self.leaves.used.store(KEPT.made.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+        KEPT.keep(&self.leaves, made.len() * size_of::<Leaf>());
+        made
+    }
+
+    fn make_leaves(&self) -> Vec<Leaf> {
+        let mut level = vec![self.whole()];
+        for _ in 0..2 * self.levels {
+            level = level.into_iter().flat_map(Growing::halves).collect();
+        }
+        level.into_iter().map(|g| self.leaf(g)).collect()
+    }
+
+    /// The whole cell, to be cut down to leaves.
+    fn whole(&self) -> Growing {
+        let poly = self.stationary();
+        let grid = |(r, c): (usize, usize), a: &[f64]| Grid { r, c, a: a.to_vec() };
+        let grid3 = |(r, c): (usize, usize), a: &[Vec3]| Grid { r, c, a: a.to_vec() };
+        Growing {
+            s: (0.0, 1.0),
+            t: (0.0, 1.0),
+            cs: grid(poly.s, &poly.cs),
+            vs: grid3(poly.s, &poly.vs),
+            ct: grid(poly.t, &poly.ct),
+            vt: grid3(poly.t, &poly.vt),
+            net: Grid { r: self.m + 1, c: self.n + 1, a: self.h.clone() },
+        }
+    }
+
+    /// A leaf's coefficients, cut down from the cell's just as they were for its boxes, so that they're the same numbers.
+    fn tables<'a>(&self, leaf: &'a Leaf) -> &'a [Table; 2] {
+        leaf.tables.get_or_init(|| {
+            let mut g = self.whole();
             for _ in 0..2 * self.levels {
-                let mut next = Vec::with_capacity(level.len() * 2);
-                for g in level {
-                    // Each way in turn: across whichever side is still longer in its own parameters.
-                    let along_t = g.t.1 - g.t.0 > g.s.1 - g.s.0;
-                    let ((n0, n1), (cs0, cs1), (vs0, vs1), (ct0, ct1), (vt0, vt1)) =
-                        (g.net.halves(along_t), g.cs.halves(along_t), g.vs.halves(along_t), g.ct.halves(along_t), g.vt.halves(along_t));
-                    let (ms, mt) = ((g.s.0 + g.s.1) / 2.0, (g.t.0 + g.t.1) / 2.0);
-                    let ((s0, t0), (s1, t1)) = if along_t { ((g.s, (g.t.0, mt)), (g.s, (mt, g.t.1))) } else { (((g.s.0, ms), g.t), ((ms, g.s.1), g.t)) };
-                    next.push(Growing { s: s0, t: t0, cs: cs0, vs: vs0, ct: ct0, vt: vt0, net: n0 });
-                    next.push(Growing { s: s1, t: t1, cs: cs1, vs: vs1, ct: ct1, vt: vt1, net: n1 });
-                }
-                level = next;
+                let [a, b] = g.halves();
+                g = if leaf.s.0 >= b.s.0 && leaf.t.0 >= b.t.0 { b } else { a };
             }
-            level.into_iter().map(|g| self.leaf(g)).collect()
+            let made = [Table::new(&g.cs, &g.vs), Table::new(&g.ct, &g.vt)];
+            // Each coefficient is four numbers.
+            KEPT.more(&self.leaves, (made[0].len() + made[1].len()) * 32);
+            made
         })
     }
 
@@ -658,7 +755,7 @@ impl BezierCell {
             }
         }
         let lean = [Lean::new(q.p, &g.cs.a, &g.vs.a), Lean::new(q.p, &g.ct.a, &g.vt.a)];
-        Leaf { s: g.s, t: g.t, lo, hi, center: q.p, axes, range, lean, along_s: Table::new(&g.cs, &g.vs), along_t: Table::new(&g.ct, &g.vt) }
+        Leaf { s: g.s, t: g.t, lo, hi, center: q.p, axes, range, lean, tables: OnceLock::new() }
     }
 
     fn local(&self, s: f64, t: f64) -> Local {
@@ -932,9 +1029,7 @@ impl Patch {
     /// the leaves of its cells, which are worked out when first wanted. For `saved`'s comparisons.
     /// About how many bytes it takes in memory, with what's been worked out so far. The leaves are most of it.
     pub(crate) fn memory(&self) -> usize {
-        // Each coefficient is four numbers.
-        let leaf = |l: &Leaf| size_of::<Leaf>() + (l.along_s.len() + l.along_t.len()) * 32;
-        let cell = |c: &BezierCell| size_of::<BezierCell>() + c.h.len() * size_of::<Hom>() + c.leaves.get().map_or(0, |list| list.iter().map(leaf).sum());
+        let cell = |c: &BezierCell| size_of::<BezierCell>() + c.h.len() * size_of::<Hom>();
         let sides: usize = self.sides.iter().flatten().map(|(s, ..)| s.memory()).sum();
         size_of::<Patch>() + self.points.len() * 32 + self.cells.iter().map(cell).sum::<usize>() + sides
     }
@@ -1281,7 +1376,7 @@ impl Patch {
                 continue;
             }
             let (du, dv) = (cell.u.1 - cell.u.0, cell.v.1 - cell.v.0);
-            for leaf in cell.leaves() {
+            for leaf in cell.leaves().iter() {
                 let (a, b) = (cell.u.0 + du * leaf.s.0, cell.u.0 + du * leaf.s.1);
                 let (c, d) = (cell.v.0 + dv * leaf.t.0, cell.v.0 + dv * leaf.t.1);
                 if b >= u.0 && a <= u.1 && d >= v.0 && c <= v.1 {
@@ -1621,7 +1716,7 @@ impl Patch {
                 continue;
             }
             let nothing = cell.clearly_no_root(p);
-            for leaf in cell.leaves() {
+            for leaf in cell.leaves().iter() {
                 if !leaf.could_be_within(p, nearest * (1.0 + 1e-9)) {
                     continue;
                 }
@@ -1741,7 +1836,7 @@ impl Patch {
                     continue;
                 }
                 let known = root.filter(|r| std::ptr::eq(r.0, cell)).map(|r| (r.1, r.2));
-                for leaf in cell.leaves() {
+                for leaf in cell.leaves().iter() {
                     if leaf.could_be_within(p, best.0) {
                         near_side[0] |= leaf.t.0 == 0.0 && sides[0];
                         near_side[1] |= leaf.s.1 == 1.0 && sides[1];
@@ -1785,17 +1880,18 @@ impl Patch {
 
     #[allow(clippy::too_many_arguments)]
     fn search_leaf(&self, cell: &BezierCell, leaf: &Leaf, p: Vec3, known: Option<(f64, f64)>, waiting: &mut Waiting, best: &mut (f64, f64, f64), budget: &mut usize, proven: &mut f64) {
-        if leaf.along_s.one_sign(p) || leaf.along_t.one_sign(p) {
+        let [along_s, along_t] = cell.tables(leaf);
+        if along_s.one_sign(p) || along_t.one_sign(p) {
             return;
         }
         // Each box's grid along `s` and then its grid along `t`.
-        let shapes = ((leaf.along_s.r, leaf.along_s.c), (leaf.along_t.r, leaf.along_t.c));
-        let (first, both) = (leaf.along_s.len(), leaf.along_s.len() + leaf.along_t.len());
+        let shapes = ((along_s.r, along_s.c), (along_t.r, along_t.c));
+        let (first, both) = (along_s.len(), along_s.len() + along_t.len());
         let Waiting { boxes, coefficients } = waiting;
         boxes.clear();
         coefficients.clear();
-        leaf.along_s.put(p, coefficients);
-        leaf.along_t.put(p, coefficients);
+        along_s.put(p, coefficients);
+        along_t.put(p, coefficients);
         boxes.push((leaf.s.0, leaf.s.1, leaf.t.0, leaf.t.1, 0));
         while let Some((s0, s1, t0, t1, depth)) = boxes.pop() {
             // This box's coefficients are the last ones on the list. They come off it, unless its halves take their place.
@@ -2834,8 +2930,8 @@ mod tests {
             let p = v3(rng.range(-30.0, 70.0), rng.range(-30.0, 62.0), rng.range(-40.0, 40.0));
             for cell in &patch.cells {
                 let whole = cell.clearly_no_root(p);
-                for leaf in cell.leaves() {
-                    let plain = leaf.along_s.one_sign(p) || leaf.along_t.one_sign(p);
+                for leaf in cell.leaves().iter() {
+                    let plain = cell.tables(leaf).iter().any(|x| x.one_sign(p));
                     let quick = leaf.lean.iter().any(|l| l.one_sign(p));
                     assert!(plain || !(quick || whole));
                     asked += plain as usize;
@@ -2931,6 +3027,36 @@ mod tests {
                 assert_eq!(here, there);
                 assert_eq!(lines, want, "degree {degree}, case {case}");
             }
+        }
+    }
+
+    /// What makes a search quicker can be let go of at any time, by one thread while others search, and the answers are the
+    /// same to the last bit.
+    #[test]
+    fn letting_go_of_leaves_changes_no_answer() {
+        let bits = |p: &Patch, at: Vec3| {
+            let f = p.foot(at);
+            [f.u, f.v, f.at.x, f.at.y, f.at.z].map(f64::to_bits)
+        };
+        let points: Vec<Vec3> = (0..400).map(|k| k as f64).map(|k| v3((k * 7.3) % 44.0 - 2.0, (k * 3.7) % 36.0 - 2.0, (k * 1.9) % 24.0 - 12.0)).collect();
+        for make in [wavy, wavy_rational] {
+            let kept = make();
+            let want: Vec<_> = points.iter().map(|&p| bits(&kept, p)).collect();
+            let shared = make();
+            let searching = AtomicUsize::new(3);
+            std::thread::scope(|scope| {
+                for _ in 0..3 {
+                    scope.spawn(|| {
+                        let same = points.iter().zip(&want).all(|(&p, w)| bits(&shared, p) == *w);
+                        searching.fetch_sub(1, Ordering::Relaxed);
+                        assert!(same);
+                    });
+                }
+                while searching.load(Ordering::Relaxed) > 0 {
+                    KEPT.let_go(0);
+                    std::thread::yield_now();
+                }
+            });
         }
     }
 }
