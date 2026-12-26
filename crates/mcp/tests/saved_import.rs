@@ -102,6 +102,11 @@ fn an_offer_for_another_file_or_id_isnt_taken_and_is_let_go_of() {
         open(&mut s, &text);
         assert_eq!(s.import_sources(), [(FeatureId(1), ImportSource::Built)]);
     }
+    // And it doesn't outlive a document that can't be opened.
+    let mut s = Session::new(PathBuf::from("."));
+    let offered = s.offer_saved_import(&bytes).unwrap();
+    assert_eq!(s.call_safely("document_open", &json::parse(r#"{"text": "{"}"#).unwrap()).get("isError"), Some(&Value::Bool(true)));
+    assert!(offered.parts.iter().all(|(b, _)| Arc::strong_count(b) == 1));
     let mut s = Session::new(PathBuf::from("."));
     open(&mut s, &merged);
     assert!(matches!(&s.import_sources()[..], [(FeatureId(1), ImportSource::NotSaveable(why))] if why.contains("a body of their own")));

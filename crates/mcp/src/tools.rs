@@ -411,6 +411,19 @@ pub struct Session {
     bounds: std::cell::RefCell<std::collections::HashMap<usize, (Arc<Body>, coreshape::Aabb)>>,
     /// Saved imports for the next document that's opened.
     offers: Vec<Arc<SavedImport>>,
+    /// The program's build, which saved steps go by: see `set_build`.
+    build: Option<String>,
+    /// Saved steps for the next document that's opened. Those of the open one are with its Part Studios.
+    step_offers: Vec<Arc<SavedStep>>,
+    /// See `set_earlier_limit`.
+    earlier_limit: usize,
+}
+
+/// Saved imports and steps, for one document to take in place of building.
+#[derive(Default)]
+struct Offers {
+    imports: Vec<Arc<SavedImport>>,
+    steps: Vec<Arc<SavedStep>>,
 }
 
 /// What a saved import holds for showing it, as soon as it's read. Each body is the very one the document opened next will
@@ -441,7 +454,7 @@ impl Session {
     pub fn new(root: PathBuf) -> Session {
         let project = Project::new();
         let studio = project.tabs[0].id;
-        Session { doc: Document::new(), outcome: None, root, project, studio, active: studio, meshes: Vec::new(), facts: Default::default(), bounds: Default::default(), offers: Vec::new() }
+        Session { doc: Document::new(), outcome: None, root, project, studio, active: studio, meshes: Vec::new(), facts: Default::default(), bounds: Default::default(), offers: Vec::new(), build: None, step_offers: Vec::new(), earlier_limit: EARLIER_LIMIT }
     }
 
     /// A built import as bytes, for `offer_saved_import` when the document is opened again. It's of the Part Studio being
@@ -459,7 +472,7 @@ impl Session {
 
     /// Reads a saved import, for the next document that's opened to take in place of the file's text, if it has an import
     /// with the same text under the same id. Nothing refers to the bytes afterwards. After that rebuild it's let go of, used
-    /// or not: `import_sources` says which.
+    /// or not: `import_sources` says which. It's let go of too if that document can't be opened, or is a new one.
     pub fn offer_saved_import(&mut self, bytes: &[u8]) -> Result<Offered, SavedError> {
         let saved = Arc::new(coreshape::saved::read(bytes)?);
         let parts = saved.parts.iter().map(|p| (p.body.clone(), p.mesh.clone())).collect();
@@ -470,6 +483,70 @@ impl Session {
     /// Each STEP import in the Part Studio being worked on that's built, and where its parts came from.
     pub fn import_sources(&self) -> Vec<(FeatureId, ImportSource)> {
         self.doc.import_sources()
+    }
+
+    /// Names the program's build, which saved steps go by, so that what one build saved another never takes: the SHA-256 of
+    /// the `.wasm` it's in, say. It has to be another whenever anything in the program is. Until it's set, no step can be
+    /// saved or offered. Another name lets go of what was offered under the last. What was built before the first name was set
+    /// can be saved after the next rebuild, as what a step goes by isn't worked out before it's needed.
+    pub fn set_build(&mut self, name: &str) {
+        if self.build.as_deref() != Some(name) {
+            self.drop_saved_offers();
+            self.build = Some(name.to_string());
+            self.settle();
+        }
+    }
+
+    /// Holds a saved step for the document that `document_open` opens next, to take in place of building a step that depends
+    /// on exactly the same. Any number can be offered. Only the first bytes are looked at here, and they're refused if they're
+    /// from another build or kind of machine. Whatever turns out damaged later is built as if it hadn't been offered.
+    ///
+    /// Every Part Studio of that document can take each of them once, whenever it gets to a step it's for, and they share the
+    /// bytes. What isn't taken is let go of at the next `document_open` or `document_new`, or by `drop_saved_offers`. If the
+    /// document can't be opened, what was offered for it is let go of, and the one that stays open keeps what it had.
+    pub fn offer_saved_step(&mut self, bytes: Vec<u8>) -> Result<StepHeader, SavedError> {
+        let saved = SavedStep::new(bytes, self.named_build()?)?;
+        let header = saved.header.clone();
+        self.step_offers.push(Arc::new(saved));
+        Ok(header)
+    }
+
+    /// Lets go of every saved step that was offered and not taken yet, for the open document and for the next.
+    pub fn drop_saved_offers(&mut self) {
+        self.step_offers = Vec::new();
+        self.each_studio(Document::drop_step_offers);
+    }
+
+    /// How many bytes each Part Studio may take for the results its slow steps had before, which are kept for going back to:
+    /// `EARLIER_LIMIT`, 200 MB, until it's set, and none are kept at 0. It's beyond what the present results take. What's over
+    /// a lower limit is let go of at once. It holds for whatever is opened or added later too.
+    pub fn set_earlier_limit(&mut self, bytes: usize) {
+        self.earlier_limit = bytes;
+        self.settle();
+    }
+
+    /// Passes what's been set for all Part Studios on to each, for those that are new.
+    fn settle(&mut self) {
+        let (limit, named) = (self.earlier_limit, self.build.is_some());
+        self.each_studio(|doc| {
+            doc.set_earlier_limit(limit);
+            doc.keep_step_keys(named);
+        });
+    }
+
+    /// Each step in the Part Studio being worked on that's built: what it goes by, what it took to build, and where it came
+    /// from, or why it can't be saved. `StepSource::json` gives one as JSON. Empty until a build is named.
+    pub fn step_sources(&self) -> Vec<StepSource> {
+        self.build.as_ref().map_or_else(Vec::new, |b| self.doc.step_sources(b))
+    }
+
+    /// A built step as bytes, for `offer_saved_step` before the document is opened again, or why there can't be any.
+    pub fn saved_step(&self, feature: FeatureId) -> Result<Vec<u8>, SavedError> {
+        self.doc.saved_step(feature, self.named_build()?)
+    }
+
+    fn named_build(&self) -> Result<&str, SavedError> {
+        self.build.as_deref().ok_or_else(|| SavedError::NotSaveable("no build has been named yet: see set_build".into()))
     }
 
     /// The document being worked on.
@@ -504,12 +581,17 @@ impl Session {
     }
 
     fn call(&mut self, name: &str, args: &Value) -> R<Vec<Value>> {
+        // What's offered is for one document. If that one can't be opened, it mustn't wait here for another.
+        let offers = match name {
+            "document_open" | "document_new" => Offers { imports: std::mem::take(&mut self.offers), steps: std::mem::take(&mut self.step_offers) },
+            _ => Offers::default(),
+        };
         known_fields(name, args)?;
         let e = |x: coreshape::Error| x.to_string();
         match name {
             "format_guide" => Ok(vec![text(GUIDE)]),
             "document_new" => {
-                self.replace_project(Project::new());
+                self.replace_project(Project::new(), Offers::default());
                 Ok(vec![text("A new, empty document is open.")])
             }
             "document_open" => {
@@ -528,7 +610,7 @@ impl Session {
                     Some(_) => return Err("\"blobs\" must be an object of texts by their SHA-256".to_string()),
                 };
                 drop(contents);
-                self.replace_project(project);
+                self.replace_project(project, offers);
                 self.rebuilt(None)
             }
             "document_save" => {

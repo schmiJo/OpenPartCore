@@ -2,7 +2,7 @@
 
 use coreshape::import::step::read_step_each;
 use coreshape::profile::{PathBuilder, Profile, Wire};
-use coreshape::saved::{body_bits, header, read, write, Facts, Header, Part, SavedError, SavedImport, Use, VERSION};
+use coreshape::saved::{body_bits, body_sum, header, read, write, Facts, Header, Part, SavedError, SavedImport, Use, VERSION};
 use coreshape::spline::Spline;
 use coreshape::*;
 use std::f64::consts::TAU;
@@ -74,6 +74,24 @@ fn whats_read_back_is_what_was_written_to_the_last_bit() {
     }
     // And written again it's the same bytes.
     assert!(write(&b).unwrap() == bytes);
+}
+
+#[test]
+fn a_bodys_sum_is_the_same_only_for_the_same_body() {
+    let all = shapes();
+    for (k, b) in all.iter().enumerate() {
+        assert_eq!(body_sum(b), body_sum(&b.clone()));
+        assert!(all[..k].iter().all(|x| body_sum(x) != body_sum(b)));
+        // The last bit of one number, or one flag or name, from the first of it to the last.
+        let mut others = vec![b.clone(); 4];
+        others[0].vertices[0].x = f64::from_bits(b.vertices[0].x.to_bits() ^ 1);
+        others[1].tolerance = f64::from_bits(b.tolerance.to_bits() ^ 1);
+        others[2].sheet = !b.sheet;
+        others[3].faces.last_mut().unwrap().tag.slot ^= 1;
+        for o in &others {
+            assert!(body_bits(o) != body_bits(b) && body_sum(o) != body_sum(b));
+        }
+    }
 }
 
 /// The same bytes as when `VERSION` was last raised. When this fails, importing, naming, measuring, meshing or the layout has

@@ -15,6 +15,7 @@ These are missing, not failing. [PLAN.md](PLAN.md) has the order.
 
 - **Offset and shell through a neck with a smooth wall that isn't round,** such as an oval loft's, or a fillet onto a ball off its middle. Necks of most other shapes part, moving in and out: see [below](#offset-shell-and-draft). Necks made by a sweep, and shells with open faces through a flared neck, haven't been tested.
 - **A saved import of anything but a file's parts as bodies of their own.** One merged into a body, or from `import_step_parts`, is built from its text each time. The bytes are a cache for one version and one kind of machine, not a format to keep parts in, and a display mesh read back has 32 bits to a number.
+- **Saved steps of sketches, imports and copies of parts.** Sketches are quick, an import is saved as one, and a step holding copies that share their part (`import_step` with `new_body`, `import_step_parts`) isn't saved. Each is named in `step_sources` with why. Nor is a step with a body that doesn't check out as valid, which only shows once it's written. What's offered and not taken stays in memory until the next document is opened, or `drop_saved_offers`. Bytes go by the program's build, so a new version builds everything once. See [MCP.md](MCP.md#keeping-whats-built-between-sessions), and [Documents](#documents) for sizes and times.
 - **A Boolean of two outlines in one plane that nearly touch along a stretch,** within about a thousandth for many millimetres. It's refused, saying where and for how far. Extrude the rim itself in place of a sketch drawn close to it.
 - **An offset out past a bite that gets smaller but doesn't go,** where its faces can't be moved where they are: a ball's or a cylinder's cut through a rim, mostly. It's refused since 2026-12-24. Before, the bite was filled in without a word whenever its faces got in the way, however much of it should have been left: 14 of 600 random parts, of which the fuzzer noticed one. A bite smaller than the move goes, as it should. The same holds for a rounded boss moving in, as under a shell.
 - **Thin lofts to a point along guides, through several outlines, or along an open curve.** Solid lofts along smooth guides made of several pieces can crease where the pieces join.
@@ -923,8 +924,37 @@ are no faster than before. 400 holes: 0.44 s at once, 7.9 s one by one, and 19.7
 
 ## Documents
 
-- Each feature keeps one cached result, so switching back and forth between two states recomputes
-  whatever changed each time.
+- **Going back and forth between states:** a step that took 100 ms or more keeps the last two results it had besides the one it has
+  now, as long as all of those in one Part Studio take no more than about 200 MB, or what `set_earlier_limit` says, so undoing a change or trying a dimension both ways builds only quick
+  steps again. The same goes for opening the document again in the other state. What was put away longest ago goes first. On a part of
+  147 features a change near its start took 91 s, and then 0.1 to 0.2 s each way. A quick step keeps one result, and so do sketches,
+  imports, and every step where no clock is set: see [MCP.md](MCP.md#keeping-whats-built-between-sessions).
+- **Saved steps, measured** on 2026-12-26 on a part of 147 features, one thread on a busy desktop computer, natively. 41 of its
+  steps took over 200 ms, 107 of its 109 s. Their bytes are 35 MB together, 33 KB to 1.9 MB each, as each holds the whole of the bodies
+  it changed. Writing one takes up to 0.9 s, most of it checking the bodies, and all of them 13 s. With them the rebuild takes 0.4 s
+  if the quick steps are saved too. `document_open` with only those 41 takes 7.3 s in place of 125 s, nearly all of it the quick steps
+  and measuring the part for the summary, which isn't saved. `cargo run --release -p coreshape-document --example saved_steps --
+  document.json --each` gives this for any document, and compares what comes out to the last bit.
+- **The same in WebAssembly,** in Node 22 on the same busy computer, on 2026-12-26, with `set_clock` set. The memory is what the engine
+  has grown to, as it never shrinks:
+
+  | | Time | Memory |
+  |---|---|---|
+  | `document_open` without offers | 113 to 139 s | 598 MB |
+  | with the 48 steps over 200 ms on offer, 35.5 MB | 9.7 s | 110 MB |
+  | with all 94 on offer, 36 MB | 8.5 s | 104 MB |
+  | a change near the start, opened without offers | about 130 s | 1,180 MB |
+  | the same, opened with offers | about 120 to 130 s | 690 to 700 MB |
+  | `saved_step`, one | 0.2 to 0.3 s in the middle, 0.8 to 1.8 s for the largest | |
+  | all 94, in the engine that built them | 15 s | from 598 to 707 MB |
+
+  Most of what a built step takes is what its fitted surfaces worked out while it was built, which stays with them: 582 MB are in use
+  after building everything, and 97 MB with the same results from bytes. That's why going back after that change took 4 to 6 s, most of it
+  measuring the part, if the document was opened with offers, but 91 s if it was built: one state's results alone come to more than the
+  200 MB for earlier ones. With `set_earlier_limit(600000000)` it took 4 s then too, and the memory came to the same 1,180 MB, as
+  a rebuild holds both states for a while anyway.
+- **A saved step from another computer** is taken if the build and the kind of processor are the same. A native program takes its sines
+  from the system it runs on, so two computers can differ in the last bit there. WebAssembly brings its own.
 - **A face name is stable but not unique.** No feature renames a face, but a name means every face that has it:
   a pattern or mirror copy has the same name as its original, even in a different plane; all the faces of one fillet or chamfer
   feature share a name; a whole circle's wall is two faces under one name; and a later cut leaves pieces under one name. Offset

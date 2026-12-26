@@ -68,6 +68,54 @@ coreshape::progress::set_hook(|p| {
 The kernel has no clock, as WebAssembly in a browser can't read one, so it doesn't throttle by time: whole percents keep it
 to about a hundred calls a stage. `coreshape::progress::clear()` stops it.
 
+## Keeping what's built between sessions
+
+An app that uses `Session` directly can keep what took long to build as bytes, and give them back before the document is
+opened again. The bytes are a cache and never needed for a right result: any that are damaged, cut off, or from another build
+or kind of machine are refused or passed over, and the document is built as if they weren't there.
+
+**Imports.** `Session::saved_import(feature, mesh_of)` gives a built STEP import as bytes, `offer_saved_import(&bytes)` takes
+them before `document_open`, and `import_sources()` says where each import's parts came from.
+
+**Steps.** Any other feature that makes or changes bodies can be kept the same way:
+
+- `set_build(name)`, once at the start, names the program's build. It has to be another name whenever anything in the program
+  is, so the SHA-256 of the `.wasm` is a good one. Without it no step can be saved or offered, and no time goes into working
+  out what steps go by, which takes the SHA-256 of an import's text. What was built before can be saved after the next rebuild.
+- `coreshape_mcp::set_clock(f)`, once on the thread that calls the tools, where `f: fn() -> f64` gives milliseconds from any
+  start, as `performance.now()` does. Only WebAssembly in a browser needs it, and without it there `ms` is left out, and slow
+  steps' earlier results aren't kept for [going back to](KNOWN_LIMITS.md#documents).
+- `offer_saved_step(bytes: Vec<u8>) -> Result<StepHeader, SavedError>`, any number of times before `document_open`. It looks
+  at the first bytes only, and gives the `feature`, `key` and `ms` they're for. A step whose key is the same is taken from them.
+  They're for the document opened next, and stay with it: every Part Studio can take each of them once, when it's first built,
+  when a rollback bar is moved down, or when a change makes a step what one is for. The Part Studios share the bytes, and what
+  one has taken is let go of once the others have too.
+- What isn't taken goes at the next `document_open` or `document_new`. `drop_saved_offers()` lets go of all of it sooner, which
+  gives its memory back.
+- If `document_open` fails, the document that was open stays, with the offers it had, and those made since are let go of, saved
+  imports too: they were for the one that couldn't be opened. Offer them again before trying again.
+- `step_sources() -> Vec<StepSource>` lists each built step of the Part Studio being worked on, sketches too. Each one's
+  `json()` is one of these:
+
+```json
+{"feature": 4, "key": "9f2c…", "ms": 812.402, "bytes": 51234, "from": "built"}
+{"feature": 1, "ms": 0.310, "from": "no", "why": "a sketch isn't saved, as it's quick to solve"}
+```
+
+- `from` is `saved` for a step taken from bytes, `built`, or `no` for one that can't be saved. `ms` is what it took to build,
+  in whichever session that was. `bytes` is there once it has been written or read.
+- `saved_step(feature: FeatureId) -> Result<Vec<u8>, SavedError>` writes one. It checks each body first, and reads what it
+  wrote back to compare, so it takes longer than reading does.
+
+A `key` is a SHA-256 of everything the result depends on, the build and the kind of machine included, so bytes can be kept
+under it, and those whose key no Part Studio's `step_sources` has any more thrown away. In the opened document a step from bytes is
+`reused`.
+
+**Earlier results.** Slow steps keep the last results they had in memory, for [going back to](KNOWN_LIMITS.md#documents).
+`set_earlier_limit(bytes: usize)` says how much each Part Studio may take for them beyond its present results: 200 MB
+(`EARLIER_LIMIT`) until it's called, and 0 keeps none. What's over a lower limit is let go of at once. It holds for documents
+and Part Studios opened later too.
+
 ## Several bodies
 
 A body is a part, as in Onshape: one connected solid. A feature acts on all of them unless it lists `"bodies": ["f3.2"]`, and leaves alone any it doesn't reach. `"mode": "new_body"` makes parts that stay separate, and `import_step` with that mode makes one for each solid in the file. `transform`, `delete_bodies` and `boolean` are features too. `bodies_list` gives the names, and `render` tints each body differently unless told otherwise with `colors`, and takes `body` to show just one. `app_set` keeps data for an app with a feature or the document, without touching the model. See the format guide for the details.

@@ -159,6 +159,8 @@ impl Session {
         self.swap_studio();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&mut self.project)));
         self.swap_studio();
+        // There can be new ones.
+        self.settle();
         match result {
             Ok(value) => value,
             Err(cause) => std::panic::resume_unwind(cause),
@@ -169,6 +171,17 @@ impl Session {
         let studio = self.studio;
         if let Ok(slot) = self.project.studio_mut(studio) {
             std::mem::swap(&mut self.doc, slot);
+        }
+    }
+
+    /// Does something to every Part Studio, but not to the empty stand-in for the one being worked on.
+    pub(super) fn each_studio(&mut self, mut work: impl FnMut(&mut Document)) {
+        work(&mut self.doc);
+        let studio = self.studio;
+        for tab in self.project.tabs.iter_mut().filter(|t| t.id != studio) {
+            if let TabContent::PartStudio(doc) = &mut tab.content {
+                work(doc);
+            }
         }
     }
 
@@ -187,7 +200,7 @@ impl Session {
     /// Replaces everything with this project. Each of its Part Studios keeps what the old one with its id built for the
     /// features it has too, unchanged, so opening a document again builds only what differs. Everything else of the old
     /// project is let go of before anything is built, as a large import and a second copy of it may not fit together.
-    pub(super) fn replace_project(&mut self, mut project: Project) {
+    pub(super) fn replace_project(&mut self, mut project: Project, offers: Offers) {
         // There's always a Part Studio to work on.
         let first = project.tabs.iter().find(|t| matches!(t.content, TabContent::PartStudio(_))).map(|t| t.id);
         let studio = first.unwrap_or_else(|| project.add_studio("Part Studio 1"));
@@ -197,14 +210,8 @@ impl Session {
         self.outcome = None;
         for tab in self.project.tabs.iter_mut() {
             if let (TabContent::PartStudio(doc), Ok(was)) = (&mut tab.content, old.studio_mut(tab.id)) {
+                doc.set_earlier_limit(self.earlier_limit);
                 doc.keep_built_from(std::mem::take(was));
-            }
-        }
-        // Whichever tab they're of, and each goes only by its text and its feature's id.
-        let offers = std::mem::take(&mut self.offers);
-        for tab in self.project.tabs.iter_mut() {
-            if let TabContent::PartStudio(doc) = &mut tab.content {
-                offers.iter().for_each(|o| doc.offer_import(o.clone()));
             }
         }
         drop(old);
@@ -212,6 +219,12 @@ impl Session {
         self.studio = studio;
         self.active = studio;
         self.swap_studio();
+        // Whichever tab they're of: an import goes only by its text and its feature's id, and a step by its key.
+        self.each_studio(|doc| {
+            offers.imports.iter().for_each(|o| doc.offer_import(o.clone()));
+            offers.steps.iter().for_each(|o| doc.offer_step(o.clone()));
+        });
+        self.settle();
         self.forget_unheld();
     }
 
@@ -375,6 +388,7 @@ impl Session {
                     "part_studio" => {
                         let id = self.project.add_studio(given.unwrap_or(&format!("Part Studio {count}")));
                         self.work_on_studio(id)?;
+                        self.settle();
                         id
                     }
                     "assembly" => self.project.add_assembly(given.unwrap_or(&format!("Assembly {count}"))),
