@@ -530,8 +530,19 @@ These move a body's surfaces, so they are exact.
 - **Past the distance of a concave edge moving in, or a convex one moving out, edges stay sharp,** meeting further along. There are no rounded joins, so the result isn't the set of points at that distance, only what's inside the moved faces.
 - **A free-form or swept spline face moves exactly.** Its offset isn't a spline, so it isn't stored as one: the surface is the patch plus a distance, and the distance to it is the distance to the patch less that one. Checked on a vase, by a one-dimensional integral from its own profile, at offsets from 0.25 to 3: 6152.276608 against 6152.276661 at 0.75, and 12447.1833 against 12447.1844 at 3. On a spline sphere, 5575.279763 against 5575.279763.
 - **Past the end of a free-form face, a moved surface carries on along its tangent.** An outward offset of a part with caps needs that, as a side has to reach a cap that has moved away from it, and the true offset of the side isn't defined there. The extended part is a ruled surface and not a continuation of the curvature.
-- **A shell or offset of such a loft with a side edge rounded is refused where the fillet's radius is above the wall's
-  thickness,** with "a face only partly gives way". What's left of the fillet would end partway along an edge.
+- **A fillet that narrows to nothing is moved by rounding its edge again, since 2026-12-25.** An offset or shell of a loft
+  from a rectangle to a circle with a side edge rounded was refused wherever the radius was above the wall's thickness, with
+  "a face only partly gives way". Moved in, the two walls run smooth into each other lower down than before, so what's left
+  of the fillet ends partway along an edge, where moving faces can't follow it. Now such a fillet is taken off, the part
+  moved without it, and the edge rounded by the radius that's left (`reblend.rs`). Only a fillet between two walls that move
+  as it does, with one radius all along, is taken this way, and only where moving the faces fails. All 81 combinations tried
+  work: three sizes, radii 1, 2 and 4, walls of 1, 1.5 and 3, and neither, one or both ends open. The walls' thickness was
+  checked with a test's own distances to the outside's mesh. Still refused:
+  - **Opening a face whose rim is rounded.** The face runs smoothly into the fillet, which leaves no edge for the wall to end
+    at. The refusal says to shell first and round the edge afterwards, by less than the wall's thickness. That worked in all
+    36 cases tried with a radius below the wall's thickness, and in none with one above it.
+  - **Some closed shells with the round end's rim filleted,** 16 of the 27 tried: the fillet there is four faces in a ring,
+    which are given up together or not at all.
 - **An offset or shell of a loft whose side edges go from sharp to smooth is right, since 2026-12-23.** The `nozzle` demo's
   loft, rectangle through circle to ellipse, taken out 0.25, used to come out with a volume of 84101.7, 1% high, and
   shelling a square-to-round duct was refused. Toward the round end the moved side faces come near tangent, and a point on
@@ -790,6 +801,20 @@ them out; OpenCASCADE reads it as valid and makes the volume 1.2e-6 more, off th
   part that stops short of every face, which would leave a sealed hollow, is refused.
 - **Callouts are as made.** A later feature that moves the part, or fills the hole, doesn't change what `holes` says.
 - **Not built:** holes placed by position on a face that's round but not a cylinder, and callouts in inches.
+
+## Gears
+
+- **What there is:** spur and helical gears, outside and in a ring. There's no rack, bevel gear, worm or double helical gear
+  (two gears of opposite hands, one on the other, make that), no tip relief, crowning or chamfers, and no strength calculation.
+- **Flanks and feet are fitted,** within 5e-8 mm of the true curves, and a helical gear's faces within 5e-8 mm more. The tests hold
+  flanks to the definition of an involute at 201 places along each.
+- **The feet** of outside teeth are a rack's, not those of a gear shaper's cutter, which differ a little. A ring's are arcs. A
+  ring's own undercut by its cutter isn't modelled, and nothing checks whether a planet can be put in from the side.
+- **Two gears aren't checked against each other** when they're made: `interference_check` finds what overlaps. `center_distance` from
+  `gears_list` leaves only the backlashes between the flanks. With shifts that add up to more than 0, tips come nearer the other
+  gear's floors than usual, as nothing shortens the teeth for that: give a smaller `addendum`.
+- **A ring that meshes with a gear of other than the default sizes,** a longer `addendum` or a sharper rack, can touch its feet
+  with its default addendum.
 
 ## Sheet metal
 

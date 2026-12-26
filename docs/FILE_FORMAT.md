@@ -46,6 +46,7 @@ are named by the feature that made them:
 | `f2:wall.0` | The walls an extrude swept from the edges of the first face in its `faces`: see [below](#extruding-faces) |
 | `f2:inner.side.3`, `f2:start_of.side.0`, `f2:end_of.side.4` | A thin wall's side to the left of segment 3, and the ends of a wall along an open curve: see [Thin walls](#thin-walls) |
 | `f2:bore.7`, `f2:cbore.7`, `f2:cbore_floor.7`, `f2:csink.7`, `f2:tip.7`, `f2:floor.7`, `f2:top.7` | The faces of hole 7 of a hole feature: see [Holes](#holes) |
+| `f2:tip`, `f2:bore`, `f2:rim`, `f2:left.3`, `f2:right.3`, `f2:left_foot.3`, `f2:right_foot.3`, `f2:root.3` | A gear's faces, those with a number by tooth, from 1: see [Gears](#gears) |
 
 Segments number from 0 in drawing order. A rectangle runs bottom, right, top, left. Both halves of a
 circle are segment 0. Primitives are built by the same sweeps, so `f2:end` is the top of a box.
@@ -90,7 +91,7 @@ Common fields: `id`, `name`, `suppressed` (default false), `bodies` (default all
 | `helix` | `sketch`, `pitch` (how far along the axis one turn goes), `turns`, `point` (default origin) and `axis` (default +z) for the axis, or `axis` alone naming any [line](#planes), which it then follows, `left_handed` (default false), `mode`. The sketch can hold the axis, for a spring or a thread, or lie across it, for a twisted bar |
 | `solid` | `shape`, its dimensions, `at` (default XY), `mode` |
 | `pattern` | `of` (feature ids, which can be other patterns and mirrors; leave out for the whole body), and `direction`, `count`, `spacing`, or `center` (default origin), `axis` (default +z), `count`, `degrees` (default 360). `count` includes the original. `direction` is `[x, y, z]` or any [line](#planes), whose direction it takes, and `axis` is `[x, y, z]` through `center`, or a line, which gives the center too, so there's no `center` with one: `{"axis": {"axis_of": "f4:side.0"}, "count": 6}` goes round a boss. A circular pattern turns right-handed about the axis's direction |
-| `mirror` | `of` (as above), and `plane`, any [plane](#planes), or `point` (default origin) and `normal` |
+| `mirror` | `of` (as above), and `plane`, any [plane](#planes), or `point` (default origin) and `normal`. Copies of features act on the bodies that the feature they're of acts on, for a pattern too, unless this one has `bodies` of its own |
 | `fillet` | `edges`, `radius`, `propagate` (default true: follow tangent neighbours) |
 | `chamfer` | `edges`, `distance`, `propagate` (default true: follow tangent neighbours) |
 | `fillet_radii` | `sets`: a list of `{"edges": ..., "radius": r}`, or `{"edges": ..., "along": [{"at": 0, "radius": 2}, {"at": 1, "radius": 5}], "start": [x, y, z]}` for a radius going in straight lines between places along the chain of edges, from 0 to 1, measured from the end nearest `start`, or without one from the end with the lowest x, then y, then z. Round a closed chain, such as a whole rim, it's measured from the point nearest `start`, or the lowest, the way the chain runs, and goes on from the last place back to the first. Different radii can meet at a corner: see [KNOWN_LIMITS.md](KNOWN_LIMITS.md#fillets-and-chamfers) |
@@ -106,6 +107,7 @@ Common fields: `id`, `name`, `suppressed` (default false), `bodies` (default all
 | `sew` | `tolerance` (default 1e-6), and the `bodies` to join, by default every sheet. See [Sheets](#sheets) |
 | `rib` | `sketch`, holding open curves; `thickness`; `direction`, `parallel` (the default) or `normal`; `flip` (default false); `extend` (default true). A wall along each curve that runs until it meets the parts the rib acts on, and joins them: see [Ribs](#ribs) |
 | `hole` | Where: `sketch`, a constrained sketch, with `points` naming its points as constraints do (`"7"`, `"9.center"`), or without them every point in it; or `plane`, any [plane](#planes), with `points` as `[x, y]` in its coordinates; or `face`, a cylinder's, with `points` as `[along, degrees]`. What: `style` (`simple`, the default, `counterbore`, `countersink`, `spot_face` or `counterdrill`), `size` (`"M1.6"` to `"M36"`, or `{"metric": "screw_d"}` for one from an expression, `"#0"` to `"2"` in inches, `"1/4-20 UNC"`, `"1/4 NPT"`, `"G 1/4"`, `"Rp 1/4"`), `fit` (`close`, `normal` or `loose`), `tapped`, `diameter`, `cbore_diameter`, `cbore_depth`, `csink_diameter`, `csink_angle`, `tip_angle`. How deep: `end` (`blind`, the default, with `depth`, `through_all`, `up_to_next`, or `{"type": "up_to_face"}`, `up_to_part` or `up_to_vertex` as an extrude's). And `from_sketch` and `opposite` (both default false). Cuts a hole at each point, from the parts it acts on: see [Holes](#holes) |
+| `gear` | `module`, `teeth` and `width`, and what else a gear takes, spur or helical, outside or in a ring: see [Gears](#gears) |
 | `split` | What cuts: `plane`, any [plane](#planes); `face`, a face's name or key, cutting along the whole surface it's on, as far as that goes: a plane, facing out of its part as the face does, a cylinder, cone, sphere or ring-shaped torus, an extruded or turned curve, carried on along the curve's end tangents and past the part, or a free-form face, as far as the face itself goes; or `tool`, a part's name, a solid or a sheet. And `keep_tool` (default true). Each part it acts on, those it names or any it reaches, sheets too, comes apart into pieces that are parts of their own. The piece in front of the plane or a sheet, the way its faces face (for a face, out of its part), or inside the round surface or the solid, keeps the part's name, and the others are new parts named for the split (`f9`, `f9.1`, ...). The cut faces are named for the split: `start` along a plane, and `side.N` along any other face; by a part, they keep that part's names. A part it names but doesn't cut through is refused, and so is a split that cuts nothing, a sheet that ends inside a part, which would only slit it, one that leaves a part in one piece, and a sheet that only slits another sheet. A sheet split along a sheet goes into the pieces in front of it, the way its faces face, which keep the name, and those behind it |
 | `trim` | What cuts: `tool`, the name of a solid or a sheet, like `"f3"`, and for a sheet that stops short, `extend` (default false), which carries it on past its boundary as far as it takes to cut right across, leaving the tool itself as it is; or `plane`, any [plane](#planes), or `point` and `normal`, a plane as numbers, or `sketch`, whose regions cut straight through along its normal. And `keep`: `outside` (the default), `inside` or `both`. Acts on the `bodies` it names, by default every sheet. See [Sheets](#sheets) |
 | `extend` | `edges` of a sheet's boundary, as a fillet picks them, and one of `distance`, `up_to_face` (a face's name or key, or any [plane](#planes)) or `up_to_part` (a part's name, a solid or a sheet). Moves them along the sheet's surface: out, or in if the distance is negative. Edges between two faces don't count, so a whole face can be picked. See [Sheets](#sheets) |
@@ -673,7 +675,14 @@ parts it acts on.
   of the hole's top has to be on one side of it, and it isn't cut from the part it goes up to. If that's where the material ends, the
   callout says `through`.
 - **Names.** Holes are numbered by their point's entity id when the feature takes every point of a sketch, so that deleting
-  one doesn't renumber the others, and otherwise by their place in `points`. Hole 7's faces are `bore.7` (its own diameter),
+  one doesn't renumber the others, and otherwise by their place in `points`, from 0, as first given.
+  When an edit changes `points`, the holes that stay keep their numbers, and a new one gets a number that none has had. The feature
+  then says so itself: `numbers` is `{"1": 0, "3": 2}` for a sketch's points, those that have gone among them, in case they come
+  back. For points on a plane or a cylinder it's a list, one for each point, and `gone` has the others, as
+  `{"at": [30, 10], "number": 1}`. There, a point with other coordinates is the same hole moved if the list is as long as it was, and
+  a new hole otherwise. An app that keeps features itself has to keep these two fields. An edit that leaves both
+  out carries the numbers over. One that gives either is taken as it says, and `null` stands for none, which is how to take an edit
+  back exactly. Neither is written while the numbers are only the holes' places in the list. Hole 7's faces are `bore.7` (its own diameter),
   `cbore.7` and `cbore_floor.7` (a spot face's too, and a counterdrill's wall), `csink.7` (its cone, and the cylinder carried back
   from it, or a counterdrill's cone), `tip.7` (a drill point),
   `floor.7` (a flat bottom, or the end of one that goes up to something) and `top.7` (the end of the top carried back, which shows only where something stands over the
@@ -780,6 +789,76 @@ have to be given.
 | 2 | 11 | 57 | 56.5 |
 
 NPT's drills are those for tapping without reaming first; G's and Rp's are ISO 2306's tables 5 and 6.
+
+## Gears
+
+```json
+{"type": "gear", "module": 1, "teeth": 24, "width": 8}
+{"type": "gear", "plane": "f1:end", "center": ["a / 2", 0], "module": "m", "teeth": "z", "width": "b", "backlash": 0.05,
+ "helix_angle": 15, "hand": "left", "bore": 5, "phase": "180 / z", "mode": "new_body"}
+{"type": "gear", "module": 1, "teeth": 48, "width": 8, "internal": true, "rim": 3}
+```
+
+A gear with involute teeth. Every number can be an expression.
+
+| Field | Default | What |
+|---|---|---|
+| `plane` | `"top"` | Any [plane](#planes), as a hole's. The teeth start on it and go along its normal |
+| `center` | `[0, 0]` | The axis, in the plane's coordinates |
+| `module` | needed | In mm. For a helical gear it's square to the teeth |
+| `teeth` | needed | A whole number, 3 to 500 |
+| `width` | needed | In mm, along the axis |
+| `pressure_angle` | 20 | In degrees, 10 to 35, square to the teeth as the module is |
+| `profile_shift` | 0 | In modules, -3 to 3. In a ring, above 0 moves the teeth outward, so a ring and a planet with the same shift stay as far apart as without |
+| `backlash` | 0 | In mm: how much thinner each tooth of this gear is along the pitch circle. A pair's play is the sum of both gears' |
+| `helix_angle` | 0 | In degrees at the pitch circle, 0 to 45 |
+| `hand` | `"right"` | Or `"left"`. Two outside gears in mesh have opposite hands, and a ring and its planet the same |
+| `addendum` | 1, or in a ring what's below | In modules |
+| `dedendum` | 1.25 | In modules |
+| `root_fillet` | 0.38 modules, or 0.3 in a ring, or as much as fits | In mm. For an outside gear, it's the rounding of the rack that cuts it |
+| `bore` | none | A diameter, for an outside gear |
+| `internal` | false | A ring with its teeth inside. It takes one of the next two |
+| `outer_diameter` | | The ring's |
+| `rim` | | How thick the ring is outside its root circle |
+| `phase` | 0 | In degrees, counterclockwise about the plane's normal, also with `opposite` |
+| `opposite` | false | Goes against the plane's normal |
+| `mode` | `"add"` | `add`, `remove`, `intersect` or `new_body` |
+
+- **Outside teeth are what a rack cuts,** rolling round the gear: involute flanks, and feet as the rack's rounded tips leave
+  them. Few teeth are undercut, below 17 or so at 20 degrees, and the step's `notes` say which `profile_shift` avoids it.
+- **A ring's teeth** have an arc at each side of the gaps' floors. A whole module of `addendum` would run into the feet of a
+  gear that meshes with it, so the default is as much as clears one with the default sizes: 0.836 for 48 teeth, and at most 1.
+- **How close it is.** Flanks and feet are fitted within 5e-8 mm of the true curves, and a helical gear's faces within
+  5e-8 mm more. Tips, floors, bore and rim are exact cylinders.
+
+### Phase
+
+At phase 0 the middle of **tooth 1** is on the plane's x axis from the center, and for a ring the middle of **gap 1**. Tooth or
+gap k is at `phase + (k - 1) * 360 / teeth`. For a pair on one plane, with `d` the direction in degrees from the first one's
+center to the second's:
+
+- Two outside gears: `p2 = d + 180 + ((d - p1) * z1 - 180) / z2`
+- A planet `p` in a ring `r`, `d` from the ring's center: `pp = d - (d - pr) * zr / zp`, or the ring's from the planet's,
+  `pr = d - (d - pp) * zp / zr`
+
+They share the play evenly on both sides, and hold for any teeth, shifts and `d`. Turning the first gear by `t` turns the second by
+`-t * z1 / z2`, and a planet by `t * zr / zp`. In a planetary set each planet's phase comes from the sun's, and the ring's from
+any one planet's, with planets where `(zs + zr) * angle / 360` is a whole number.
+
+The centers are `m * (z1 + z2) / 2 / cos(helix)` apart, or `m * (zr - zp) / 2 / cos(helix)` in a ring, for shifts that add up to
+0, or in a ring are the same. For others MCP's `gears_list` works the distance out with `pair`, and in Rust `GearCallout::meshing` does.
+
+### A gear's faces
+
+`f1:start`, on the plane, `f1:end`, `f1:tip`, all the tips together, `f1:bore` and `f1:rim` are the same for any number of
+teeth. By tooth, from 1, there are the flanks `f1:left.3` and `f1:right.3`, seen with the plane's normal toward you and the
+tooth's tip up, their feet `f1:left_foot.3` and `f1:right_foot.3`, and `f1:root.3`, the floor of the gap after tooth 3
+counterclockwise. In a ring, gap 3 comes after tooth 3. One tooth's tip alone is `f1:tip@f1.3`. A helical gear's teeth that
+wind on past half a turn are in several faces: the ones after the first are `f1:left.3@f1.1` and so on, and a tip's number goes up by
+the number of teeth.
+
+The outcome's `gears` list each gear, and each copy of one, with its numbers, center, axis, and the direction of tooth 1, where
+they are after moves and mirrors. A mirror image has the other hand, and a scaled gear isn't listed.
 
 ## Sheets
 
