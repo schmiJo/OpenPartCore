@@ -348,12 +348,16 @@ impl Kept {
         let mut list = self.list.lock().unwrap_or_else(PoisonError::into_inner);
         // Many are of surfaces that are gone by now, and one can be on the list twice.
         let mut there: Vec<Arc<Slot>> = list.iter().filter_map(Weak::upgrade).collect();
-        there.sort_by_key(|s| (s.used.load(Ordering::Relaxed), Arc::as_ptr(s) as usize));
+        there.sort_by_key(|s| Arc::as_ptr(s) as usize);
         there.dedup_by(|a, b| Arc::ptr_eq(a, b));
-        let mut sum: usize = there.iter().map(|s| s.bytes.load(Ordering::Relaxed)).sum();
+        // Other threads go on using them and adding to them, so each is asked just once when that last was and how big it is.
+        // Asked again, they'd have no order to be in, and more could come off the sum than went into it.
+        there.sort_by_cached_key(|s| s.used.load(Ordering::Relaxed));
+        let bytes: Vec<usize> = there.iter().map(|s| s.bytes.load(Ordering::Relaxed)).collect();
+        let mut sum: usize = bytes.iter().sum();
         let mut go = 0;
         while sum > most / 8 * 7 && go + 1 < there.len() {
-            sum -= there[go].bytes.load(Ordering::Relaxed);
+            sum -= bytes[go];
             go += 1;
         }
         *list = there[go..].iter().map(Arc::downgrade).collect();
@@ -3104,5 +3108,32 @@ mod tests {
                 }
             });
         }
+    }
+
+    /// Which leaves were wanted last goes on changing while it's worked out which to let go of, and that has to be no trouble.
+    #[test]
+    fn leaves_can_be_wanted_while_others_are_let_go_of() {
+        let patches: Vec<Patch> = (0..40).map(|_| wavy()).collect();
+        let cells: Vec<&BezierCell> = patches.iter().flat_map(|p| &p.cells).collect();
+        for c in &cells {
+            c.leaves();
+        }
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for k in 0..3 {
+                let (cells, done) = (&cells, &done);
+                scope.spawn(move || {
+                    let mut i = k;
+                    while !done.load(Ordering::Relaxed) {
+                        i = (i * 7 + 3) % cells.len();
+                        KEPT.made.fetch_add(1, Ordering::Relaxed);
+                        cells[i].leaves();
+                    }
+                });
+            }
+            let went = std::panic::catch_unwind(|| (0..3000).for_each(|_| KEPT.let_go(usize::MAX)));
+            done.store(true, Ordering::Relaxed);
+            assert!(went.is_ok());
+        });
     }
 }
