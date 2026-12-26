@@ -83,12 +83,26 @@ impl<T: Midpoint> Grid<T> {
     }
 }
 
+/// A grid of coefficients held somewhere else.
+#[derive(Clone, Copy)]
+struct View<'a> {
+    r: usize,
+    c: usize,
+    a: &'a [f64],
+}
+
 impl Grid<f64> {
+    fn view(&self) -> View<'_> {
+        View { r: self.r, c: self.c, a: &self.a }
+    }
+}
+
+impl View<'_> {
     /// The value at the middle of the box.
     fn center_value(&self) -> f64 {
         let (r, c) = (self.r, self.c);
-        let mut line = vec![0.0; r];
-        let mut work = vec![0.0; c];
+        let (mut line, mut work) = ([0.0; MOST_LINES], [0.0; MOST_LINES]);
+        let (line, work) = (&mut line[..r], &mut work[..c]);
         for (i, out) in line.iter_mut().enumerate() {
             work.copy_from_slice(&self.a[i * c..(i + 1) * c]);
             for level in (1..c).rev() {
@@ -118,22 +132,14 @@ impl Grid<f64> {
         if degree < 1.0 {
             return (0.0, 0.0);
         }
-        for i in 0..r {
-            for j in 0..c {
-                let next = if along_t {
-                    if j + 1 >= c {
-                        continue;
-                    }
-                    self.a[i * c + j + 1]
-                } else {
-                    if i + 1 >= r {
-                        continue;
-                    }
-                    self.a[(i + 1) * c + j]
-                };
-                let d = (next - self.a[i * c + j]) * degree;
-                lo = lo.min(d);
-                hi = hi.max(d);
+        // From each coefficient to the next along the way, all taken in any order, as only the least and most count.
+        let step = if along_t { 1 } else { c };
+        for line in self.a.chunks_exact(c).take(if along_t { r } else { 1 }) {
+            let line = if along_t { line } else { self.a };
+            for (from, next) in line.iter().zip(&line[step..]) {
+                let d = (next - from) * degree;
+                lo = if d < lo { d } else { lo };
+                hi = if d > hi { d } else { hi };
             }
         }
         (lo, hi)
@@ -149,7 +155,7 @@ struct Slopes {
 }
 
 impl Slopes {
-    fn of(gs: &Grid, gt: &Grid) -> Slopes {
+    fn of(gs: View, gt: View) -> Slopes {
         Slopes { a: gs.slope(false), b: gs.slope(true), c: gt.slope(false), d: gt.slope(true) }
     }
 
@@ -164,7 +170,7 @@ impl Slopes {
     /// Krawczyk's test: every common root in the box lies in an image of the box worked out from its center,
     /// so an image that misses the box proves there's no root in it. A box right beside the answer gets
     /// settled here in one step, where cutting it up would take many.
-    fn no_root(&self, gs: &Grid, gt: &Grid) -> bool {
+    fn no_root(&self, gs: View, gt: View) -> bool {
         let mid = |r: (f64, f64)| (r.0 + r.1) / 2.0;
         let rad = |r: (f64, f64)| (r.1 - r.0) / 2.0;
         let (ma, mb, mc, md) = (mid(self.a), mid(self.b), mid(self.c), mid(self.d));
@@ -191,6 +197,132 @@ fn binomial(n: usize, k: usize) -> f64 {
         out = out * (n - i) as f64 / (i + 1) as f64;
     }
     out
+}
+
+/// One of a leaf's two stationary polynomials for any point `p`, whose coefficients are `c[i] - p . v[i]`. The vectors are
+/// held by coordinate, as a search works a whole table out at once, and most tables it meets only to find they have one sign.
+struct Table {
+    r: usize,
+    c: usize,
+    constant: Vec<f64>,
+    x: Vec<f64>,
+    y: Vec<f64>,
+    z: Vec<f64>,
+}
+
+impl Table {
+    fn new(cs: &Grid, vs: &Grid<Vec3>) -> Table {
+        let part = |f: fn(&Vec3) -> f64| vs.a.iter().map(f).collect();
+        Table { r: cs.r, c: cs.c, constant: cs.a.clone(), x: part(|v| v.x), y: part(|v| v.y), z: part(|v| v.z) }
+    }
+
+    fn len(&self) -> usize {
+        self.constant.len()
+    }
+
+    /// Whether the polynomial's coefficients for a point are all of one sign, stopping as soon as that's known not to be.
+    fn one_sign(&self, p: Vec3) -> bool {
+        const AT_ONCE: usize = 8;
+        let n = self.len();
+        let (c, x, y, z) = (&self.constant[..n], &self.x[..n], &self.y[..n], &self.z[..n]);
+        let (mut above, mut below) = (true, true);
+        let mut from = 0;
+        while from < n {
+            let to = (from + AT_ONCE).min(n);
+            for i in from..to {
+                let g = c[i] - (p.x * x[i] + p.y * y[i] + p.z * z[i]);
+                above &= g > 0.0;
+                below &= g < 0.0;
+            }
+            if !above && !below {
+                return false;
+            }
+            from = to;
+        }
+        true
+    }
+
+    /// Adds the polynomial's coefficients for a point to a list.
+    fn put(&self, p: Vec3, out: &mut Vec<f64>) {
+        out.extend(self.constant.iter().zip(&self.x).zip(&self.y).zip(&self.z).map(|(((c, x), y), z)| c - (p.x * x + p.y * y + p.z * z)));
+    }
+}
+
+/// What's needed to tell quickly, for most points, that one of the stationary polynomials has one sign over a piece of a
+/// surface: about a point `at` on the piece, its coefficients for `at + r` are `a[i] - r . v[i]`, and here are the least and
+/// the most `a[i]`, the mean `v[i]`, and how far any `v[i]` is from that mean.
+struct Lean {
+    at: Vec3,
+    mean: Vec3,
+    spread: f64,
+    least: f64,
+    most: f64,
+    /// The largest `c[i]` and `v[i]`, which is what rounding goes by.
+    sizes: (f64, f64),
+}
+
+impl Lean {
+    fn new(at: Vec3, cs: &[f64], vs: &[Vec3]) -> Lean {
+        let mean = vs.iter().fold(Vec3::ZERO, |sum, v| sum + *v) / vs.len() as f64;
+        let mut out = Lean { at, mean, spread: 0.0, least: f64::INFINITY, most: f64::NEG_INFINITY, sizes: (0.0, 0.0) };
+        for (c, v) in cs.iter().zip(vs) {
+            let a = c - at.dot(*v);
+            out.spread = out.spread.max((*v - mean).norm());
+            out.least = out.least.min(a);
+            out.most = out.most.max(a);
+            out.sizes = (out.sizes.0.max(c.abs()), out.sizes.1.max(v.norm()));
+        }
+        out
+    }
+
+    /// True only if all the coefficients for this point have one sign, by more than rounding could make up for: both here,
+    /// and in what working them all out would give, on this piece or any piece of it.
+    fn one_sign(&self, p: Vec3) -> bool {
+        let r = p - self.at;
+        let far = r.norm();
+        let along = r.dot(self.mean);
+        let room = far * self.spread + 1e-13 * (self.sizes.0 + (self.at.norm() + far) * self.sizes.1);
+        self.least - along > room || along - self.most > room
+    }
+}
+
+/// The boxes a closest-point search still has to look at, last in first out. Each one's two grids of coefficients are kept
+/// one after the other in one list, so that a search takes no new memory for each box it cuts in two.
+#[derive(Default)]
+struct Waiting {
+    boxes: Vec<(f64, f64, f64, f64, u32)>,
+    coefficients: Vec<f64>,
+}
+
+/// More rows or columns than any stationary polynomial has: at the highest degree, it's of three times that degree.
+const MOST_LINES: usize = 3 * MAX_DEGREE + 1;
+
+/// Halves a grid of `r` by `c` coefficients in `s`, or in `t` if `along_t`, as `Grid::halves` does. The first half takes
+/// the grid's place and the second goes in `right`.
+fn halve(grid: &mut [f64], right: &mut [f64], (r, c): (usize, usize), along_t: bool) {
+    if along_t {
+        for (left, right) in grid.chunks_exact_mut(c).zip(right.chunks_exact_mut(c)) {
+            right.copy_from_slice(left);
+            // Each round gives one more of the first half's coefficients, and leaves one more of the second half's in place.
+            for level in 0..c {
+                left[level] = right[0];
+                for i in 0..c - 1 - level {
+                    right[i] = (right[i] + right[i + 1]) / 2.0;
+                }
+            }
+        }
+        return;
+    }
+    right.copy_from_slice(grid);
+    for level in 0..r {
+        grid[level * c..(level + 1) * c].copy_from_slice(&right[..c]);
+        for i in 0..r - 1 - level {
+            let (a, b) = right[i * c..(i + 2) * c].split_at_mut(c);
+            for (x, y) in a.iter_mut().zip(b) {
+                *x = (*x + *y) / 2.0;
+            }
+        }
+    }
 }
 
 /// Weights for multiplying Bernstein polynomials of degrees `a` and `b`.
@@ -343,10 +475,20 @@ struct Leaf {
     /// axes, and the range of the control points along each, measured from the center.
     axes: [Vec3; 3],
     range: [(f64, f64); 3],
+    along_s: Table,
+    along_t: Table,
+    lean: [Lean; 2],
+}
+
+/// A leaf while it's still being cut down to size, with its coefficients as they were worked out.
+struct Growing {
+    s: (f64, f64),
+    t: (f64, f64),
     cs: Grid,
     vs: Grid<Vec3>,
     ct: Grid,
     vt: Grid<Vec3>,
+    net: Grid<Hom>,
 }
 
 struct BezierCell {
@@ -362,6 +504,7 @@ struct BezierCell {
     center: Vec3,
     levels: u32,
     leaves: OnceLock<Vec<Leaf>>,
+    lean: OnceLock<[Lean; 2]>,
 }
 
 impl BezierCell {
@@ -372,7 +515,7 @@ impl BezierCell {
             lo = lo.min(p);
             hi = hi.max(p);
         }
-        let mut out = BezierCell { u, v, m, n, h, lo, hi, speed: (0.0, 0.0), center: Vec3::ZERO, levels: 3, leaves: OnceLock::new() };
+        let mut out = BezierCell { u, v, m, n, h, lo, hi, speed: (0.0, 0.0), center: Vec3::ZERO, levels: 3, leaves: OnceLock::new(), lean: OnceLock::new() };
         out.center = out.point(0.5, 0.5);
         let (ns, nt, _, _) = out.tangent_numerators();
         let least = out.h.iter().fold(f64::INFINITY, |m, q| m.min(q.w));
@@ -445,63 +588,69 @@ impl BezierCell {
         Stationary { s, cs, vs, t, ct, vt }
     }
 
+    /// True only if one of the stationary polynomials clearly has one sign over the whole cell for this point, so that
+    /// none of its leaves has anything to search. This doesn't need the leaves, which take far longer to make.
+    fn clearly_no_root(&self, p: Vec3) -> bool {
+        let lean = self.lean.get_or_init(|| {
+            let poly = self.stationary();
+            [Lean::new(self.center, &poly.cs, &poly.vs), Lean::new(self.center, &poly.ct, &poly.vt)]
+        });
+        lean.iter().any(|l| l.one_sign(p))
+    }
+
     fn leaves(&self) -> &[Leaf] {
         self.leaves.get_or_init(|| {
             let poly = self.stationary();
             let grid = |(r, c): (usize, usize), a: &[f64]| Grid { r, c, a: a.to_vec() };
             let grid3 = |(r, c): (usize, usize), a: &[Vec3]| Grid { r, c, a: a.to_vec() };
-            let root = Leaf {
+            let mut level = vec![Growing {
                 s: (0.0, 1.0),
                 t: (0.0, 1.0),
-                lo: self.lo,
-                hi: self.hi,
-                center: self.center,
-                axes: [Vec3::X, Vec3::Y, Vec3::Z],
-                range: [(0.0, 0.0); 3],
                 cs: grid(poly.s, &poly.cs),
                 vs: grid3(poly.s, &poly.vs),
                 ct: grid(poly.t, &poly.ct),
                 vt: grid3(poly.t, &poly.vt),
-            };
-            let net = Grid { r: self.m + 1, c: self.n + 1, a: self.h.clone() };
-            let mut level = vec![(root, net)];
+                net: Grid { r: self.m + 1, c: self.n + 1, a: self.h.clone() },
+            }];
             for _ in 0..2 * self.levels {
                 let mut next = Vec::with_capacity(level.len() * 2);
-                for (leaf, net) in level {
-                    // Each way in turn.
-                    let along_t = leaf_along_t(&leaf);
+                for g in level {
+                    // Each way in turn: across whichever side is still longer in its own parameters.
+                    let along_t = g.t.1 - g.t.0 > g.s.1 - g.s.0;
                     let ((n0, n1), (cs0, cs1), (vs0, vs1), (ct0, ct1), (vt0, vt1)) =
-                        (net.halves(along_t), leaf.cs.halves(along_t), leaf.vs.halves(along_t), leaf.ct.halves(along_t), leaf.vt.halves(along_t));
-                    let (ms, mt) = ((leaf.s.0 + leaf.s.1) / 2.0, (leaf.t.0 + leaf.t.1) / 2.0);
-                    let ((s0, t0), (s1, t1)) =
-                        if along_t { ((leaf.s, (leaf.t.0, mt)), (leaf.s, (mt, leaf.t.1))) } else { (((leaf.s.0, ms), leaf.t), ((ms, leaf.s.1), leaf.t)) };
-                    let make = |s: (f64, f64), t: (f64, f64), net: Grid<Hom>, cs, vs, ct, vt| {
-                        let (mut lo, mut hi) = (Vec3::splat(f64::INFINITY), Vec3::splat(f64::NEG_INFINITY));
-                        for q in &net.a {
-                            let x = q.point();
-                            lo = lo.min(x);
-                            hi = hi.max(x);
-                        }
-                        let q = self.local((s.0 + s.1) / 2.0, (t.0 + t.1) / 2.0);
-                        let (x, z) = (q.ds.normalized(), q.ds.cross(q.dt).normalized());
-                        let axes = [x, z.cross(x), z];
-                        let mut range = [(f64::INFINITY, f64::NEG_INFINITY); 3];
-                        for c in &net.a {
-                            let r = c.point() - q.p;
-                            for (axis, span) in axes.iter().zip(range.iter_mut()) {
-                                let along = r.dot(*axis);
-                                *span = (span.0.min(along), span.1.max(along));
-                            }
-                        }
-                        (Leaf { s, t, lo, hi, center: q.p, axes, range, cs, vs, ct, vt }, net)
-                    };
-                    next.push(make(s0, t0, n0, cs0, vs0, ct0, vt0));
-                    next.push(make(s1, t1, n1, cs1, vs1, ct1, vt1));
+                        (g.net.halves(along_t), g.cs.halves(along_t), g.vs.halves(along_t), g.ct.halves(along_t), g.vt.halves(along_t));
+                    let (ms, mt) = ((g.s.0 + g.s.1) / 2.0, (g.t.0 + g.t.1) / 2.0);
+                    let ((s0, t0), (s1, t1)) = if along_t { ((g.s, (g.t.0, mt)), (g.s, (mt, g.t.1))) } else { (((g.s.0, ms), g.t), ((ms, g.s.1), g.t)) };
+                    next.push(Growing { s: s0, t: t0, cs: cs0, vs: vs0, ct: ct0, vt: vt0, net: n0 });
+                    next.push(Growing { s: s1, t: t1, cs: cs1, vs: vs1, ct: ct1, vt: vt1, net: n1 });
                 }
                 level = next;
             }
-            level.into_iter().map(|(leaf, _)| leaf).collect()
+            level.into_iter().map(|g| self.leaf(g)).collect()
         })
+    }
+
+    /// A leaf cut down to size, with its boxes.
+    fn leaf(&self, g: Growing) -> Leaf {
+        let (mut lo, mut hi) = (Vec3::splat(f64::INFINITY), Vec3::splat(f64::NEG_INFINITY));
+        for q in &g.net.a {
+            let x = q.point();
+            lo = lo.min(x);
+            hi = hi.max(x);
+        }
+        let q = self.local((g.s.0 + g.s.1) / 2.0, (g.t.0 + g.t.1) / 2.0);
+        let (x, z) = (q.ds.normalized(), q.ds.cross(q.dt).normalized());
+        let axes = [x, z.cross(x), z];
+        let mut range = [(f64::INFINITY, f64::NEG_INFINITY); 3];
+        for c in &g.net.a {
+            let r = c.point() - q.p;
+            for (axis, span) in axes.iter().zip(range.iter_mut()) {
+                let along = r.dot(*axis);
+                *span = (span.0.min(along), span.1.max(along));
+            }
+        }
+        let lean = [Lean::new(q.p, &g.cs.a, &g.vs.a), Lean::new(q.p, &g.ct.a, &g.vt.a)];
+        Leaf { s: g.s, t: g.t, lo, hi, center: q.p, axes, range, lean, along_s: Table::new(&g.cs, &g.vs), along_t: Table::new(&g.ct, &g.vt) }
     }
 
     fn local(&self, s: f64, t: f64) -> Local {
@@ -631,9 +780,11 @@ impl BezierCell {
 }
 
 impl Leaf {
-    /// A lower bound on the distance from a point to this piece of surface.
-    fn distance(&self, p: Vec3) -> f64 {
-        let flat = box_distance(p, self.lo, self.hi);
+    /// Whether this piece of surface could be nearer to a point than `best`, going by its two boxes.
+    fn could_be_within(&self, p: Vec3, best: f64) -> bool {
+        if !(box_distance(p, self.lo, self.hi) < best) {
+            return false;
+        }
         let r = p - self.center;
         let mut sum = 0.0;
         for (axis, (lo, hi)) in self.axes.iter().zip(&self.range) {
@@ -641,13 +792,8 @@ impl Leaf {
             let gap = (lo - along).max(along - hi).max(0.0);
             sum += gap * gap;
         }
-        flat.max(sum.sqrt())
+        !(sum.sqrt() >= best)
     }
-}
-
-/// Which way a leaf is halved next: across whichever side is still longer in its own parameters.
-fn leaf_along_t(leaf: &Leaf) -> bool {
-    leaf.t.1 - leaf.t.0 > leaf.s.1 - leaf.s.0
 }
 
 /// The nearest point of a patch to some point.
@@ -787,7 +933,7 @@ impl Patch {
             put(out, n);
         });
         out.extend([scale.0, scale.1, *min_radius, *offset].map(|x| x.to_bits()));
-        for BezierCell { u, v, m, n, h, lo, hi, speed, center, levels, leaves: _ } in cells {
+        for BezierCell { u, v, m, n, h, lo, hi, speed, center, levels, leaves: _, lean: _ } in cells {
             out.extend([*m as u64, *n as u64, *levels as u64]);
             out.extend([u.0, u.1, v.0, v.1, speed.0, speed.1].map(|x| x.to_bits()));
             for q in h {
@@ -1478,16 +1624,25 @@ impl Patch {
         // A boundary point closer than the best so far is in a leaf on that side whose box is closer too.
         let ((u0, u1), (v0, v1)) = self.domain();
         let mut near_side = [false; 4];
+        let mut waiting = Waiting::default();
         for cell in &self.cells {
             if box_distance(p, cell.lo, cell.hi) < best.0 {
+                let sides = [cell.v.0 == v0, cell.u.1 == u1, cell.v.1 == v1, cell.u.0 == u0];
+                // With nothing to search in it, all that counts is whether it says a side is worth looking along.
+                let nothing = cell.clearly_no_root(p);
+                if nothing && (0..4).all(|k| near_side[k] || !sides[k]) {
+                    continue;
+                }
                 let known = root.filter(|r| std::ptr::eq(r.0, cell)).map(|r| (r.1, r.2));
                 for leaf in cell.leaves() {
-                    if leaf.distance(p) < best.0 {
-                        near_side[0] |= leaf.t.0 == 0.0 && cell.v.0 == v0;
-                        near_side[1] |= leaf.s.1 == 1.0 && cell.u.1 == u1;
-                        near_side[2] |= leaf.t.1 == 1.0 && cell.v.1 == v1;
-                        near_side[3] |= leaf.s.0 == 0.0 && cell.u.0 == u0;
-                        self.search_leaf(cell, leaf, p, known, &mut best, &mut budget, &mut proven);
+                    if leaf.could_be_within(p, best.0) {
+                        near_side[0] |= leaf.t.0 == 0.0 && sides[0];
+                        near_side[1] |= leaf.s.1 == 1.0 && sides[1];
+                        near_side[2] |= leaf.t.1 == 1.0 && sides[2];
+                        near_side[3] |= leaf.s.0 == 0.0 && sides[3];
+                        if !nothing && !leaf.lean.iter().any(|l| l.one_sign(p)) {
+                            self.search_leaf(cell, leaf, p, known, &mut waiting, &mut best, &mut budget, &mut proven);
+                        }
                     }
                 }
             }
@@ -1522,14 +1677,25 @@ impl Patch {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn search_leaf(&self, cell: &BezierCell, leaf: &Leaf, p: Vec3, known: Option<(f64, f64)>, best: &mut (f64, f64, f64), budget: &mut usize, proven: &mut f64) {
-        let at = |c: &Grid, v: &Grid<Vec3>| Grid { r: c.r, c: c.c, a: c.a.iter().zip(&v.a).map(|(c, v)| c - p.dot(*v)).collect() };
-        let (gs, gt) = (at(&leaf.cs, &leaf.vs), at(&leaf.ct, &leaf.vt));
-        if gs.one_sign() || gt.one_sign() {
+    fn search_leaf(&self, cell: &BezierCell, leaf: &Leaf, p: Vec3, known: Option<(f64, f64)>, waiting: &mut Waiting, best: &mut (f64, f64, f64), budget: &mut usize, proven: &mut f64) {
+        if leaf.along_s.one_sign(p) || leaf.along_t.one_sign(p) {
             return;
         }
-        let mut stack = vec![(leaf.s.0, leaf.s.1, leaf.t.0, leaf.t.1, gs, gt, 0u32)];
-        while let Some((s0, s1, t0, t1, gs, gt, depth)) = stack.pop() {
+        // Each box's grid along `s` and then its grid along `t`.
+        let shapes = ((leaf.along_s.r, leaf.along_s.c), (leaf.along_t.r, leaf.along_t.c));
+        let (first, both) = (leaf.along_s.len(), leaf.along_s.len() + leaf.along_t.len());
+        let Waiting { boxes, coefficients } = waiting;
+        boxes.clear();
+        coefficients.clear();
+        leaf.along_s.put(p, coefficients);
+        leaf.along_t.put(p, coefficients);
+        boxes.push((leaf.s.0, leaf.s.1, leaf.t.0, leaf.t.1, 0));
+        while let Some((s0, s1, t0, t1, depth)) = boxes.pop() {
+            // This box's coefficients are the last ones on the list. They come off it, unless its halves take their place.
+            let start = boxes.len() * both;
+            coefficients.truncate(start + both);
+            let (gs, gt) = coefficients[start..].split_at(first);
+            let (gs, gt) = (View { r: shapes.0 .0, c: shapes.0 .1, a: gs }, View { r: shapes.1 .0, c: shapes.1 .1, a: gt });
             let (s, t) = ((s0 + s1) / 2.0, (t0 + t1) / 2.0);
             let d = consider(cell, s, t, p, best);
             // Nothing in the box is closer than this, given how fast the surface can move.
@@ -1542,8 +1708,8 @@ impl Patch {
                 continue;
             }
             *budget -= 1;
-            let slopes = Slopes::of(&gs, &gt);
-            if slopes.no_root(&gs, &gt) {
+            let slopes = Slopes::of(gs, gt);
+            if slopes.no_root(gs, gt) {
                 continue;
             }
             // At most one root in here. If Newton finds one in the box, that's it.
@@ -1563,14 +1729,17 @@ impl Patch {
                 continue;
             }
             // Halve the side that moves the surface further.
-            if cell.speed.0 * (s1 - s0) >= cell.speed.1 * (t1 - t0) {
-                let ((sa, sb), (ta, tb)) = (gs.halves(false), gt.halves(false));
-                stack.push((s0, s, t0, t1, sa, ta, depth + 1));
-                stack.push((s, s1, t0, t1, sb, tb, depth + 1));
+            let across_s = cell.speed.0 * (s1 - s0) >= cell.speed.1 * (t1 - t0);
+            coefficients.resize(start + 2 * both, 0.0);
+            let (lower, upper) = coefficients[start..].split_at_mut(both);
+            halve(&mut lower[..first], &mut upper[..first], shapes.0, !across_s);
+            halve(&mut lower[first..], &mut upper[first..], shapes.1, !across_s);
+            if across_s {
+                boxes.push((s0, s, t0, t1, depth + 1));
+                boxes.push((s, s1, t0, t1, depth + 1));
             } else {
-                let ((sa, sb), (ta, tb)) = (gs.halves(true), gt.halves(true));
-                stack.push((s0, s1, t0, t, sa, ta, depth + 1));
-                stack.push((s0, s1, t, t1, sb, tb, depth + 1));
+                boxes.push((s0, s1, t0, t, depth + 1));
+                boxes.push((s0, s1, t, t1, depth + 1));
             }
         }
     }
@@ -1894,11 +2063,11 @@ impl Patch {
             let grid = |e: Vec3| Grid { r: shape.0, c: shape.1, a: cell.h.iter().map(|q| (q.a - p * q.w).dot(e)).collect() };
             let mut stack = vec![((0.0f64, 1.0f64), (0.0f64, 1.0f64), grid(e1), grid(e2), 0u32)];
             while let Some(((s0, s1), (t0, t1), g1, g2, depth)) = stack.pop() {
-                if g1.one_sign() || g2.one_sign() {
+                if g1.view().one_sign() || g2.view().one_sign() {
                     continue;
                 }
-                let slopes = Slopes::of(&g1, &g2);
-                if slopes.no_root(&g1, &g2) {
+                let slopes = Slopes::of(g1.view(), g2.view());
+                if slopes.no_root(g1.view(), g2.view()) {
                     continue;
                 }
                 if slopes.regular() {
