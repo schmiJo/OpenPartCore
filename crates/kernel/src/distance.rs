@@ -242,30 +242,41 @@ fn segments(a: Vec3, b: Vec3, c: Vec3, d: Vec3) -> (Vec3, Vec3) {
     (a + u * s, c + v * t)
 }
 
+/// Whether two bodies' surfaces are shown to stay apart by meshes of them, both much finer than `gap`, about how far apart
+/// they should be. The meshes have to come no nearer than half of it, which leaves ten times what they may be off.
+pub(crate) fn surfaces_apart(a: &Body, b: &Body, gap: f64) -> Result<bool> {
+    let params = TessParams { chord: gap / 40.0, angle: 20f64.to_radians() };
+    let sides = [Side::new(a, &params)?, Side::new(b, &params)?];
+    Ok(meshes_gap(&sides, gap / 2.0) >= gap / 2.0)
+}
+
 type Place = ([usize; 2], Vec3, Vec3);
 
-/// The places to follow: for each two faces that could hold the nearest points, some of their triangles' nearest points,
-/// apart from each other. Also how near the meshes come, and whether that's all of the places.
-fn places(sides: &[Side; 2], off: f64, far: f64) -> (Vec<Place>, f64, bool) {
+fn gap_of([a, b]: &[Side; 2], i: usize, j: usize) -> f64 {
+    box_gap(&a.tree[i].bounds, &b.tree[j].bounds)
+}
+
+/// Two boxes with the bigger of them in halves, or nothing if neither has any.
+fn halves([a, b]: &[Side; 2], i: usize, j: usize) -> Vec<(usize, usize)> {
+    let (na, nb) = (&a.tree[i], &b.tree[j]);
+    match (na.kids, nb.kids) {
+        (Some((x, y)), Some(_)) if na.bounds.diagonal() >= nb.bounds.diagonal() => vec![(x, j), (y, j)],
+        (_, Some((x, y))) => vec![(i, x), (i, y)],
+        (Some((x, y)), None) => vec![(x, j), (y, j)],
+        (None, None) => Vec::new(),
+    }
+}
+
+/// How near two meshes come, the nearer halves first, or infinity if that's more than `far`.
+fn meshes_gap(sides: &[Side; 2], far: f64) -> f64 {
     let [a, b] = sides;
-    let gap = |i: usize, j: usize| box_gap(&a.tree[i].bounds, &b.tree[j].bounds);
-    // How near they come, the nearer halves first.
     let mut least = f64::INFINITY;
-    let mut stack = vec![(gap(0, 0), 0usize, 0usize)];
-    let split = |i: usize, j: usize| -> Vec<(usize, usize)> {
-        let (na, nb) = (&a.tree[i], &b.tree[j]);
-        match (na.kids, nb.kids) {
-            (Some((x, y)), Some(_)) if na.bounds.diagonal() >= nb.bounds.diagonal() => vec![(x, j), (y, j)],
-            (_, Some((x, y))) => vec![(i, x), (i, y)],
-            (Some((x, y)), None) => vec![(x, j), (y, j)],
-            (None, None) => Vec::new(),
-        }
-    };
+    let mut stack = vec![(gap_of(sides, 0, 0), 0usize, 0usize)];
     while let Some((d, i, j)) = stack.pop() {
-        if d >= least || d > far + off {
+        if d >= least || d > far {
             continue;
         }
-        let mut next: Vec<(f64, usize, usize)> = split(i, j).into_iter().map(|(i, j)| (gap(i, j), i, j)).collect();
+        let mut next: Vec<(f64, usize, usize)> = halves(sides, i, j).into_iter().map(|(i, j)| (gap_of(sides, i, j), i, j)).collect();
         if next.is_empty() {
             for &s in &a.order[a.tree[i].from..a.tree[i].to] {
                 for &t in &b.order[b.tree[j].from..b.tree[j].to] {
@@ -277,6 +288,16 @@ fn places(sides: &[Side; 2], off: f64, far: f64) -> (Vec<Place>, f64, bool) {
         next.sort_by(|x, y| y.0.total_cmp(&x.0));
         stack.extend(next);
     }
+    least
+}
+
+/// The places to follow: for each two faces that could hold the nearest points, some of their triangles' nearest points,
+/// apart from each other. Also how near the meshes come, and whether that's all of the places.
+fn places(sides: &[Side; 2], off: f64, far: f64) -> (Vec<Place>, f64, bool) {
+    let [a, b] = sides;
+    let gap = |i: usize, j: usize| gap_of(sides, i, j);
+    let split = |i: usize, j: usize| halves(sides, i, j);
+    let least = meshes_gap(sides, far + off);
     // Everything as near as that, give or take what both meshes may be off. Sorted by distance, for each two faces.
     let within = least + 2.0 * off;
     let mut found: BTreeMap<[usize; 2], Vec<(f64, Vec3, Vec3)>> = BTreeMap::new();
@@ -536,4 +557,30 @@ fn solved(mut m: Vec<Vec<f64>>, mut r: Vec<f64>) -> Option<Vec<f64>> {
         r[i] = (r[i] - (i + 1..n).map(|k| m[k][i] * r[k]).sum::<f64>()) / m[i][i];
     }
     Some(r)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::build::box_solid;
+
+    fn block(at: f64, size: f64) -> Body {
+        box_solid(&Frame { origin: v3(at, at, at), ..Frame::WORLD }, size, size, size, 1).unwrap()
+    }
+
+    /// Bodies are only said to be apart where they are, by about as much as they should be: not where one comes too near,
+    /// touches the other or runs through it.
+    #[test]
+    fn surfaces_apart_are_told_from_ones_that_meet() {
+        let outside = block(0.0, 20.0);
+        for (inside, apart) in [(block(2.0, 16.0), true), (block(2.0, 17.5), false), (block(2.0, 18.0), false), (block(2.0, 30.0), false), (block(0.5, 5.0), false)] {
+            assert_eq!(surfaces_apart(&outside, &inside, 2.0).unwrap(), apart, "{:?}", inside.aabb());
+        }
+        // A hollow taken out without looking where the two meet is the same as one taken out looking.
+        let ball = crate::build::sphere(&Frame { origin: v3(10.0, 10.0, 10.0), ..Frame::WORLD }, 7.0, 2).unwrap();
+        assert!(surfaces_apart(&outside, &ball, 3.0).unwrap());
+        let (one, other) = (crate::boolean::subtract_apart(&outside, &ball).unwrap(), crate::boolean::subtract(&outside, &ball).unwrap());
+        assert_eq!((one.faces.len(), one.edges.len(), one.shells.len()), (other.faces.len(), other.edges.len(), other.shells.len()));
+        assert_eq!(crate::mass::mass_properties(&one).volume, crate::mass::mass_properties(&other).volume);
+    }
 }

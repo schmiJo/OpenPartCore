@@ -84,7 +84,14 @@ fn for_each_boundary_node_on(body: &Body, c: Coedge, rule: &[(f64, f64)], on: Op
         return;
     }
     let mut breaks = quadrature_breaks(&e.curve, e.t0, e.t1);
-    if let Some((surface, chart)) = on {
+    let few;
+    let mut rule = rule;
+    if ROUGHLY.with(|r| r.get()) && breaks.len() > ROUGH_PIECES {
+        // A fitted edge can have a thousand pieces, joined so smoothly that a few do for all of them.
+        breaks = by_turning(&e.curve, &breaks);
+        few = gauss_legendre(4);
+        rule = &few;
+    } else if let Some((surface, chart)) = on {
         breaks_on(&e.curve, surface, chart, &mut breaks);
     }
     for w in breaks.windows(2) {
@@ -94,6 +101,22 @@ fn for_each_boundary_node_on(body: &Body, c: Coedge, rule: &[(f64, f64)], on: Op
             f(e.curve.eval(t), e.curve.derivative(t) * (weight * half * sign));
         }
     }
+}
+
+/// Those of a curve's breaks that it turns by more than about 25 degrees between.
+fn by_turning(curve: &Curve, breaks: &[f64]) -> Vec<f64> {
+    let way = |t: f64| curve.derivative(t).normalized();
+    let mut out = vec![breaks[0]];
+    let mut from = way(breaks[0]);
+    for w in breaks.windows(2) {
+        let to = way(w[1]);
+        if from.dot(way((w[0] + w[1]) / 2.0)).min(from.dot(to)) < 0.9 && w[0] > out[out.len() - 1] {
+            out.push(w[0]);
+            from = way(w[0]);
+        }
+    }
+    out.push(breaks[breaks.len() - 1]);
+    out
 }
 
 /// Adds where a curve crosses the knot lines and sides of a free-form surface it's on. A side that it runs along, as a
@@ -145,7 +168,7 @@ type TracedNodes = std::sync::Arc<Vec<(Vec3, Vec3)>>;
 thread_local! {
     /// Nodes of traced edges for the body being measured, by the edge's address and the rule's length.
     static TRACED: std::cell::RefCell<crate::hash::HashMap<(usize, usize, usize), TracedNodes>> = std::cell::RefCell::new(Default::default());
-    /// Whether traced edges only need to be roughly right, as they do for telling which way a shell faces.
+    /// Whether traced and fitted edges only need to be roughly right, as they do for telling which way a shell faces.
     static ROUGHLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -834,4 +857,36 @@ pub fn shell_volume(body: &Body, shell: usize) -> f64 {
     let out = body.shells[shell].iter().map(|&f| face_integrals(body, &body.faces[f], reference).0).sum();
     forget_traced_nodes();
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A blend's edges are splines of hundreds of pieces. Taken by how far they turn, a few do, and the volume is still close.
+    #[test]
+    fn a_rough_volume_with_fitted_edges_is_close() {
+        let up = crate::build::cylinder(&Frame::WORLD, 10.0, 40.0, 1).unwrap();
+        let across = crate::build::cylinder(&Frame::new(v3(0.0, -30.0, 0.0), Vec3::Y, Vec3::X), 14.0, 60.0, 2).unwrap();
+        let tee = crate::boolean::union(&up, &across).unwrap();
+        let uses = tee.edge_uses();
+        let joint: Vec<usize> = (0..tee.edges.len()).filter(|&e| tee.faces[uses[e][0].0].tag.feature != tee.faces[uses[e][1].0].tag.feature).collect();
+        let part = crate::blend::fillet(&tee, &joint, 4.0, 3).unwrap();
+        let longest = part.edges.iter().filter(|e| matches!(e.curve, Curve::Spline(_))).map(|e| quadrature_breaks(&e.curve, e.t0, e.t1).len()).max().unwrap();
+        assert!(longest > 4 * ROUGH_PIECES, "only {longest}");
+        let (rough, exact) = (rough_shell_volume(&part, 0).0, shell_volume(&part, 0));
+        assert!((rough - exact).abs() < 1e-3 * exact, "{rough} against {exact}");
+    }
+
+    #[test]
+    fn a_curve_is_taken_in_pieces_by_its_turning() {
+        let round = crate::spline::Spline::through(&(0..=400).map(|k| { let a = k as f64 * PI / 400.0; v3(a.cos(), a.sin(), 0.0) }).collect::<Vec<_>>()).unwrap();
+        let (t0, t1) = round.domain();
+        let curve = Curve::Spline(std::sync::Arc::new(round));
+        let breaks = by_turning(&curve, &quadrature_breaks(&curve, t0, t1));
+        assert_eq!((breaks[0], breaks[breaks.len() - 1]), (t0, t1));
+        // Half a turn, in pieces of no more than 26 degrees.
+        assert!((7..=9).contains(&(breaks.len() - 1)), "{}", breaks.len() - 1);
+        assert!(breaks.windows(2).all(|w| w[0] < w[1]));
+    }
 }

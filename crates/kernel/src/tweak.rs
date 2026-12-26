@@ -840,24 +840,63 @@ fn mapped_tangent_edge(edge: &Edge, map: &mut dyn FnMut(Vec3) -> Vec3) -> Option
         }
         _ => {
             // Anything else goes through points that follow the old curve, as many as it takes to be within `FIT`.
-            let at = |t: f64, map: &mut dyn FnMut(Vec3) -> Vec3| map(edge.curve.eval(t));
-            let mut n = 16usize;
-            loop {
-                let points: Vec<Vec3> = (0..=n).map(|i| at(edge.t0 + (edge.t1 - edge.t0) * i as f64 / n as f64, map)).collect();
-                let spline = Spline::through(&points).ok()?;
-                let (d0, d1) = spline.domain();
-                let worst = (0..n).map(|i| {
-                    let t = edge.t0 + (edge.t1 - edge.t0) * (i as f64 + 0.5) / n as f64;
-                    let want = at(t, map);
-                    Curve::Spline(Arc::new(spline.clone())).closest(want, d0, d1).1
-                }).fold(0.0f64, f64::max);
-                if worst <= crate::rolling::FIT || n >= 1024 {
-                    return (worst <= crate::rolling::FIT).then(|| Curve::Spline(Arc::new(spline)));
-                }
-                n *= 2;
-            }
+            let whole = through_mapped(edge, map).or_else(|| through_closer(edge, map));
+            whole.map(|s| Curve::Spline(Arc::new(s)))
         }
     }
+}
+
+/// A spline within `FIT` of where an edge's points go.
+fn through_mapped(edge: &Edge, map: &mut dyn FnMut(Vec3) -> Vec3) -> Option<Spline> {
+    let (t0, t1) = (edge.t0, edge.t1);
+    let mut at = |t: f64| map(edge.curve.eval(t));
+    let mut n = 16usize;
+    loop {
+        let points: Vec<Vec3> = (0..=n).map(|i| at(t0 + (t1 - t0) * i as f64 / n as f64)).collect();
+        let spline = Spline::through(&points).ok()?;
+        let (d0, d1) = spline.domain();
+        let worst = (0..n)
+            .map(|i| {
+                let want = at(t0 + (t1 - t0) * (i as f64 + 0.5) / n as f64);
+                spline.closest(want, d0, d1).1
+            })
+            .fold(0.0f64, f64::max);
+        if worst <= crate::rolling::FIT || n >= 1024 {
+            return (worst <= crate::rolling::FIT).then_some(spline);
+        }
+        n *= 2;
+    }
+}
+
+/// The same with points close together only where that takes them, as where the edge crosses a line that its face changes how
+/// it bends at, or was joined from pieces when it was moved before. Points as close as that all along would be thousands.
+fn through_closer(edge: &Edge, map: &mut dyn FnMut(Vec3) -> Vec3) -> Option<Spline> {
+    const MOST_ROUNDS: usize = 10;
+    let (t0, t1) = (edge.t0, edge.t1);
+    let mut at = |t: f64| map(edge.curve.eval(t));
+    let mut times: Vec<f64> = (0..=128).map(|i| t0 + (t1 - t0) * i as f64 / 128.0).collect();
+    let mut points: Vec<Vec3> = times.iter().map(|t| at(*t)).collect();
+    for _ in 0..MOST_ROUNDS {
+        let spline = Spline::through(&points).ok()?;
+        let (d0, d1) = spline.domain();
+        let middles: Vec<(f64, Vec3)> = times.windows(2).map(|w| (w[0] + w[1]) / 2.0).map(|t| (t, at(t))).collect();
+        let off: Vec<bool> = middles.iter().map(|(_, p)| spline.closest(*p, d0, d1).1 > crate::rolling::FIT).collect();
+        if !off.contains(&true) {
+            return Some(spline);
+        }
+        // With the stretches beside them, so that the lengths of neighbours don't differ by much.
+        let (mut finer, mut there) = (vec![times[0]], vec![points[0]]);
+        for (i, &(t, p)) in middles.iter().enumerate() {
+            if off[i.saturating_sub(2)..(i + 3).min(off.len())].contains(&true) {
+                finer.push(t);
+                there.push(p);
+            }
+            finer.push(times[i + 1]);
+            there.push(points[i + 1]);
+        }
+        (times, points) = (finer, there);
+    }
+    None
 }
 
 /// A traced curve as a spline, within `FIT`.
@@ -880,6 +919,11 @@ pub(crate) fn sampled_as_spline(curve: &Curve, t0: f64, t1: f64) -> Option<(Curv
     None
 }
 
+/// The sine of the angle two faces that are to meet smoothly may still meet at, where one of them is fitted, as a fillet is:
+/// its sides are on its walls to within its fit, and level with them to about this. Moved by a distance, a point of such an
+/// edge comes as near to both moved faces as it was to both before, but for the distance times half this squared.
+const FITTED_TANGENT: f64 = 1e-5;
+
 /// How a change treats a tangent edge: its faces stay tangent to each other, so their intersection is
 /// ill-conditioned, and the new edge has to come from where the old one's points go.
 type TangentMap<'a> = &'a dyn Fn(usize, Vec3) -> Result<Vec3>;
@@ -892,6 +936,11 @@ fn with_surfaces(body: &Body, surfaces: &[Surface], tangent_map: TangentMap<'_>,
     let mut tangent = vec![false; body.edges.len()];
     let mut same = vec![false; body.edges.len()];
     let mut rails: Vec<Option<Rail>> = (0..body.edges.len()).map(|_| None).collect();
+    let rail_along = |e: usize, distance: f64| {
+        let (f, g) = (uses[e][0].0, uses[e][1].0);
+        let old = [f, g].map(|h| (&body.faces[h].surface, body.faces[h].flipped));
+        Rail::new(&body.edges[e], old, [&surfaces[f], &surfaces[g]], distance)
+    };
     let size = body.rough_size();
     for (e, edge) in body.edges.iter().enumerate() {
         if uses[e].len() != 2 {
@@ -909,14 +958,14 @@ fn with_surfaces(body: &Body, surfaces: &[Surface], tangent_map: TangentMap<'_>,
             // Faces can also come near tangent along part of an edge only, and that takes more care.
             let bent = |s: &Surface| matches!(s, Surface::Free { .. });
             if let Some(moves) = moves.filter(|_| bent(&surfaces[f]) || bent(&surfaces[g])) {
-                let (near, all) = near_tangent(edge, &body.faces[f].surface, &body.faces[g].surface, TANGENT);
-                if near && !all {
-                    if (moves(f) - moves(g)).abs() > TOL {
-                        return Err(Stuck::at_edge(body, &uses, e, refuse("two faces that come near tangent along an edge can't move by different distances".to_string())));
-                    }
-                    tangent[e] = false;
-                    let old = [f, g].map(|h| (&body.faces[h].surface, body.faces[h].flipped));
-                    rails[e] = Some(Rail::new(edge, old, [&surfaces[f], &surfaces[g]], moves(f)));
+                let (near, all) = near_tangent(edge, &body.faces[f].surface, &body.faces[g].surface, FITTED_TANGENT);
+                if near && (moves(f) - moves(g)).abs() > TOL {
+                    let how = if all { "meet smoothly" } else { "come near tangent along an edge" };
+                    return Err(Stuck::at_edge(body, &uses, e, refuse(format!("two faces that {how} can't move by different distances"))));
+                }
+                if near {
+                    tangent[e] = all;
+                    rails[e] = (!all).then(|| rail_along(e, moves(f)));
                 }
             }
         } else if matches!(surfaces[f], Surface::Free { .. }) && !matches!(body.faces[f].surface, Surface::Plane(_)) {
@@ -954,6 +1003,13 @@ fn with_surfaces(body: &Body, surfaces: &[Surface], tangent_map: TangentMap<'_>,
         at_vertex[edge.v0].push(e);
         at_vertex[edge.v1].push(e);
     }
+    // The other faces at a smooth edge's end, moved, that say where along it the end is. One that's level with the edge's own,
+    // as a fillet is that a seam runs into, doesn't: how far along it's met comes from nothing but the fit's last digits.
+    let crossing = |e: usize, faces: &[usize], p: Vec3| -> Vec<Surface> {
+        let (f, g) = (uses[e][0].0, uses[e][1].0);
+        let n = body.faces[f].surface.normal(p);
+        faces.iter().filter(|&&h| h != f && h != g && body.faces[h].surface.normal(p).cross(n).norm() > FITTED_TANGENT).map(|&h| surfaces[h].clone()).collect()
+    };
     let mut vertices = body.vertices.clone();
     for (v, edges) in at_vertex.iter().enumerate() {
         if edges.is_empty() {
@@ -1007,10 +1063,7 @@ fn with_surfaces(body: &Body, surfaces: &[Surface], tangent_map: TangentMap<'_>,
         }
         vertices[v] = match along {
             Some((e, c)) => {
-                let others: Vec<Surface> = {
-                    let tangent_pair = (uses[e][0].0, uses[e][1].0);
-                    faces.iter().filter(|&&f| f != tangent_pair.0 && f != tangent_pair.1).map(|&f| surfaces[f].clone()).collect()
-                };
+                let others = crossing(e, &faces, start);
                 let p = point_along(c, tangent_map(e, start)?, &others);
                 // A fitted curve's end tangent is only so good, which shows over a long stretch past its end. The surfaces
                 // settle it from there.
@@ -1025,7 +1078,24 @@ fn with_surfaces(body: &Body, surfaces: &[Surface], tangent_map: TangentMap<'_>,
                 None => return Err(no_corner(v, edges)),
             },
         };
-        if list.iter().any(|s| s.sdf(vertices[v]).abs() > 10.0 * TOL) {
+        let off = |p: Vec3| list.iter().any(|s| s.sdf(p).abs() > 10.0 * TOL);
+        // Straight on from a smooth edge's end is only right close by. Where the corner has gone further than that, as past
+        // where a curved seam was cut off, the faces themselves have more of the edge to follow.
+        if let Some(moves) = moves.filter(|_| off(vertices[v])) {
+            let further = edges.iter().filter(|&&e| tangent_curves[e].is_some() && !same[e]).find_map(|&e| {
+                let f = uses[e][0].0;
+                let rail = rail_along(e, moves(f));
+                let others = crossing(e, &faces, start);
+                let t = if body.edges[e].v0 == v { body.edges[e].t0 } else { body.edges[e].t1 };
+                let p = if others.is_empty() { None } else { rail.corner(t, &others) }?;
+                (!off(p)).then_some((e, rail, p))
+            });
+            if let Some((e, rail, p)) = further {
+                vertices[v] = p;
+                rails[e] = Some(rail);
+            }
+        }
+        if off(vertices[v]) {
             return Err(no_corner(v, edges));
         }
     }
@@ -1951,7 +2021,14 @@ pub fn shell(body: &Body, open: &[usize], thickness: f64, feature: u32) -> Resul
         }
         f.tag.feature = feature;
     }
-    let result = subtract(body, &inner)?;
+    // A closed cavity's walls are all the thickness away from the outside. Seeing that on meshes takes far less than looking
+    // for where every two free-form faces that near each other might meet.
+    let free = body.faces.iter().any(|f| matches!(f.surface, Surface::Free { .. }));
+    let result = if free && open.is_empty() && crate::distance::surfaces_apart(body, &inner, thickness).unwrap_or(false) {
+        crate::boolean::subtract_apart(body, &inner)?
+    } else {
+        subtract(body, &inner)?
+    };
     // A closed shell's volume has to add up, which is worth checking on what's quick to check. Free-form faces take
     // integrating three times over for it, and those have the Boolean's own checks behind them.
     let quick = !body.faces.iter().any(|f| matches!(f.surface, Surface::Free { .. } | Surface::Extruded { .. } | Surface::Revolved { .. }));
