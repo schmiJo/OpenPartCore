@@ -5,6 +5,7 @@
 
 use super::*;
 use coreshape::boolean::classify::{ray_surface, BodyLoc, Index};
+use coreshape::boolean::ssi::coincident;
 use coreshape::build::{SLOT_END_CAP, SLOT_START_CAP};
 use coreshape::{cone_frustum, intersect, sphere, subtract, tessellate, torus, TessParams};
 
@@ -199,6 +200,21 @@ struct Nearest {
     started_within: bool,
 }
 
+/// What's seen from one point of a profile.
+struct View {
+    /// It's in material already, that it would go further into.
+    within: bool,
+    /// The body and face it meets, and how far off.
+    met: Option<(usize, usize, f64)>,
+}
+
+/// Whether two lots of solids take up as much space, to within rounding.
+fn same_volume(a: &[Body], b: &[Body]) -> bool {
+    let of = |list: &[Body]| list.iter().map(|x| coreshape::mass_properties(x).volume).sum::<f64>();
+    let (x, y) = (of(a), of(b));
+    (x - y).abs() <= 1e-6 + 1e-9 * x.abs()
+}
+
 struct Way {
     frame: Frame,
     dir: Vec3,
@@ -355,9 +371,203 @@ impl Way {
         Ok(Nearest { body, face, started_within })
     }
 
-    /// Up to the nearest crossing of these bodies seen from anywhere on the profile, ending on that one surface.
+    /// Up to the next thing among these bodies, seen from everywhere on the profile. Where that's one surface all over, it ends
+    /// on that, extended where the outline goes past its edges or over a hole through it. Where it's several, as on a ridge or a
+    /// step, it ends on all of them, cut with the bodies themselves.
     fn to_nearest(&self, profile: &Profile, bodies: &[Arc<Body>], leaving: bool, what: &str) -> Result<Vec<Body>> {
-        let Nearest { body: b, face: f, started_within } = self.nearest(profile, bodies, leaving, what)?;
+        let nearest = self.nearest(profile, bodies, leaving, what)?;
+        let one = self.to_one(profile, bodies, leaving, &nearest);
+        // A cut keeps to where it first comes out of the material.
+        if leaving || bodies.iter().any(|b| b.sheet) {
+            return one;
+        }
+        let surface = bodies[nearest.body].faces[nearest.face].surface.clone();
+        let size = bodies.iter().map(|b| b.aabb().diagonal()).fold(1.0, f64::max);
+        let on_it = |s: &Surface| coincident(s, &surface, size).is_some();
+        let views = self.views(profile, bodies)?;
+        let all_on_it = views.iter().filter_map(|v| v.met).all(|(b, f, _)| on_it(&bodies[b].faces[f].surface));
+        let within = views.iter().filter(|v| v.within).count();
+        // Started in the material all over, it's that part's own to overlap, and goes to the first thing after it.
+        if within == views.len() {
+            return one;
+        }
+        if within == 0 && all_on_it && one.is_ok() && !self.others_ahead(profile, bodies, &on_it)? {
+            return one;
+        }
+        match self.to_all(profile, bodies, what) {
+            Ok(several) => match one {
+                // The one surface was all there is after all.
+                Ok(one) if within == 0 && same_volume(&one, &several) => Ok(one),
+                _ => Ok(several),
+            },
+            // It covers a hole through what it meets, or goes past the edges of the only thing it meets.
+            Err(why) => match one {
+                Ok(one) if within == 0 && (all_on_it || self.rim_on(profile, bodies, &on_it)?) => Ok(one),
+                // That one says more of a free-form face, which isn't extended.
+                Err(first) if !extends(&surface) => Err(first),
+                _ => Err(why),
+            },
+        }
+    }
+
+    /// What's seen from points all over the profile: whether each is already in material it would go into, and what it meets
+    /// next.
+    fn views(&self, profile: &Profile, bodies: &[Arc<Body>]) -> Result<Vec<View>> {
+        let (inside, _) = samples_of(profile, self)?;
+        Ok(self.views_from(&inside, bodies))
+    }
+
+    fn views_from(&self, points: &[Vec3], bodies: &[Arc<Body>]) -> Vec<View> {
+        let indices: Vec<Index> = bodies.iter().map(|b| Index::new(b)).collect();
+        let look = |p: &Vec3| -> View {
+            let mut hits: Vec<(f64, usize, usize, bool)> = Vec::new();
+            let mut within = false;
+            for (b, index) in indices.iter().enumerate() {
+                let length = p.dist(index.bounds.center()) + index.bounds.diagonal() + 1.0;
+                let Some(found) = index.ray_hits(*p, self.dir, length) else { continue };
+                let ahead: Vec<_> = found.iter().filter(|h| h.t > ALREADY_THERE).collect();
+                within |= ahead.first().is_some_and(|h| !h.entering);
+                hits.extend(ahead.iter().map(|h| (h.t, b, h.face, h.entering)));
+            }
+            hits.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let met = hits.iter().find(|h| h.3).map(|h| (h.1, h.2, h.0));
+            View { within, met }
+        };
+        points.iter().map(look).collect()
+    }
+
+    /// Whether anything else faces the sketch in the way of the outline, that rays from points on it may have missed.
+    fn others_ahead(&self, profile: &Profile, bodies: &[Arc<Body>], on_it: &dyn Fn(&Surface) -> bool) -> Result<bool> {
+        let tool = self.long_tool(profile, bodies)?;
+        let tube = tool.aabb();
+        for body in bodies {
+            for (f, face) in body.faces.iter().enumerate() {
+                if matches!(&face.surface, Surface::Plane(frame) if frame.z.dot(self.dir) * if face.flipped { -1.0 } else { 1.0 } > -1e-9) || on_it(&face.surface) {
+                    continue;
+                }
+                let bounds = body.face_aabb(f);
+                if bounds.min.x < tube.max.x && bounds.max.x > tube.min.x && bounds.min.y < tube.max.y && bounds.max.y > tube.min.y && bounds.min.z < tube.max.z && bounds.max.z > tube.min.z {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether everything right inside the outline's rim meets that surface, so that what doesn't is over a hole in it.
+    fn rim_on(&self, profile: &Profile, bodies: &[Arc<Body>], on_it: &dyn Fn(&Surface) -> bool) -> Result<bool> {
+        let probe = extrude(profile, &self.frame, 1.0, self.tag)?;
+        let mesh = tessellate(&probe, &TessParams::draft_for_size(probe.aabb().diagonal()))?;
+        let cap: Vec<[u32; 3]> = mesh.triangles.iter().zip(&mesh.face_of_triangle).filter(|(_, f)| probe.faces[**f as usize].tag.slot == SLOT_START_CAP).map(|(t, _)| *t).collect();
+        let at = |i: u32| mesh.positions[i as usize];
+        // Sides of the cap's triangles that no other has, by where they are.
+        let key = |i: u32| { let p = at(i); [p.x, p.y, p.z].map(|x| (x * 1e7).round() as i64) };
+        let mut rim = Vec::new();
+        let sides: Vec<([i64; 3], [i64; 3])> = cap.iter().flat_map(|t| (0..3).map(|k| (key(t[k]), key(t[(k + 1) % 3])))).collect();
+        let known: std::collections::HashSet<_> = sides.iter().copied().collect();
+        for (n, t) in cap.iter().enumerate() {
+            let middle = (at(t[0]) + at(t[1]) + at(t[2])) * (1.0 / 3.0);
+            for k in 0..3 {
+                let (a, b) = sides[3 * n + k];
+                if !known.contains(&(b, a)) {
+                    let (p, q) = (at(t[k]), at(t[(k + 1) % 3]));
+                    rim.extend((1..8).map(|j| { let x = p + (q - p) * (j as f64 / 8.0); x + (middle - x) * 1e-3 }));
+                }
+            }
+        }
+        Ok(self.views_from(&rim, bodies).iter().all(|v| v.met.is_some_and(|(b, f, _)| on_it(&bodies[b].faces[f].surface))))
+    }
+
+    /// A tool that goes past all of these bodies, its far end marked to go.
+    fn long_tool(&self, profile: &Profile, bodies: &[Arc<Body>]) -> Result<Body> {
+        let mut h: f64 = 0.0;
+        for body in bodies {
+            h = h.max(furthest(body, self.frame.origin, self.dir)?);
+        }
+        let h = h * 1.05 + 1.0;
+        let far_slot = self.slots().1;
+        let mut tool = extrude(profile, &self.frame, self.sign * h, self.tag)?;
+        for f in &mut tool.faces {
+            if f.tag.slot == far_slot {
+                f.tag.slot = FAR_END;
+            }
+        }
+        Ok(tool)
+    }
+
+    /// Up to everything it meets among these bodies: a long tool less the bodies themselves, of which the pieces that start
+    /// at the sketch are kept. Where the sketch is on material it would go into, there's nothing to make.
+    fn to_all(&self, profile: &Profile, bodies: &[Arc<Body>], what: &str) -> Result<Vec<Body>> {
+        let (near_slot, far_slot) = self.slots();
+        let tool = self.long_tool(profile, bodies)?;
+        let mut left = vec![tool];
+        for body in bodies {
+            let mut limit = (**body).clone();
+            for f in &mut limit.faces {
+                f.tag = FaceTag { feature: self.tag, slot: ASKED_FOR };
+            }
+            let mut next = Vec::new();
+            for piece in left {
+                if !boxes_meet(&piece, &limit) {
+                    next.push(piece);
+                    continue;
+                }
+                let cut = subtract(&piece, &limit).map_err(|e| Error::InvalidInput(format!("it meets several faces on its way to {what}, and couldn't be ended on all of them: {e}")))?;
+                next.extend(cut.solids().into_iter().filter(|p| p.faces.iter().any(|f| f.tag.slot == near_slot)));
+            }
+            left = next;
+        }
+        for piece in &mut left {
+            if piece.faces.iter().any(|f| f.tag.slot == FAR_END) {
+                return Err(Error::InvalidInput(format!("it meets several faces on its way to {what}, and part of the sketch never meets anything: make the outline smaller, or pick the face it should end on")));
+            }
+            if self.goes_behind(piece)? {
+                return Err(Error::InvalidInput(format!("it meets several things on its way to {what}, one of them with space behind it that the rest would go round into: make the outline smaller, or pick the face it should end on")));
+            }
+            for f in &mut piece.faces {
+                if f.tag.slot == ASKED_FOR {
+                    f.tag.slot = far_slot;
+                }
+            }
+        }
+        if left.is_empty() {
+            return Err(Error::InvalidInput(format!("it's already at {what} everywhere, so there's no length to extrude")));
+        }
+        Ok(left)
+    }
+
+    /// Whether a tool cut with bodies reaches in behind one of them, where nothing gets straight from the sketch.
+    fn goes_behind(&self, piece: &Body) -> Result<bool> {
+        let of_part = |f: usize| piece.faces[f].tag.slot == ASKED_FOR;
+        let mut curved = false;
+        for f in (0..piece.faces.len()).filter(|f| of_part(*f)) {
+            match &piece.faces[f].surface {
+                Surface::Plane(frame) => {
+                    if frame.z.dot(self.dir) * (if piece.faces[f].flipped { -1.0 } else { 1.0 }) < -1e-9 {
+                        return Ok(true);
+                    }
+                }
+                _ => curved = true,
+            }
+        }
+        if !curved {
+            return Ok(false);
+        }
+        let mesh = tessellate(piece, &TessParams::for_size(piece.aabb().diagonal()))?;
+        Ok(mesh.triangles.iter().zip(&mesh.face_of_triangle).any(|(t, &f)| {
+            let f = f as usize;
+            if !of_part(f) || matches!(piece.faces[f].surface, Surface::Plane(_)) {
+                return false;
+            }
+            let [a, b, c] = t.map(|i| mesh.positions[i as usize]);
+            let middle = (a + b + c) * (1.0 / 3.0);
+            piece.faces[f].outward_normal(middle).dot(self.dir) < -1e-3
+        }))
+    }
+
+    /// Up to one crossing of these bodies, ending on that one surface.
+    fn to_one(&self, profile: &Profile, bodies: &[Arc<Body>], leaving: bool, nearest: &Nearest) -> Result<Vec<Body>> {
+        let Nearest { body: b, face: f, started_within } = *nearest;
         let surface = &bodies[b].faces[f].surface;
         let label = format!("the face {}", face_keys(&bodies[b])[f].text());
         let on_part = !extends(surface);
