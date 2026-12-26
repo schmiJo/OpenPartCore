@@ -64,6 +64,9 @@ progress happens on the `next` branch in `.worktrees/next`, so the main working 
 
 | Commit | Change | What to do |
 |---|---|---|
+| Edges in pieces | Nothing breaking. A `projected` entity can be from an edge selection that picks all the pieces of one line, circle or ellipse that meet end to end, and comes in as one, or as a circle or ellipse where they close. It was refused with "picks 2 edges, where a projection takes one" | None |
+| Thickening at a fold | Nothing breaking. Faces that meet at a fold can be thickened together where one's straight foot is in several pieces, which was refused with "the walls standing on the sheet's boundary don't meet at a fold" | None |
+| Fillets that join | Nothing breaking. A fillet refused because it runs into an earlier one of the same radius is made together with it, as if both had been picked at once | None |
 | Up to every face in the way | An extrude that makes or adds material and ends `up_to_next` or `up_to_part` ends on all the faces it meets, where it followed the nearest and left a gap at the others. Refusals saying "this needs several" now build. The same to the last digit where it meets one surface. Cuts don't change | Look at such extrudes over a step, a ridge or a pocket: they now reach the part everywhere |
 | Blends round slight kinks | Some fillets and chamfers that built come out different, because they were wrong. Two straight ones that meet at an angle other than a right one, with the third edge left sharp, as along the foot of a hexagonal boss, had a notch between them, and now meet in a mitre. An arc's with `propagate` false stops at its end, where it ran on into what follows. Those refused where a line leaves an arc a hair beside tangent now build | Expect small changes of volume at such corners |
 | Ends on free-form faces | Nothing breaking. An extrude's `up_to_next`, `up_to_part` and `up_to_face` can end on a spline or free-form face of a solid, which was refused | None |

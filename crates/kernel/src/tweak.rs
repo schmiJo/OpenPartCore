@@ -2122,7 +2122,7 @@ pub fn draft(body: &Body, faces: &[usize], pull: Vec3, neutral: Vec3, angle: f64
 }
 
 /// A blend's radius, if this is a surface a fillet makes with one.
-fn blend_radius(s: &Surface) -> Option<f64> {
+pub(crate) fn blend_radius(s: &Surface) -> Option<f64> {
     match *s {
         Surface::Cylinder { radius, .. } | Surface::Sphere { radius, .. } => Some(radius),
         Surface::Torus { minor, .. } => Some(minor),

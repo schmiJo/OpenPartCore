@@ -2232,10 +2232,12 @@ fn placed_sketch(sketch: &coreshape_sketch::Sketch, frame: &Frame, all: &[Held],
                 }
                 let body = everything.as_ref().ok_or_else(|| fail("there's no part before the sketch".into()))?;
                 let edges = select_edges(&query, body, env).map_err(|why| fail(why.to_string()))?;
-                let [one] = edges.as_slice() else {
-                    return Err(fail(format!("that picks {} edges, where a projection takes one", edges.len())));
+                let one = match edges.as_slice() {
+                    [one] => body.edges[*one].clone(),
+                    several => joined_pieces(body, several)
+                        .ok_or_else(|| fail(format!("that picks {} edges, where a projection takes one, or the pieces of one line, circle or ellipse that meet end to end", edges.len())))?,
                 };
-                project_edge(body, *one, frame).map_err(|why| fail(why.to_string()))?
+                project_edge(body, &one, frame).map_err(|why| fail(why.to_string()))?
             }
         };
         out.place_projected(e.id, geometry).map_err(Error::InvalidInput)?;
@@ -2243,11 +2245,59 @@ fn placed_sketch(sketch: &coreshape_sketch::Sketch, frame: &Frame, all: &[Held],
     Ok(out)
 }
 
+/// Edges that are pieces of one line, circle or ellipse and meet end to end, as one edge. `None` if that isn't what they are.
+fn joined_pieces(body: &Body, edges: &[usize]) -> Option<coreshape::Edge> {
+    let (first, rest) = edges.split_first()?;
+    let mut out = body.edges[*first].clone();
+    let mut left = rest.to_vec();
+    let on = |out: &coreshape::Edge, p: Vec3, t0: f64, t1: f64| out.curve.closest(p, t0, t1).1 <= TOL;
+    while !left.is_empty() {
+        // The next piece at either end, but not one that closes the ring while others are still to come.
+        let (k, at_end) = [true, false].into_iter().find_map(|at_end| {
+            let v = if at_end { out.v1 } else { out.v0 };
+            left.iter().position(|&e| body.edges[e].v0 == v || body.edges[e].v1 == v).map(|k| (k, at_end))
+        })?;
+        let piece = &body.edges[left.remove(k)];
+        let v = if at_end { out.v1 } else { out.v0 };
+        let next = if piece.v0 == v { piece.v1 } else { piece.v0 };
+        // On one curve, a piece takes up as much of it here as by its own reckoning.
+        let long = match (&out.curve, &piece.curve) {
+            (Curve::Line { dir, .. }, Curve::Line { .. }) => body.vertices[piece.v0].dist(body.vertices[piece.v1]) / dir.norm(),
+            (Curve::Circle { radius: a, .. }, Curve::Circle { radius: b, .. }) if (a - b).abs() <= TOL => piece.t1 - piece.t0,
+            (Curve::Ellipse { major: a, minor: b, .. }, Curve::Ellipse { major: c, minor: d, .. }) if (a - c).abs() <= TOL && (b - d).abs() <= TOL => piece.t1 - piece.t0,
+            _ => return None,
+        };
+        let (from, to) = if at_end { (out.t1, out.t1 + long) } else { (out.t0 - long, out.t0) };
+        let far = out.curve.eval(if at_end { to } else { from });
+        if far.dist(body.vertices[next]) > 10.0 * TOL || !(1..4).all(|i| on(&out, piece.curve.eval(piece.t0 + long_part(piece, i)), from, to)) {
+            return None;
+        }
+        if at_end {
+            (out.t1, out.v1) = (to, next);
+        } else {
+            (out.t0, out.v0) = (from, next);
+        }
+        if out.v0 == out.v1 {
+            // All the way round, and that has to be all of them.
+            let round = !matches!(out.curve, Curve::Line { .. }) && (out.t1 - out.t0 - TAU).abs() <= 1e-6;
+            if !left.is_empty() || !round {
+                return None;
+            }
+            out.t1 = out.t0 + TAU;
+        }
+    }
+    Some(out)
+}
+
+/// How far into an edge's own range `i` quarters of it are.
+fn long_part(edge: &coreshape::Edge, i: usize) -> f64 {
+    (edge.t1 - edge.t0) * i as f64 / 4.0
+}
+
 /// An edge seen along a plane's normal, in the plane's coordinates: a line, arc, circle, ellipse, elliptical arc or
 /// spline, or a point if it's seen end on, or a line if a curve is seen edge on.
-fn project_edge(body: &Body, e: usize, frame: &Frame) -> Result<coreshape_sketch::Geometry> {
+fn project_edge(body: &Body, edge: &coreshape::Edge, frame: &Frame) -> Result<coreshape_sketch::Geometry> {
     use coreshape_sketch::Geometry as G;
-    let edge = &body.edges[e];
     let flat = |p: Vec3| {
         let q = frame.to_local(p);
         [q.x, q.y]

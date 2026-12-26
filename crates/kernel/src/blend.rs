@@ -128,8 +128,85 @@ pub fn fillet(body: &Body, edges: &[usize], radius: f64, feature: u32) -> Result
     fillet_with(body, edges, radius, BlendOptions { propagate: true }, feature)
 }
 
-/// Rounds edges to a radius, with control over tangent propagation.
+/// Rounds edges to a radius, with control over tangent propagation. Where that can't be done because an edge runs into rounds
+/// of the same radius made before, they're all made at once, which is what they'd be if they had been picked together.
 pub fn fillet_with(body: &Body, edges: &[usize], radius: f64, options: BlendOptions, feature: u32) -> Result<Body> {
+    fillet_alone(body, edges, radius, options, feature).or_else(|why| joined_to_earlier(body, edges, radius, options, feature).ok_or(why))
+}
+
+/// Takes the rounds of this radius that the picked edges end at off again, and rounds their edges and these together. `None`
+/// where there are none, or where putting them back doesn't give the body as it is, so that it isn't known what they were.
+fn joined_to_earlier(body: &Body, edges: &[usize], radius: f64, options: BlendOptions, feature: u32) -> Option<Body> {
+    if edges.is_empty() || edges.iter().any(|&e| e >= body.edges.len()) {
+        return None;
+    }
+    let is_round = |f: usize| {
+        let face = &body.faces[f];
+        face.origin.between.len() >= 2 && crate::tweak::blend_radius(&face.surface).is_some_and(|r| (r - radius).abs() < 1e-9)
+    };
+    let ends: Vec<usize> = edges.iter().flat_map(|&e| [body.edges[e].v0, body.edges[e].v1]).collect();
+    let at_an_end = |f: usize| body.faces[f].loops.iter().flatten().any(|c| ends.contains(&body.start_vertex(*c)));
+    let mut rounds: Vec<usize> = (0..body.faces.len()).filter(|&f| is_round(f) && at_an_end(f)).collect();
+    // And those they join up with, as at the corners of a rim.
+    let uses = body.edge_uses();
+    let mut k = 0;
+    while k < rounds.len() {
+        for c in body.faces[rounds[k]].loops.iter().flatten() {
+            for u in &uses[c.edge] {
+                if !rounds.contains(&u.0) && is_round(u.0) {
+                    rounds.push(u.0);
+                }
+            }
+        }
+        k += 1;
+    }
+    if rounds.is_empty() {
+        return None;
+    }
+    let bare = crate::delete::delete_faces(body, &rounds).ok()?;
+    let bare_uses = bare.edge_uses();
+    let sorted = |mut tags: Vec<FaceTag>| {
+        tags.sort_unstable();
+        tags
+    };
+    let sides = |b: &Body, list: &[(usize, usize, usize, bool)]| sorted(list.iter().map(|u| b.faces[u.0].tag).collect());
+    let lay_between: Vec<(Vec<FaceTag>, FaceTag)> = rounds.iter().map(|&f| (sorted(body.faces[f].origin.between.clone()), body.faces[f].tag)).collect();
+    let earlier: Vec<usize> = (0..bare.edges.len()).filter(|&g| { let own = sides(&bare, &bare_uses[g]); lay_between.iter().any(|(b, _)| *b == own) }).collect();
+    let volume = |b: &Body| crate::mass::mass_properties(b).volume;
+    let as_it_is = |again: &Body| again.faces.len() == body.faces.len() && (volume(again) - volume(body)).abs() <= 1e-9 * volume(body).abs().max(1.0);
+    if earlier.is_empty() || ![false, true].iter().any(|&propagate| fillet_alone(&bare, &earlier, radius, BlendOptions { propagate }, feature).is_ok_and(|again| as_it_is(&again))) {
+        return None;
+    }
+    // The picked edges, which are longer without the rounds they ended at.
+    let mut all = earlier.clone();
+    for &e in edges {
+        let (old, own) = (&body.edges[e], sides(body, &uses[e]));
+        let on = |a: &Edge, b: &Edge| b.curve.closest(a.eval_mid(), b.t0, b.t1).1 < 1e-7;
+        let now: Vec<usize> = (0..bare.edges.len()).filter(|&g| sides(&bare, &bare_uses[g]) == own && (on(old, &bare.edges[g]) || on(&bare.edges[g], old))).collect();
+        if now.is_empty() {
+            return None;
+        }
+        all.extend(now);
+    }
+    all.sort_unstable();
+    all.dedup();
+    if all.len() == earlier.len() {
+        return None;
+    }
+    let mut done = fillet_alone(&bare, &all, radius, options, feature).ok()?;
+    // The earlier ones keep their names.
+    for f in &mut done.faces {
+        if f.tag.feature == feature {
+            let own = sorted(f.origin.between.clone());
+            if let Some((_, tag)) = lay_between.iter().find(|(b, _)| *b == own) {
+                f.tag = *tag;
+            }
+        }
+    }
+    Some(done)
+}
+
+fn fillet_alone(body: &Body, edges: &[usize], radius: f64, options: BlendOptions, feature: u32) -> Result<Body> {
     body.needs_solid("a fillet")?;
     if !(radius.is_finite() && radius >= MIN_FEATURE) {
         return Err(Error::InvalidInput(format!("fillet radius {radius} is too small")));
