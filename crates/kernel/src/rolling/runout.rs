@@ -85,7 +85,7 @@ fn running_out(body: &Body, mut spans: Spans) -> Result<Option<(Body, Spans)>> {
         for e in sharp {
             let edge = &body.edges[e];
             if edge.v0 == edge.v1 {
-                return Err(Error::Unsupported("a blend running out along an edge that comes back to its own corner".into()));
+                return Err(Error::Unsupported("a blend running out along an edge that comes back to its own corner".into()).at(body.vertices[v]));
             }
             let from_start = edge.v0 == v;
             let length: f64 = (0..32).map(|k| {

@@ -2338,6 +2338,21 @@ fn on_body(e: Error, id: BodyId, several: bool) -> Error {
     }
 }
 
+/// Says which edge a fillet or chamfer refused is about, by the names of its faces, where its message gives a place on one.
+/// Not at a corner, where it's about several, nor on a sheet's boundary.
+fn on_edge(e: Error, body: &Body, picked: &[usize]) -> Error {
+    let uses = body.edge_uses();
+    let mut names: Vec<String> = coreshape::blend::refused_edges(body, picked, &e).into_iter().filter(|e| uses[*e].len() == 2).map(|e| edge_name(body, e, &uses)).collect();
+    names.sort();
+    names.dedup();
+    let [name] = names.as_slice() else { return e };
+    let mut e = e;
+    if let Error::InvalidProfile(s) | Error::InvalidInput(s) | Error::NearDegenerate(s) | Error::Unsupported(s) | Error::Internal(s) = &mut e {
+        s.push_str(&format!(", on the edge between {}", name.replace('|', " and ")));
+    }
+    e
+}
+
 /// What a feature did to bodies.
 #[derive(Default)]
 struct Changes {
@@ -4748,7 +4763,7 @@ impl Document {
                 for (at, list) in lists {
                     let work = if scope[at].1.sheet { coreshape::fillet_sheet } else { fillet_with };
                     let list = blendable(&scope[at].1, list, "a fillet")?;
-                    out.settle(scope[at].0, work(&scope[at].1, &list, r, options, tag).map_err(|e| on_body(e, scope[at].0, scope.len() > 1))?, tag);
+                    out.settle(scope[at].0, work(&scope[at].1, &list, r, options, tag).map_err(|e| on_body(on_edge(e, &scope[at].1, &list), scope[at].0, scope.len() > 1))?, tag);
                 }
                 Ok(out.done(None))
             }
@@ -4787,7 +4802,8 @@ impl Document {
                 let mut out = Changes::default();
                 for (at, list) in for_body {
                     let work = if scope[at].1.sheet { coreshape::fillet_sheet_radii } else { coreshape::fillet_radii };
-                    out.settle(scope[at].0, work(&scope[at].1, &list, tag).map_err(|e| on_body(e, scope[at].0, scope.len() > 1))?, tag);
+                    let picked: Vec<usize> = list.iter().flat_map(|x| x.0.iter().copied()).collect();
+                    out.settle(scope[at].0, work(&scope[at].1, &list, tag).map_err(|e| on_body(on_edge(e, &scope[at].1, &picked), scope[at].0, scope.len() > 1))?, tag);
                 }
                 Ok(out.done(None))
             }
@@ -4806,7 +4822,7 @@ impl Document {
                 for (at, list) in lists {
                     let work = if scope[at].1.sheet { coreshape::chamfer_sheet } else { chamfer_with };
                     let list = blendable(&scope[at].1, list, "a chamfer")?;
-                    out.settle(scope[at].0, work(&scope[at].1, &list, d, options, tag).map_err(|e| on_body(e, scope[at].0, scope.len() > 1))?, tag);
+                    out.settle(scope[at].0, work(&scope[at].1, &list, d, options, tag).map_err(|e| on_body(on_edge(e, &scope[at].1, &list), scope[at].0, scope.len() > 1))?, tag);
                 }
                 Ok(out.done(None))
             }

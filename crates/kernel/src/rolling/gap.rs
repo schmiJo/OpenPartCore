@@ -37,7 +37,7 @@ struct Edging<'a> {
 /// The corner at a vertex where every edge is blended, each given as the end element of its chain, its radius or distance, and
 /// how much of the element the corner may take. `level` is whether none of those sizes is changing as it gets there.
 pub(super) fn gap_at(body: &Body, v: usize, here: &[(Element, f64, f64)], kind: Kind, level: bool) -> Result<Ball> {
-    let refuse = |why: &str| Error::Unsupported(format!("blended edges meeting at a corner {why}, which needs a corner blend this kernel doesn't have yet"));
+    let refuse = |why: &str| Error::Unsupported(format!("blended edges meeting at a corner {why}, which needs a corner blend this kernel doesn't have yet")).at(body.vertices[v]);
     let point = body.vertices[v];
     let mut sectors = Vec::new();
     for (f, face) in body.faces.iter().enumerate() {

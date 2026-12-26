@@ -939,3 +939,68 @@ fn a_surface_extrude_goes_the_other_way_and_refuses_an_end() {
     let why = failure(&mut doc);
     assert!(why.contains("surface") && why.contains("length"), "{why}");
 }
+
+/// A block 40 by 30 whose top is twisted, 10 + 10 (u + v - 2uv) high with u and v from 0 to 1 along its sides, and a
+/// rectangle over u and v from 0.1 to 0.5 at a height, extruded.
+fn onto_a_twisted_top(height: f64, x: [f64; 2], extrude: &str) -> Document {
+    let mut doc = Document::new();
+    let ends = |x: f64, a: f64, b: f64| format!(r#"{{"type":"sketch","plane":{{"origin":[{x},0,0],"z":[1,0,0],"x":[0,1,0]}},"regions":[{{"outer":{{"type":"polygon","points":[[0,0],[30,0],[30,{b}],[0,{a}]]}}}}]}}"#);
+    let above = format!(
+        r#"{{"type":"sketch","plane":{{"origin":[0,0,{height}],"z":[0,0,1],"x":[1,0,0]}},"regions":[{{"outer":{{"type":"polygon","points":[[{0},3],[{1},3],[{1},15],[{0},15]]}}}}]}}"#,
+        x[0], x[1]
+    );
+    for text in [&ends(0.0, 10.0, 20.0), &ends(40.0, 20.0, 10.0), r#"{"type":"loft","sections":[1,2]}"#, &above, extrude] {
+        doc.add(read_op(&json::parse(text).unwrap(), &[]).unwrap()).unwrap();
+    }
+    doc
+}
+
+/// How high the twisted top is over that rectangle, on average, and what the rectangle's area is.
+const TWISTED: f64 = 10.0 + 10.0 * (0.3 + 0.3 - 2.0 * 0.3 * 0.3);
+const OVER: f64 = 16.0 * 12.0;
+
+/// The name of the loft's face that's on top, at a point of it.
+fn twisted_top() -> String {
+    let mut doc = onto_a_twisted_top(50.0, [4.0, 20.0], r#"{"type":"extrude","sketch":4,"length":1}"#);
+    let o = ok(&mut doc);
+    let body = &o.bodies[0].body;
+    let at = v3(20.0, 15.0, 15.0);
+    let f = (0..body.faces.len()).find(|f| matches!(body.faces[*f].surface, Surface::Free { .. }) && body.faces[*f].surface.sdf(at).abs() < 1e-6).unwrap();
+    face_keys(body)[f].text()
+}
+
+#[test]
+fn an_extrude_ends_on_a_free_form_face() {
+    let top = twisted_top();
+    for end in [r#""up_to_next""#.to_string(), r#"{"type":"up_to_part","part":"f3"}"#.to_string(), format!(r#"{{"type":"up_to_face","face":"{top}"}}"#)] {
+        let mut doc = onto_a_twisted_top(50.0, [4.0, 20.0], &format!(r#"{{"type":"extrude","sketch":4,"end":{end},"opposite":true,"mode":"new_body"}}"#));
+        let o = ok(&mut doc);
+        assert_eq!(o.bodies.len(), 2, "{end}");
+        near(vol(&o.bodies[1].body), OVER * (50.0 - TWISTED), 1e-5, &end);
+        // Its far end is named as any other's.
+        assert!(face_keys(&o.bodies[1].body).iter().any(|k| k.text() == "f5:start"), "{end}");
+        // Joined on, it's one part, with nothing between them.
+        let mut doc = onto_a_twisted_top(50.0, [4.0, 20.0], &format!(r#"{{"type":"extrude","sketch":4,"end":{end},"opposite":true,"mode":"add"}}"#));
+        let o = ok(&mut doc);
+        assert_eq!(o.bodies.len(), 1, "{end}");
+        near(total(&o), 1200.0 * 15.0 + OVER * (50.0 - TWISTED), 1e-5, &end);
+    }
+    // A cut from the bottom goes through to it.
+    let mut doc = onto_a_twisted_top(0.0, [4.0, 20.0], r#"{"type":"extrude","sketch":4,"end":"up_to_next","mode":"remove"}"#);
+    near(total(&ok(&mut doc)), 1200.0 * 15.0 - OVER * TWISTED, 1e-5, "the cut");
+}
+
+#[test]
+fn a_free_form_face_isnt_extended_past_its_edges() {
+    // Over the edge of the block, and with the bottom in the way of its top.
+    let mut doc = onto_a_twisted_top(50.0, [30.0, 50.0], r#"{"type":"extrude","sketch":4,"end":"up_to_next","opposite":true}"#);
+    let why = failure(&mut doc);
+    assert!(why.contains("never meets the part") && why.contains("isn't extended past its edges"), "{why}");
+    let mut doc = onto_a_twisted_top(-10.0, [4.0, 20.0], &format!(r#"{{"type":"extrude","sketch":4,"end":{{"type":"up_to_face","face":"{}"}}}}"#, twisted_top()));
+    let why = failure(&mut doc);
+    assert!(why.contains("meets another face before"), "{why}");
+    // A cut from clear of the block would stop as it goes in, and cut nothing.
+    let mut doc = onto_a_twisted_top(-10.0, [4.0, 20.0], r#"{"type":"extrude","sketch":4,"end":"up_to_next","mode":"remove"}"#);
+    let why = failure(&mut doc);
+    assert!(why.contains("it starts outside the part"), "{why}");
+}
