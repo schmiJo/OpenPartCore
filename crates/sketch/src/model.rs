@@ -362,8 +362,8 @@ pub struct Sketch {
     pub texts: Vec<Text>,
     pub(crate) next_entity: u32,
     pub(crate) next_constraint: u32,
-    /// Regions chosen by id. Empty means the default: see `Sketch::regions`.
-    pub(crate) picked_regions: Vec<crate::regions::RegionId>,
+    /// Regions chosen by id, or by a point in them. Empty means the default: see `Sketch::regions`.
+    pub(crate) picked_regions: Vec<crate::regions::RegionBy>,
 }
 
 impl Default for Sketch {

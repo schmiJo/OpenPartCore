@@ -2,6 +2,7 @@
 //! equations, so geometry the constraints don't require to move stays where it is.
 
 use crate::expr::Env;
+use crate::fault::{Fault, Reason};
 use crate::ldl::Ldl;
 use crate::model::*;
 use crate::rng::Rng;
@@ -36,6 +37,19 @@ pub struct SketchError {
     /// them resolves it.
     pub constraints: Vec<ConstraintId>,
     pub entities: Vec<EntityId>,
+    /// What's at fault, each with a word for the reason: more than `constraints` and `entities` say, as those are kept as
+    /// they have always been.
+    pub faults: Vec<Fault>,
+}
+
+/// A fault for each constraint, with the entities it's about: those given, or otherwise all that the constraint names. With no
+/// constraint, one for the entities.
+fn faults_of(sketch: &Sketch, ids: &[ConstraintId], entities: &[EntityId], reason: Reason) -> Vec<Fault> {
+    if ids.is_empty() {
+        return vec![Fault::new(reason, entities)];
+    }
+    let own = |id: ConstraintId| if entities.is_empty() { sketch.constraint(id).map_or(Vec::new(), |c| c.rule.entities()) } else { entities.to_vec() };
+    ids.iter().map(|&id| Fault::new(reason, &own(id)).of(id)).collect()
 }
 
 impl fmt::Display for SketchError {
@@ -814,6 +828,7 @@ fn explain(sketch: &Sketch, sys: &System, comp: &Component, stuck: &[f64], gone:
                 message: format!("the only solution found collapses entity {gone_names} to nothing"),
                 constraints: Vec::new(),
                 entities: gone.to_vec(),
+                faults: faults_of(sketch, &[], gone, Reason::Collapsed),
             };
         }
         let mut stuck_on: Vec<usize> = values
@@ -832,6 +847,7 @@ fn explain(sketch: &Sketch, sys: &System, comp: &Component, stuck: &[f64], gone:
                 "no solution was found from this position. It stalled with these unmet, and may have more: {}. Moving the geometry closer to what the constraints ask may help.",
                 names.join(", ")
             ),
+            faults: faults_of(sketch, &ids, &[], Reason::NoSolution),
             constraints: ids,
             entities: Vec::new(),
         };
@@ -907,7 +923,14 @@ fn explain(sketch: &Sketch, sys: &System, comp: &Component, stuck: &[f64], gone:
     } else {
         (ErrorKind::Conflict, format!("these constraints conflict: no arrangement meeting all of them was found, from here or from {STARTS_TO_TRY} other starting positions: {}", names.join(", ")))
     };
-    SketchError { kind, message, constraints: ids, entities: gone.to_vec() }
+    let reason = match kind {
+        ErrorKind::Conflict => Reason::Conflict,
+        ErrorKind::Collapsed => Reason::Collapsed,
+        _ => Reason::NoSolution,
+    };
+    // What shrinks to nothing is what a collapse is about, and otherwise it's all that each constraint names.
+    let about = if kind == ErrorKind::Collapsed { gone } else { &[] };
+    SketchError { kind, message, faults: faults_of(sketch, &ids, about, reason), constraints: ids, entities: gone.to_vec() }
 }
 
 /// Lines or radii that a solution has collapsed.
@@ -963,6 +986,7 @@ impl Sketch {
                         message: format!("this constraint can't be met: {}", describe(self, id)),
                         constraints: vec![id],
                         entities: Vec::new(),
+                        faults: faults_of(self, &[id], &[], Reason::Conflict),
                     });
                 }
             }
@@ -997,6 +1021,7 @@ impl Sketch {
                 kind: ErrorKind::Collapsed,
                 message: format!("the only solution found collapses entity {} to nothing", names.join(", ")),
                 constraints: Vec::new(),
+                faults: faults_of(self, &[], &gone, Reason::Collapsed),
                 entities: gone,
             });
         }

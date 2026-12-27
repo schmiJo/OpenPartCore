@@ -8,6 +8,7 @@
 use crate::dual::{D, V2};
 use crate::expr::{Env, Expr};
 use crate::model::*;
+use crate::fault::{bad, Bad, Reason};
 use crate::solve::{ErrorKind, SketchError};
 use std::collections::HashMap;
 
@@ -418,12 +419,15 @@ pub(crate) struct System {
     pub constraint_ids: Vec<ConstraintId>,
 }
 
-fn invalid(c: Option<&Constraint>, message: String) -> SketchError {
-    let (text, constraints) = match c {
-        Some(c) => (format!("c{} ({}): {message}", c.id.0, c.rule.kind()), vec![c.id]),
-        None => (message, Vec::new()),
-    };
-    SketchError { kind: ErrorKind::Invalid, message: text, constraints, entities: Vec::new() }
+/// A fault of an entity, found before any constraint is looked at.
+fn invalid(reason: Reason, id: EntityId, message: String) -> SketchError {
+    bad(reason, &[id], message).error(ErrorKind::Invalid)
+}
+
+/// What's wrong with a constraint, saying which it is.
+fn invalid_in(c: &Constraint, why: Bad) -> SketchError {
+    let error = Bad { message: format!("c{} ({}): {}", c.id.0, c.rule.kind(), why.message), fault: why.fault.of(c.id) }.error(ErrorKind::Invalid);
+    SketchError { constraints: vec![c.id], ..error }
 }
 
 struct Builder<'a> {
@@ -451,7 +455,7 @@ impl System {
         let mut seen = std::collections::HashSet::new();
         for e in &sketch.entities {
             if !seen.insert(e.id) {
-                return Err(invalid(None, format!("entity id {} appears twice", e.id.0)));
+                return Err(invalid(Reason::IdTwice, e.id, format!("entity id {} appears twice", e.id.0)));
             }
             let base = sys.x0.len() as u32;
             sys.base.insert(e.id, base);
@@ -471,47 +475,47 @@ impl System {
             }
             let values: Vec<f64> = match e.geometry {
                 Geometry::Spline(ref shape) => {
-                    shape.check().map_err(|why| invalid(None, format!("entity {}: {why}", e.id.0)))?;
+                    shape.check().map_err(|why| invalid(Reason::BadSpline, e.id, format!("entity {}: {why}", e.id.0)))?;
                     shape.points.iter().flatten().copied().collect()
                 }
                 Geometry::Point { at } => at.to_vec(),
                 Geometry::Line { start, end } => vec![start[0], start[1], end[0], end[1]],
                 Geometry::Circle { center, radius } => {
                     if !(radius > 0.0) {
-                        return Err(invalid(None, format!("circle {} needs a positive radius, not {radius}", e.id.0)));
+                        return Err(invalid(Reason::NotPositive, e.id, format!("circle {} needs a positive radius, not {radius}", e.id.0)));
                     }
                     sys.radii.push(base + 2);
                     vec![center[0], center[1], radius]
                 }
                 Geometry::Arc { center, radius, start, end } => {
                     if !(radius > 0.0) {
-                        return Err(invalid(None, format!("arc {} needs a positive radius, not {radius}", e.id.0)));
+                        return Err(invalid(Reason::NotPositive, e.id, format!("arc {} needs a positive radius, not {radius}", e.id.0)));
                     }
                     sys.radii.push(base + 2);
                     vec![center[0], center[1], radius, start[0], start[1], end[0], end[1]]
                 }
                 Geometry::Ellipse { center, major, minor } => {
                     if !(minor > 0.0) {
-                        return Err(invalid(None, format!("ellipse {} needs a positive minor radius, not {minor}", e.id.0)));
+                        return Err(invalid(Reason::NotPositive, e.id, format!("ellipse {} needs a positive minor radius, not {minor}", e.id.0)));
                     }
                     sys.radii.push(base + 4);
                     vec![center[0], center[1], major[0], major[1], minor]
                 }
                 Geometry::EllipticalArc { center, major, minor, start, end } => {
                     if !(minor > 0.0) {
-                        return Err(invalid(None, format!("elliptical arc {} needs a positive minor radius, not {minor}", e.id.0)));
+                        return Err(invalid(Reason::NotPositive, e.id, format!("elliptical arc {} needs a positive minor radius, not {minor}", e.id.0)));
                     }
                     sys.radii.push(base + 4);
                     vec![center[0], center[1], major[0], major[1], minor, start[0], start[1], end[0], end[1]]
                 }
             };
             if values.iter().any(|v| !v.is_finite() || v.abs() > 1e12) {
-                return Err(invalid(None, format!("entity {} has a coordinate that isn't a sensible number", e.id.0)));
+                return Err(invalid(Reason::BadNumber, e.id, format!("entity {} has a coordinate that isn't a sensible number", e.id.0)));
             }
             // Geometry projected from a part is where the part puts it, and nothing here moves it.
             if let Some(p) = &e.projection {
                 if !p.placed {
-                    return Err(invalid(None, format!("entity {} is projected from a part, and has no place until its document works it out: give the sketch tools a \"context\"", e.id.0)));
+                    return Err(invalid(Reason::NotPlaced, e.id, format!("entity {} is projected from a part, and has no place until its document works it out: give the sketch tools a \"context\"", e.id.0)));
                 }
             }
             sys.x0.extend_from_slice(&values);
@@ -551,7 +555,7 @@ impl System {
         for (i, c) in sketch.constraints.iter().enumerate() {
             // A reference dimension reports. It takes no part in solving.
             if !c.reference {
-                builder.add(i, c).map_err(|m| invalid(Some(c), m))?;
+                builder.add(i, c).map_err(|b| invalid_in(c, b))?;
             }
         }
         Ok(builder.sys)
@@ -721,26 +725,26 @@ fn linear(owner: usize, value: f64, terms: &[(u32, f64)]) -> Row {
 }
 
 impl Builder<'_> {
-    fn geometry(&self, id: EntityId) -> Result<Option<Geometry>, String> {
+    fn geometry(&self, id: EntityId) -> Result<Option<Geometry>, Bad> {
         if id.is_reference() {
             return Ok(None);
         }
         match self.sketch.entity(id) {
             Some(e) => Ok(Some(e.geometry.clone())),
-            None => Err(format!("there is no entity {}", id.0)),
+            None => Err(bad(Reason::NoSuchEntity, &[id], format!("there is no entity {}", id.0))),
         }
     }
 
     /// The variables of a point.
-    fn point(&self, r: Ref) -> Result<[u32; 2], String> {
-        let bad = || format!("{} is not a point", r.name());
-        let b = *self.sys.base.get(&r.entity).ok_or_else(|| format!("there is no entity {}", r.name()))?;
+    fn point(&self, r: Ref) -> Result<[u32; 2], Bad> {
+        let not_one = || bad(Reason::NotAPoint, &[r.entity], format!("{} is not a point", r.name()));
+        let b = *self.sys.base.get(&r.entity).ok_or_else(|| bad(Reason::NoSuchEntity, &[r.entity], format!("there is no entity {}", r.name())))?;
         let offset = match (r.entity, r.part) {
             (ORIGIN, Part::Whole) => 0,
             (X_AXIS | Y_AXIS, Part::Start) => 0,
             (X_AXIS | Y_AXIS, Part::End) => 2,
-            (ORIGIN | X_AXIS | Y_AXIS, _) => return Err(bad()),
-            _ => match (self.geometry(r.entity)?.ok_or_else(bad)?, r.part) {
+            (ORIGIN | X_AXIS | Y_AXIS, _) => return Err(not_one()),
+            _ => match (self.geometry(r.entity)?.ok_or_else(not_one)?, r.part) {
                 (Geometry::Spline(_), Part::Start) => 0,
                 (Geometry::Spline(shape), Part::End) => 2 * (shape.points.len() as u32 - 1),
                 (Geometry::Spline(shape), Part::Control(i)) if (i as usize) < shape.points.len() => 2 * i,
@@ -755,7 +759,7 @@ impl Builder<'_> {
                 (Geometry::Ellipse { .. } | Geometry::EllipticalArc { .. }, Part::Major) => 2,
                 (Geometry::EllipticalArc { .. }, Part::Start) => 5,
                 (Geometry::EllipticalArc { .. }, Part::End) => 7,
-                _ => return Err(bad()),
+                _ => return Err(not_one()),
             },
         };
         Ok([b + offset, b + offset + 1])
@@ -779,9 +783,9 @@ impl Builder<'_> {
 
     /// The line a spline leaves or arrives along at this end: its first or last control leg, in which
     /// direction doesn't matter. A clamped spline is tangent to that leg at the end, whatever its weights.
-    fn end_leg(&self, id: EntityId, at: [u32; 2]) -> Result<[u32; 4], String> {
+    fn end_leg(&self, id: EntityId, at: [u32; 2]) -> Result<[u32; 4], Bad> {
         let Ok(Some(Geometry::Spline(shape))) = self.geometry(id) else {
-            return Err(format!("{} is not a spline", id.whole().name()));
+            return Err(bad(Reason::NotSupported, &[id], format!("{} is not a spline", id.whole().name())));
         };
         let b = self.sys.base[&id];
         let last = shape.points.len() as u32 - 1;
@@ -791,7 +795,7 @@ impl Builder<'_> {
         } else if self.root(at[0]) == self.root(end[0]) {
             Ok([end[0] - 2, end[1] - 2, end[0], end[1]])
         } else {
-            Err(format!("a tangency with spline {} has to be at one of its ends for now", id.0))
+            Err(bad(Reason::NotSupported, &[id], format!("a tangency with spline {} has to be at one of its ends for now", id.0)))
         }
     }
 
@@ -800,9 +804,9 @@ impl Builder<'_> {
     }
 
     /// An ellipse's center, major end and minor radius variables.
-    fn ellipse(&self, id: EntityId) -> Result<([u32; 2], [u32; 2], u32), String> {
+    fn ellipse(&self, id: EntityId) -> Result<([u32; 2], [u32; 2], u32), Bad> {
         if !self.is_ellipse(id) {
-            return Err(format!("{} is not an ellipse or elliptical arc", id.whole().name()));
+            return Err(bad(Reason::NotAnEllipse, &[id], format!("{} is not an ellipse or elliptical arc", id.whole().name())));
         }
         let b = self.sys.base[&id];
         Ok(([b, b + 1], [b + 2, b + 3], b + 4))
@@ -814,7 +818,7 @@ impl Builder<'_> {
     }
 
     /// The center of a circle, arc or ellipse.
-    fn center_of(&self, id: EntityId) -> Result<[u32; 2], String> {
+    fn center_of(&self, id: EntityId) -> Result<[u32; 2], Bad> {
         if self.is_ellipse(id) {
             Ok(self.ellipse(id)?.0)
         } else {
@@ -823,18 +827,18 @@ impl Builder<'_> {
     }
 
     /// A line's variables: both ends.
-    fn line(&self, id: EntityId) -> Result<[u32; 4], String> {
+    fn line(&self, id: EntityId) -> Result<[u32; 4], Bad> {
         if !self.is_line(id) {
-            return Err(format!("{} is not a line", id.whole().name()));
+            return Err(bad(Reason::NotALine, &[id], format!("{} is not a line", id.whole().name())));
         }
         let b = self.sys.base[&id];
         Ok([b, b + 1, b + 2, b + 3])
     }
 
     /// A circle's or arc's center and radius variables.
-    fn curve(&self, id: EntityId) -> Result<([u32; 2], u32), String> {
+    fn curve(&self, id: EntityId) -> Result<([u32; 2], u32), Bad> {
         if !self.is_curve(id) {
-            return Err(format!("{} is not a circle or arc", id.whole().name()));
+            return Err(bad(Reason::NotACircle, &[id], format!("{} is not a circle or arc", id.whole().name())));
         }
         let b = self.sys.base[&id];
         Ok(([b, b + 1], b + 2))
@@ -911,16 +915,19 @@ impl Builder<'_> {
         a.max(b).max(1e-3)
     }
 
-    fn value(&self, e: &Expr) -> Result<f64, String> {
-        e.eval(self.env)
+    fn value(&self, e: &Expr) -> Result<f64, Bad> {
+        e.eval(self.env).map_err(|why| {
+            let unknown = e.names().iter().any(|n| n != "pi" && !self.env.contains_key(n));
+            bad(if unknown { Reason::NoSuchParameter } else { Reason::BadValue }, &[], why)
+        })
     }
 
-    fn positive(&self, e: &Expr, what: &str) -> Result<f64, String> {
+    fn positive(&self, e: &Expr, what: &str) -> Result<f64, Bad> {
         let v = self.value(e)?;
         if v > 0.0 {
             Ok(v)
         } else {
-            Err(format!("{what} must be positive, not {v}"))
+            Err(bad(Reason::NotPositive, &[], format!("{what} must be positive, not {v}")))
         }
     }
 
@@ -928,11 +935,11 @@ impl Builder<'_> {
         self.sys.rows.push(r);
     }
 
-    fn add(&mut self, i: usize, c: &Constraint) -> Result<(), String> {
+    fn add(&mut self, i: usize, c: &Constraint) -> Result<(), Bad> {
         match &c.rule {
             Rule::Coincident { a, b } => {
                 let (a, b) = if self.is_point(*a) { (*a, *b) } else { (*b, *a) };
-                let p = self.point(a).map_err(|_| "coincident needs at least one point".to_string())?;
+                let p = self.point(a).map_err(|_| bad(Reason::NeedsAPoint, &[a.entity, b.entity], "coincident needs at least one point"))?;
                 if self.is_point(b) {
                     let q = self.point(b)?;
                     self.push(linear(i, 0.0, &[(p[0], 1.0), (q[0], -1.0)]));
@@ -948,9 +955,9 @@ impl Builder<'_> {
                     let scale = self.ellipse_scale(e);
                     self.push(row(Some(i), Eq::PointEllipse { scale }, &[p[0], p[1], e.0[0], e.0[1], e.1[0], e.1[1], e.2]));
                 } else if self.is_spline(b.entity) && b.part == Part::Whole {
-                    return Err(format!("a point on spline {} isn't available yet: join to its ends or control points", b.entity.0));
+                    return Err(bad(Reason::NotSupported, &[b.entity], format!("a point on spline {} isn't available yet: join to its ends or control points", b.entity.0)));
                 } else {
-                    return Err(format!("{} is not a point, line, circle, arc or ellipse", b.name()));
+                    return Err(bad(Reason::NotACurve, &[b.entity], format!("{} is not a point, line, circle, arc or ellipse", b.name())));
                 }
             }
             Rule::Horizontal { a, b } | Rule::Vertical { a, b } => {
@@ -983,7 +990,7 @@ impl Builder<'_> {
                     self.push(row(Some(i), Eq::EqualLength, &[ea.0[0], ea.0[1], ea.1[0], ea.1[1], eb.0[0], eb.0[1], eb.1[0], eb.1[1]]));
                     self.push(linear(i, 0.0, &[(ea.2, 1.0), (eb.2, -1.0)]));
                 } else {
-                    return Err("equal needs two lines, two circles or arcs, or two ellipses".to_string());
+                    return Err(bad(Reason::NotAlike, &[*a, *b], "equal needs two lines, two circles or arcs, or two ellipses"));
                 }
             }
             Rule::Midpoint { point, line } => {
@@ -1062,7 +1069,7 @@ impl Builder<'_> {
                     }
                     None => {
                         let Some(Geometry::Arc { .. }) = self.geometry(*a)? else {
-                            return Err(format!("{} has no angle of its own: use a line or an arc", a.whole().name()));
+                            return Err(bad(Reason::NoAngle, &[*a], format!("{} has no angle of its own: use a line or an arc", a.whole().name())));
                         };
                         let bv = self.sys.base[a];
                         let scale = self.at(bv + 2).max(1e-3);
@@ -1077,13 +1084,13 @@ impl Builder<'_> {
     /// A distance between any two of a point, a line and a circle or arc. To a circle or arc, it's
     /// the gap to the curve, on whichever side things are now. An arc counts as its full circle, and a
     /// line as infinite, as they do for other constraints.
-    fn distance(&mut self, i: usize, a: Ref, b: Ref, v: f64) -> Result<(), String> {
+    fn distance(&mut self, i: usize, a: Ref, b: Ref, v: f64) -> Result<(), Bad> {
         enum Thing {
             Point([u32; 2]),
             Line([u32; 4]),
             Curve([u32; 2], u32),
         }
-        let thing = |this: &Self, r: Ref| -> Result<Thing, String> {
+        let thing = |this: &Self, r: Ref| -> Result<Thing, Bad> {
             if let Ok(p) = this.point(r) {
                 Ok(Thing::Point(p))
             } else if r.part == Part::Whole && this.is_line(r.entity) {
@@ -1092,11 +1099,11 @@ impl Builder<'_> {
                 let (c, radius) = this.curve(r.entity)?;
                 Ok(Thing::Curve(c, radius))
             } else if r.part == Part::Whole && this.is_spline(r.entity) {
-                Err(format!("a distance to the spline {} isn't supported yet: use its control points, such as {}", r.name(), r.entity.start().name()))
+                Err(bad(Reason::NotSupported, &[r.entity], format!("a distance to the spline {} isn't supported yet: use its control points, such as {}", r.name(), r.entity.start().name())))
             } else if r.part == Part::Whole && this.is_ellipse(r.entity) {
-                Err(format!("a distance to the ellipse {} isn't supported yet: use its center or {}", r.name(), r.entity.major().name()))
+                Err(bad(Reason::NotSupported, &[r.entity], format!("a distance to the ellipse {} isn't supported yet: use its center or {}", r.name(), r.entity.major().name())))
             } else {
-                Err(format!("a distance to {} isn't supported: use points, lines, circles or arcs", r.name()))
+                Err(bad(Reason::NotSupported, &[r.entity], format!("a distance to {} isn't supported: use points, lines, circles or arcs", r.name())))
             }
         };
         let (ta, tb) = (thing(self, a)?, thing(self, b)?);
@@ -1148,14 +1155,14 @@ impl Builder<'_> {
 
     /// A tangency with at least one spline, at an end of it, since that's where the direction is known
     /// without a search: along the first or last control leg. The leg then behaves as a line.
-    fn tangent_spline(&mut self, i: usize, a: EntityId, b: EntityId) -> Result<(), String> {
+    fn tangent_spline(&mut self, i: usize, a: EntityId, b: EntityId) -> Result<(), Bad> {
         let (spline, other) = if self.is_spline(a) { (a, b) } else { (b, a) };
         let Some(p) = self.shared_point(a, b) else {
-            return Err(format!(
+            return Err(bad(Reason::NotJoined, &[a, b], format!(
                 "a tangency with spline {} needs an end of it joined to {}: make them coincident first",
                 spline.0,
                 other.whole().name()
-            ));
+            )));
         };
         let leg = self.end_leg(spline, p)?;
         if self.is_spline(other) {
@@ -1174,13 +1181,13 @@ impl Builder<'_> {
             let scale = self.ellipse_scale(e);
             self.push(row(Some(i), Eq::LineTangentEllipseAt { scale }, &[p[0], p[1], e.0[0], e.0[1], e.1[0], e.1[1], e.2, leg[0], leg[1], leg[2], leg[3]]));
         } else {
-            return Err(format!("{} can't be tangent to a spline", other.whole().name()));
+            return Err(bad(Reason::NotSupported, &[other], format!("{} can't be tangent to a spline", other.whole().name())));
         }
         Ok(())
     }
 
     /// A tangency with at least one ellipse.
-    fn tangent_ellipse(&mut self, i: usize, a: EntityId, b: EntityId) -> Result<(), String> {
+    fn tangent_ellipse(&mut self, i: usize, a: EntityId, b: EntityId) -> Result<(), Bad> {
         let shared = self.shared_point(a, b);
         let (first, other) = if self.is_ellipse(a) { (a, b) } else { (b, a) };
         let e = self.ellipse(first)?;
@@ -1195,11 +1202,11 @@ impl Builder<'_> {
             return Ok(());
         }
         let Some(p) = shared else {
-            return Err(format!(
+            return Err(bad(Reason::NotJoined, &[a, b], format!(
                 "a tangency between ellipse {} and {} needs a point they share: make an end of one coincident with the other",
                 first.0,
                 other.whole().name()
-            ));
+            )));
         };
         if self.is_curve(other) {
             let c = self.curve(other)?.0;
@@ -1211,7 +1218,7 @@ impl Builder<'_> {
         Ok(())
     }
 
-    fn tangent(&mut self, i: usize, a: EntityId, b: EntityId) -> Result<(), String> {
+    fn tangent(&mut self, i: usize, a: EntityId, b: EntityId) -> Result<(), Bad> {
         if self.is_spline(a) || self.is_spline(b) {
             return self.tangent_spline(i, a, b);
         }
@@ -1220,7 +1227,7 @@ impl Builder<'_> {
         }
         let (al, bl) = (self.is_line(a), self.is_line(b));
         if al && bl {
-            return Err("two lines can't be tangent: use parallel".to_string());
+            return Err(bad(Reason::TwoLines, &[a, b], "two lines can't be tangent: use parallel"));
         }
         if al || bl {
             let (line, curve) = if al { (a, b) } else { (b, a) };
@@ -1255,16 +1262,16 @@ impl Builder<'_> {
         Ok(())
     }
 
-    fn normal(&mut self, i: usize, a: EntityId, b: EntityId) -> Result<(), String> {
+    fn normal(&mut self, i: usize, a: EntityId, b: EntityId) -> Result<(), Bad> {
         if self.is_spline(a) || self.is_spline(b) {
-            return Err("normal isn't available for a spline yet".to_string());
+            return Err(bad(Reason::NotSupported, &[a, b].into_iter().filter(|x| self.is_spline(*x)).collect::<Vec<_>>(), "normal isn't available for a spline yet"));
         }
         if self.is_ellipse(a) || self.is_ellipse(b) {
-            return Err("normal isn't available for an ellipse yet: use tangent, or constrain its center and major axis".to_string());
+            return Err(bad(Reason::NotSupported, &[a, b].into_iter().filter(|x| self.is_ellipse(*x)).collect::<Vec<_>>(), "normal isn't available for an ellipse yet: use tangent, or constrain its center and major axis"));
         }
         let (al, bl) = (self.is_line(a), self.is_line(b));
         if al && bl {
-            return Err("normal is for a line and a curve, or two curves: for two lines, use perpendicular".to_string());
+            return Err(bad(Reason::TwoLines, &[a, b], "normal is for a line and a curve, or two curves: for two lines, use perpendicular"));
         }
         if al || bl {
             let (line, curve) = if al { (a, b) } else { (b, a) };
@@ -1283,16 +1290,16 @@ impl Builder<'_> {
         Ok(())
     }
 
-    fn fix(&mut self, i: usize, what: Ref, at: &[f64]) -> Result<(), String> {
+    fn fix(&mut self, i: usize, what: Ref, at: &[f64]) -> Result<(), Bad> {
         let need = |n: usize| {
             if at.len() == n {
                 Ok(())
             } else {
-                Err(format!("fixing {} takes {n} values, not {}", what.name(), at.len()))
+                Err(bad(Reason::WrongCount, &[what.entity], format!("fixing {} takes {n} values, not {}", what.name(), at.len())))
             }
         };
         if at.iter().any(|v| !v.is_finite()) {
-            return Err("a fixed value isn't a finite number".to_string());
+            return Err(bad(Reason::BadNumber, &[what.entity], "a fixed value isn't a finite number"));
         }
         if let Ok(p) = self.point(what) {
             need(2)?;
@@ -1360,7 +1367,7 @@ impl Builder<'_> {
                     self.push(linear(i, *v, &[(b + k as u32, 1.0)]));
                 }
             }
-            _ => return Err(format!("{} can't be fixed", what.name())),
+            _ => return Err(bad(Reason::NotSupported, &[what.entity], format!("{} can't be fixed", what.name()))),
         }
         Ok(())
     }

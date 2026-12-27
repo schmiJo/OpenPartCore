@@ -10,7 +10,9 @@
 //! one you arrived on, which keeps the area on your left. A walk that runs counter-clockwise goes
 //! round one region. A walk that runs clockwise goes round the outside of a connected group.
 
+use crate::fault::{Fault, Reason};
 use crate::imprint::FaceEdge;
+use crate::json::Value;
 use crate::model::*;
 use crate::solve::{ErrorKind, SketchError};
 use crate::spline::SplineShape;
@@ -129,6 +131,16 @@ impl Seg {
     pub(crate) fn length(&self) -> f64 {
         let (t0, t1) = self.range();
         length_of(&self.kind, t0, t1)
+    }
+
+    /// Whether a point is on it, to within `JOIN`.
+    fn is_near(&self, p: P2) -> bool {
+        let (t0, t1) = self.range();
+        // The nearest place is looked for upward along a curve's parameter.
+        let kind = if t1 < t0 { self.reversed().kind } else { self.kind.clone() };
+        // A box round it first, as a spline takes a while.
+        let b = bounds(&kind);
+        p[0] >= b[0] - 2.0 * JOIN && p[1] >= b[1] - 2.0 * JOIN && p[0] <= b[2] + 2.0 * JOIN && p[1] <= b[3] + 2.0 * JOIN && param_on(&kind, p).is_some()
     }
 
     /// The point halfway along.
@@ -288,6 +300,84 @@ impl RegionId {
     }
 }
 
+/// How a region is picked.
+#[derive(Clone, Copy, PartialEq)]
+pub enum RegionBy {
+    Id(RegionId),
+    /// By a point in it, in the sketch's coordinates: whichever region that's in at the time.
+    Inside(P2),
+}
+
+impl From<RegionId> for RegionBy {
+    fn from(id: RegionId) -> RegionBy {
+        RegionBy::Id(id)
+    }
+}
+
+impl PartialEq<RegionId> for RegionBy {
+    fn eq(&self, id: &RegionId) -> bool {
+        matches!(self, RegionBy::Id(own) if own == id)
+    }
+}
+
+/// A region's id shows as it always has, since what's built goes by this text.
+impl std::fmt::Debug for RegionBy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RegionBy::Id(id) => id.fmt(f),
+            RegionBy::Inside(p) => f.debug_tuple("Inside").field(p).finish(),
+        }
+    }
+}
+
+impl RegionBy {
+    /// As it's put in a message: `r0123456789ab`, or `the point (12, 4)`.
+    pub fn name(&self) -> String {
+        match self {
+            RegionBy::Id(id) => id.name(),
+            RegionBy::Inside([x, y]) => format!("the point ({x}, {y})"),
+        }
+    }
+
+    /// Its id as text, or `{"inside": [12, 4]}`.
+    pub fn to_json(&self) -> Value {
+        match self {
+            RegionBy::Id(id) => Value::str(id.name()),
+            RegionBy::Inside([x, y]) => Value::obj(vec![("inside", Value::Arr(vec![Value::Num(*x), Value::Num(*y)]))]),
+        }
+    }
+}
+
+/// Why a pick comes to no region.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Miss {
+    pub reason: Reason,
+    /// The regions whose boundary the point is on, and the curves it's on there, those of a face among them.
+    pub beside: Vec<RegionId>,
+    pub on: Vec<EntityId>,
+}
+
+impl Miss {
+    /// What to say of it, but for what's there. `sketch` is what the sketch is called.
+    pub fn said(&self, by: &RegionBy, sketch: &str) -> String {
+        match (by, self.reason) {
+            (RegionBy::Id(id), _) => format!("picked region {} isn't in {sketch} any more", id.name()),
+            (_, Reason::OnABoundary) => {
+                let list = |of: Vec<String>| of.join(" and ");
+                let mut curves: Vec<String> = Vec::new();
+                for e in &self.on {
+                    let one = if e.face_edge().is_some() { "an edge of its face".to_string() } else { format!("entity {}", e.0) };
+                    if !curves.contains(&one) {
+                        curves.push(one);
+                    }
+                }
+                format!("{} is on a boundary, that of {} in {sketch}, along {}, so it picks neither side", by.name(), list(self.beside.iter().map(|r| r.name()).collect()), list(curves))
+            }
+            _ => format!("{} is in no region of {sketch}", by.name()),
+        }
+    }
+}
+
 /// An area of the sketch: a counter-clockwise outer loop and clockwise holes.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Region {
@@ -364,6 +454,36 @@ impl Arrangement {
 
     pub fn region(&self, id: RegionId) -> Option<&Region> {
         self.regions.iter().find(|r| r.id == id)
+    }
+
+    /// The region picked. A point within the joining tolerance of a region's boundary picks none, as it can't be told which side
+    /// is meant, and neither does one that's in none. One in a hole of a region is never in that region, though it can be in
+    /// one that fills the hole.
+    pub fn pick(&self, by: &RegionBy) -> Result<&Region, Miss> {
+        let p = match by {
+            RegionBy::Id(id) => return self.region(*id).ok_or(Miss { reason: Reason::NoSuchRegion, beside: Vec::new(), on: Vec::new() }),
+            RegionBy::Inside(p) => *p,
+        };
+        let mut miss = Miss { reason: Reason::OnABoundary, beside: Vec::new(), on: Vec::new() };
+        for r in &self.regions {
+            for s in std::iter::once(&r.outer).chain(&r.holes).flat_map(|l| &l.segs).filter(|s| s.is_near(p)) {
+                if !miss.beside.contains(&r.id) {
+                    miss.beside.push(r.id);
+                }
+                if !miss.on.contains(&s.entity) {
+                    miss.on.push(s.entity);
+                }
+            }
+        }
+        if !miss.beside.is_empty() {
+            return Err(miss);
+        }
+        self.region_at(p).ok_or(Miss { reason: Reason::InNoRegion, ..miss })
+    }
+
+    /// The ids of all there are, for a message.
+    pub fn listed(&self) -> String {
+        if self.regions.is_empty() { "none".to_string() } else { self.regions.iter().map(|r| r.id.name()).collect::<Vec<_>>().join(", ") }
     }
 
     /// The region a point falls in, for picking by clicking. A point on a boundary gets either side.
@@ -1114,8 +1234,8 @@ fn ellipse_axes(center: P2, major: P2, minor: f64) -> Option<(P2, f64)> {
     (a > JOIN && a.is_finite() && minor > JOIN && minor.is_finite()).then(|| ([(major[0] - center[0]) / a, (major[1] - center[1]) / a], a))
 }
 
-pub(crate) fn refusal(message: String, entities: Vec<EntityId>) -> SketchError {
-    SketchError { kind: ErrorKind::Regions, message, constraints: Vec::new(), entities }
+pub(crate) fn refusal(reason: Reason, message: String, entities: Vec<EntityId>) -> SketchError {
+    SketchError { kind: ErrorKind::Regions, message, constraints: Vec::new(), faults: vec![Fault::new(reason, &entities)], entities }
 }
 
 /// All of an entity's curve, from its start to its end, and whether it's closed by itself, as a circle is. None for a point,
@@ -1580,16 +1700,18 @@ impl Sketch {
     pub fn regions(&self) -> Result<Vec<Region>, SketchError> {
         let found = self.arrangement();
         if !self.picked_regions.is_empty() {
-            let mut out = Vec::with_capacity(self.picked_regions.len());
-            for &id in &self.picked_regions {
-                match found.region(id) {
-                    Some(r) => out.push(r.clone()),
-                    None => {
-                        let there: Vec<String> = found.regions.iter().map(|r| r.id.name()).collect();
-                        let list = if there.is_empty() { "none".to_string() } else { there.join(", ") };
-                        return Err(refusal(format!("picked region {} isn't in the sketch any more. It has: {list}", id.name()), Vec::new()));
-                    }
+            let mut out: Vec<Region> = Vec::with_capacity(self.picked_regions.len());
+            for (k, by) in self.picked_regions.iter().enumerate() {
+                let region = found.pick(by).map_err(|miss| {
+                    let error = refusal(miss.reason, format!("{}. It has: {}", miss.said(by, "the sketch"), found.listed()), Vec::new());
+                    SketchError { faults: vec![Fault::new(miss.reason, &miss.on).at_pick(k)], ..error }
+                })?;
+                // A region's id twice has always been taken as it is. A point that comes to one that's picked already is a slip.
+                if let Some(first) = out.iter().position(|r| r.id == region.id).filter(|&first| [&self.picked_regions[first], by].iter().any(|p| matches!(p, RegionBy::Inside(_)))) {
+                    let error = refusal(Reason::PickedTwice, format!("region {} is picked twice, by {} and by {}", region.id.name(), self.picked_regions[first].name(), by.name()), Vec::new());
+                    return Err(SketchError { faults: vec![Fault::new(Reason::PickedTwice, &[]).at_pick(k)], ..error });
                 }
+                out.push(region.clone());
             }
             return Ok(out);
         }
@@ -1605,26 +1727,31 @@ impl Sketch {
             let kind = self.entity(entity).map_or("curve", |e| e.geometry.kind());
             // Without zeros at the end, or a minus before a zero.
             let [x, y] = at.map(|v| (v * 1e6).round() / 1e6 + 0.0);
-            return Err(refusal(format!("the sketch isn't closed: a free end at ({x}, {y}), of the {kind} with id {}", entity.0), vec![entity]));
+            return Err(refusal(Reason::FreeEnd, format!("the sketch isn't closed: a free end at ({x}, {y}), of the {kind} with id {}", entity.0), vec![entity]));
         }
         if let Some(i) = found.ignored.first() {
             let who: Vec<EntityId> = found.ignored.iter().map(|g| g.entity).collect();
-            let what = match i.why {
-                WhyIgnored::NoLength => "a curve in the sketch has no length",
-                _ => "a loop in the sketch encloses no area",
+            let (reason, what) = match i.why {
+                WhyIgnored::NoLength => (Reason::NoLength, "a curve in the sketch has no length"),
+                _ => (Reason::NoArea, "a loop in the sketch encloses no area"),
             };
-            return Err(refusal(what.to_string(), who));
+            return Err(refusal(reason, what.to_string(), who));
         }
-        Err(refusal("the sketch has no closed regions: it has no lines, arcs or circles outside construction geometry".to_string(), Vec::new()))
+        Err(refusal(Reason::NoRegions, "the sketch has no closed regions: it has no lines, arcs or circles outside construction geometry".to_string(), Vec::new()))
     }
 
     /// Chooses which regions [`Sketch::regions`] returns, by id. An empty list goes back to the default.
     /// The choice is saved with the sketch.
     pub fn pick_regions(&mut self, ids: &[RegionId]) {
-        self.picked_regions = ids.to_vec();
+        self.picked_regions = ids.iter().copied().map(RegionBy::Id).collect();
     }
 
-    pub fn picked_regions(&self) -> &[RegionId] {
+    /// The same with each region by its id or by a point in it, which is looked up each time.
+    pub fn pick_regions_by(&mut self, picks: &[RegionBy]) {
+        self.picked_regions = picks.to_vec();
+    }
+
+    pub fn picked_regions(&self) -> &[RegionBy] {
         &self.picked_regions
     }
 }

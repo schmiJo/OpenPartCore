@@ -9,6 +9,7 @@
 //! sketch comes back.
 
 use crate::expr::Env;
+use crate::fault::Reason;
 use crate::model::*;
 use crate::solve::*;
 use crate::system::*;
@@ -77,8 +78,8 @@ impl DragSession {
         let solved = sketch.solve_with(env)?;
         let base = solved.sketch;
         let sys = System::build(&base, env)?;
-        let bad = |message: String| SketchError { kind: ErrorKind::Invalid, message, constraints: Vec::new(), entities: Vec::new() };
-        let base_var = |id: EntityId| sys.base.get(&id).copied().ok_or_else(|| bad(format!("there is no entity {}", id.whole().name())));
+        let bad = |reason: Reason, id: EntityId, message: String| crate::fault::bad(reason, &[id], message).error(ErrorKind::Invalid);
+        let base_var = |id: EntityId| sys.base.get(&id).copied().ok_or_else(|| bad(Reason::NoSuchEntity, id, format!("there is no entity {}", id.whole().name())));
         let mut soft_vars: Vec<u32> = Vec::new();
         let mut targets: Vec<Target> = Vec::new();
         let x = sys.x0.clone();
@@ -87,11 +88,11 @@ impl DragSession {
             Grab::Edge { entity, .. } => entity,
         };
         if base.entity(grabbed).is_some_and(|e| e.projection.is_some()) {
-            return Err(bad(format!("entity {} is projected from a part, which is what moves it, so it can't be dragged", grabbed.0)));
+            return Err(bad(Reason::CantBeMoved, grabbed, format!("entity {} is projected from a part, which is what moves it, so it can't be dragged", grabbed.0)));
         }
         let point_vars = |r: Ref| -> Result<[u32; 2], SketchError> {
             let b = base_var(r.entity)?;
-            let e = base.entity(r.entity).ok_or_else(|| bad(format!("{} can't be moved", r.name())))?;
+            let e = base.entity(r.entity).ok_or_else(|| bad(Reason::CantBeMoved, r.entity, format!("{} can't be moved", r.name())))?;
             let offset = match (e.geometry.clone(), r.part) {
                 (Geometry::Spline(_), Part::Start) => 0,
                 (Geometry::Spline(shape), Part::End) => 2 * (shape.points.len() as u32 - 1),
@@ -106,7 +107,7 @@ impl DragSession {
                 (Geometry::Ellipse { .. } | Geometry::EllipticalArc { .. }, Part::Major) => 2,
                 (Geometry::EllipticalArc { .. }, Part::Start) => 5,
                 (Geometry::EllipticalArc { .. }, Part::End) => 7,
-                _ => return Err(bad(format!("{} is not a point that can be grabbed", r.name()))),
+                _ => return Err(bad(Reason::NotAPoint, r.entity, format!("{} is not a point that can be grabbed", r.name()))),
             };
             Ok([b + offset, b + offset + 1])
         };
@@ -120,7 +121,7 @@ impl DragSession {
             }
             Grab::Edge { entity, at: _ } => {
                 let b = base_var(entity)?;
-                let e = base.entity(entity).ok_or_else(|| bad(format!("{} can't be moved", entity.whole().name())))?;
+                let e = base.entity(entity).ok_or_else(|| bad(Reason::CantBeMoved, entity, format!("{} can't be moved", entity.whole().name())))?;
                 match e.geometry {
                     Geometry::Line { .. } => {
                         for k in 0..4 {

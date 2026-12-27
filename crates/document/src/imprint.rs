@@ -16,7 +16,7 @@ pub(crate) const EDGE_IDS: u32 = 1_000_000_000;
 
 /// The edges of a sketch's face, and the regions they make with its curves, for the features that pick any of those.
 pub(crate) struct Imprinted {
-    pub found: std::result::Result<Arrangement, String>,
+    pub found: std::result::Result<Arrangement, (String, Vec<Fault>)>,
     /// For each edge, the faces it's between.
     between: Vec<Vec<FaceTag>>,
 }
@@ -34,13 +34,13 @@ impl Edges {
     }
 
     pub fn with(self, solved: &Sketch) -> Imprinted {
-        Imprinted { found: solved.arrangement_on(&self.edges).map_err(|e| e.message), between: self.between }
+        Imprinted { found: solved.arrangement_on(&self.edges).map_err(|e| (e.message, e.faults)), between: self.between }
     }
 }
 
 impl Imprinted {
     pub fn refused(why: String) -> Imprinted {
-        Imprinted { found: Err(why), between: Vec::new() }
+        Imprinted { found: Err((why, Vec::new())), between: Vec::new() }
     }
 }
 
@@ -171,7 +171,7 @@ impl Document {
         let frame = look.placement(plane)?;
         let placed = placed_sketch(sketch, &frame, &held, &env)?;
         let edges = face_edges(plane, &frame, &look, true)?;
-        placed.arrangement_on(&edges.edges).map_err(|e| Error::InvalidProfile(e.message))
+        placed.arrangement_on(&edges.edges).map_err(|e| unsolved(e, None))
     }
 
     /// The same for a constrained sketch that's in the document, solved: what the ids of picks with `imprint` are from.
@@ -182,7 +182,7 @@ impl Document {
         };
         let placed = self.sketch_in_context(&sketch, &plane, position)?;
         let env = self.environment()?;
-        let solved = placed.solve_with(&env).map_err(|e| Error::InvalidProfile(e.message))?;
+        let solved = placed.solve_with(&env).map_err(|e| unsolved(e, Some(id)))?;
         self.sketch_imprint(&solved.sketch, &plane, position)
     }
 }

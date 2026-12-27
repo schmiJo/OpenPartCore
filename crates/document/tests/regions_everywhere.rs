@@ -77,11 +77,11 @@ fn upright() -> Placement {
 fn pick(doc: &Document, sketch: FeatureId, area: f64) -> RegionPick {
     let found = doc.sketch_arrangement(sketch).unwrap();
     let region = found.regions.iter().find(|r| (r.area() - area).abs() < 1e-3).unwrap_or_else(|| panic!("no region of area {area}")).id;
-    RegionPick { sketch, region, imprint: false }
+    RegionPick { sketch, region: region.into(), imprint: false }
 }
 
 fn gone(sketch: FeatureId) -> RegionPick {
-    RegionPick { sketch, region: RegionId::parse("r0123456789ab").unwrap(), imprint: false }
+    RegionPick { sketch, region: RegionId::parse("r0123456789ab").unwrap().into(), imprint: false }
 }
 
 fn sweep(sketch: FeatureId, path: SweepPath, regions: Vec<RegionPick>) -> Op {
