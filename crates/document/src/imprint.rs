@@ -1,7 +1,7 @@
 //! The edges of the face a sketch is on, for the regions they make with the sketch's curves: see `Sketch::arrangement_on`.
 //!
-//! They're the edges as the face stands where the sketch is in the history, after everything before it has cut the face, and
-//! they're named by the faces on either side, so that a region keeps its id while dimensions change. A wall swept from one is
+//! They're the edges as the face stands where the sketch is in the history, after everything before it has cut the face, or for a
+//! pick that says so, as the feature that picks finds it. The sketch stays where it was built either way. They're named by the faces on either side, so that a region keeps its id while dimensions change. A wall swept from one is
 //! named the same way: `f9:edge_wall.0[f2:end|f2:side.3]` stands on the edge between those two faces.
 
 use crate::keys::Keys;
@@ -13,6 +13,48 @@ use std::collections::BTreeMap;
 
 /// Added to an edge's number for the id of a segment along it, in place of an entity's. No entity's walls have slots there.
 pub(crate) const EDGE_IDS: u32 = 1_000_000_000;
+
+/// Whether a picked region is one that the edges of the sketch's face close too, and which edges those are.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum Imprint {
+    /// One of the sketch's curves alone.
+    #[default]
+    No,
+    /// With the edges the face has where the sketch is in the history. In a file, `"imprint": true`.
+    AtSketch,
+    /// With the edges the face has where the feature that picks is, as those before it leave it. In a file, `"imprint": "here"`.
+    Here,
+}
+
+/// The first two show as the yes and no they were once, since what's built goes by this text.
+impl std::fmt::Debug for Imprint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Imprint::No => "false",
+            Imprint::AtSketch => "true",
+            Imprint::Here => "here",
+        })
+    }
+}
+
+impl Imprint {
+    pub(crate) fn read(v: &Value) -> Result<Imprint> {
+        match v.get("imprint") {
+            None | Some(Value::Bool(false)) => Ok(Imprint::No),
+            Some(Value::Bool(true)) => Ok(Imprint::AtSketch),
+            Some(Value::Str(s)) if s == "here" => Ok(Imprint::Here),
+            Some(_) => Err(Error::InvalidInput("\"imprint\" must be true, for the edges the sketch's face has at the sketch, \"here\", for those it has at this feature, or false".into())),
+        }
+    }
+
+    pub(crate) fn item(self) -> Option<(&'static str, Value)> {
+        match self {
+            Imprint::No => None,
+            Imprint::AtSketch => Some(("imprint", Value::Bool(true))),
+            Imprint::Here => Some(("imprint", Value::str("here"))),
+        }
+    }
+}
 
 /// The edges of a sketch's face, and the regions they make with its curves, for the features that pick any of those.
 pub(crate) struct Imprinted {
@@ -126,18 +168,28 @@ pub(crate) fn face_edges(plane: &Placement, frame: &Frame, look: &Looker, picks:
 /// Names the walls swept from a face's edges, which follow no entity, by the faces each edge is between. `order` is the
 /// sketch's place among those the feature takes from, and `out` is what the segments' numbers are from.
 pub(crate) fn name_edge_walls(mut body: Body, feature: u32, order: usize, out: &SketchOutput) -> Body {
-    let Some(imprint) = &out.imprint else { return body };
-    let count = imprint.between.len() as u32;
+    // Those at the sketch, and on from them those here: see `SketchOutput::number_here`.
+    let between: Vec<&Vec<FaceTag>> = [&out.imprint, &out.here].into_iter().flatten().flat_map(|i| &i.between).collect();
+    let count = between.len() as u32;
     for f in body.faces.iter_mut().filter(|f| f.tag.feature == feature) {
         for (first, slot) in [(EDGE_IDS, SLOT_EDGE_BASE), (EDGE_IDS + thin::INNER, SLOT_EDGE_BASE + MAX_REGIONS as u32)] {
             if let Some(k) = f.tag.slot.checked_sub(SLOT_SEG_BASE + first).filter(|k| *k < count) {
                 f.tag.slot = slot + order as u32;
-                f.origin.between = imprint.between[k as usize].clone();
+                f.origin.between = between[k as usize].clone();
                 break;
             }
         }
     }
     body
+}
+
+impl SketchOutput {
+    /// Numbers a segment on an edge the face has here on from the edges it has at the sketch.
+    pub(crate) fn number_here(&self, s: &mut Seg) {
+        if s.id >= EDGE_IDS {
+            s.id += self.imprint.as_ref().map_or(0, |i| i.between.len()) as u32;
+        }
+    }
 }
 
 impl Op {
@@ -155,27 +207,75 @@ impl Op {
         }
     }
 
-    /// Whether it picks a region that the edges of the face under a sketch make.
+    /// Whether it picks a region that the edges of the face under a sketch make, as they are at the sketch.
     pub(crate) fn uses_imprint_of(&self, id: FeatureId) -> bool {
-        self.region_picks().iter().any(|r| r.imprint && r.sketch == id)
+        self.region_picks().iter().any(|r| r.imprint == Imprint::AtSketch && r.sketch == id)
+    }
+
+    /// Whether it picks one with the edges as they are at this feature.
+    pub(crate) fn picks_here(&self, id: FeatureId) -> bool {
+        self.region_picks().iter().any(|r| r.imprint == Imprint::Here && r.sketch == id)
     }
 }
 
 impl Document {
+    /// The edges that the face under each sketch has now, for a feature that picks regions with those. The sketch is where it was
+    /// built, whatever has become of the face.
+    pub(crate) fn edges_here(&self, op: &Op, look: &Looker) -> Vec<(FeatureId, Result<Edges>)> {
+        let mut out: Vec<(FeatureId, Result<Edges>)> = Vec::new();
+        for pick in op.region_picks().into_iter().filter(|p| p.imprint == Imprint::Here) {
+            let id = pick.sketch;
+            if out.iter().any(|(s, _)| *s == id) {
+                continue;
+            }
+            // One that isn't a constrained sketch, or didn't build, is refused for that when its regions are looked up.
+            let (Some(Op::ConstrainedSketch { plane, .. }), Ok((frame, _))) = (self.feature(id).map(|f| &f.op), self.solved_sketch(id)) else { continue };
+            out.push((id, face_edges(plane, &frame, look, false)));
+        }
+        out
+    }
+
+    /// The regions those edges make with each sketch as it was built.
+    pub(crate) fn imprinted_here(&self, op: &Op, look: &Looker) -> Vec<(FeatureId, Arc<Imprinted>)> {
+        let with = |(id, edges): (FeatureId, Result<Edges>)| {
+            let made = match (edges, self.solved_sketch(id)) {
+                (Ok(edges), Ok((_, solved))) => edges.with(&solved),
+                (Err(why), _) | (_, Err(why)) => Imprinted::refused(why.to_string()),
+            };
+            (id, Arc::new(made))
+        };
+        self.edges_here(op, look).into_iter().map(with).collect()
+    }
+
     /// Every closed region of a sketch's curves and the edges of the face it's on together, with the sketch on `plane` and at
     /// `position` in the history, as for `sketch_in_context`. The face is as the features before that position leave it. The
     /// sketch's own geometry is taken as it stands, and its projected entities are put where the parts put them.
-    pub fn sketch_imprint(&mut self, sketch: &Sketch, plane: &Placement, position: usize) -> Result<Arrangement> {
+    ///
+    /// With `edges_at`, the sketch is the same and the face's edges are those that the features before that position leave, which
+    /// is what a pick with `Imprint::Here` has at a feature there.
+    pub fn sketch_imprint(&mut self, sketch: &Sketch, plane: &Placement, position: usize, edges_at: Option<usize>) -> Result<Arrangement> {
         let (env, held) = self.context_at(position)?;
-        let look = Looker::new(self, &env, &held);
-        let frame = look.placement(plane)?;
+        let frame = Looker::new(self, &env, &held).placement(plane)?;
         let placed = placed_sketch(self, sketch, &frame, &held, &env)?;
-        let edges = face_edges(plane, &frame, &look, true)?;
+        let held = match edges_at {
+            Some(at) if at != position => self.context_at(at)?.1,
+            _ => held,
+        };
+        let edges = face_edges(plane, &frame, &Looker::new(self, &env, &held), true)?;
         placed.arrangement_on(&edges.edges).map_err(|e| unsolved(e, None))
     }
 
     /// The same for a constrained sketch that's in the document, solved: what the ids of picks with `imprint` are from.
     pub fn sketch_arrangement_on_face(&mut self, id: FeatureId) -> Result<Arrangement> {
+        self.arrangement_with_edges(id, None)
+    }
+
+    /// The same with the face's edges as a feature at `position` finds them, for picks with `Imprint::Here`.
+    pub fn sketch_arrangement_on_face_at(&mut self, id: FeatureId, position: usize) -> Result<Arrangement> {
+        self.arrangement_with_edges(id, Some(position))
+    }
+
+    fn arrangement_with_edges(&mut self, id: FeatureId, edges_at: Option<usize>) -> Result<Arrangement> {
         let position = self.position(id)?;
         let Op::ConstrainedSketch { sketch, plane } = self.features[position].op.clone() else {
             return Err(Error::InvalidInput(format!("f{} isn't a constrained sketch", id.0)));
@@ -183,6 +283,6 @@ impl Document {
         let placed = self.sketch_in_context(&sketch, &plane, position)?;
         let env = self.environment()?;
         let solved = placed.solve_with(&env).map_err(|e| unsolved(e, Some(id)))?;
-        self.sketch_imprint(&solved.sketch, &plane, position)
+        self.sketch_imprint(&solved.sketch, &plane, position, edges_at)
     }
 }

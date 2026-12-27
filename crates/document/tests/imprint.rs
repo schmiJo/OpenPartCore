@@ -80,7 +80,7 @@ fn at(found: &Arrangement, p: [f64; 2]) -> &coreshape_sketch::Region {
 }
 
 fn pick(found: &Arrangement, sketch: FeatureId, p: [f64; 2]) -> RegionPick {
-    RegionPick { sketch, region: at(found, p).id.into(), imprint: true }
+    RegionPick { sketch, region: at(found, p).id.into(), imprint: Imprint::AtSketch }
 }
 
 fn extrude(regions: Vec<RegionPick>, length: f64) -> Op {
@@ -213,7 +213,7 @@ fn everything_that_takes_a_region_takes_an_imprinted_one() {
     let plain = doc.sketch_arrangement(s).unwrap();
     assert_eq!((disc.id, disc.imprint, &disc.outer), (plain.regions[0].id, false, &plain.regions[0].outer));
     let strip = pick(&found, s, [5.0, 5.0]);
-    let own = RegionPick { sketch: s, region: disc.id.into(), imprint: false };
+    let own = RegionPick { sketch: s, region: disc.id.into(), imprint: Imprint::No };
     let (a, d) = (300.0, 16.0 * PI);
     let steps = |z: f64| SweepPath::Steps(vec![SweepStep::Line { length: z.into() }]);
     let thickness = Thin { thickness: 1.0.into(), side: ThinSide::Inside };
@@ -274,7 +274,7 @@ fn the_same_region_is_refused_twice_and_imprints_need_a_face() {
     drawing.circle([25.0, 15.0], 4.0);
     let s = drawn(&mut doc, top(), drawing.clone());
     let disc = doc.sketch_arrangement(s).unwrap().regions[0].id;
-    let both = [true, false].map(|imprint| RegionPick { sketch: s, region: disc.into(), imprint }).to_vec();
+    let both = [Imprint::AtSketch, Imprint::No].map(|imprint| RegionPick { sketch: s, region: disc.into(), imprint }).to_vec();
     let mut twice = doc.clone();
     twice.with(Op::Fill { sketch: s, regions: both });
     says(&mut twice, &["is picked twice"]);
@@ -284,10 +284,10 @@ fn the_same_region_is_refused_twice_and_imprints_need_a_face() {
         doc.with(extrude(vec![RegionPick { sketch: s, region: disc.into(), imprint }], 2.0));
         body_bits(&ok(&mut doc).bodies[1].body)
     };
-    assert_eq!(build(true), build(false));
+    assert_eq!(build(Imprint::AtSketch), build(Imprint::No));
     let free = drawn(&mut doc, Placement::xy(5.0), drawing.clone());
     assert!(doc.sketch_arrangement_on_face(free).unwrap_err().to_string().contains("on_face"));
-    doc.with(extrude(vec![RegionPick { sketch: free, region: disc.into(), imprint: true }], 2.0));
+    doc.with(extrude(vec![RegionPick { sketch: free, region: disc.into(), imprint: Imprint::AtSketch }], 2.0));
     says(&mut doc, &["on_face"]);
     // On the face by way of `on_plane`, which is as good.
     let mut doc = plate(false);
@@ -462,7 +462,7 @@ fn edges_held_as_samples_take_part() {
     let on: Vec<_> = found.regions.iter().filter(|r| !r.off_face).collect();
     assert_eq!((on.len(), found.regions.len()), (4, 8), "the rim in four, and what it goes round");
     near(on.iter().map(|r| r.area()).sum(), rim, 0.4, "the rim");
-    let r = RegionPick { sketch: s, region: at(&found, [59.0, 39.0]).id.into(), imprint: true };
+    let r = RegionPick { sketch: s, region: at(&found, [59.0, 39.0]).id.into(), imprint: Imprint::AtSketch };
     let want = at(&found, [59.0, 39.0]).area();
     doc.with(extrude(vec![r], 4.0));
     near(volume(&ok(&mut doc), 1), 4.0 * want, 1e-4, "a quarter of it");
@@ -641,7 +641,7 @@ fn random_lines_across_a_plate_with_a_hole_add_up_to_it() {
         // Now and then one is extruded, from the solid's side of things.
         if case % 5 == 0 {
             let r = found.regions.iter().filter(|r| !r.off_face).max_by(|a, b| a.area().total_cmp(&b.area())).unwrap();
-            doc.with(extrude(vec![RegionPick { sketch: s, region: r.id.into(), imprint: true }], 2.0));
+            doc.with(extrude(vec![RegionPick { sketch: s, region: r.id.into(), imprint: Imprint::AtSketch }], 2.0));
             near(volume(&ok(&mut doc), 1), 2.0 * r.area(), 1e-5, "extruded");
             extruded += 1;
         }

@@ -769,6 +769,39 @@ fn an_extrude_takes_regions_and_ends_through_the_tools() {
 }
 
 #[test]
+fn a_face_cut_after_its_sketch_closes_regions_through_the_tools() {
+    let mut c = Client::start(&folder("imprint_here"));
+    c.ok("feature_add", r#"{"feature":{"type":"solid","shape":"box","dx":40,"dy":30,"dz":5,"mode":"new_body"}}"#);
+    let sketch = r#"{"format":"coreshape-sketch","version":1,"next_entity":2,"next_constraint":1,"entities":[{"id":1,"type":"line","start":[20,0],"end":[20,30]}],"constraints":[]}"#;
+    let plane = r#"{"origin":[0,0,5],"on_face":"f1:end"}"#;
+    c.ok("feature_add", &format!(r#"{{"feature":{{"type":"constrained_sketch","plane":{plane},"sketch":{sketch}}}}}"#));
+    // A slot across the line, 10 wide.
+    c.ok("feature_add", r#"{"feature":{"type":"solid","shape":"box","dx":60,"dy":10,"dz":9,"at":{"origin":[-10,10,-2]},"mode":"remove"}}"#);
+    let ask = |context: &str, imprint: &str| format!(r#"{{"sketch":{sketch},"context":{{"plane":{plane},"position":1{context}}}{imprint}}}"#);
+    let on_face = |v: &Value| {
+        let mut all: Vec<(f64, String)> = v.get("regions").unwrap().as_array().unwrap().iter().filter(|r| r.get("off_face").is_none()).map(|r| (r.get("area").and_then(Value::as_f64).unwrap(), r.get("id").unwrap().as_str().unwrap().to_string())).collect();
+        all.sort_by(|a, b| a.0.total_cmp(&b.0));
+        all
+    };
+    let yes = r#","imprint":true"#;
+    let areas = |v: &Value| on_face(v).iter().map(|r| r.0.round()).collect::<Vec<f64>>();
+    assert_eq!(areas(&parsed(&c.ok("sketch_arrangement", &ask("", yes)))), [600.0; 2]);
+    assert_eq!(areas(&parsed(&c.ok("sketch_arrangement", &ask(r#","edges_at":2"#, yes)))), [600.0; 2]);
+    let here = parsed(&c.ok("sketch_arrangement", &ask(r#","edges_at":3"#, yes)));
+    assert_eq!(areas(&here), [200.0; 4]);
+    // It says nothing without the face's edges, and to no other tool.
+    assert!(c.refused("sketch_arrangement", &ask(r#","edges_at":3"#, "")).contains("edges_at"));
+    assert!(c.refused("sketch_regions", &ask(r#","edges_at":3"#, "")).contains("edges_at"));
+    assert!(c.refused("sketch_arrangement", &ask(r#","edges_at":0"#, yes)).contains("isn't before the sketch"));
+    for (_, id) in on_face(&here) {
+        c.ok("feature_add", &format!(r#"{{"feature":{{"type":"extrude","regions":[{{"sketch":2,"region":"{id}","imprint":"here"}}],"length":2,"mode":"new_body"}}}}"#));
+        let bodies = parsed(&c.ok("bodies_list", "{}"));
+        let last = bodies.as_array().unwrap().last().unwrap();
+        assert!((last.get("volume").and_then(Value::as_f64).unwrap() - 400.0).abs() < 1e-9, "{}", bodies.to_text());
+    }
+}
+
+#[test]
 fn a_faces_edges_close_regions_through_the_tools() {
     let mut c = Client::start(&folder("imprint"));
     c.ok("feature_add", r#"{"feature":{"type":"solid","shape":"box","dx":40,"dy":30,"dz":5,"mode":"new_body"}}"#);
