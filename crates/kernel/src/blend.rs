@@ -41,6 +41,9 @@ pub(crate) enum Bulge {
     Round,
     /// By rho: how far of the way the arc's middle is from the line between its ends to where its tangents meet.
     Conic(f64),
+    /// As curved as each face where it touches it, so that light runs over the join without a break, by a magnitude from 0 to
+    /// just under 1: the more, the nearer the middle comes to where the tangents meet.
+    Curved(f64),
 }
 
 /// For each edge of a body, the face a chamfer's first distance is on, for the edges that are asked about.
@@ -1045,6 +1048,9 @@ pub struct FilletShape {
     /// The section as a conic: how far of the way its middle is from the line between its two ends to where its tangents
     /// meet, between 0 and 1. Half is a parabola, less an ellipse and more a hyperbola.
     pub rho: Option<f64>,
+    /// The section as curved at its ends as the faces are there, in place of a conic, which leaves flat faces with a jump: from 0,
+    /// flattest, to 0.999, sharpest.
+    pub curvature: Option<f64>,
 }
 
 /// Rounds edges with a section other than one circle's arc. These are fitted surfaces on every edge.
@@ -1058,7 +1064,13 @@ pub fn fillet_shaped(body: &Body, edges: &[usize], shape: &FilletShape, options:
     if let Some(rho) = shape.rho.filter(|rho| !(0.05..=0.95).contains(rho)) {
         return Err(Error::InvalidInput(format!("a fillet's rho has to be from 0.05, nearly flat, to 0.95, nearly sharp, and this is {rho}")));
     }
-    if shape.first == shape.second && shape.rho.is_none() {
+    if let Some(m) = shape.curvature.filter(|m| !(0.0..=0.999).contains(m)) {
+        return Err(Error::InvalidInput(format!("a fillet's curvature has a magnitude from 0, flattest, to 0.999, sharpest, and this is {m}")));
+    }
+    if shape.rho.is_some() && shape.curvature.is_some() {
+        return Err(Error::InvalidInput("a fillet's section is a conic, by its rho, or matches the curvature of its faces, not both".into()));
+    }
+    if shape.first == shape.second && shape.rho.is_none() && shape.curvature.is_none() {
         return fillet_with(body, edges, shape.first, options, feature);
     }
     let one = shape.first == shape.second;
@@ -1070,7 +1082,11 @@ pub fn fillet_shaped(body: &Body, edges: &[usize], shape: &FilletShape, options:
     if let (false, Some(e)) = (options.propagate, selected.iter().find(|e| !edges.contains(e))) {
         return Err(Error::Unsupported("a fillet with two radii, or a conic one, only goes along whole smooth chains of edges, so it has to follow tangent neighbours".into()).at(body.edges[*e].eval_mid()));
     }
-    let kind = Kind::Shaped(shape.first, shape.second, shape.rho.map_or(Bulge::Round, Bulge::Conic));
+    let kind = Kind::Shaped(shape.first, shape.second, match (shape.rho, shape.curvature) {
+        (_, Some(m)) => Bulge::Curved(m),
+        (Some(rho), _) => Bulge::Conic(rho),
+        _ => Bulge::Round,
+    });
     opposites_apart(body, &selected, "a fillet with two radii, or a conic one,")?;
     crate::rolling::blend(body, edges, kind, &firsts, feature).or_else(|why| crate::rolling::blend_round_slight_corners(body, edges, kind, &firsts, feature).map_err(|_| why))
 }

@@ -11,7 +11,7 @@ fn volume(b: &Body) -> f64 {
 }
 
 fn shape(first: f64, second: f64, rho: Option<f64>) -> FilletShape {
-    FilletShape { first, second, turned: vec![], rho }
+    FilletShape { first, second, turned: vec![], rho, curvature: None }
 }
 
 fn near(what: &str, got: f64, want: f64) {

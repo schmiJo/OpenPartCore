@@ -592,6 +592,31 @@ fn station_through(body: &Body, e: &Element, c: Vec3, from_end: bool) -> Option<
     None
 }
 
+/// How much a face curves in the direction `along` at a point on it: positive toward its outward normal. `size` is how large
+/// what's made there is, which says how close to look.
+fn bend_along(face: &Face, p: Vec3, along: Vec3, size: f64) -> f64 {
+    let h = 1e-4 * size;
+    let turned = out_normal(face, p + along * h) - out_normal(face, p - along * h);
+    let bend = -turned.dot(along) / (2.0 * h);
+    // Flat faces, and straight lines on others, are that exactly.
+    if bend.abs() * size < 1e-9 { 0.0 } else { bend }
+}
+
+/// The six points of a quintic from one face to another that has the faces' own tangents and curvatures at its ends: each end is
+/// the point, the face's normal there and how much the face curves along the section. `peak` is where the tangents meet.
+fn curved_section(a: (Vec3, Vec3, f64), b: (Vec3, Vec3, f64), peak: Vec3, magnitude: f64) -> [Vec3; 6] {
+    // How far along the tangents the second and third point are.
+    let far = (1.0 + 2.0 * magnitude) / 3.0;
+    let near = 0.55 * far;
+    let end = |(p, n, bend): (Vec3, Vec3, f64)| {
+        let first = (peak - p) * near;
+        // The curvature there is 4/5 of how far the third point is off the tangent, over the square of the way to the second.
+        [p, p + first, p + (peak - p) * far + n * (1.25 * bend * first.dot(first))]
+    };
+    let ([a0, a1, a2], [b0, b1, b2]) = (end(a), end(b));
+    [a0, a1, a2, b2, b1, b0]
+}
+
 /// A cross section of the blend at one station.
 #[derive(Clone)]
 struct Station {
@@ -706,6 +731,12 @@ impl<'a> Solver<'a> {
         let w = match bulge {
             Bulge::Round => half.cos(),
             Bulge::Conic(rho) => rho / (1.0 - rho),
+            Bulge::Curved(magnitude) => {
+                let (at_a, at_b) = (self.holding(&self.lefts, pa), self.holding(&self.rights, pb));
+                let section = curved_section((pa, na, bend_along(at_a, pa, ta, left)), (pb, nb, bend_along(at_b, pb, tb, right)), peak, magnitude);
+                let mid = (section[0] + section[5] + (section[1] + section[4]) * 5.0 + (section[2] + section[3]) * 10.0) / 32.0;
+                return Some(Station { section: section.map(|q| Hom::of(q, 1.0)).to_vec(), mid, center });
+            }
         };
         let mid = (pa + pb + peak * (2.0 * w)) / (2.0 + 2.0 * w);
         Some(Station { section: vec![Hom::of(pa, 1.0), Hom::of(peak, w), Hom::of(pb, 1.0)], mid, center })
@@ -1287,6 +1318,7 @@ fn too_big(kind: Kind) -> String {
         Kind::Fillet(r) => format!("a fillet of radius {r} doesn't fit on this edge"),
         Kind::Chamfer(d) => format!("a chamfer of {d} doesn't fit on this edge"),
         Kind::Bevel(a, b) => format!("a chamfer of {a} by {b} doesn't fit on this edge"),
+        Kind::Shaped(a, b, Bulge::Curved(_)) if a == b => format!("a curvature-continuous fillet of radius {a} doesn't fit on this edge"),
         Kind::Shaped(a, b, _) if a == b => format!("a conic fillet of radius {a} doesn't fit on this edge"),
         Kind::Shaped(a, b, _) => format!("a fillet of radii {a} and {b} doesn't fit on this edge"),
     }
@@ -3723,6 +3755,7 @@ fn fit_chain(
                     let v = if s == 0.0 { e.start } else { e.end };
                     let p = body.vertices[v];
                     let section = match kind_at(i, s) {
+                        Kind::Shaped(_, _, Bulge::Curved(_)) => vec![Hom::of(p, 1.0); 6],
                         Kind::Fillet(_) | Kind::Shaped(..) => vec![Hom::of(p, 1.0); 3],
                         Kind::Chamfer(_) | Kind::Bevel(..) => vec![Hom::of(p, 1.0); 2],
                     };

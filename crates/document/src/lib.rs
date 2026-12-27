@@ -1064,6 +1064,9 @@ pub enum Op {
     /// A fillet whose section isn't one circle's arc. With a `second` radius each side of an edge has its own, the first along
     /// the face a chamfer's first distance would be, `flip` and `flipped` turning that round as there. With `rho` it's a conic.
     FilletShaped { edges: EdgeSelect, radius: Expr, second: Option<Expr>, flip: bool, flipped: Option<EdgeSelect>, rho: Option<Expr>, propagate: bool },
+    /// A fillet as curved at each of its sides as the face it ends on is there, by a magnitude from 0 to 0.999, with one radius or
+    /// two as in `FilletShaped`.
+    FilletCurved { edges: EdgeSelect, radius: Expr, second: Option<Expr>, flip: bool, flipped: Option<EdgeSelect>, magnitude: Expr, propagate: bool },
     /// A round in place of the `middle` faces, tangent to them and to the faces on either side.
     FullRound { side1: Vec<FaceKey>, middle: Vec<FaceKey>, side2: Vec<FaceKey> },
     /// A fillet with more than one radius: on different edges, which can meet at a corner, or varying along a chain.
@@ -1574,7 +1577,7 @@ impl Op {
             Op::Trim { .. } => "trim",
             Op::Split { .. } => "split",
             Op::Rib { .. } => "rib",
-            Op::Fillet { .. } | Op::FilletWidth { .. } | Op::FilletOverflow { .. } | Op::FilletPart { .. } | Op::FilletShaped { .. } => "fillet",
+            Op::Fillet { .. } | Op::FilletWidth { .. } | Op::FilletOverflow { .. } | Op::FilletPart { .. } | Op::FilletShaped { .. } | Op::FilletCurved { .. } => "fillet",
             Op::FilletRadii { .. } => "fillet_radii",
             Op::FullRound { .. } => "full_round",
             Op::Chamfer { .. } | Op::ChamferTwo { .. } => "chamfer",
@@ -1679,7 +1682,7 @@ impl Op {
     /// Whether this works on the faces or edges it picks, which are on sheets as well as solids. If any of them are on a solid,
     /// those on sheets are left out unless the feature names the sheet.
     fn picks_faces_or_edges(&self) -> bool {
-        matches!(self.plain(), Op::DeleteFace { .. } | Op::RemoveFaces { .. } | Op::Fillet { .. } | Op::FilletWidth { .. } | Op::FilletOverflow { .. } | Op::FilletPart { .. } | Op::FilletShaped { .. } | Op::FilletRadii { .. } | Op::FullRound { .. } | Op::Chamfer { .. } | Op::ChamferTwo { .. } | Op::Draft { .. })
+        matches!(self.plain(), Op::DeleteFace { .. } | Op::RemoveFaces { .. } | Op::Fillet { .. } | Op::FilletWidth { .. } | Op::FilletOverflow { .. } | Op::FilletPart { .. } | Op::FilletShaped { .. } | Op::FilletCurved { .. } | Op::FilletRadii { .. } | Op::FullRound { .. } | Op::Chamfer { .. } | Op::ChamferTwo { .. } | Op::Draft { .. })
     }
 
     /// Whether this uses a sketch's open curves: to make a surface from, or as a sweep's path.
@@ -1718,7 +1721,7 @@ impl Op {
             Op::Trim { .. } => "Trim",
             Op::Split { .. } => "Split",
             Op::Rib { .. } => "Rib",
-            Op::Fillet { .. } | Op::FilletWidth { .. } | Op::FilletOverflow { .. } | Op::FilletPart { .. } | Op::FilletShaped { .. } | Op::FilletRadii { .. } => "Fillet",
+            Op::Fillet { .. } | Op::FilletWidth { .. } | Op::FilletOverflow { .. } | Op::FilletPart { .. } | Op::FilletShaped { .. } | Op::FilletCurved { .. } | Op::FilletRadii { .. } => "Fillet",
             Op::FullRound { .. } => "Full round",
             Op::Chamfer { .. } | Op::ChamferTwo { .. } => "Chamfer",
             Op::Sweep { .. } => "Sweep",
@@ -1811,7 +1814,7 @@ impl Op {
                 }
             }
             Op::Fillet { edges, .. } | Op::FilletWidth { edges, .. } | Op::FilletOverflow { edges, .. } | Op::FilletPart { edges, .. } | Op::Chamfer { edges, .. } | Op::Flange { edges, .. } | Op::Hem { edges, .. } | Op::Join { edges, .. } => edges.references(&mut out),
-            Op::ChamferTwo { edges, flipped, .. } | Op::FilletShaped { edges, flipped, .. } => {
+            Op::ChamferTwo { edges, flipped, .. } | Op::FilletShaped { edges, flipped, .. } | Op::FilletCurved { edges, flipped, .. } => {
                 edges.references(&mut out);
                 flipped.iter().for_each(|f| f.references(&mut out));
             }
@@ -2053,6 +2056,12 @@ impl Op {
                 edges.collect_exprs(&mut out);
                 out.push(radius);
                 out.extend(second.iter().chain(rho));
+                flipped.iter().for_each(|f| f.collect_exprs(&mut out));
+            }
+            Op::FilletCurved { edges, radius, second, flipped, magnitude, .. } => {
+                edges.collect_exprs(&mut out);
+                out.push(radius);
+                out.extend(second.iter().chain([magnitude]));
                 flipped.iter().for_each(|f| f.collect_exprs(&mut out));
             }
             Op::ChamferTwo { edges, distance, second, flipped, .. } => {
@@ -5416,7 +5425,7 @@ impl Document {
                 }
                 Ok(out.done(None))
             }
-            Op::ChamferTwo { edges, flipped, propagate, .. } | Op::FilletShaped { edges, flipped, propagate, .. } => {
+            Op::ChamferTwo { edges, flipped, propagate, .. } | Op::FilletShaped { edges, flipped, propagate, .. } | Op::FilletCurved { edges, flipped, propagate, .. } => {
                 let what = if let Op::ChamferTwo { .. } = feature.op.plain() { "chamfer" } else { "fillet" };
                 let everything = whole().ok_or_else(|| Error::InvalidInput(format!("a {what} needs a body to work on")))?;
                 let picked = self.picked_edges(edges, feature, &everything, all, env)?;
@@ -5434,11 +5443,15 @@ impl Document {
                 if let Some((at, _)) = turned.iter().find(|t| !lists.iter().any(|l| l.0 == t.0)) {
                     return Err(Error::InvalidInput(format!("\"flipped\" picks edges on {}, where this {what} has none", scope[*at].0.text())));
                 }
-                let (one, other, flip, rho) = match feature.op.plain() {
-                    Op::ChamferTwo { distance, second, flip, .. } => (num(distance, env)?, num(second, env)?, *flip, None),
+                let (one, other, flip, rho, curvature) = match feature.op.plain() {
+                    Op::ChamferTwo { distance, second, flip, .. } => (num(distance, env)?, num(second, env)?, *flip, None, None),
                     Op::FilletShaped { radius, second, flip, rho, .. } => {
                         let r = num(radius, env)?;
-                        (r, second.as_ref().map_or(Ok(r), |x| num(x, env))?, *flip, rho.as_ref().map(|x| num(x, env)).transpose()?)
+                        (r, second.as_ref().map_or(Ok(r), |x| num(x, env))?, *flip, rho.as_ref().map(|x| num(x, env)).transpose()?, None)
+                    }
+                    Op::FilletCurved { radius, second, flip, magnitude, .. } => {
+                        let r = num(radius, env)?;
+                        (r, second.as_ref().map_or(Ok(r), |x| num(x, env))?, *flip, None, Some(num(magnitude, env)?))
                     }
                     _ => return Err(Error::Internal("a blend with two sides that isn't one".into())),
                 };
@@ -5446,8 +5459,8 @@ impl Document {
                 let work = |body: &Body, list: &[usize], turned: Vec<usize>| match (what, body.sheet) {
                     ("chamfer", false) => chamfer_two(body, list, &TwoDistances { first, second, turned }, options, tag),
                     ("chamfer", true) => coreshape::chamfer_sheet_two(body, list, &TwoDistances { first, second, turned }, options, tag),
-                    (_, false) => coreshape::fillet_shaped(body, list, &coreshape::FilletShape { first, second, turned, rho }, options, tag),
-                    (_, true) => coreshape::fillet_sheet_shaped(body, list, &coreshape::FilletShape { first, second, turned, rho }, options, tag),
+                    (_, false) => coreshape::fillet_shaped(body, list, &coreshape::FilletShape { first, second, turned, rho, curvature }, options, tag),
+                    (_, true) => coreshape::fillet_sheet_shaped(body, list, &coreshape::FilletShape { first, second, turned, rho, curvature }, options, tag),
                 };
                 let mut out = Changes::default();
                 for (at, list) in lists {
@@ -7886,6 +7899,15 @@ pub fn op_value(op: &Op) -> Value {
             items.push(("propagate", Value::Bool(*propagate)));
             Value::obj(items)
         }
+        Op::FilletCurved { edges, radius, second, flip, flipped, magnitude, propagate } => {
+            let mut items = vec![("type", Value::str("fillet")), ("edges", edge_select_value(edges)), ("radius", expr_value(radius))];
+            items.extend(second.iter().map(|x| ("radius2", expr_value(x))));
+            items.extend(flip.then_some(("flip", Value::Bool(true))));
+            items.extend(flipped.iter().map(|f| ("flipped", edge_select_value(f))));
+            items.push(("curvature", expr_value(magnitude)));
+            items.push(("propagate", Value::Bool(*propagate)));
+            Value::obj(items)
+        }
         Op::FilletPart { edges, radius, from, to, start } => {
             let mut part = vec![("from", from.value()), ("to", to.value())];
             part.extend(start.iter().map(|p| ("start", point3_value(p))));
@@ -8697,7 +8719,7 @@ fn read_plain_op(v: &Value, extra: &[&str], asked: bool) -> Result<Op> {
             })
         }
         "fillet" => {
-            with(&["type", "edges", "radius", "radius2", "flip", "flipped", "rho", "width", "part", "overflow", "propagate"])?;
+            with(&["type", "edges", "radius", "radius2", "flip", "flipped", "rho", "curvature", "width", "part", "overflow", "propagate"])?;
             let edges = read_edge_select(field(v, "edges", "a fillet")?)?;
             let propagate = match v.get("propagate") {
                 None => true,
@@ -8709,12 +8731,12 @@ fn read_plain_op(v: &Value, extra: &[&str], asked: bool) -> Result<Op> {
                     Some("move") => coreshape::Overflow::Move,
                     _ => return Err(Error::InvalidInput("a fillet's \"overflow\" is \"keep\", for the edges it runs into to stay where they are, or \"move\", for them to give way".into())),
                 };
-                if let Some(other) = ["radius2", "rho", "width", "part"].into_iter().find(|k| v.get(k).is_some()) {
+                if let Some(other) = ["radius2", "rho", "curvature", "width", "part"].into_iter().find(|k| v.get(k).is_some()) {
                     return Err(Error::InvalidInput(format!("a fillet can't have \"overflow\" together with \"{other}\" yet")));
                 }
                 return Ok(Op::FilletOverflow { edges, radius: expr_field(v, "radius", "a fillet")?, overflow, propagate });
             }
-            let shaped = ["radius2", "rho"].into_iter().find(|k| v.get(k).is_some());
+            let shaped = ["radius2", "rho", "curvature"].into_iter().find(|k| v.get(k).is_some());
             if let (None, Some(key)) = (v.get("radius2"), ["flip", "flipped"].into_iter().find(|k| v.get(k).is_some())) {
                 return Err(Error::InvalidInput(format!("\"{key}\" says which way round a fillet's two radii go, and this one has no \"radius2\"")));
             }
@@ -8723,6 +8745,12 @@ fn read_plain_op(v: &Value, extra: &[&str], asked: bool) -> Result<Op> {
             }
             if shaped.is_some() {
                 let maybe = |key: &str| v.get(key).map(|_| expr_field(v, key, "a fillet")).transpose();
+                if v.get("curvature").is_some() {
+                    if v.get("rho").is_some() {
+                        return Err(Error::InvalidInput("a fillet's section is a conic, by its \"rho\", or matches the \"curvature\" of its faces, not both".into()));
+                    }
+                    return Ok(Op::FilletCurved { edges, radius: expr_field(v, "radius", "a fillet")?, second: maybe("radius2")?, flip: read_flip(v)?, flipped: v.get("flipped").map(read_edge_select).transpose()?, magnitude: expr_field(v, "curvature", "a fillet")?, propagate });
+                }
                 return Ok(Op::FilletShaped { edges, radius: expr_field(v, "radius", "a fillet")?, second: maybe("radius2")?, flip: read_flip(v)?, flipped: v.get("flipped").map(read_edge_select).transpose()?, rho: maybe("rho")?, propagate });
             }
             if let Some(part) = v.get("part") {

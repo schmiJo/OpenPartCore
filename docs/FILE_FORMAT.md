@@ -189,6 +189,11 @@ distances](#chamfers-with-two-distances), and the `chamfer_sides` tool says it f
 its tangents meet. 0.5 is a parabola, less is flatter, an ellipse, and more is sharper, a hyperbola. On a square edge
 0.4142 is the plain fillet. It goes with one radius or two.
 
+**As curved as its faces.** `curvature`, from 0 to 0.999, in place of `rho`: at each side the fillet has not only the face's
+tangent but its curvature square to the edge too, which on a flat face is none, so reflections run over the join without a
+kink. The number is the magnitude: 0 is the flattest, and more is sharper, nearer to the edge that was there. It goes with one
+radius or two, and what's refused is the same. It's `{"type": "fillet", "edges": …, "radius": 6, "curvature": 0.5}`.
+
 **Refused:** together with `width` or `part`; an edge that sticks out and one that goes in, meeting at one corner; corners of
 three such fillets or more, and corners of two with different radii on the face they share; and `"propagate": false` where the
 edge carries on smoothly.

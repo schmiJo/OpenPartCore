@@ -106,6 +106,39 @@ fn two_radii_and_conics() {
 }
 
 #[test]
+fn as_curved_as_its_faces() {
+    let edge = r#""edges":{"between":["f1:end","f1:side.0"]}"#;
+    // What a quintic with its points on the two legs leaves of the corner, per unit of both radii: by adding up.
+    let left = |m: f64| {
+        let far = (1.0 + 2.0 * m) / 3.0;
+        let legs = [1.0, 1.0 - 0.55 * far, 1.0 - far, 0.0, 0.0, 0.0];
+        let times = [1.0, 5.0, 10.0, 10.0, 5.0, 1.0];
+        let at = |t: f64, back: bool| (0..6).map(|i| times[i] * t.powi(i as i32) * (1.0 - t).powi(5 - i as i32) * legs[if back { 5 - i } else { i }]).sum::<f64>();
+        let n = 50_000;
+        (0..n).map(|k| { let (t, u) = (k as f64 / n as f64, (k + 1) as f64 / n as f64); (at(t, false) * at(u, true) - at(u, false) * at(t, true)) / 2.0 }).sum::<f64>()
+    };
+    let mut doc = read(&format!(r#"{edge},"radius":"w","curvature":0.5"#)).unwrap();
+    close(built(&mut doc), 24000.0 - left(0.5) * 9.0 * 40.0);
+    let mut again = Document::from_json(&doc.to_json()).unwrap();
+    assert_eq!(again.to_json().to_text(), doc.to_json().to_text());
+    again.set_parameter("w", "4").unwrap();
+    close(built(&mut again), 24000.0 - left(0.5) * 16.0 * 40.0);
+    // A parameter for the magnitude, and two radii.
+    close(built(&mut read(&format!(r#"{edge},"radius":6,"radius2":3,"flip":true,"curvature":"w / 4""#)).unwrap()), 24000.0 - left(0.75) * 18.0 * 40.0);
+    for (fillet, said) in [
+        (r#""edges":"all","radius":3,"rho":0.5,"curvature":0.5"#, "not both"),
+        (r#""edges":"all","width":3,"curvature":0.5"#, "width"),
+        (r#""edges":"all","radius":3,"overflow":"keep","curvature":0.5"#, "together"),
+        (r#""edges":"all","radius":3,"curvature":0.5,"flip":true"#, "radius2"),
+    ] {
+        let why = read(fillet).err().unwrap().to_string();
+        assert!(why.contains(said), "{why}");
+    }
+    let why = format!("{:?}", read(&format!(r#"{edge},"radius":3,"curvature":1"#)).unwrap().rebuild(None).steps[1].state);
+    assert!(why.contains("magnitude"), "{why}");
+}
+
+#[test]
 fn a_full_round() {
     let text = |round: &str| {
         format!(
