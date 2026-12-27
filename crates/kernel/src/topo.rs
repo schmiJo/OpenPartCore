@@ -449,6 +449,10 @@ impl Body {
         } else {
             self
         };
+        // A single shell is one solid whichever way it faces, and telling which way can take a while.
+        if body.shells.len() < 2 {
+            return vec![body.clone()];
+        }
         // A sheet has no voids: each of its shells is a piece of its own, and its facing isn't worked out.
         let volumes: Vec<f64> = (0..body.shells.len()).map(|s| if body.sheet { 0.0 } else { crate::mass::shell_facing(body, s) }).collect();
         let outers: Vec<usize> = (0..body.shells.len()).filter(|&s| body.sheet || volumes[s] >= 0.0).collect();
