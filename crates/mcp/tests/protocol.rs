@@ -769,6 +769,55 @@ fn an_extrude_takes_regions_and_ends_through_the_tools() {
 }
 
 #[test]
+fn a_faces_edges_close_regions_through_the_tools() {
+    let mut c = Client::start(&folder("imprint"));
+    c.ok("feature_add", r#"{"feature":{"type":"solid","shape":"box","dx":40,"dy":30,"dz":5,"mode":"new_body"}}"#);
+    // A line from edge to edge, and one along part of an edge.
+    let sketch = r#"{"format":"coreshape-sketch","version":1,"next_entity":3,"next_constraint":1,"entities":[{"id":1,"type":"line","start":[10,0],"end":[10,30]},{"id":2,"type":"line","start":[20,0],"end":[30,0]}],"constraints":[]}"#;
+    let plane = r#"{"origin":[0,0,5],"on_face":"f1:end"}"#;
+    let ask = |extra: &str| format!(r#"{{"sketch":{sketch}{extra}}}"#);
+    let context = format!(r#","context":{{"plane":{plane},"position":1}}"#);
+    let count = |v: &Value| v.get("regions").unwrap().as_array().unwrap().len();
+    assert_eq!(count(&parsed(&c.ok("sketch_arrangement", &ask(&context)))), 0);
+    assert_eq!(count(&parsed(&c.ok("sketch_arrangement", &ask(&format!(r#"{context},"imprint":false"#))))), 0);
+    assert!(c.refused("sketch_arrangement", &ask(r#","imprint":true"#)).contains("context"));
+    assert!(c.refused("sketch_arrangement", &ask(r#","imprint":true,"context":{"plane":{"origin":[0,0,5]}}"#)).contains("on_face"));
+    let found = parsed(&c.ok("sketch_arrangement", &ask(&format!(r#"{context},"imprint":true"#))));
+    assert_eq!(count(&found), 2);
+    let regions = found.get("regions").unwrap().as_array().unwrap();
+    let area = |r: &Value| r.get("area").and_then(Value::as_f64).unwrap();
+    let small = regions.iter().find(|r| (area(r) - 300.0).abs() < 1e-9).unwrap();
+    let large = regions.iter().find(|r| (area(r) - 900.0).abs() < 1e-9).unwrap();
+    for r in [small, large] {
+        assert_eq!(r.get("imprint"), Some(&Value::Bool(true)));
+        assert!(r.get("face_only").is_none() && r.get("off_face").is_none());
+        // Each piece is of an entity or of an edge, and never both.
+        assert!(r.get("outer").unwrap().as_array().unwrap().iter().all(|s| s.get("entity").is_some() != s.get("edge").is_some()));
+    }
+    let entities = |r: &Value| r.get("outer").unwrap().as_array().unwrap().iter().filter_map(|s| s.get("entity").and_then(Value::as_f64)).collect::<Vec<f64>>();
+    assert_eq!(entities(small), [1.0]);
+    let mut on_large = entities(large);
+    on_large.sort_by(f64::total_cmp);
+    assert_eq!(on_large, [1.0, 2.0]);
+    // The selections are as edges_list gives them.
+    let listed: Vec<String> = parsed(&c.ok("edges_list", "{}")).as_array().unwrap().iter().map(|e| e.get("select").unwrap().to_text()).collect();
+    for s in small.get("outer").unwrap().as_array().unwrap() {
+        assert!(s.get("edge").is_none_or(|e| listed.contains(&e.to_text())), "{}", s.to_text());
+    }
+    // Picked, built, and still so in the document.
+    c.ok("feature_add", &format!(r#"{{"feature":{{"type":"constrained_sketch","plane":{plane},"sketch":{sketch}}}}}"#));
+    let id = small.get("id").and_then(Value::as_str).unwrap();
+    c.ok("feature_add", &format!(r#"{{"feature":{{"type":"extrude","regions":[{{"sketch":2,"region":"{id}","imprint":true}}],"length":2,"mode":"new_body"}}}}"#));
+    let bodies = parsed(&c.ok("bodies_list", "{}"));
+    assert!((bodies.as_array().unwrap()[1].get("volume").and_then(Value::as_f64).unwrap() - 600.0).abs() < 1e-9, "{}", bodies.to_text());
+    let shown = parsed(&c.ok("document_show", "{}")).to_text();
+    assert!(shown.contains("\"imprint\"") && shown.contains(id), "{shown}");
+    // Without the flag it isn't one of the sketch's own.
+    let added = c.ok("feature_add", &format!(r#"{{"feature":{{"type":"extrude","sketch":2,"regions":["{id}"],"length":2,"mode":"new_body"}}}}"#));
+    assert!(added.contains(id) && added.contains("isn't in"), "{added}");
+}
+
+#[test]
 fn faces_and_edges_say_what_a_tool_needs_to_pick_them() {
     let dir = folder("axis");
     let mut c = Client::start(&dir);
