@@ -15,12 +15,13 @@
 use crate::fault::Reason;
 use crate::json::Value;
 use crate::model::*;
+use crate::others::{Other, OtherCurve};
 use crate::regions::*;
 use crate::solve::SketchError;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Where the numbers of a face's edges start, among pieces of curves. No sketch gives out ids this high.
-const FIRST_EDGE: u32 = 4_000_000_000;
+pub(crate) const FIRST_EDGE: u32 = 4_000_000_000;
 
 /// How far a curve can be from the vertex it's said to end at.
 const OFF_ITS_END: f64 = 1e-6;
@@ -50,7 +51,7 @@ impl EntityId {
 
     /// Which of an arrangement's `edges` this is, if a piece with this id is of one rather than of the sketch's own curves.
     pub fn face_edge(self) -> Option<usize> {
-        (self.0 >= FIRST_EDGE && !self.is_reference()).then(|| (self.0 - FIRST_EDGE) as usize)
+        (self.0 >= FIRST_EDGE && self.other().is_none() && !self.is_reference()).then(|| (self.0 - FIRST_EDGE) as usize)
     }
 }
 
@@ -86,12 +87,15 @@ fn id_of(words: &[String]) -> u64 {
 }
 
 /// The curves round a region, each with the side it's on: runs of one name once, and in no particular order.
-fn words(steps: &[(u32, bool)], edges: &[FaceEdge], detail: bool) -> Vec<String> {
+fn words(steps: &[(u32, bool)], edges: &[FaceEdge], others: &[Other], detail: bool) -> Vec<String> {
     let mut out: Vec<String> = Vec::with_capacity(steps.len());
     for &(entity, forward) in steps {
         let side = if forward { '+' } else { '-' };
         let word = match EntityId(entity).face_edge() {
-            None => format!("{entity}{side}"),
+            None => match EntityId(entity).other() {
+                Some(k) => format!("f{}.{}{side}", others[k].sketch, others[k].entity.0),
+                None => format!("{entity}{side}"),
+            },
             Some(k) if detail => format!("{}{{{}}}{side}", edges[k].name, edges[k].detail),
             Some(k) => format!("{}{side}", edges[k].name),
         };
@@ -141,6 +145,13 @@ impl Sketch {
     /// Every closed region of the sketch's curves and the edges of the face it's on together, and the curves that make none.
     /// Refused if the curves run so close to the edges, without meeting them, that the areas can't be told for sure.
     pub fn arrangement_on(&self, edges: &[FaceEdge]) -> Result<Arrangement, SketchError> {
+        self.arrangement_on_with(edges, &[])
+    }
+
+    /// The same with the curves of other sketches in the plane beside the sketch's own: see [`Sketch::arrangement_with`], which
+    /// has the ids of the regions that no edge touches.
+    pub fn arrangement_on_with(&self, edges: &[FaceEdge], others: &[OtherCurve]) -> Result<Arrangement, SketchError> {
+        let others = self.in_order(others)?;
         let mut round: Vec<Seg> = Vec::new();
         for (k, e) in edges.iter().enumerate() {
             let Some((kind, closed)) = whole_curve(&e.geometry) else { continue };
@@ -157,8 +168,8 @@ impl Sketch {
         }
         // All the way round the face with it on the left. Neither its area nor what's inside depends on the order.
         let round = Loop { segs: round };
-        let plain = self.arrangement();
-        let (mut found, marks, length) = self.cells(edges);
+        let plain = self.arrangement_with(&others)?;
+        let (mut found, marks, length) = self.cells(edges, &others);
 
         // What the face's edges say of each region, against what they enclose.
         let mut covered = 0.0;
@@ -187,7 +198,7 @@ impl Sketch {
         }
         let face = round.signed_area();
         let far = round.segs.iter().flat_map(|s| s.start()).fold(0.0, |m: f64, x| m.max(x.abs()));
-        let slack = 1e-6 + 3e-6 * length + 4.0 * JOIN * far * (round.segs.len() + self.entities.len()) as f64;
+        let slack = 1e-6 + 3e-6 * length + 4.0 * JOIN * far * (round.segs.len() + self.entities.len() + others.len()) as f64;
         if !((covered - face).abs() <= slack) {
             return Err(refusal(
                 Reason::TooClose,
@@ -197,26 +208,41 @@ impl Sketch {
         }
 
         // Those without an edge round them are the sketch's own.
+        let kept: Vec<bool> = marks.iter().map(|m| !m.edges).collect();
+        found.settle_ids(&plain, &marks, &kept, "imprint");
+        for (r, m) in found.regions.iter_mut().zip(&marks) {
+            // What isn't one of the sketch's own has an edge, or else is new because one is near.
+            if !plain.regions.iter().any(|p| p.id == r.id) {
+                r.imprint = true;
+                r.face_only = !m.own;
+            }
+        }
+        Ok(found)
+    }
+}
+
+impl Arrangement {
+    /// Gives each region its id. One that may be `kept`, and is one of `plain`, is given just as it is there. The others go by the
+    /// curves round them, after the word `made`, and never by one of plain's ids.
+    pub(crate) fn settle_ids(&mut self, plain: &Arrangement, marks: &[Marks], kept: &[bool], made: &str) {
+        let Arrangement { regions, edges, others, .. } = self;
         let mut taken: BTreeSet<u64> = plain.regions.iter().map(|r| r.id.0).collect();
         let mut waiting: Vec<usize> = Vec::new();
-        for (i, m) in marks.iter().enumerate() {
-            let r = &mut found.regions[i];
-            let own = plain.regions.iter().find(|p| !m.edges && p.holes.len() == r.holes.len() && same_loop(&p.outer, &r.outer));
+        for (i, r) in regions.iter_mut().enumerate() {
+            let own = plain.regions.iter().find(|p| kept[i] && p.holes.len() == r.holes.len() && same_loop(&p.outer, &r.outer));
             match own {
                 Some(p) => *r = Region { off_face: r.off_face, ..p.clone() },
                 None => {
-                    r.imprint = true;
-                    r.face_only = !m.own;
                     std::iter::once(&mut r.outer).chain(&mut r.holes).for_each(end_on_knots);
                     waiting.push(i);
                 }
             }
         }
-        // The others go by the names round them. Where several have the same, by what's at the ends of those edges too, and
+        // By the names round them. Where several have the same, by what's at the ends of the edges among those too, and
         // last by where they come along the lowest-numbered of the sketch's curves, as the sketch's own regions do, or else
         // where they are. How many there are goes into those, so that one coming or going can't make an id mean another.
         let mut give = |mut words: Vec<String>, r: &mut Region| {
-            words.insert(0, "imprint".into());
+            words.insert(0, made.into());
             while !taken.insert(id_of(&words)) {
                 words.push("again".into());
             }
@@ -225,7 +251,7 @@ impl Sketch {
         for detail in [false, true] {
             let mut same: BTreeMap<Vec<String>, Vec<usize>> = BTreeMap::new();
             for &i in &waiting {
-                let mut w = words(&marks[i].steps, edges, detail);
+                let mut w = words(&marks[i].steps, edges, others, detail);
                 if detail {
                     w.insert(0, "by ends".into());
                 }
@@ -234,12 +260,12 @@ impl Sketch {
             waiting.clear();
             for (w, mut list) in same {
                 if let [one] = list[..] {
-                    give(w, &mut found.regions[one]);
+                    give(w, &mut regions[one]);
                 } else if !detail {
                     waiting.extend(list);
                 } else {
                     let place = |i: usize| {
-                        let segs = &found.regions[i].outer.segs;
+                        let segs = &regions[i].outer.segs;
                         let mean = |k: usize| segs.iter().map(|s| s.middle()[k]).sum::<f64>() / segs.len() as f64;
                         [mean(0), mean(1)].map(|x| (x * 1e5).round() as i64)
                     };
@@ -250,11 +276,10 @@ impl Sketch {
                     for (k, &i) in list.iter().enumerate() {
                         let mut w = w.clone();
                         w.push(format!("{k} of {}", list.len()));
-                        give(w, &mut found.regions[i]);
+                        give(w, &mut regions[i]);
                     }
                 }
             }
         }
-        Ok(found)
     }
 }

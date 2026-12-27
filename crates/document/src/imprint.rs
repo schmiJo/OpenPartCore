@@ -8,8 +8,9 @@ use crate::keys::Keys;
 use crate::planes::Looker;
 use crate::*;
 use coreshape::topo::Face;
-use coreshape_sketch::{Arrangement, FaceEdge, Sketch};
+use coreshape_sketch::{Arrangement, FaceEdge, OtherCurve, Sketch};
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
 /// Added to an edge's number for the id of a segment along it, in place of an entity's. No entity's walls have slots there.
 pub(crate) const EDGE_IDS: u32 = 1_000_000_000;
@@ -56,11 +57,15 @@ impl Imprint {
     }
 }
 
+/// The regions something makes with a sketch's curves, or why it doesn't, in words and as data.
+pub(crate) type Found = std::result::Result<Arrangement, (String, Vec<Fault>)>;
+
 /// The edges of a sketch's face, and the regions they make with its curves, for the features that pick any of those.
 pub(crate) struct Imprinted {
-    pub found: std::result::Result<Arrangement, (String, Vec<Fault>)>,
-    /// For each edge, the faces it's between.
-    between: Vec<Vec<FaceTag>>,
+    /// The edges, or why there are none.
+    pub edges: std::result::Result<Edges, String>,
+    /// The regions they make with the sketch alone, once something has asked.
+    found: OnceLock<Found>,
 }
 
 /// A face's edges as the sketch solver takes them, and the faces each is between.
@@ -74,16 +79,34 @@ impl Edges {
     pub fn text(&self) -> String {
         format!(" on edges {:?} {:?}", self.edges, self.between)
     }
-
-    pub fn with(self, solved: &Sketch) -> Imprinted {
-        Imprinted { found: solved.arrangement_on(&self.edges).map_err(|e| (e.message, e.faults)), between: self.between }
-    }
 }
 
 impl Imprinted {
-    pub fn refused(why: String) -> Imprinted {
-        Imprinted { found: Err((why, Vec::new())), between: Vec::new() }
+    pub fn new(edges: Result<Edges>) -> Imprinted {
+        Imprinted { edges: edges.map_err(|why| why.to_string()), found: OnceLock::new() }
     }
+
+    /// The regions with the sketch these are the edges for, as it was solved.
+    pub fn found(&self, solved: &Sketch) -> &Found {
+        self.found.get_or_init(|| self.regions(solved, &[]))
+    }
+
+    /// The same with the curves of other sketches.
+    pub fn regions(&self, solved: &Sketch, others: &[OtherCurve]) -> Found {
+        let edges = self.edges.as_ref().map_err(|why| (why.clone(), Vec::new()))?;
+        solved.arrangement_on_with(&edges.edges, others).map_err(|e| (e.message, e.faults))
+    }
+
+    /// For each edge, the faces it's between.
+    fn between(&self) -> &[Vec<FaceTag>] {
+        self.edges.as_ref().map_or(&[], |e| &e.between)
+    }
+}
+
+/// The refusal of a pick from a sketch that makes no regions with what it's cut by.
+pub(crate) fn no_regions(id: FeatureId, cut_by: &str, (why, faults): &(String, Vec<Fault>)) -> Error {
+    note_faults(why, Some(id), faults);
+    Error::InvalidProfile(format!("the regions sketch f{} makes with {cut_by}: {why}", id.0))
 }
 
 /// The face a sketch is on, by name, if it's on one.
@@ -167,11 +190,11 @@ pub(crate) fn face_edges(plane: &Placement, frame: &Frame, look: &Looker, picks:
     Ok(Edges { edges, between })
 }
 
-/// Names the walls swept from a face's edges, which follow no entity, by the faces each edge is between. `order` is the
-/// sketch's place among those the feature takes from, and `out` is what the segments' numbers are from.
+/// Names the walls swept from a face's edges, which follow no entity, by the faces each edge is between, and those from other
+/// sketches' curves by the sketch and the entity. `order` is the sketch's place among those the feature takes from, and `out` is what the segments' numbers are from.
 pub(crate) fn name_edge_walls(mut body: Body, feature: u32, order: usize, out: &SketchOutput) -> Body {
     // Those at the sketch, and on from them those here: see `SketchOutput::number_here`.
-    let between: Vec<&Vec<FaceTag>> = [&out.imprint, &out.here].into_iter().flatten().flat_map(|i| &i.between).collect();
+    let between: Vec<&Vec<FaceTag>> = [&out.imprint, &out.here].into_iter().flatten().flat_map(|i| i.between()).collect();
     let count = between.len() as u32;
     for f in body.faces.iter_mut().filter(|f| f.tag.feature == feature) {
         for (first, slot) in [(EDGE_IDS, SLOT_EDGE_BASE), (EDGE_IDS + thin::INNER, SLOT_EDGE_BASE + MAX_REGIONS as u32)] {
@@ -181,6 +204,9 @@ pub(crate) fn name_edge_walls(mut body: Body, feature: u32, order: usize, out: &
                 break;
             }
         }
+        if let Some(beside) = &out.beside {
+            beside.name_wall(f, order);
+        }
     }
     body
 }
@@ -188,15 +214,15 @@ pub(crate) fn name_edge_walls(mut body: Body, feature: u32, order: usize, out: &
 impl SketchOutput {
     /// Numbers a segment on an edge the face has here on from the edges it has at the sketch.
     pub(crate) fn number_here(&self, s: &mut Seg) {
-        if s.id >= EDGE_IDS {
-            s.id += self.imprint.as_ref().map_or(0, |i| i.between.len()) as u32;
+        if (EDGE_IDS..others::OTHER_IDS).contains(&s.id) {
+            s.id += self.imprint.as_ref().map_or(0, |i| i.between().len()) as u32;
         }
     }
 }
 
 impl Op {
     /// The regions it picks, each as a pick, a loft's sections among them.
-    fn region_picks(&self) -> Vec<RegionPick> {
+    pub(crate) fn region_picks(&self) -> Vec<RegionPick> {
         match self.plain() {
             Op::Extrude { regions, .. }
             | Op::Revolve { regions, .. }
@@ -237,16 +263,9 @@ impl Document {
         out
     }
 
-    /// The regions those edges make with each sketch as it was built.
+    /// The same, ready for the regions those edges make with each sketch as it was built.
     pub(crate) fn imprinted_here(&self, op: &Op, look: &Looker) -> Vec<(FeatureId, Arc<Imprinted>)> {
-        let with = |(id, edges): (FeatureId, Result<Edges>)| {
-            let made = match (edges, self.solved_sketch(id)) {
-                (Ok(edges), Ok((_, solved))) => edges.with(&solved),
-                (Err(why), _) | (_, Err(why)) => Imprinted::refused(why.to_string()),
-            };
-            (id, Arc::new(made))
-        };
-        self.edges_here(op, look).into_iter().map(with).collect()
+        self.edges_here(op, look).into_iter().map(|(id, edges)| (id, Arc::new(Imprinted::new(edges)))).collect()
     }
 
     /// Every closed region of a sketch's curves and the edges of the face it's on together, with the sketch on `plane` and at
@@ -256,28 +275,25 @@ impl Document {
     /// With `edges_at`, the sketch is the same and the face's edges are those that the features before that position leave, which
     /// is what a pick with `Imprint::Here` has at a feature there.
     pub fn sketch_imprint(&mut self, sketch: &Sketch, plane: &Placement, position: usize, edges_at: Option<usize>) -> Result<Arrangement> {
-        let (env, held) = self.context_at(position)?;
-        let frame = Looker::new(self, &env, &held).placement(plane)?;
-        let placed = placed_sketch(self, sketch, &frame, &held, &env)?;
-        let held = match edges_at {
-            Some(at) if at != position => self.context_at(at)?.1,
-            _ => held,
-        };
-        let edges = face_edges(plane, &frame, &Looker::new(self, &env, &held), true)?;
-        placed.arrangement_on(&edges.edges).map_err(|e| unsolved(e, None))
+        self.sketch_regions_with(sketch, plane, position, edges_at, true, &[])
     }
 
     /// The same for a constrained sketch that's in the document, solved: what the ids of picks with `imprint` are from.
     pub fn sketch_arrangement_on_face(&mut self, id: FeatureId) -> Result<Arrangement> {
-        self.arrangement_with_edges(id, None)
+        self.sketch_arrangement_with(id, None, true, &[])
     }
 
     /// The same with the face's edges as a feature at `position` finds them, for picks with `Imprint::Here`.
     pub fn sketch_arrangement_on_face_at(&mut self, id: FeatureId, position: usize) -> Result<Arrangement> {
-        self.arrangement_with_edges(id, Some(position))
+        self.sketch_arrangement_with(id, Some(position), true, &[])
     }
 
-    fn arrangement_with_edges(&mut self, id: FeatureId, edges_at: Option<usize>) -> Result<Arrangement> {
+    /// The same with the curves of the constrained sketches `with` in its plane too, for picks that name those, and with or without
+    /// the edges of its face. See `sketch_regions_with`.
+    pub fn sketch_arrangement_with(&mut self, id: FeatureId, edges_at: Option<usize>, imprint: bool, with: &[FeatureId]) -> Result<Arrangement> {
+        if with.contains(&id) {
+            return Err(others::cuts_itself(id));
+        }
         let position = self.position(id)?;
         let Op::ConstrainedSketch { sketch, plane } = self.features[position].op.clone() else {
             return Err(Error::InvalidInput(format!("f{} isn't a constrained sketch", id.0)));
@@ -285,6 +301,6 @@ impl Document {
         let placed = self.sketch_in_context(&sketch, &plane, position)?;
         let env = self.environment()?;
         let solved = placed.solve_with(&env).map_err(|e| unsolved(e, Some(id)))?;
-        self.sketch_imprint(&solved.sketch, &plane, position, edges_at)
+        self.sketch_regions_with(&solved.sketch, &plane, position, edges_at, imprint, with)
     }
 }

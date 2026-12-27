@@ -9,6 +9,7 @@ use crate::json::{self, Value};
 use crate::model::*;
 use crate::spline::SplineShape;
 use crate::imprint::FaceEdge;
+use crate::others::Other;
 use crate::regions::{Arrangement, Ignored, Loop, Region, RegionBy, RegionId, Seg, SegKind, WhyIgnored};
 use crate::solve::*;
 
@@ -711,12 +712,17 @@ impl Solved {
     }
 }
 
-/// A piece, by its entity, or by the selection that picks it if it's one of the `edges` of a face.
-fn seg_value(s: &Seg, edges: &[FaceEdge]) -> Value {
-    let mut items = vec![match s.entity.face_edge() {
-        Some(k) => ("edge", edges.get(k).map_or(Value::Null, |e| e.select.clone())),
-        None => ("entity", Value::Num(s.entity.0 as f64)),
-    }];
+/// A piece, by its entity, or by the selection that picks it if it's one of the `edges` of a face. One of the `others` has its
+/// entity there and which sketch that's in.
+fn seg_value(s: &Seg, edges: &[FaceEdge], others: &[Other]) -> Value {
+    let mut items = match (s.entity.face_edge(), s.entity.other()) {
+        (Some(k), _) => vec![("edge", edges.get(k).map_or(Value::Null, |e| e.select.clone()))],
+        (_, Some(k)) => match others.get(k) {
+            Some(o) => vec![("entity", Value::Num(o.entity.0 as f64)), ("sketch", Value::Num(o.sketch as f64))],
+            None => vec![("entity", Value::Null)],
+        },
+        _ => vec![("entity", Value::Num(s.entity.0 as f64))],
+    };
     match s.kind {
         SegKind::Line { a, b } => {
             items.push(("type", Value::str("line")));
@@ -752,23 +758,23 @@ fn seg_value(s: &Seg, edges: &[FaceEdge]) -> Value {
     Value::obj(items)
 }
 
-fn loop_value(l: &Loop, edges: &[FaceEdge]) -> Value {
-    Value::Arr(l.segs.iter().map(|s| seg_value(s, edges)).collect())
+fn loop_value(l: &Loop, edges: &[FaceEdge], others: &[Other]) -> Value {
+    Value::Arr(l.segs.iter().map(|s| seg_value(s, edges, others)).collect())
 }
 
 impl Region {
     pub fn to_json(&self) -> Value {
-        self.to_json_with(&[])
+        self.to_json_with(&[], &[])
     }
 
-    /// With the arrangement's `edges`, which the pieces that are of a face's edges are named by.
-    fn to_json_with(&self, edges: &[FaceEdge]) -> Value {
+    /// With the arrangement's `edges` and `others`, which the pieces that are of a face's edges or of another sketch are named by.
+    fn to_json_with(&self, edges: &[FaceEdge], others: &[Other]) -> Value {
         let mut items = vec![
             ("id", Value::str(self.id.name())),
             ("depth", Value::Num(self.depth as f64)),
             ("area", Value::Num(self.area())),
-            ("outer", loop_value(&self.outer, edges)),
-            ("holes", Value::Arr(self.holes.iter().map(|h| loop_value(h, edges)).collect())),
+            ("outer", loop_value(&self.outer, edges, others)),
+            ("holes", Value::Arr(self.holes.iter().map(|h| loop_value(h, edges, others)).collect())),
         ];
         for (key, yes) in [("imprint", self.imprint), ("face_only", self.face_only), ("off_face", self.off_face)] {
             if yes {
@@ -800,7 +806,7 @@ impl Ignored {
             }
             WhyIgnored::UnknownFont => items.push(("why", Value::str("unknown_font"))),
         }
-        items.push(("pieces", Value::Arr(self.pieces.iter().map(|s| seg_value(s, &[])).collect())));
+        items.push(("pieces", Value::Arr(self.pieces.iter().map(|s| seg_value(s, &[], &[])).collect())));
         Value::obj(items)
     }
 }
@@ -808,7 +814,7 @@ impl Ignored {
 impl Arrangement {
     pub fn to_json(&self) -> Value {
         Value::obj(vec![
-            ("regions", Value::Arr(self.regions.iter().map(|r| r.to_json_with(&self.edges)).collect())),
+            ("regions", Value::Arr(self.regions.iter().map(|r| r.to_json_with(&self.edges, &self.others)).collect())),
             ("ignored", Value::Arr(self.ignored.iter().map(Ignored::to_json).collect())),
         ])
     }

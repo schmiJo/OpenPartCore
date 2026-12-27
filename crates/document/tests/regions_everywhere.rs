@@ -77,11 +77,11 @@ fn upright() -> Placement {
 fn pick(doc: &Document, sketch: FeatureId, area: f64) -> RegionPick {
     let found = doc.sketch_arrangement(sketch).unwrap();
     let region = found.regions.iter().find(|r| (r.area() - area).abs() < 1e-3).unwrap_or_else(|| panic!("no region of area {area}")).id;
-    RegionPick { sketch, region: region.into(), imprint: Imprint::No }
+    RegionPick { sketch, region: region.into(), imprint: Imprint::No, with: Vec::new() }
 }
 
 fn gone(sketch: FeatureId) -> RegionPick {
-    RegionPick { sketch, region: RegionId::parse("r0123456789ab").unwrap().into(), imprint: Imprint::No }
+    RegionPick { sketch, region: RegionId::parse("r0123456789ab").unwrap().into(), imprint: Imprint::No, with: Vec::new() }
 }
 
 fn sweep(sketch: FeatureId, path: SweepPath, regions: Vec<RegionPick>) -> Op {
@@ -161,13 +161,13 @@ fn regions_with_holes_keep_them() {
     let mut doc = Document::new();
     let s = on(&mut doc, upright(), circles(&[(10.0, 0.0, 3.0), (10.0, 0.0, 2.0), (30.0, 0.0, 1.0)]));
     let ring = pick(&doc, s, 5.0 * PI);
-    let f = doc.add(sweep(s, up(7.0), vec![ring])).unwrap();
+    let f = doc.add(sweep(s, up(7.0), vec![ring.clone()])).unwrap();
     near(volume(&ok(&mut doc)), 35.0 * PI, 1e-6, "swept");
-    doc.edit(f, helix(s, vec![ring])).unwrap();
+    doc.edit(f, helix(s, vec![ring.clone()])).unwrap();
     near(volume(&ok(&mut doc)), 5.0 * PI * 2.0 * PI * 10.0 * 2.0, 1e-3, "two turns of a tube");
-    doc.edit(f, Op::Fill { sketch: s, regions: vec![ring] }).unwrap();
+    doc.edit(f, Op::Fill { sketch: s, regions: vec![ring.clone()] }).unwrap();
     near(area(&ok(&mut doc)), 5.0 * PI, 1e-6, "filled");
-    doc.edit(f, plate(s, vec![ring])).unwrap();
+    doc.edit(f, plate(s, vec![ring.clone()])).unwrap();
     near(volume(&ok(&mut doc)), 10.0 * PI, 1e-6, "a plate");
     // The hole of the ring is a region of its own, which the whole sketch leaves empty.
     let inside = pick(&doc, s, 4.0 * PI);
@@ -210,7 +210,7 @@ fn a_plate_comes_from_one_region_whatever_else_is_drawn() {
     let f = doc.add(plate(s, Vec::new())).unwrap();
     says(&mut doc, &["2 regions and 1 chains"]);
     let (a, b) = (pick(&doc, s, 50.0), pick(&doc, s, 20.0));
-    doc.edit(f, plate(s, vec![a])).unwrap();
+    doc.edit(f, plate(s, vec![a.clone()])).unwrap();
     let o = ok(&mut doc);
     near(volume(&o), 100.0, 1e-9, "10 by 5 by 2");
     // Laid flat it's the same plate, with no bends.
@@ -311,7 +311,7 @@ fn a_region_that_has_gone_or_is_picked_twice_is_refused() {
         let there = pick(&doc, s, 9.0 * PI);
         let f = doc.add(op(s, vec![gone(s)])).unwrap();
         says(&mut doc, &["r0123456789ab isn't in sketch f1 any more", &there.region.name()]);
-        doc.edit(f, op(s, vec![there, there])).unwrap();
+        doc.edit(f, op(s, vec![there.clone(), there])).unwrap();
         says(&mut doc, &[if i == 3 { "2 are picked" } else { "is picked twice" }]);
         // A sketch of shapes has no ids to pick by, and what isn't a sketch has no regions.
         let plain = doc.insert(Op::sketch(upright(), vec![Region::new(Shape::circle(10.0, 0.0, 1.0))]), None, 0).unwrap();
@@ -423,10 +423,10 @@ fn one_sketch_can_give_the_path_and_the_sweeps_name() {
     let t = on(&mut doc, Placement::xy(0.0), circles(&[(0.0, 0.0, 1.0), (4.0, 0.0, 2.0)]));
     let (own, other) = (pick(&doc, s, 12.0), pick(&doc, t, PI));
     // Its path, and a region from another sketch, square to it.
-    let f = doc.add(sweep(s, along(s, &[line]), vec![other])).unwrap();
+    let f = doc.add(sweep(s, along(s, &[line]), vec![other.clone()])).unwrap();
     near(volume(&ok(&mut doc)), 10.0 * PI, 1e-6, "from the other sketch");
     // Its own regions lie along the path, which would sweep nothing.
-    for regions in [Vec::new(), vec![own], vec![other, own]] {
+    for regions in [Vec::new(), vec![own.clone()], vec![other, own]] {
         doc.edit(f, sweep(s, along(s, &[line]), regions)).unwrap();
         says(&mut doc, &["path is drawn in f1", "sweep nothing"]);
     }

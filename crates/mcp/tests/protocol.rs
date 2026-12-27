@@ -946,6 +946,55 @@ fn a_faces_edges_close_regions_through_the_tools() {
 }
 
 #[test]
+fn another_sketchs_line_cuts_regions_through_the_tools() {
+    let mut c = Client::start(&folder("regions_with"));
+    c.ok("feature_add", r#"{"feature":{"type":"solid","shape":"box","dx":40,"dy":30,"dz":5,"mode":"new_body"}}"#);
+    let line = |id: u32, a: [i32; 2], b: [i32; 2]| format!(r#"{{"format":"coreshape-sketch","version":1,"next_entity":9,"next_constraint":1,"entities":[{{"id":{id},"type":"line","start":[{},{}],"end":[{},{}]}}],"constraints":[]}}"#, a[0], a[1], b[0], b[1]);
+    let plane = r#"{"origin":[0,0,5],"on_face":"f1:end"}"#;
+    // The sketch is f2, with a level line, and f3 after it has an upright one, by its own number 7.
+    let (own, other) = (line(1, [0, 10], [40, 10]), line(7, [25, -2], [25, 32]));
+    for sketch in [&own, &other] {
+        c.ok("feature_add", &format!(r#"{{"feature":{{"type":"constrained_sketch","plane":{plane},"sketch":{sketch}}}}}"#));
+    }
+    let ask = |context: &str, imprint: &str| format!(r#"{{"sketch":{own},"context":{{"plane":{plane},"position":1{context}}}{imprint}}}"#);
+    let yes = r#","imprint":true"#;
+    let count = |v: &Value| v.get("regions").unwrap().as_array().unwrap().len();
+    let found = parsed(&c.ok("sketch_arrangement", &ask(r#","with":[3]"#, yes)));
+    assert_eq!(count(&found), 4);
+    assert_eq!(found, parsed(&c.ok("sketch_arrangement", &ask(r#","with":[3,3],"edges_at":3"#, yes))), "nothing in between has changed the face");
+    // Without the edges the two lines close nothing, and without the other sketch it's as it was.
+    assert_eq!(count(&parsed(&c.ok("sketch_arrangement", &ask(r#","with":[3]"#, "")))), 0);
+    assert_eq!(parsed(&c.ok("sketch_arrangement", &ask(r#","with":[]"#, yes))), parsed(&c.ok("sketch_arrangement", &ask("", yes))));
+    // Every segment says what it's of: an entity of this sketch, one of another, or an edge.
+    let area = |r: &Value| r.get("area").and_then(Value::as_f64).unwrap();
+    let small = found.get("regions").unwrap().as_array().unwrap().iter().find(|r| (area(r) - 150.0).abs() < 1e-9).unwrap().clone();
+    let segs: Vec<Value> = small.get("outer").unwrap().as_array().unwrap().to_vec();
+    let of = |s: &Value| (s.get("entity").and_then(Value::as_f64), s.get("sketch").and_then(Value::as_f64), s.get("edge").is_some());
+    let mut kinds: Vec<_> = segs.iter().map(of).collect();
+    kinds.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    assert_eq!(kinds, [(None, None, true), (None, None, true), (Some(1.0), None, false), (Some(7.0), Some(3.0), false)]);
+    // Picked as it says, by its id and by a point.
+    let id = small.get("id").and_then(Value::as_str).unwrap();
+    for by in [format!(r#""region":"{id}""#), r#""inside":[30,5]"#.to_string()] {
+        for imprint in ["true", "\"here\""] {
+            c.ok("feature_add", &format!(r#"{{"feature":{{"type":"extrude","regions":[{{"sketch":2,{by},"imprint":{imprint},"with":[3]}}],"length":2,"mode":"new_body"}}}}"#));
+            let bodies = parsed(&c.ok("bodies_list", "{}"));
+            let last = bodies.as_array().unwrap().last().unwrap();
+            assert!((last.get("volume").and_then(Value::as_f64).unwrap() - 300.0).abs() < 1e-9, "{}", bodies.to_text());
+        }
+    }
+    assert!(c.ok("faces_list", "{}").contains("f4:sketch_wall.0[f3:side.7]"));
+    // What's wrong is said by the sketch.
+    assert!(c.refused("feature_delete", r#"{"id":3}"#).contains("f4"));
+    assert!(c.refused("sketch_arrangement", &ask(r#","with":[2]"#, yes)).contains("the sketch f2 is in its own"));
+    assert!(c.refused("sketch_arrangement", &ask(r#","with":[1]"#, yes)).contains("f1 in \"with\""));
+    assert!(c.refused("sketch_arrangement", &ask(r#","with":[88]"#, yes)).contains("f88"));
+    assert!(c.refused("sketch_arrangement", &ask(r#","with":3"#, yes)).contains("must be a list"));
+    assert!(c.refused("sketch_arrangement", &ask(r#","with":[3],"edges_at":2"#, yes)).contains("the sketch f3 doesn't come before"));
+    assert!(c.refused("sketch_regions", &ask(r#","with":[3]"#, "")).contains("with"));
+}
+
+#[test]
 fn faces_and_edges_say_what_a_tool_needs_to_pick_them() {
     let dir = folder("axis");
     let mut c = Client::start(&dir);
