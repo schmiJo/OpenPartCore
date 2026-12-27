@@ -102,6 +102,64 @@ impl Edge {
         self.curve.eval((self.t0 + self.t1) / 2.0)
     }
 
+    /// The least any of its points comes to along a direction: how far its lowest point is, for one that points up. Exact for a
+    /// line, a circle and an ellipse, and for other curves to rounding once the stretch the lowest point is on is found, by
+    /// samples closer together than any of their bends.
+    pub fn lowest_along(&self, dir: Vec3) -> f64 {
+        let (lo, hi) = (self.t0.min(self.t1), self.t0.max(self.t1));
+        let at = |t: f64| self.curve.eval(t).dot(dir);
+        let ends = at(lo).min(at(hi));
+        // The angle where a turning curve is lowest, if the edge gets there.
+        let turning = |center: Vec3, x: f64, y: f64| {
+            let lowest = y.atan2(x) + crate::math::PI;
+            match lo + (lowest - lo).rem_euclid(crate::math::TAU) <= hi {
+                true => center.dot(dir) - x.hypot(y),
+                false => ends,
+            }
+        };
+        let stops: Vec<f64> = match &self.curve {
+            Curve::Line { .. } => return ends,
+            Curve::Circle { frame, radius } => return turning(frame.origin, radius * frame.x.dot(dir), radius * frame.y.dot(dir)).min(ends),
+            Curve::Ellipse { frame, major, minor } => return turning(frame.origin, major * frame.x.dot(dir), minor * frame.y.dot(dir)).min(ends),
+            // Each piece between samples is a cubic, and the samples are close together where it bends.
+            Curve::Sampled(_) => (lo.floor() as i64 + 1..hi.ceil() as i64).map(|k| k as f64).collect(),
+            Curve::Spline(s) => s.breaks_between(lo, hi),
+        };
+        let pieces = match &self.curve {
+            Curve::Spline(s) => 4 * s.degree(),
+            _ => 2,
+        };
+        let stops: Vec<f64> = std::iter::once(lo).chain(stops).chain([hi]).collect();
+        let mut samples = vec![(lo, at(lo))];
+        for w in stops.windows(2) {
+            samples.extend((1..=pieces).map(|k| w[0] + (w[1] - w[0]) * k as f64 / pieces as f64).map(|t| (t, at(t))));
+        }
+        let mut best = ends;
+        for i in 0..samples.len() {
+            let (before, after) = (i.saturating_sub(1), (i + 1).min(samples.len() - 1));
+            let here = samples[i].1;
+            best = best.min(here);
+            if here > samples[before].1 || here > samples[after].1 {
+                continue;
+            }
+            // Between its neighbours there's one lowest place, closed in on by thirds.
+            let (mut a, mut b) = (samples[before].0, samples[after].0);
+            for _ in 0..80 {
+                let third = (b - a) / 3.0;
+                if third <= 1e-9 * (hi - lo) {
+                    break;
+                }
+                if at(a + third) <= at(b - third) {
+                    b -= third;
+                } else {
+                    a += third;
+                }
+            }
+            best = best.min(at((a + b) / 2.0));
+        }
+        best
+    }
+
     /// How long it is. Exact for a line and an arc, close to that for an ellipse and a spline, and for a curve held as
     /// samples to about 0.0001 mm on a part of everyday size.
     pub fn length(&self) -> f64 {

@@ -445,8 +445,9 @@ fn ends_in_line(why: &Error) -> bool {
     matches!(why, Error::Unsupported(text) if text.contains(IN_LINE))
 }
 
-/// Whether an edge is convex, with the material inside the angle its faces make.
-pub(crate) fn edge_is_convex(body: &Body, uses: &[Vec<(usize, usize, usize, bool)>], e: usize) -> Option<bool> {
+/// Whether an edge is convex, with the material inside the angle its faces make, going by its middle. Nothing for an edge
+/// that's smooth there or has one face only. `uses` is the body's `edge_uses`.
+pub fn edge_is_convex(body: &Body, uses: &[Vec<(usize, usize, usize, bool)>], e: usize) -> Option<bool> {
     let [a, b] = uses[e].as_slice() else {
         return None;
     };
@@ -589,7 +590,7 @@ pub(crate) fn same_edges_in(old: &Body, edges: &[usize], new: &Body) -> Vec<usiz
 
 /// Adds every edge reachable from the selection through tangent continuation. An edge
 /// that is itself smooth, or that can't be blended, ends the chain.
-pub(crate) fn propagate_tangents(body: &Body, selected: &[usize]) -> Result<Vec<usize>> {
+pub fn propagate_tangents(body: &Body, selected: &[usize]) -> Result<Vec<usize>> {
     follow(body, selected, 1.0 - 1e-9)
 }
 
