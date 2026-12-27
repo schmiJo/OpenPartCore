@@ -60,7 +60,7 @@ fn bossed() -> (Document, FeatureId) {
 fn pick(found: &Arrangement, sketch: FeatureId, p: [f64; 2], imprint: Imprint) -> RegionPick {
     let hits: Vec<_> = found.regions.iter().filter(|r| r.contains(p)).collect();
     assert_eq!(hits.len(), 1, "regions at {p:?}");
-    RegionPick { sketch, region: hits[0].id.into(), imprint }
+    RegionPick { sketch, region: hits[0].id.into(), imprint, with: Vec::new() }
 }
 
 fn extrude(regions: Vec<RegionPick>, mode: Mode) -> Op {
@@ -81,7 +81,7 @@ fn a_boss_added_after_the_sketch_closes_its_regions() {
     // By the id those edges give, or by a point.
     for region in [left.region, RegionBy::Inside([5.0, 5.0])] {
         let mut doc = doc.clone();
-        let e = doc.with(extrude(vec![RegionPick { region, ..left }], Mode::NewBody));
+        let e = doc.with(extrude(vec![RegionPick { region, ..left.clone() }], Mode::NewBody));
         let o = ok(&mut doc);
         near(volume(&o, 1), 2.0 * HALF, "extruded");
         let walls = names(&o, 1);
@@ -98,9 +98,9 @@ fn a_boss_added_after_the_sketch_closes_its_regions() {
         let o = ok(&mut doc);
         (1..o.bodies.len()).map(|b| volume(&o, b)).sum::<f64>()
     };
-    near(build(&[old]), 1200.0, "at the sketch");
-    near(build(&[left, right]), 4.0 * HALF, "both sides here");
-    for both in [[left, old], [old, left]] {
+    near(build(&[old.clone()]), 1200.0, "at the sketch");
+    near(build(&[left.clone(), right]), 4.0 * HALF, "both sides here");
+    for both in [[left.clone(), old.clone()], [old, left]] {
         near(build(&both), 1200.0 + 2.0 * HALF, "one of each");
         let mut doc = doc.clone();
         doc.with(extrude(both.to_vec(), Mode::NewBody));
@@ -165,7 +165,7 @@ fn a_face_that_is_gone_or_elsewhere_is_said() {
         at.origin = [(-1.0).into(), (-1.0).into(), z.into()];
         Op::Solid { primitive: Primitive::Box { dx: 42.0.into(), dy: 32.0.into(), dz: 9.0.into() }, at, mode: Mode::Remove }
     };
-    let point = |imprint| RegionPick { sketch: s, region: RegionBy::Inside([5.0, 5.0]), imprint };
+    let point = |imprint| RegionPick { sketch: s, region: RegionBy::Inside([5.0, 5.0]), imprint, with: Vec::new() };
     let mut gone = doc.clone();
     gone.with(cut(4.0));
     let at_sketch = {

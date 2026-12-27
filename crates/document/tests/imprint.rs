@@ -80,7 +80,7 @@ fn at(found: &Arrangement, p: [f64; 2]) -> &coreshape_sketch::Region {
 }
 
 fn pick(found: &Arrangement, sketch: FeatureId, p: [f64; 2]) -> RegionPick {
-    RegionPick { sketch, region: at(found, p).id.into(), imprint: Imprint::AtSketch }
+    RegionPick { sketch, region: at(found, p).id.into(), imprint: Imprint::AtSketch, with: Vec::new() }
 }
 
 fn extrude(regions: Vec<RegionPick>, length: f64) -> Op {
@@ -213,21 +213,21 @@ fn everything_that_takes_a_region_takes_an_imprinted_one() {
     let plain = doc.sketch_arrangement(s).unwrap();
     assert_eq!((disc.id, disc.imprint, &disc.outer), (plain.regions[0].id, false, &plain.regions[0].outer));
     let strip = pick(&found, s, [5.0, 5.0]);
-    let own = RegionPick { sketch: s, region: disc.id.into(), imprint: Imprint::No };
+    let own = RegionPick { sketch: s, region: disc.id.into(), imprint: Imprint::No, with: Vec::new() };
     let (a, d) = (300.0, 16.0 * PI);
     let steps = |z: f64| SweepPath::Steps(vec![SweepStep::Line { length: z.into() }]);
     let thickness = Thin { thickness: 1.0.into(), side: ThinSide::Inside };
     let axis = || Some(RevolveAxis::in_sketch(point(-10.0, 0.0), point(0.0, 1.0)));
     let ring = 300.0 - 8.0 * 28.0;
     let list: Vec<(&str, Op, f64)> = vec![
-        ("extrude", extrude(vec![strip], 2.0), 2.0 * a),
-        ("mixed", extrude(vec![strip, own], 2.0), 2.0 * (a + d)),
-        ("thin", Op::Extrude { sketch: Some(s), start: 0.0.into(), length: 2.0.into(), mode: Mode::NewBody, regions: vec![strip], faces: Vec::new(), end: ExtrudeEnd::Blind, opposite: false, thin: Some(thickness) }, 2.0 * ring),
-        ("revolve", Op::Revolve { sketch: s, degrees: 90.0.into(), mode: Mode::NewBody, axis: axis(), regions: vec![strip], thin: None }, a * 15.0 * PI / 2.0),
-        ("sweep", Op::Sweep { sketch: s, path: steps(3.0), mode: Mode::NewBody, regions: vec![strip], thin: None }, 3.0 * a),
-        ("helix", Op::Helix { sketch: s, axis: LineRef::Given { point: point3(-10.0, 0.0, 5.0), direction: point3(0.0, 1.0, 0.0) }, pitch: 40.0.into(), turns: 0.5.into(), left_handed: false, mode: Mode::NewBody, regions: vec![strip] }, a * 15.0 * PI),
-        ("sheet metal", Op::SheetMetal { sketch: s, thickness: 2.0.into(), bend_radius: None, k_factor: None, depth: None, flip: false, minimal_gap: None, corner: Corner::Open, regions: vec![strip] }, 2.0 * a),
-        ("fill", Op::Fill { sketch: s, regions: vec![strip, own] }, f64::NAN),
+        ("extrude", extrude(vec![strip.clone()], 2.0), 2.0 * a),
+        ("mixed", extrude(vec![strip.clone(), own.clone()], 2.0), 2.0 * (a + d)),
+        ("thin", Op::Extrude { sketch: Some(s), start: 0.0.into(), length: 2.0.into(), mode: Mode::NewBody, regions: vec![strip.clone()], faces: Vec::new(), end: ExtrudeEnd::Blind, opposite: false, thin: Some(thickness) }, 2.0 * ring),
+        ("revolve", Op::Revolve { sketch: s, degrees: 90.0.into(), mode: Mode::NewBody, axis: axis(), regions: vec![strip.clone()], thin: None }, a * 15.0 * PI / 2.0),
+        ("sweep", Op::Sweep { sketch: s, path: steps(3.0), mode: Mode::NewBody, regions: vec![strip.clone()], thin: None }, 3.0 * a),
+        ("helix", Op::Helix { sketch: s, axis: LineRef::Given { point: point3(-10.0, 0.0, 5.0), direction: point3(0.0, 1.0, 0.0) }, pitch: 40.0.into(), turns: 0.5.into(), left_handed: false, mode: Mode::NewBody, regions: vec![strip.clone()] }, a * 15.0 * PI),
+        ("sheet metal", Op::SheetMetal { sketch: s, thickness: 2.0.into(), bend_radius: None, k_factor: None, depth: None, flip: false, minimal_gap: None, corner: Corner::Open, regions: vec![strip.clone()] }, 2.0 * a),
+        ("fill", Op::Fill { sketch: s, regions: vec![strip.clone(), own.clone()] }, f64::NAN),
     ];
     for (what, op, want) in list {
         let mut doc = doc.clone();
@@ -255,7 +255,7 @@ fn everything_that_takes_a_region_takes_an_imprinted_one() {
     }
     // A loft up to a circle, from the strip.
     let c = doc.with(Op::sketch(Placement::xy(20.0), vec![Region::new(Shape::rect(0.0, 0.0, 10.0, 30.0))]));
-    let l = doc.with(Op::Loft { sections: vec![strip.into(), c.into()], mode: Mode::NewBody, thin: None, shape: LoftShape::default() });
+    let l = doc.with(Op::Loft { sections: vec![strip.clone().into(), c.into()], mode: Mode::NewBody, thin: None, shape: LoftShape::default() });
     let o = ok(&mut doc);
     near(volume(&o, 1), 15.0 * a, 1e-6, "loft");
     assert_eq!(names(&o, 1).iter().filter(|n| n.starts_with(&format!("f{}:edge_wall.0[f2:end|", l.0))).count(), 3);
@@ -274,20 +274,20 @@ fn the_same_region_is_refused_twice_and_imprints_need_a_face() {
     drawing.circle([25.0, 15.0], 4.0);
     let s = drawn(&mut doc, top(), drawing.clone());
     let disc = doc.sketch_arrangement(s).unwrap().regions[0].id;
-    let both = [Imprint::AtSketch, Imprint::No].map(|imprint| RegionPick { sketch: s, region: disc.into(), imprint }).to_vec();
+    let both = [Imprint::AtSketch, Imprint::No].map(|imprint| RegionPick { sketch: s, region: disc.into(), imprint, with: Vec::new() }).to_vec();
     let mut twice = doc.clone();
     twice.with(Op::Fill { sketch: s, regions: both });
     says(&mut twice, &["is picked twice"]);
     // The very same region with and without the edges makes the very same part, but for the flag.
     let build = |imprint| {
         let mut doc = doc.clone();
-        doc.with(extrude(vec![RegionPick { sketch: s, region: disc.into(), imprint }], 2.0));
+        doc.with(extrude(vec![RegionPick { sketch: s, region: disc.into(), imprint, with: Vec::new() }], 2.0));
         body_bits(&ok(&mut doc).bodies[1].body)
     };
     assert_eq!(build(Imprint::AtSketch), build(Imprint::No));
     let free = drawn(&mut doc, Placement::xy(5.0), drawing.clone());
     assert!(doc.sketch_arrangement_on_face(free).unwrap_err().to_string().contains("on_face"));
-    doc.with(extrude(vec![RegionPick { sketch: free, region: disc.into(), imprint: Imprint::AtSketch }], 2.0));
+    doc.with(extrude(vec![RegionPick { sketch: free, region: disc.into(), imprint: Imprint::AtSketch, with: Vec::new() }], 2.0));
     says(&mut doc, &["on_face"]);
     // On the face by way of `on_plane`, which is as good.
     let mut doc = plate(false);
@@ -462,7 +462,7 @@ fn edges_held_as_samples_take_part() {
     let on: Vec<_> = found.regions.iter().filter(|r| !r.off_face).collect();
     assert_eq!((on.len(), found.regions.len()), (4, 8), "the rim in four, and what it goes round");
     near(on.iter().map(|r| r.area()).sum(), rim, 0.4, "the rim");
-    let r = RegionPick { sketch: s, region: at(&found, [59.0, 39.0]).id.into(), imprint: Imprint::AtSketch };
+    let r = RegionPick { sketch: s, region: at(&found, [59.0, 39.0]).id.into(), imprint: Imprint::AtSketch, with: Vec::new() };
     let want = at(&found, [59.0, 39.0]).area();
     doc.with(extrude(vec![r], 4.0));
     near(volume(&ok(&mut doc), 1), 4.0 * want, 1e-4, "a quarter of it");
@@ -489,7 +489,7 @@ fn an_edge_in_pieces_under_one_name_is_told_apart_by_its_ends() {
         near(at(&found, [x, 1.0]).area(), 5.0 * w, 1e-9, "a piece");
     }
     let picks = widths.map(|(x, _)| pick(&found, s, [x, 1.0]));
-    doc.with(extrude(vec![picks[1]], 1.0));
+    doc.with(extrude(vec![picks[1].clone()], 1.0));
     near(volume(&ok(&mut doc), 1), 60.0, 1e-9, "the middle one");
     // The notches move and it's still the middle one.
     let Op::Sketch { plane, .. } = op_of(&doc, FeatureId(3)) else { panic!() };
@@ -641,7 +641,7 @@ fn random_lines_across_a_plate_with_a_hole_add_up_to_it() {
         // Now and then one is extruded, from the solid's side of things.
         if case % 5 == 0 {
             let r = found.regions.iter().filter(|r| !r.off_face).max_by(|a, b| a.area().total_cmp(&b.area())).unwrap();
-            doc.with(extrude(vec![RegionPick { sketch: s, region: r.id.into(), imprint: Imprint::AtSketch }], 2.0));
+            doc.with(extrude(vec![RegionPick { sketch: s, region: r.id.into(), imprint: Imprint::AtSketch, with: Vec::new() }], 2.0));
             near(volume(&ok(&mut doc), 1), 2.0 * r.area(), 1e-5, "extruded");
             extruded += 1;
         }

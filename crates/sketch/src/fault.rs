@@ -136,7 +136,7 @@ pub struct Fault {
 impl Fault {
     pub fn new(reason: Reason, entities: &[EntityId]) -> Fault {
         let mut own: Vec<EntityId> = Vec::with_capacity(entities.len());
-        for &e in entities.iter().filter(|e| !e.is_reference() && e.face_edge().is_none()) {
+        for &e in entities.iter().filter(|e| !e.is_reference() && e.face_edge().is_none() && e.other().is_none()) {
             if !own.contains(&e) {
                 own.push(e);
             }

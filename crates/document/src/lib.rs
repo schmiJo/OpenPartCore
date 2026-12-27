@@ -39,7 +39,7 @@ use coreshape::tweak::{draft, offset, shell};
 pub use coreshape_sketch::expr::{self, Env, Expr};
 pub use coreshape_sketch::json::{self, Value};
 use coreshape_sketch::{EntityId, Fault, Reason, RegionBy, RegionId};
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -53,6 +53,7 @@ mod gear;
 mod hole;
 mod hole_tables;
 mod imprint;
+mod others;
 mod keys;
 mod look_up;
 mod measure;
@@ -80,6 +81,8 @@ pub use sweep::{SweepHow, SweepTurning};
 use sweep::{how_items, path_from_sketch, path_of_curves, read_curves, read_how, surface_to_keep_to, HOW_FIELDS};
 pub use imprint::Imprint;
 use imprint::{face_edges, name_edge_walls, Imprinted};
+use others::Beside;
+pub use others::read_with;
 use hole::{listed_on, CopyMove, HoleId, Listed};
 use keys::Keys;
 pub use faults::SketchFault;
@@ -128,6 +131,9 @@ const _: () = assert!(SLOT_HOLE_BASE as u64 + hole::MAX_HOLE_NUMBER as u64 * hol
 /// faces: `f9:edge_wall.0`, and after those a thin wall's on the left of such edges, `f9:inner.edge_wall.0`.
 const SLOT_EDGE_BASE: u32 = 4_250_000_000;
 const _: () = assert!(gear::SLOT_GEAR_BASE as u64 + 8 * (coreshape::gear::MAX_TEETH as u64 + 2) <= SLOT_EDGE_BASE as u64);
+/// The walls swept from the curves of other sketches that cut a region, laid out as those are: `f9:sketch_wall.0`, and after
+/// those `f9:inner.sketch_wall.0`.
+const SLOT_OTHER_BASE: u32 = SLOT_EDGE_BASE + 2 * MAX_REGIONS as u32;
 
 // ----- Names -----
 
@@ -179,6 +185,13 @@ impl FeatureId {
         FaceRef { feature: self, slot: SLOT_EDGE_BASE + sketch }
     }
 
+    /// The walls swept from curves of other sketches, for the region picks with some in `with`. `sketch` is the place of the
+    /// picked region's sketch among those the feature takes regions from. Each wall's key also holds the sketch and the entity
+    /// it follows, named as a wall swept from it would be: `f9:sketch_wall.0[f4:side.7]`.
+    pub fn sketch_wall(self, sketch: u32) -> FaceRef {
+        FaceRef { feature: self, slot: SLOT_OTHER_BASE + sketch }
+    }
+
     /// A face of hole `number` of a hole feature: `f9:bore.3`.
     pub fn hole_face(self, number: u32, face: HoleFace) -> FaceRef {
         FaceRef { feature: self, slot: SLOT_HOLE_BASE + number * hole::HOLE_PARTS + face.part() }
@@ -210,17 +223,20 @@ impl FaceRef {
     /// `f2:region.1.side.0`, `f2:wall.0` for an extruded face's walls, and for a thin wall `f2:inner.side.3`,
     /// `f2:start_of.side.0` and `f2:end_of.side.4`. A gear's are `f2:tip`, `f2:bore`, `f2:rim`, and `f2:left.3`, `f2:right.3`,
     /// `f2:left_foot.3`, `f2:right_foot.3` and `f2:root.3` for its third tooth.
-    /// `f2:edge_wall.0` is for the walls on the edges of a sketch's face.
+    /// `f2:edge_wall.0` is for the walls on the edges of a sketch's face, and `f2:sketch_wall.0` for those on other sketches' curves.
     pub fn name(self) -> String {
         let f = self.feature.0;
         match self.slot {
             SLOT_START_CAP => format!("f{f}:start"),
             SLOT_END_CAP => format!("f{f}:end"),
             slot if slot >= SLOT_EDGE_BASE => {
-                let sketch = slot - SLOT_EDGE_BASE;
+                let (sketch, wall) = match slot.checked_sub(SLOT_OTHER_BASE) {
+                    Some(sketch) => (sketch, "sketch_wall"),
+                    None => (slot - SLOT_EDGE_BASE, "edge_wall"),
+                };
                 match sketch.checked_sub(MAX_REGIONS as u32) {
-                    None => format!("f{f}:edge_wall.{sketch}"),
-                    Some(inner) => format!("f{f}:inner.edge_wall.{inner}"),
+                    None => format!("f{f}:{wall}.{sketch}"),
+                    Some(inner) => format!("f{f}:inner.{wall}.{inner}"),
                 }
             }
             slot if slot >= gear::SLOT_GEAR_BASE => match gear::face_name(slot - gear::SLOT_GEAR_BASE) {
@@ -292,12 +308,13 @@ impl FaceRef {
             return Ok(feature.wall(entry));
         }
         let (inner, plain) = slot.strip_prefix("inner.").map_or((0, slot), |rest| (MAX_REGIONS as u32, rest));
-        if let Some(sketch) = plain.strip_prefix("edge_wall.") {
+        let of_others = plain.strip_prefix("sketch_wall.");
+        if let Some(sketch) = of_others.or_else(|| plain.strip_prefix("edge_wall.")) {
             let sketch: u32 = sketch.parse().map_err(|_| bad())?;
             if sketch as usize >= MAX_REGIONS {
                 return Err(bad());
             }
-            return Ok(feature.edge_wall(inner + sketch));
+            return Ok(if of_others.is_some() { feature.sketch_wall(inner + sketch) } else { feature.edge_wall(inner + sketch) });
         }
         if let Some(slot) = gear::face_slot(slot) {
             return Ok(FaceRef { feature, slot });
@@ -1322,13 +1339,28 @@ pub enum VertexRef {
 
 /// A region of a constrained sketch, by its id from `sketch_arrangement`, or by a point in it, which is looked up in the solved
 /// sketch at each build.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct RegionPick {
     pub sketch: FeatureId,
     pub region: RegionBy,
     /// Whether it's a region of the sketch's curves and the edges of the face the sketch is on together, by its id from
     /// `sketch_arrangement` with `imprint`, and as which features leave that face.
     pub imprint: Imprint,
+    /// Other constrained sketches in the same plane whose curves cut the regions too, in any order. They can come after the
+    /// sketch in the history, and have to come before the feature that picks.
+    pub with: Vec<FeatureId>,
+}
+
+/// Without other sketches it shows as it did before there could be any, since what's built goes by this text.
+impl std::fmt::Debug for RegionPick {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut out = f.debug_struct("RegionPick");
+        out.field("sketch", &self.sketch).field("region", &self.region).field("imprint", &self.imprint);
+        if !self.with.is_empty() {
+            out.field("with", &others::sorted(&self.with));
+        }
+        out.finish()
+    }
 }
 
 /// How a loft goes besides through its sections in order. The default is a plain loft, written as one always was.
@@ -1367,13 +1399,27 @@ pub enum LoftEndSpec {
 /// `start` is a point on its outline that goes with the other sections' starts: an edge of the loft runs from each to the
 /// next. A section without one takes the corner, or on a smooth outline the place, that turns least from its neighbours'. With
 /// none at all, the loft matches its sections by itself.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct LoftSection {
     pub sketch: FeatureId,
     pub region: Option<RegionBy>,
     /// Whether that region is one of the sketch's curves and its face's edges together: see `RegionPick`.
     pub imprint: Imprint,
+    /// Other sketches whose curves cut that region too: see `RegionPick`.
+    pub with: Vec<FeatureId>,
     pub start: Option<PointRef>,
+}
+
+/// As for `RegionPick`.
+impl std::fmt::Debug for LoftSection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut out = f.debug_struct("LoftSection");
+        out.field("sketch", &self.sketch).field("region", &self.region).field("imprint", &self.imprint);
+        if !self.with.is_empty() {
+            out.field("with", &others::sorted(&self.with));
+        }
+        out.field("start", &self.start).finish()
+    }
 }
 
 impl LoftSection {
@@ -1384,19 +1430,19 @@ impl LoftSection {
 
     /// The region it picks, if it picks one.
     fn pick(&self) -> Option<RegionPick> {
-        self.region.map(|region| RegionPick { sketch: self.sketch, region, imprint: self.imprint })
+        self.region.map(|region| RegionPick { sketch: self.sketch, region, imprint: self.imprint, with: self.with.clone() })
     }
 }
 
 impl From<FeatureId> for LoftSection {
     fn from(sketch: FeatureId) -> LoftSection {
-        LoftSection { sketch, region: None, imprint: Imprint::No, start: None }
+        LoftSection { sketch, region: None, imprint: Imprint::No, with: Vec::new(), start: None }
     }
 }
 
 impl From<RegionPick> for LoftSection {
     fn from(pick: RegionPick) -> LoftSection {
-        LoftSection { sketch: pick.sketch, region: Some(pick.region), imprint: pick.imprint, start: None }
+        LoftSection { sketch: pick.sketch, region: Some(pick.region), imprint: pick.imprint, with: pick.with, start: None }
     }
 }
 
@@ -1702,6 +1748,7 @@ impl Op {
         if let Some(ask) = self.asked_faces() {
             ask.query.references(&mut out);
         }
+        out.extend(self.sketches_beside());
         match self.plain() {
             Op::Extrude { sketch, regions, faces, end, .. } => {
                 out.extend(*sketch);
@@ -3192,6 +3239,8 @@ struct SketchOutput {
     imprint: Option<Arc<Imprinted>>,
     /// The same with the face as the feature that's being built finds it, if that one picks any of those.
     here: Option<Arc<Imprinted>>,
+    /// The curves of the other sketches that cut the regions the feature being built picks from this one, if any do.
+    beside: Option<Arc<Beside>>,
 }
 
 impl SketchOutput {
@@ -3807,6 +3856,7 @@ impl Document {
                 }
             }
         }
+        op.check_sketches_beside(before)?;
         let (mut planes, mut sketches) = (Vec::new(), Vec::new());
         for g in op.geo() {
             g.planes(&mut planes);
@@ -4234,7 +4284,7 @@ impl Document {
                     tool_bodies.push(key_of(id));
                 }
             }
-            let used: Vec<FeatureId> = match feature.op.plain() {
+            let mut used: Vec<FeatureId> = match feature.op.plain() {
                 Op::Extrude { sketch, regions, .. } => sketch.iter().copied().chain(regions.iter().map(|r| r.sketch)).collect(),
                 Op::Revolve { sketch, regions, .. } | Op::Helix { sketch, regions, .. } | Op::Fill { sketch, regions } | Op::SheetMetal { sketch, regions, .. } => {
                     std::iter::once(*sketch).chain(regions.iter().map(|r| r.sketch)).collect()
@@ -4250,6 +4300,7 @@ impl Document {
                 Op::Pattern { of, .. } | Op::Mirror { of, .. } => of.clone(),
                 _ => Vec::new(),
             };
+            used.extend(feature.op.sketches_beside());
             let file = match &feature.op {
                 Op::ImportStep { text, .. } | Op::ImportStepParts { text, .. } => Some(text),
                 _ => None,
@@ -4427,11 +4478,19 @@ impl Document {
         let look = Looker::new(self, env, all);
         // A sketch as built, and for regions picked with the edges its face has here, what those make with it.
         let here: OnceCell<Vec<(FeatureId, Arc<Imprinted>)>> = OnceCell::new();
+        // And for those that other sketches cut, the curves of those.
+        let beside: RefCell<Vec<(FeatureId, Arc<Beside>)>> = RefCell::new(Vec::new());
         let sketch_output = |id: &FeatureId| -> Result<SketchOutput> {
             let mut out = self.sketch_output(*id)?;
             if feature.op.picks_here(*id) {
                 let all = here.get_or_init(|| self.imprinted_here(&feature.op, &look));
                 out.here = all.iter().find(|(s, _)| s == id).map(|(_, i)| i.clone());
+            }
+            if feature.op.picks_beside(*id) {
+                let known = beside.borrow().iter().find(|(s, _)| s == id).map(|(_, b)| b.clone());
+                let made = known.map_or_else(|| self.beside(&feature.op, *id, &out).map(Arc::new), Ok)?;
+                beside.borrow_mut().push((*id, made.clone()));
+                out.beside = Some(made);
             }
             Ok(out)
         };
@@ -4444,7 +4503,7 @@ impl Document {
                     p.validate()?;
                 }
                 let no_regions = list.is_empty().then(|| ("the sketch has no closed regions".to_string(), Vec::new()));
-                Ok(sketched(SketchOutput { frame: look.placement(plane)?, profiles: Arc::new(list), by_entity: false, solved: None, open: Arc::new(open), no_regions, imprint: None, here: None }))
+                Ok(sketched(SketchOutput { frame: look.placement(plane)?, profiles: Arc::new(list), by_entity: false, solved: None, open: Arc::new(open), no_regions, imprint: None, here: None, beside: None }))
             }
             Op::ConstrainedSketch { plane, sketch } => {
                 let frame = look.placement(plane)?;
@@ -4481,9 +4540,9 @@ impl Document {
                 }
                 // Without a face under it, it's for the features that pick such regions to say so.
                 let imprint = self.features.iter().any(|f| f.op.uses_imprint_of(feature.id)).then(|| {
-                    Arc::new(face_edges(plane, &frame, &look, false).map_or_else(|why| Imprinted::refused(why.to_string()), |edges| edges.with(&solved.sketch)))
+                    Arc::new(Imprinted::new(face_edges(plane, &frame, &look, false)))
                 });
-                let mut out = sketched(SketchOutput { frame, profiles: Arc::new(list), by_entity: true, solved: Some(Arc::new(solved.sketch)), open: Arc::new(open), no_regions, imprint, here: None });
+                let mut out = sketched(SketchOutput { frame, profiles: Arc::new(list), by_entity: true, solved: Some(Arc::new(solved.sketch)), open: Arc::new(open), no_regions, imprint, here: None, beside: None });
                 out.notes = notes;
                 Ok(out)
             }
@@ -6021,7 +6080,7 @@ impl Document {
 }
 
 /// Kernel profiles from a solved sketch's closed regions. Each segment's id is its entity's id, or for one along an edge of the
-/// sketch's face, a number from 1,000,000,000 up.
+/// sketch's face, a number from 1,000,000,000 up, and for one of another sketch, from 2,000,000,000 up.
 pub fn profiles_from_regions(regions: &[coreshape_sketch::Region]) -> Vec<Profile> {
     regions
         .iter()
@@ -6051,7 +6110,11 @@ fn wire_from_segs(pieces: &[coreshape_sketch::Seg], closed: bool) -> Wire {
     };
     let mut segs = Vec::with_capacity(n);
     for (i, s) in pieces.iter().enumerate() {
-        let id = s.entity.face_edge().map_or(s.entity.0, |k| imprint::EDGE_IDS + k as u32);
+        let id = match (s.entity.face_edge(), s.entity.other()) {
+            (Some(k), _) => imprint::EDGE_IDS + k as u32,
+            (_, Some(k)) => others::OTHER_IDS + k as u32,
+            _ => s.entity.0,
+        };
         match s.kind {
             SegKind::Line { .. } => {
                 let a = if !closed && i == 0 { v2(s.start()[0], s.start()[1]) } else { joint((i + n - 1) % n) };
@@ -6101,31 +6164,45 @@ fn wire_from_segs(pieces: &[coreshape_sketch::Seg], closed: bool) -> Wire {
 fn picked_profiles(id: FeatureId, out: &SketchOutput, regions: &[RegionPick]) -> Result<Vec<Profile>> {
     let solved = out.solved.as_ref().ok_or_else(|| Error::InvalidInput(format!("regions can only be picked from a constrained sketch, and f{} isn't one", id.0)))?;
     let mine = || regions.iter().filter(|r| r.sketch == id);
-    let own = mine().any(|r| r.imprint == Imprint::No).then(|| solved.arrangement());
-    let with_edges = |which: Imprint, there: &Option<Arc<Imprinted>>, edges: &str| -> Result<Option<Arc<Imprinted>>> {
+    let own = mine().any(|r| r.imprint == Imprint::No && r.with.is_empty()).then(|| solved.arrangement());
+    let with_edges = |which: Imprint, there: &Option<Arc<Imprinted>>| -> Result<Option<Arc<Imprinted>>> {
         if !mine().any(|r| r.imprint == which) {
             return Ok(None);
         }
         let imprint = there.clone().ok_or_else(|| Error::Internal(format!("sketch f{} was built without the edges of its face", id.0)))?;
-        if let Err((why, faults)) = &imprint.found {
-            note_faults(why, Some(id), faults);
-            return Err(Error::InvalidProfile(format!("the regions sketch f{} makes with {edges}: {why}", id.0)));
+        if mine().any(|r| r.imprint == which && r.with.is_empty()) {
+            imprint.found(solved).as_ref().map_err(|why| imprint::no_regions(id, &others::cut_by(which, &[]), why))?;
         }
         Ok(Some(imprint))
     };
-    let on_face = with_edges(Imprint::AtSketch, &out.imprint, "the edges of its face")?;
-    let here = with_edges(Imprint::Here, &out.here, "the edges its face has at this point")?;
+    let on_face = with_edges(Imprint::AtSketch, &out.imprint)?;
+    let here = with_edges(Imprint::Here, &out.here)?;
     let mut list: Vec<coreshape_sketch::Region> = Vec::new();
     let mut taken: Vec<&RegionPick> = Vec::new();
+    // For each, the curves of other sketches it came from, by the numbers its pieces have.
+    let mut from: Vec<&[coreshape_sketch::Other]> = Vec::new();
     for pick in mine() {
-        let (found, with) = match pick.imprint {
-            Imprint::No => (own.as_ref(), "It"),
-            Imprint::AtSketch => (on_face.as_ref().and_then(|i| i.found.as_ref().ok()), "With the edges of its face it"),
-            Imprint::Here => (here.as_ref().and_then(|i| i.found.as_ref().ok()), "With the edges its face has at this point it"),
+        let edges = match pick.imprint {
+            Imprint::No => None,
+            Imprint::AtSketch => on_face.as_ref(),
+            Imprint::Here => here.as_ref(),
         };
-        let found = found.expect("worked out above");
+        let found = if pick.with.is_empty() {
+            edges.map_or(own.as_ref(), |i| i.found(solved).as_ref().ok()).expect("worked out above")
+        } else {
+            let beside = out.beside.as_ref().ok_or_else(|| Error::Internal(format!("the sketches that cut f{} weren't looked up", id.0)))?;
+            beside.found(pick, solved, edges).map_err(|why| imprint::no_regions(id, &others::cut_by(pick.imprint, &pick.with), &why))?
+        };
         let region = found.pick(&pick.region).map_err(|miss| {
+            let with = match (pick.imprint, pick.with.is_empty()) {
+                (Imprint::No, true) => "It".to_string(),
+                _ => format!("With {} it", others::cut_by(pick.imprint, &pick.with)),
+            };
             let why = format!("{}. {with} has: {}", miss.said(&pick.region, &format!("sketch f{}", id.0)), found.listed());
+            // The curves of other sketches are at fault in those.
+            for other in &miss.on_others {
+                note_faults(&why, Some(FeatureId(other.sketch)), &[Fault::new(miss.reason, &[other.entity])]);
+            }
             Error::InvalidProfile(noted(why, Some(id), miss.reason, &miss.on))
         })?;
         // Two ids that are the same have been refused by now, where they are. A point can come to any region.
@@ -6135,11 +6212,20 @@ fn picked_profiles(id: FeatureId, out: &SketchOutput, regions: &[RegionPick]) ->
         }
         list.push(region.clone());
         taken.push(pick);
+        from.push(&found.others);
     }
     let mut list = profiles_from_regions(&list);
-    // The edges here are numbered on from those at the sketch, so that a wall on either is named for its own.
-    for (p, _) in list.iter_mut().zip(&taken).filter(|(_, pick)| pick.imprint == Imprint::Here) {
-        p.outer.segs.iter_mut().chain(p.holes.iter_mut().flat_map(|h| &mut h.segs)).for_each(|s| out.number_here(s));
+    // The edges here are numbered on from those at the sketch, so that a wall on either is named for its own, and the curves of
+    // other sketches as they are among all that the feature takes any of.
+    for ((p, pick), others) in list.iter_mut().zip(&taken).zip(&from) {
+        for s in p.outer.segs.iter_mut().chain(p.holes.iter_mut().flat_map(|h| &mut h.segs)) {
+            if pick.imprint == Imprint::Here {
+                out.number_here(s);
+            }
+            if let (Some(beside), false) = (&out.beside, others.is_empty()) {
+                beside.number(s, others);
+            }
+        }
     }
     for p in &list {
         p.validate()?;
@@ -6597,7 +6683,7 @@ fn read_region_picks(v: &Value, sketch: Option<FeatureId>, what: &str) -> Result
         out.push(match item.as_str() {
             Some(id) => {
                 let sketch = sketch.ok_or_else(|| Error::InvalidInput(format!("a region named by its id alone needs {what}'s \"sketch\". From several sketches, each is {{\"sketch\": 4, \"region\": \"r...\"}}")))?;
-                RegionPick { sketch, region: RegionId::parse(id).map_err(Error::InvalidInput)?.into(), imprint: Imprint::No }
+                RegionPick { sketch, region: RegionId::parse(id).map_err(Error::InvalidInput)?.into(), imprint: Imprint::No, with: Vec::new() }
             }
             None => read_region_pick(item)?,
         });
@@ -6606,11 +6692,12 @@ fn read_region_picks(v: &Value, sketch: Option<FeatureId>, what: &str) -> Result
 }
 
 /// `{"sketch": 4, "region": "r..."}` or `{"sketch": 4, "inside": [12, 4]}`, with `"imprint": true` for one the edges of the
-/// sketch's face make too, or `"here"` for the edges it has where the feature is.
+/// sketch's face make too, or `"here"` for the edges it has where the feature is, and `"with": [19]` for one that the curves of
+/// those sketches cut too.
 fn read_region_pick(item: &Value) -> Result<RegionPick> {
-    known_keys(item, &["sketch", "region", "inside", "imprint"])?;
+    known_keys(item, &["sketch", "region", "inside", "imprint", "with"])?;
     let region = read_region_by(item)?.ok_or_else(|| Error::InvalidInput("a picked region is an id, {\"sketch\": 4, \"region\": \"r...\"} or {\"sketch\": 4, \"inside\": [12, 4]}".into()))?;
-    Ok(RegionPick { sketch: read_sketch_id(item)?, region, imprint: Imprint::read(item)? })
+    Ok(RegionPick { sketch: read_sketch_id(item)?, region, imprint: Imprint::read(item)?, with: others::read(item)? })
 }
 
 /// The region an object picks, by its id as `region` or by a point in it as `inside`, if it has either.
@@ -6623,7 +6710,7 @@ fn read_region_by(item: &Value) -> Result<Option<RegionBy>> {
             Ok(Some(RegionId::parse(id).map_err(Error::InvalidInput)?.into()))
         }
         (None, Some(_)) => {
-            let allowed = ["sketch", "region", "inside", "imprint", "start"];
+            let allowed = ["sketch", "region", "inside", "imprint", "with", "start"];
             Ok(Some(RegionBy::Inside(coreshape_sketch::data::read_inside(item, &allowed).map_err(Error::InvalidInput)?)))
         }
     }
@@ -6643,11 +6730,12 @@ fn region_picks_value(regions: &[RegionPick], sketch: Option<FeatureId>) -> Valu
         regions
             .iter()
             .map(|r| {
-                if let (true, RegionBy::Id(id)) = (Some(r.sketch) == sketch && r.imprint == Imprint::No, r.region) {
+                if let (true, RegionBy::Id(id)) = (Some(r.sketch) == sketch && r.imprint == Imprint::No && r.with.is_empty(), r.region) {
                     return Value::str(id.name());
                 }
                 let mut items = vec![("sketch", Value::Num(r.sketch.0 as f64)), region_item(&r.region)];
                 items.extend(r.imprint.item());
+                items.extend(others::item(&r.with));
                 Value::obj(items)
             })
             .collect(),
@@ -7579,6 +7667,7 @@ pub fn op_value(op: &Op) -> Value {
                                 let mut items = vec![("sketch", Value::Num(s.sketch.0 as f64))];
                                 items.extend(s.region.as_ref().map(region_item));
                                 items.extend(s.imprint.item());
+                                items.extend(others::item(&s.with));
                                 items.extend(s.start.as_ref().map(|p| ("start", planes::point_ref_value(p))));
                                 Value::obj(items)
                             })
@@ -8214,17 +8303,18 @@ fn read_plain_op(v: &Value, extra: &[&str], asked: bool) -> Result<Op> {
                 .map(|x| match x.as_f64() {
                     Some(n) => Some(n).filter(|n| n.fract() == 0.0 && *n >= 1.0 && *n < u32::MAX as f64).map(|n| LoftSection::from(FeatureId(n as u32))).ok_or_else(bad),
                     None if x.get("sketch").is_some() => {
-                        known_keys(x, &["sketch", "region", "inside", "imprint", "start"])?;
+                        known_keys(x, &["sketch", "region", "inside", "imprint", "with", "start"])?;
                         if x.get("region").is_some_and(|r| r.as_str().is_none()) {
                             return Err(bad());
                         }
                         let region = read_region_by(x)?;
                         let start = x.get("start").map(planes::read_point_ref).transpose()?;
                         let imprint = Imprint::read(x)?;
-                        if region.is_none() && (start.is_none() || imprint != Imprint::No) {
+                        let with = others::read(x)?;
+                        if region.is_none() && (start.is_none() || imprint != Imprint::No || !with.is_empty()) {
                             return Err(bad());
                         }
-                        Ok(LoftSection { sketch: read_sketch_id(x)?, region, imprint, start })
+                        Ok(LoftSection { sketch: read_sketch_id(x)?, region, imprint, with, start })
                     }
                     None => Err(bad()),
                 })

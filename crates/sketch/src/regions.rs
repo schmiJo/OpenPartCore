@@ -12,6 +12,7 @@
 
 use crate::fault::{Fault, Reason};
 use crate::imprint::FaceEdge;
+use crate::others::{Other, OtherCurve};
 use crate::json::Value;
 use crate::model::*;
 use crate::solve::{ErrorKind, SketchError};
@@ -356,6 +357,8 @@ pub struct Miss {
     /// The regions whose boundary the point is on, and the curves it's on there, those of a face among them.
     pub beside: Vec<RegionId>,
     pub on: Vec<EntityId>,
+    /// The curves of other sketches that it's on there.
+    pub on_others: Vec<Other>,
 }
 
 impl Miss {
@@ -372,6 +375,7 @@ impl Miss {
                         curves.push(one);
                     }
                 }
+                curves.extend(self.on_others.iter().map(Other::name));
                 format!("{} is on a boundary, that of {} in {sketch}, along {}, so it picks neither side", by.name(), list(self.beside.iter().map(|r| r.name()).collect()), list(curves))
             }
             _ => format!("{} is in no region of {sketch}", by.name()),
@@ -445,6 +449,8 @@ pub struct Arrangement {
     pub ignored: Vec<Ignored>,
     /// The edges of a face that took part, for the pieces that are of one: see [`EntityId::face_edge`]. Empty without.
     pub edges: Vec<FaceEdge>,
+    /// The curves of other sketches that took part, for the pieces that are of one: see [`EntityId::other`]. Empty without.
+    pub others: Vec<Other>,
 }
 
 impl Arrangement {
@@ -462,17 +468,19 @@ impl Arrangement {
     /// one that fills the hole.
     pub fn pick(&self, by: &RegionBy) -> Result<&Region, Miss> {
         let p = match by {
-            RegionBy::Id(id) => return self.region(*id).ok_or(Miss { reason: Reason::NoSuchRegion, beside: Vec::new(), on: Vec::new() }),
+            RegionBy::Id(id) => return self.region(*id).ok_or(Miss { reason: Reason::NoSuchRegion, beside: Vec::new(), on: Vec::new(), on_others: Vec::new() }),
             RegionBy::Inside(p) => *p,
         };
-        let mut miss = Miss { reason: Reason::OnABoundary, beside: Vec::new(), on: Vec::new() };
+        let mut miss = Miss { reason: Reason::OnABoundary, beside: Vec::new(), on: Vec::new(), on_others: Vec::new() };
         for r in &self.regions {
             for s in std::iter::once(&r.outer).chain(&r.holes).flat_map(|l| &l.segs).filter(|s| s.is_near(p)) {
                 if !miss.beside.contains(&r.id) {
                     miss.beside.push(r.id);
                 }
-                if !miss.on.contains(&s.entity) {
-                    miss.on.push(s.entity);
+                match s.entity.other().and_then(|k| self.others.get(k)) {
+                    Some(other) if !miss.on_others.contains(other) => miss.on_others.push(*other),
+                    None if !miss.on.contains(&s.entity) => miss.on.push(s.entity),
+                    _ => {}
                 }
             }
         }
@@ -890,7 +898,7 @@ fn self_crossings(kind: &SegKind) -> Vec<(f64, f64)> {
     out
 }
 
-fn bounds(kind: &SegKind) -> [f64; 4] {
+pub(crate) fn bounds(kind: &SegKind) -> [f64; 4] {
     match *kind {
         SegKind::Spline { ref shape, .. } => shape.bounds(),
         SegKind::Line { a, b } => [a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])],
@@ -988,6 +996,18 @@ fn same_spline(s: &SegKind, t: &SegKind) -> bool {
         })
     };
     [false, true].into_iter().any(|turned| knots(turned) && points(turned))
+}
+
+/// Whether two arcs, circles or ellipses, or parts of them, are of one and the same ring. Eight places are enough to tell, as
+/// no two rings that differ have more than four in common.
+fn same_ring(s: &SegKind, t: &SegKind) -> bool {
+    let whole = |kind: &SegKind| match *kind {
+        SegKind::Arc { center, radius, .. } => Some(SegKind::Arc { center, radius, a0: 0.0, a1: TAU }),
+        SegKind::Ellipse { center, x, major, minor, .. } => Some(SegKind::Ellipse { center, x, major, minor, a0: 0.0, a1: TAU }),
+        _ => None,
+    };
+    let (Some(s), Some(t)) = (whole(s), whole(t)) else { return false };
+    (0..8).all(|k| param_on(&t, point_at(&s, k as f64 * TAU / 8.0)).is_some())
 }
 
 /// Whether two pieces in one place run opposite ways.
@@ -1231,6 +1251,8 @@ pub(crate) struct Marks {
     /// Whether any of its pieces is one of the face's edges, and whether any is the sketch's own.
     pub edges: bool,
     pub own: bool,
+    /// Whether any is a curve of another sketch, which counts as the sketch's own for the rest.
+    pub others: bool,
     /// For each piece along an edge, whether the face is on this side of it, and the piece's middle.
     pub on: Vec<(bool, P2)>,
     /// The outer walk's steps: each curve and whether it's walked forward, or for an edge, whether that's with the face on this
@@ -1248,6 +1270,7 @@ impl Marks {
         Marks {
             edges: steps.iter().any(|s| edge(s.0)),
             own: steps.iter().any(|s| !edge(s.0)),
+            others: steps.iter().any(|s| EntityId(s.0).other().is_some()),
             on: segs.iter().zip(sides).filter_map(|(s, on)| Some(((*on)?, s.middle()))).collect(),
             steps: steps.iter().zip(sides).map(|(s, on)| (s.0, if edge(s.0) { on.unwrap_or(s.1) } else { s.1 })).collect(),
             along: lowest.map(|k| starts[k]),
@@ -1279,6 +1302,12 @@ impl Walk {
 fn is_whole_circle(l: &Loop) -> bool {
     l.segs.len() == 1
         && matches!(l.segs[0].kind, SegKind::Arc { a0, a1, .. } | SegKind::Ellipse { a0, a1, .. } if (a1 - a0).abs() >= TAU - 1e-9)
+}
+
+/// Where a loop goes in a list: whole circles first, and then by the lowest number of its curves.
+pub(crate) fn order_of(l: &Loop) -> (bool, u32) {
+    let lowest = l.segs.iter().map(|s| s.entity.0).min().unwrap_or(0);
+    (!is_whole_circle(l), lowest)
 }
 
 /// A whole circle or ellipse as two halves.
@@ -1354,12 +1383,13 @@ impl Sketch {
     /// Every closed region of the sketch's geometry as it stands, and the curves that make none. Solve
     /// first: gaps the constraints would close are still gaps here. This never refuses a sketch.
     pub fn arrangement(&self) -> Arrangement {
-        self.cells(&[]).0
+        self.cells(&[], &[]).0
     }
 
-    /// The arrangement of the sketch's curves and a face's edges, whose ids are still to be given, with what the edges have to
-    /// do with each region, and how long all the pieces are together. Without edges it's the sketch's own, ids and all.
-    pub(crate) fn cells(&self, edges: &[FaceEdge]) -> (Arrangement, Vec<Marks>, f64) {
+    /// The arrangement of the sketch's curves, those of other sketches, and a face's edges, whose ids are still to be given, with
+    /// what the edges and the others have to do with each region, and how long all the pieces are together. Without either it's
+    /// the sketch's own, ids and all. The curves of one entity of another sketch have to come together.
+    pub(crate) fn cells(&self, edges: &[FaceEdge], others: &[OtherCurve]) -> (Arrangement, Vec<Marks>, f64) {
         let mut ignored: Vec<Ignored> = Vec::new();
         let mut curves: Vec<(EntityId, SegKind, bool)> = Vec::new();
         for e in &self.entities {
@@ -1380,6 +1410,18 @@ impl Sketch {
         }
         // After the sketch's own, so that a sketch's curve along an edge is the one that's kept.
         let own = curves.len();
+        // Those of other sketches next, which count before an edge too. One that lies all along another curve adds nothing.
+        let mut sources: Vec<Other> = Vec::new();
+        for c in others {
+            if sources.last() != Some(&c.source) {
+                sources.push(c.source);
+            }
+            let Some((kind, closed)) = whole_curve(&c.geometry) else { continue };
+            if !curves.iter().any(|(_, k, shut)| same_spline(k, &kind) || (closed && *shut && same_ring(k, &kind))) {
+                curves.push((EntityId::of_other(sources.len() - 1), kind, closed));
+            }
+        }
+        let first_edge = curves.len();
         let mut edge_of: Vec<usize> = Vec::new();
         for (k, e) in edges.iter().enumerate() {
             let Some((kind, closed)) = whole_curve(&e.geometry) else { continue };
@@ -1406,7 +1448,7 @@ impl Sketch {
                 SegKind::Spline { t0, t1, .. } => (t0, t1),
             };
             // Edges that meet have one vertex between them.
-            let vertices = (i >= own).then(|| &edges[edge_of[i - own]]).filter(|e| !matches!(e.geometry, Geometry::Circle { .. } | Geometry::Ellipse { .. }));
+            let vertices = (i >= first_edge).then(|| &edges[edge_of[i - first_edge]]).filter(|e| !matches!(e.geometry, Geometry::Circle { .. } | Geometry::Ellipse { .. }));
             let (from, to) = vertices.map_or((seg.start(), seg.end()), |e| e.ends_along(&seg));
             for (p, t) in [(from, first), (to, last)] {
                 points.push(p);
@@ -1431,7 +1473,7 @@ impl Sketch {
                 }
                 let (s, t) = (&curves[i].1, &curves[j].1);
                 // A face's edges meet at their ends alone. And a spline along itself crosses itself everywhere.
-                let apart = j < own || (i < own && !same_spline(s, t));
+                let apart = j < own || (i < first_edge && !same_spline(s, t) && !((i >= own || j < first_edge) && same_ring(s, t)));
                 for p in if apart { crossings(s, t, [&known[i], &known[j]]) } else { Vec::new() } {
                     if let (Some(u), Some(v)) = (param_on_known(s, p, &known[i]), param_on_known(t, p, &known[j])) {
                         points.push(p);
@@ -1488,7 +1530,7 @@ impl Sketch {
         let mut alive = vec![true; pieces.len()];
         let mut dropped: Vec<(usize, WhyIgnored)> = Vec::new();
         // For a piece along an edge of the face, whether the face is on its left and on its right.
-        let mut sides: Vec<Option<[bool; 2]>> = pieces.iter().map(|p| (p.curve >= own).then(|| edges[edge_of[p.curve - own]].on)).collect();
+        let mut sides: Vec<Option<[bool; 2]>> = pieces.iter().map(|p| (p.curve >= first_edge).then(|| edges[edge_of[p.curve - first_edge]].on)).collect();
         let mut by_ends: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
         for (i, p) in pieces.iter().enumerate() {
             let key = (p.from.min(p.to), p.from.max(p.to));
@@ -1620,7 +1662,7 @@ impl Sketch {
             let steps: Vec<(u32, bool)> = walk.iter().map(|&h| (pieces[h / 2].seg.entity.0, h % 2 == 0)).collect();
             let starts: Vec<f64> = walk.iter().map(|&h| pieces[h / 2].start).collect();
             let on: Vec<Option<bool>> = walk.iter().map(|&h| sides[h / 2].map(|s| s[h % 2])).collect();
-            let marks = if edges.is_empty() { Marks::default() } else { Marks::of(&segs, &steps, &starts, &on) };
+            let marks = if edges.is_empty() && others.is_empty() { Marks::default() } else { Marks::of(&segs, &steps, &starts, &on) };
             let w = Walk { segs, steps, starts, group, area, marks };
             if area >= MIN_AREA {
                 outers.push(w);
@@ -1648,7 +1690,7 @@ impl Sketch {
             }
             for (list, seg, forward, area) in [(&mut outers, seg.clone(), true, area), (&mut inners, seg.reversed(), false, -area)] {
                 let (segs, steps, starts) = (vec![seg], vec![(entity.0, forward)], vec![0.0]);
-                let marks = if edges.is_empty() { Marks::default() } else { Marks::of(&segs, &steps, &starts, &[None]) };
+                let marks = if edges.is_empty() && others.is_empty() { Marks::default() } else { Marks::of(&segs, &steps, &starts, &[None]) };
                 list.push(Walk { segs, steps, starts, group, area, marks });
             }
         }
@@ -1711,10 +1753,6 @@ impl Sketch {
             depth
         };
 
-        let order_of = |l: &Loop| {
-            let lowest = l.segs.iter().map(|s| s.entity.0).min().unwrap_or(0);
-            (!is_whole_circle(l), lowest)
-        };
         let inner_marks: Vec<Marks> = inners.iter().map(|w| w.marks.clone()).collect();
         let inner_loops: Vec<Option<Loop>> = inners.into_iter().map(|w| Some(w.into_loop())).collect();
         let mut inner_loops = inner_loops;
@@ -1727,6 +1765,7 @@ impl Sketch {
             for &n in &holes_of[o] {
                 marks.edges |= inner_marks[n].edges;
                 marks.own |= inner_marks[n].own;
+                marks.others |= inner_marks[n].others;
                 marks.on.extend(&inner_marks[n].on);
             }
             regions.push((Region { id: ids[o], depth, outer: outer.into_loop(), holes, imprint: false, face_only: false, off_face: false }, marks));
@@ -1742,7 +1781,7 @@ impl Sketch {
             .collect();
         for (i, why) in dropped {
             let p = &pieces[i];
-            // An edge of the face isn't the sketch's to leave over.
+            // An edge of the face isn't the sketch's to leave over, nor is another sketch's curve.
             if p.curve >= own {
                 continue;
             }
@@ -1752,9 +1791,9 @@ impl Sketch {
                 None => ignored.push(Ignored { entity: p.seg.entity, whole, why, pieces: vec![p.seg.clone()] }),
             }
         }
-        ignored.retain(|i| i.entity.face_edge().is_none());
+        ignored.retain(|i| i.entity.face_edge().is_none() && i.entity.other().is_none());
         let length = if edges.is_empty() { 0.0 } else { pieces.iter().map(|p| p.seg.length()).sum() };
-        (Arrangement { regions, ignored, edges: edges.to_vec() }, marks, length)
+        (Arrangement { regions, ignored, edges: edges.to_vec(), others: sources }, marks, length)
     }
 
     /// The regions to use: those picked with [`Sketch::pick_regions`], or if none are picked, every
@@ -1821,7 +1860,7 @@ impl Sketch {
 
 /// A text's outlines as curves of its sketch, by its id: lines and quadratic B-splines, set in its font and placed by its
 /// two points. Characters the font hasn't got are noted, as is a font there isn't, or a text with no height.
-fn text_curves(sketch: &Sketch, t: &Text, curves: &mut Vec<(EntityId, SegKind, bool)>, ignored: &mut Vec<Ignored>) {
+pub(crate) fn text_curves(sketch: &Sketch, t: &Text, curves: &mut Vec<(EntityId, SegKind, bool)>, ignored: &mut Vec<Ignored>) {
     let point = |id: EntityId| match sketch.entity(id).map(|e| &e.geometry) {
         Some(Geometry::Point { at }) => Some(*at),
         _ => None,
