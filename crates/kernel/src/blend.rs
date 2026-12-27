@@ -429,6 +429,98 @@ fn fillet_alone(body: &Body, edges: &[usize], radius: f64, options: BlendOptions
     fillet_route(body, &selected, edges, radius, feature)
 }
 
+/// What a fillet does where it runs into an edge of a face beside the one it's on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Overflow {
+    /// Those edges stay where they are, and the ball rolls along them where it would run past.
+    Keep,
+    /// The fillet keeps its round section, and those edges give way: cut into, or moved to where the next face meets it.
+    Move,
+}
+
+/// Rounds edges to one radius, with neighbouring edges kept or giving way all over. A plain fillet does whichever comes with
+/// the way it's made: it keeps the far edge of a wall too short for it, and cuts into a hole. Where what's asked can't be
+/// done, it's refused.
+pub fn fillet_overflow(body: &Body, edges: &[usize], radius: f64, overflow: Overflow, options: BlendOptions, feature: u32) -> Result<Body> {
+    let plain = fillet_with(body, edges, radius, options, feature);
+    let selected = if options.propagate { propagate_tangents(body, edges)? } else { edges.to_vec() };
+    let beside = edges_beside(body, &selected);
+    let place = |why: Error, e: usize| Error::InvalidInput(format!("a fillet of radius {radius} runs into an edge that's to stay as it is, and can't be made to roll along it: {why}")).at(body.edges[e].eval_mid());
+    match overflow {
+        Overflow::Keep => {
+            let changed = |out: &Body| beside.iter().copied().find(|&e| !is_still_there(body, e, out, None));
+            match &plain {
+                Ok(out) if changed(out).is_none() => return plain,
+                _ => {}
+            }
+            match crate::rolling::blend(body, &selected, Kind::Fillet(radius), &Firsts::default(), feature) {
+                Ok(out) => match changed(&out) {
+                    None => Ok(out),
+                    Some(e) => Err(Error::InvalidInput(format!("a fillet of radius {radius} can't keep an edge beside it that's to stay as it is")).at(body.edges[e].eval_mid())),
+                },
+                // One that can't be made at all says why itself.
+                Err(why) => match plain.as_ref().map(changed) {
+                    Ok(Some(e)) => Err(place(why, e)),
+                    _ => plain,
+                },
+            }
+        }
+        Overflow::Move => {
+            let held = |out: &Body| beside.iter().copied().find(|&e| is_still_there(body, e, out, Some(feature)));
+            match &plain {
+                Ok(out) if held(out).is_none() => return plain,
+                _ => {}
+            }
+            let refused = |why: String| {
+                let at = plain.as_ref().ok().and_then(held).map(|e| body.edges[e].eval_mid());
+                let e = Error::InvalidInput(format!("a fillet of radius {radius} runs into an edge that's to give way, and that can't be done here: {why}"));
+                at.map_or(e.clone(), |p| e.at(p))
+            };
+            if !odd_ones_at_corners(body, &selected, radius).is_empty() {
+                return Err(refused("convex and concave edges meet at a corner".into()));
+            }
+            blend_told(body, build_runs(body, &selected)?, Kind::Fillet(radius), &Firsts::default(), feature, false, true).map_err(|why| if plain.is_err() { why } else { refused(why.to_string()) })
+        }
+    }
+}
+
+/// The edges of the faces beside these, but for those that end at them, which a blend always shortens.
+fn edges_beside(body: &Body, selected: &[usize]) -> Vec<usize> {
+    let ends: Vec<usize> = selected.iter().flat_map(|&e| [body.edges[e].v0, body.edges[e].v1]).collect();
+    let mut out: Vec<usize> = body
+        .faces
+        .iter()
+        .filter(|f| f.loops.iter().flatten().any(|c| selected.contains(&c.edge)))
+        .flat_map(|f| f.loops.iter().flatten().map(|c| c.edge))
+        .filter(|e| !selected.contains(e) && !ends.contains(&body.edges[*e].v0) && !ends.contains(&body.edges[*e].v1))
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Whether all of an edge is still an edge of `out`. With a feature, whether a stretch of it is an edge of one of that
+/// feature's faces there, as one is that a fillet was kept to.
+fn is_still_there(body: &Body, e: usize, out: &Body, feature: Option<u32>) -> bool {
+    const LOOKS: usize = 32;
+    let edge = &body.edges[e];
+    let near = 10.0 * TOL.max(body.tolerance).max(out.tolerance);
+    let mut wanted = vec![feature.is_none(); out.edges.len()];
+    if let Some(feature) = feature {
+        for c in out.faces.iter().filter(|f| f.tag.feature == feature).flat_map(|f| f.loops.iter().flatten()) {
+            wanted[c.edge] = true;
+        }
+    }
+    let there = |k: usize| {
+        let p = edge.curve.eval(edge.t0 + (edge.t1 - edge.t0) * (k as f64 + 0.5) / LOOKS as f64);
+        out.edges.iter().zip(&wanted).any(|(x, w)| *w && x.curve.could_be_within(p, x.t0, x.t1, near) && x.curve.closest(p, x.t0, x.t1).1 <= near)
+    };
+    match feature {
+        None => (0..LOOKS).all(there),
+        Some(_) => (1..LOOKS).any(|k| there(k - 1) && there(k)),
+    }
+}
+
 /// A blend that isn't to follow on, where the fitted route would go round a slight kink at its end: it stops square there.
 fn stopping_there(body: &Body, selected: &[usize], kind: Kind, firsts: &Firsts, options: BlendOptions, feature: u32) -> Option<Body> {
     if options.propagate {
@@ -1339,6 +1431,105 @@ fn profile_of(corner: &Corner, kind: Kind, circular: bool, far: [Option<Vec2>; 2
     }
 }
 
+/// A fillet's section where the wall on side `s` ends at `e`, before the ball touches it, and gives way: the ball's own, as if
+/// the wall went on, as far as the face beyond the wall, which runs along `next` from `e` and is carried on to it.
+fn profile_past(corner: &Corner, circular: bool, r: f64, s: usize, e: Vec2, next: Vec2) -> Result<(Profile, Vec<Vec2>)> {
+    let p = corner.p;
+    let [a, b] = corner.sides;
+    let (c, t1, t2) = fillet_circle(p, &a, &b, r, corner.convex)?;
+    if circular && c.x < -TOL {
+        return Err(Error::InvalidInput(format!("a fillet of radius {r} that moves the far edge of its wall crosses this edge's axis")));
+    }
+    let turn = (t1 - c).cross(t2 - c);
+    // Where the face beyond, carried on, meets the arc.
+    let d = next.normalized();
+    let m = (e - c).dot(d);
+    let left = m * m - ((e - c).dot(e - c) - r * r);
+    let on_arc = |q: Vec2| (t1 - c).cross(q - c) * turn > 0.0 && (q - c).cross(t2 - c) * turn > 0.0;
+    let x = (left > 0.0)
+        .then(|| [-m - left.sqrt(), -m + left.sqrt()].map(|k| e + d * k))
+        .and_then(|both| both.into_iter().filter(|q| on_arc(*q)).min_by(|u, v| u.dist(e).total_cmp(&v.dist(e))))
+        .filter(|x| x.dist(e) > MIN_FEATURE)
+        .ok_or_else(|| Error::InvalidInput(format!("a fillet of radius {r} is wider than a face beside this edge, and the next face, carried on, doesn't meet it")))?;
+    let along = |path: PathBuilder, side: &Side, from: Vec2, to: Vec2| match side.trace {
+        Trace::Line => path.line_to(to),
+        Trace::Arc { centre, .. } => path.arc_to(to, centre, (from - centre).cross(to - centre) > 0.0),
+    };
+    let path = PathBuilder::new(p);
+    let path = if s == 1 {
+        along(path, &a, p, t1).arc_to(x, c, turn > 0.0).line_to(e)
+    } else {
+        along(path, &a, p, e).line_to(x).arc_to(t2, c, turn > 0.0)
+    };
+    let last = if s == 1 { e } else { t2 };
+    let path = along(path, &b, last, p);
+    let points = if s == 1 { vec![p, t1, e, x] } else { vec![p, e, t2, x] };
+    Ok((Profile::new(path.close()), points))
+}
+
+/// The planes past the edges where a face beside a run ends within `limit` of it, each with a point on the side of the face. The
+/// ball's contacts that are on the face, `standing`, have to be there too, all of them: past a slot, say, the round goes on.
+#[allow(clippy::too_many_arguments)]
+fn planes_past(body: &Body, run: &Run, section: &Section, corner: &Corner, s: usize, wall: &[usize], limit: f64, standing: &[Vec3]) -> Result<Vec<(Frame, Vec3)>> {
+    const LOOKS: usize = 32;
+    let mut out: Vec<(Frame, Vec3)> = Vec::new();
+    for c in wall.iter().flat_map(|f| body.faces[*f].loops.iter().flatten()).filter(|c| !run.members.contains(&c.edge)) {
+        let e = &body.edges[c.edge];
+        let close = (0..=LOOKS).map(|k| e.curve.eval(e.t0 + (e.t1 - e.t0) * k as f64 / LOOKS as f64)).find(|p| {
+            along_trace(&corner.sides[s], corner.p, section.project(*p)).is_some_and(|d| d > MIN_FEATURE && d < limit - TOL)
+        });
+        let Some(at) = close else { continue };
+        for face in body.faces.iter().enumerate().filter(|(f, x)| !wall.contains(f) && x.loops.iter().flatten().any(|x| x.edge == c.edge)).map(|x| x.1) {
+            let Surface::Plane(plane) = face.surface else {
+                return Err(Error::Unsupported(format!("a face that ends part of the way along a fillet can only give way to a flat face, and this is a {}", face.surface.name())).at(at));
+            };
+            let height = |p: Vec3| (p - plane.origin).dot(plane.z);
+            let Some(keep) = standing.iter().copied().max_by(|a, b| height(*a).abs().total_cmp(&height(*b).abs())) else {
+                return Err(Error::Unsupported("the ball never touches this face, so its edges can't give way".into()).at(at));
+            };
+            let side = height(keep).signum();
+            let foot = section.lift(corner.p, section.station);
+            if standing.iter().any(|p| height(*p) * side < -TOL) || height(foot) * side < -TOL {
+                return Err(Error::Unsupported("a face that ends part of the way along a fillet can only give way where it's all on one side of the next face".into()).at(at));
+            }
+            if !out.iter().any(|(q, _)| q.z.cross(plane.z).norm() < 1e-12 && height(q.origin).abs() < TOL) {
+                out.push((plane, keep));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Which way the face past a wall's far edge runs in the section, where that's straight and the same all along.
+fn next_face_trace(body: &Body, run: &Run, section: &Section, wall: &[usize], e: Vec2, stations: &[f64], size: f64) -> Result<Vec2> {
+    let mut found: Option<Vec2> = None;
+    for st in stations {
+        let at = section.lift(e, *st);
+        let next = body.faces.iter().enumerate().find(|(f, face)| {
+            !wall.contains(f) && !run.faces.contains(f) && face.loops.iter().flatten().any(|c| {
+                let edge = &body.edges[c.edge];
+                edge.curve.could_be_within(at, edge.t0, edge.t1, 1e-7) && edge.curve.closest(at, edge.t0, edge.t1).1 < 1e-7
+                    && body.faces.iter().enumerate().any(|(g, w)| wall.contains(&g) && w.loops.iter().flatten().any(|x| x.edge == c.edge))
+            })
+        });
+        let straight = next.filter(|(_, face)| matches!(trace_of(&face.surface, section, size), Ok(Trace::Line)));
+        let Some((_, face)) = straight else {
+            return Err(Error::Unsupported("the edge past a wall too short for a fillet can only move where the next face runs straight out from it, all along the edge".into()).at(at));
+        };
+        // Its normal at a station is in that station's own plane.
+        let base = section.lift(e, *st);
+        let n = face.surface.normal(at);
+        let n = section.project(base + n) - e;
+        let way = v2(-n.y, n.x).normalized();
+        match found {
+            None => found = Some(way),
+            Some(w) if w.cross(way).abs() < 1e-9 => {}
+            Some(_) => return Err(Error::Unsupported("the edge past a wall too short for a fillet can only move where there's one face beyond it".into()).at(at)),
+        }
+    }
+    found.ok_or_else(|| Error::Internal("a wall's far edge with no stations".into()))
+}
+
 /// The section of a circular blend whose radius exceeds the rim's. The rolling ball's
 /// centre lies across the axis, and a revolved section can't cross its axis, so the section
 /// stops there: from the corner along one trace to the axis, up the axis to where the arc
@@ -1927,8 +2118,13 @@ fn blend(body: &Body, edges: &[usize], kind: Kind, firsts: &Firsts, feature: u32
 }
 
 fn blend_along(body: &Body, runs: Vec<Run>, kind: Kind, firsts: &Firsts, feature: u32, square_on_curves: bool) -> Result<Body> {
+    blend_told(body, runs, kind, firsts, feature, square_on_curves, false)
+}
+
+/// The same, told whether a wall too short for the ball gives way: see [`Overflow::Move`].
+fn blend_told(body: &Body, runs: Vec<Run>, kind: Kind, firsts: &Firsts, feature: u32, square_on_curves: bool, gives_way: bool) -> Result<Body> {
     let working = Cell::new(None);
-    blend_runs(body, runs, kind, firsts, feature, square_on_curves, &working).map_err(|why| match working.get() {
+    blend_runs(body, runs, kind, firsts, feature, square_on_curves, gives_way, &working).map_err(|why| match working.get() {
         Some(p) => why.at(p),
         None => why,
     })
@@ -1936,7 +2132,7 @@ fn blend_along(body: &Body, runs: Vec<Run>, kind: Kind, firsts: &Firsts, feature
 
 /// `working` is a point on the edge being worked on, or the corner, while it's one of them alone, for a refusal to say
 /// where it is.
-fn blend_runs(body: &Body, runs: Vec<Run>, kind: Kind, firsts: &Firsts, feature: u32, square_on_curves: bool, working: &Cell<Option<Vec3>>) -> Result<Body> {
+fn blend_runs(body: &Body, runs: Vec<Run>, kind: Kind, firsts: &Firsts, feature: u32, square_on_curves: bool, gives_way: bool, working: &Cell<Option<Vec3>>) -> Result<Body> {
     if runs.is_empty() {
         return Ok(body.clone());
     }
@@ -1991,7 +2187,12 @@ fn blend_runs(body: &Body, runs: Vec<Run>, kind: Kind, firsts: &Firsts, feature:
             let s = usize::from(far[1].is_some());
             return Err(Error::InvalidInput(format!("a chamfer goes {} along a {} beside this edge that isn't that wide. With two distances both are kept, so it doesn't fit", corner.sides[s].cut, body.faces[corner.sides[s].face].surface.name())));
         }
-        if through_edge {
+        if let (true, true, Kind::Fillet(r)) = (through_edge, gives_way, kind) {
+            let s = usize::from(far[1].is_some());
+            let e = far[s].unwrap_or(corner.p);
+            let next = next_face_trace(body, run, &section, &along[s], e, &stations, size)?;
+            (profile, points) = profile_past(&corner, section.circular, r, s, e, next)?;
+        } else if through_edge {
             (profile, points) = profile_of(&corner, kind, section.circular, far)?;
         }
         corner.through_edge = through_edge;
@@ -2048,7 +2249,7 @@ fn blend_runs(body: &Body, runs: Vec<Run>, kind: Kind, firsts: &Firsts, feature:
         }
         // A ball running off a face part of the way along rolls over its edge, which the fitted route does; kept to the
         // face, as below, leaves a crease where the blend meets the face's side. That's only the last resort.
-        if rolls && !square_on_curves {
+        if rolls && !square_on_curves && !gives_way {
             return Err(Error::Unsupported(format!("a {name} that runs off a neighbouring face part of the way along rolls over its edge")));
         }
         // What it does past the end of a face is kept to what's over or under that face.
@@ -2094,6 +2295,17 @@ fn blend_runs(body: &Body, runs: Vec<Run>, kind: Kind, firsts: &Firsts, feature:
                 }
             }
         };
+        if gives_way {
+            for &s in &hold_to {
+                let limit = along_trace(&corner.sides[s], corner.p, points[s + 1]).unwrap_or(reach_section);
+                let standing: Vec<Vec3> = stations.iter().filter(|st| landed(s, points[s + 1], **st)).map(|st| section.lift(points[s + 1], *st)).collect();
+                for (plane, keep) in planes_past(body, run, &section, &corner, s, &along[s], limit, &standing)? {
+                    let room = half_space(&plane, keep, middle(run), 4.0 * size, feature)?;
+                    tool = boolean_with(&tool, &room, BoolOp::Intersect, Checks::Interim)?;
+                }
+            }
+            hold_to.clear();
+        }
         for s in hold_to {
             let thickness = 2.0 * reach_section * if corner.convex { -1.0 } else { 1.0 };
             let kept = crate::thicken::thicken(body, &along[s], thickness, feature).and_then(|over| boolean_with(&tool, &over, BoolOp::Intersect, Checks::Interim));

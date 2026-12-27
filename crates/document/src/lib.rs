@@ -1042,6 +1042,8 @@ pub enum Op {
     /// A fillet on part of each smooth chain of edges, between two places along it, measured from the end nearest `start`, or
     /// without one, from the end with the lowest x, then y, then z. It stops square there.
     FilletPart { edges: EdgeSelect, radius: Expr, from: PartPlace, to: PartPlace, start: Option<Point3> },
+    /// A fillet that's told what to do where it runs into an edge of a face beside its own: keep that edge, or move it.
+    FilletOverflow { edges: EdgeSelect, radius: Expr, overflow: coreshape::Overflow, propagate: bool },
     /// A fillet whose section isn't one circle's arc. With a `second` radius each side of an edge has its own, the first along
     /// the face a chamfer's first distance would be, `flip` and `flipped` turning that round as there. With `rho` it's a conic.
     FilletShaped { edges: EdgeSelect, radius: Expr, second: Option<Expr>, flip: bool, flipped: Option<EdgeSelect>, rho: Option<Expr>, propagate: bool },
@@ -1526,7 +1528,7 @@ impl Op {
             Op::Trim { .. } => "trim",
             Op::Split { .. } => "split",
             Op::Rib { .. } => "rib",
-            Op::Fillet { .. } | Op::FilletWidth { .. } | Op::FilletPart { .. } | Op::FilletShaped { .. } => "fillet",
+            Op::Fillet { .. } | Op::FilletWidth { .. } | Op::FilletOverflow { .. } | Op::FilletPart { .. } | Op::FilletShaped { .. } => "fillet",
             Op::FilletRadii { .. } => "fillet_radii",
             Op::FullRound { .. } => "full_round",
             Op::Chamfer { .. } | Op::ChamferTwo { .. } => "chamfer",
@@ -1631,7 +1633,7 @@ impl Op {
     /// Whether this works on the faces or edges it picks, which are on sheets as well as solids. If any of them are on a solid,
     /// those on sheets are left out unless the feature names the sheet.
     fn picks_faces_or_edges(&self) -> bool {
-        matches!(self.plain(), Op::DeleteFace { .. } | Op::RemoveFaces { .. } | Op::Fillet { .. } | Op::FilletWidth { .. } | Op::FilletPart { .. } | Op::FilletShaped { .. } | Op::FilletRadii { .. } | Op::FullRound { .. } | Op::Chamfer { .. } | Op::ChamferTwo { .. } | Op::Draft { .. })
+        matches!(self.plain(), Op::DeleteFace { .. } | Op::RemoveFaces { .. } | Op::Fillet { .. } | Op::FilletWidth { .. } | Op::FilletOverflow { .. } | Op::FilletPart { .. } | Op::FilletShaped { .. } | Op::FilletRadii { .. } | Op::FullRound { .. } | Op::Chamfer { .. } | Op::ChamferTwo { .. } | Op::Draft { .. })
     }
 
     /// Whether this uses a sketch's open curves: to make a surface from, or as a sweep's path.
@@ -1670,7 +1672,7 @@ impl Op {
             Op::Trim { .. } => "Trim",
             Op::Split { .. } => "Split",
             Op::Rib { .. } => "Rib",
-            Op::Fillet { .. } | Op::FilletWidth { .. } | Op::FilletPart { .. } | Op::FilletShaped { .. } | Op::FilletRadii { .. } => "Fillet",
+            Op::Fillet { .. } | Op::FilletWidth { .. } | Op::FilletOverflow { .. } | Op::FilletPart { .. } | Op::FilletShaped { .. } | Op::FilletRadii { .. } => "Fillet",
             Op::FullRound { .. } => "Full round",
             Op::Chamfer { .. } | Op::ChamferTwo { .. } => "Chamfer",
             Op::Sweep { .. } => "Sweep",
@@ -1761,7 +1763,7 @@ impl Op {
                     key.references(&mut out);
                 }
             }
-            Op::Fillet { edges, .. } | Op::FilletWidth { edges, .. } | Op::FilletPart { edges, .. } | Op::Chamfer { edges, .. } | Op::Flange { edges, .. } | Op::Hem { edges, .. } | Op::Join { edges, .. } => edges.references(&mut out),
+            Op::Fillet { edges, .. } | Op::FilletWidth { edges, .. } | Op::FilletOverflow { edges, .. } | Op::FilletPart { edges, .. } | Op::Chamfer { edges, .. } | Op::Flange { edges, .. } | Op::Hem { edges, .. } | Op::Join { edges, .. } => edges.references(&mut out),
             Op::ChamferTwo { edges, flipped, .. } | Op::FilletShaped { edges, flipped, .. } => {
                 edges.references(&mut out);
                 flipped.iter().for_each(|f| f.references(&mut out));
@@ -1987,6 +1989,10 @@ impl Op {
                 edges.collect_exprs(&mut out);
                 out.extend([radius, from.expr(), to.expr()]);
                 start.iter().for_each(|p| out.extend(p.iter()));
+            }
+            Op::FilletOverflow { edges, radius, .. } => {
+                edges.collect_exprs(&mut out);
+                out.push(radius);
             }
             Op::FilletWidth { edges, width, .. } => {
                 edges.collect_exprs(&mut out);
@@ -5237,6 +5243,25 @@ impl Document {
                 }
                 Ok(out.done(None))
             }
+            Op::FilletOverflow { edges, radius, overflow, propagate } => {
+                let everything = whole().ok_or_else(|| Error::InvalidInput("a fillet needs a body to work on".into()))?;
+                let picked = self.picked_edges(edges, feature, &everything, all, env)?;
+                let scope = &reached(feature, scope, all, &picked, |b| b.edges.len());
+                let r = num(radius, env)?;
+                let lists = by_body(all, scope, &picked, |b| b.edges.len());
+                if lists.is_empty() {
+                    return Err(Error::InvalidInput("this fillet's edges aren't on a body it works on".into()));
+                }
+                let mut out = Changes::default();
+                for (at, list) in lists {
+                    if scope[at].1.sheet {
+                        return Err(on_body(Error::Unsupported("a fillet on a sheet can't be told yet what to do where it runs into another edge".into()), scope[at].0, scope.len() > 1));
+                    }
+                    let list = blendable(&scope[at].1, list, "a fillet")?;
+                    out.settle(scope[at].0, coreshape::fillet_overflow(&scope[at].1, &list, r, *overflow, BlendOptions { propagate: *propagate }, tag).map_err(|e| on_body(on_edge(e, &scope[at].1, &list), scope[at].0, scope.len() > 1))?, tag);
+                }
+                Ok(out.done(None))
+            }
             Op::FilletWidth { edges, width, propagate } => {
                 let everything = whole().ok_or_else(|| Error::InvalidInput("a fillet needs a body to work on".into()))?;
                 let picked = self.picked_edges(edges, feature, &everything, all, env)?;
@@ -7777,6 +7802,16 @@ pub fn op_value(op: &Op) -> Value {
             part.extend(start.iter().map(|p| ("start", point3_value(p))));
             Value::obj(vec![("type", Value::str("fillet")), ("edges", edge_select_value(edges)), ("radius", expr_value(radius)), ("part", Value::obj(part))])
         }
+        Op::FilletOverflow { edges, radius, overflow, propagate } => Value::obj(vec![
+            ("type", Value::str("fillet")),
+            ("edges", edge_select_value(edges)),
+            ("radius", expr_value(radius)),
+            ("overflow", Value::str(match overflow {
+                coreshape::Overflow::Keep => "keep",
+                coreshape::Overflow::Move => "move",
+            })),
+            ("propagate", Value::Bool(*propagate)),
+        ]),
         Op::FilletWidth { edges, width, propagate } => Value::obj(vec![
             ("type", Value::str("fillet")),
             ("edges", edge_select_value(edges)),
@@ -8572,12 +8607,23 @@ fn read_plain_op(v: &Value, extra: &[&str], asked: bool) -> Result<Op> {
             })
         }
         "fillet" => {
-            with(&["type", "edges", "radius", "radius2", "flip", "flipped", "rho", "width", "part", "propagate"])?;
+            with(&["type", "edges", "radius", "radius2", "flip", "flipped", "rho", "width", "part", "overflow", "propagate"])?;
             let edges = read_edge_select(field(v, "edges", "a fillet")?)?;
             let propagate = match v.get("propagate") {
                 None => true,
                 Some(p) => p.as_bool().ok_or_else(|| Error::InvalidInput("\"propagate\" must be true or false".into()))?,
             };
+            if let Some(overflow) = v.get("overflow") {
+                let overflow = match overflow.as_str() {
+                    Some("keep") => coreshape::Overflow::Keep,
+                    Some("move") => coreshape::Overflow::Move,
+                    _ => return Err(Error::InvalidInput("a fillet's \"overflow\" is \"keep\", for the edges it runs into to stay where they are, or \"move\", for them to give way".into())),
+                };
+                if let Some(other) = ["radius2", "rho", "width", "part"].into_iter().find(|k| v.get(k).is_some()) {
+                    return Err(Error::InvalidInput(format!("a fillet can't have \"overflow\" together with \"{other}\" yet")));
+                }
+                return Ok(Op::FilletOverflow { edges, radius: expr_field(v, "radius", "a fillet")?, overflow, propagate });
+            }
             let shaped = ["radius2", "rho"].into_iter().find(|k| v.get(k).is_some());
             if let (None, Some(key)) = (v.get("radius2"), ["flip", "flipped"].into_iter().find(|k| v.get(k).is_some())) {
                 return Err(Error::InvalidInput(format!("\"{key}\" says which way round a fillet's two radii go, and this one has no \"radius2\"")));

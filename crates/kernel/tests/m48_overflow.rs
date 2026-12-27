@@ -1,0 +1,169 @@
+//! Fillets told what to do where they run into an edge of a face beside their own.
+
+use coreshape::boolean::{subtract, union};
+use coreshape::*;
+use std::f64::consts::PI;
+
+fn at(x: f64, y: f64, z: f64) -> Frame {
+    Frame { origin: v3(x, y, z), ..Frame::WORLD }
+}
+
+fn block(from: Vec3, size: Vec3, tag: u32) -> Body {
+    box_solid(&at(from.x, from.y, from.z), size.x, size.y, size.z, tag).unwrap()
+}
+
+fn is_on(b: &Body, e: usize, p: Vec3) -> bool {
+    b.edges[e].curve.closest(p, b.edges[e].t0, b.edges[e].t1).1 < 1e-6
+}
+
+fn edge_at(b: &Body, p: Vec3) -> usize {
+    (0..b.edges.len()).find(|&e| is_on(b, e, p)).unwrap()
+}
+
+fn has_edge_at(b: &Body, p: Vec3) -> bool {
+    (0..b.edges.len()).any(|e| is_on(b, e, p))
+}
+
+fn told(b: &Body, p: Vec3, r: f64, overflow: Overflow) -> Result<Body> {
+    let out = fillet_overflow(b, &[edge_at(b, p)], r, overflow, BlendOptions { propagate: true }, 9)?;
+    validate(&out).unwrap();
+    Ok(out)
+}
+
+fn volume(b: &Body) -> f64 {
+    mass_properties(b).volume
+}
+
+fn close(got: f64, want: f64, tol: f64, what: &str) {
+    assert!((got - want).abs() < tol, "{what}: {got} for {want}");
+}
+
+/// The mean of `f` over a stretch, in many small steps, times its length.
+fn integral(from: f64, to: f64, f: impl Fn(f64) -> f64) -> f64 {
+    const N: usize = 400_000;
+    let h = (to - from) / N as f64;
+    (0..N).map(|i| f(from + (i as f64 + 0.5) * h)).sum::<f64>() * h
+}
+
+/// What a round of radius `r` on a square edge takes, `down` from the top, up to `depth`.
+fn corner_area(r: f64, depth: f64) -> f64 {
+    integral(0.0, depth, |down| r - (r * r - (r - down) * (r - down)).max(0.0).sqrt())
+}
+
+#[test]
+fn a_wall_too_short_along_a_straight_edge() {
+    // A step 4 high on a wider block, its top edge and its foot, and a plate 4 thick.
+    let step = union(&block(v3(0.0, 0.0, 0.0), v3(40.0, 30.0, 10.0), 1), &block(v3(0.0, 0.0, 10.0), v3(40.0, 15.0, 4.0), 2)).unwrap();
+    let plate = block(v3(0.0, 0.0, 0.0), v3(40.0, 30.0, 4.0), 1);
+    for r in [4.5, 5.0, 8.0, 12.0] {
+        let moved = 40.0 * corner_area(r, 4.0);
+        // With the edge kept, the round goes through it and touches the top: a circle round (r, r) moved in until it does.
+        let half = (r * r - (r - 4.0) * (r - 4.0)).sqrt();
+        let kept = 40.0 * integral(0.0, 4.0, |down| half - (r * r - (r - down) * (r - down)).max(0.0).sqrt());
+        for (body, edge, far, sign) in [
+            (&step, v3(20.0, 15.0, 14.0), v3(20.0, 15.0, 10.0), -1.0),
+            (&step, v3(20.0, 15.0, 10.0), v3(20.0, 15.0, 14.0), 1.0),
+            (&plate, v3(20.0, 0.0, 4.0), v3(20.0, 0.0, 0.0), -1.0),
+        ] {
+            let what = format!("radius {r} at {edge:?}");
+            let out = told(body, edge, r, Overflow::Move).unwrap();
+            close(volume(&out), volume(body) + sign * moved, 1e-4, &what);
+            assert!(!has_edge_at(&out, far), "{what}");
+            let out = told(body, edge, r, Overflow::Keep).unwrap();
+            // The far edge is where it was, and that's what a plain fillet does.
+            assert!(has_edge_at(&out, far), "{what}");
+            close(volume(&out), volume(&fillet(body, &[edge_at(body, edge)], r, 9).unwrap()), 1e-12, &what);
+            close(volume(&out), volume(body) + sign * kept, 1e-3, &what);
+        }
+    }
+}
+
+#[test]
+fn a_wall_too_short_round_a_rim() {
+    // A disc 4 thick and a hole through a plate 4 thick: at a depth, the round has moved in, or out, by so much.
+    let disc = cylinder(&at(0.0, 0.0, 0.0), 20.0, 4.0, 1).unwrap();
+    let holed = subtract(&block(v3(-30.0, -30.0, 0.0), v3(60.0, 60.0, 4.0), 1), &cylinder(&at(0.0, 0.0, -1.0), 10.0, 6.0, 2).unwrap()).unwrap();
+    for r in [5.0, 8.0] {
+        let gone = |down: f64| r - (r * r - (r - down) * (r - down)).sqrt();
+        let less = integral(0.0, 4.0, |down| PI * (400.0 - (20.0 - gone(down)).powi(2)));
+        let out = told(&disc, v3(12.0, 16.0, 4.0), r, Overflow::Move).unwrap();
+        close(volume(&out), volume(&disc) - less, 1e-4, "a disc");
+        let less = integral(0.0, 4.0, |down| PI * ((10.0 + gone(down)).powi(2) - 100.0));
+        let out = told(&holed, v3(6.0, 8.0, 4.0), r, Overflow::Move).unwrap();
+        close(volume(&out), volume(&holed) - less, 1e-4, "a hole");
+    }
+}
+
+#[test]
+fn a_hole_near_the_edge() {
+    let drilled = |y: f64| subtract(&block(v3(0.0, 0.0, 0.0), v3(40.0, 30.0, 20.0), 1), &cylinder(&at(20.0, y, -1.0), 3.0, 30.0, 2).unwrap()).unwrap();
+    for (y, r) in [(6.0, 4.0), (6.0, 5.0), (6.0, 5.9), (5.0, 2.5), (8.0, 7.0)] {
+        let body = drilled(y);
+        let rim = v3(20.0, y - 3.0, 20.0);
+        // Moved: what the round takes, less what was the hole's already.
+        let out = told(&body, v3(1.0, 0.0, 20.0), r, Overflow::Move).unwrap();
+        let taken = integral(0.0, r, |x| {
+            let hole = 2.0 * (9.0 - (x - y) * (x - y)).max(0.0).sqrt();
+            (r - (r * r - (r - x) * (r - x)).sqrt()) * (40.0 - hole)
+        });
+        close(volume(&out), volume(&body) - taken, 1e-3, &format!("a hole at {y} cut by a round of {r}"));
+        assert!(!has_edge_at(&out, rim));
+        // Kept: the ball touches the wall, so its center is r in, and nearer the hole it's as high as leaves it r from the rim.
+        let out = told(&body, v3(1.0, 0.0, 20.0), r, Overflow::Keep).unwrap();
+        assert!(has_edge_at(&out, rim) && has_edge_at(&out, v3(20.0, y + 3.0, 20.0)));
+        let center = |x: f64| {
+            let rho = (x - 20.0).hypot(r - y);
+            let over = if rho < 3.0 { (r * r - (3.0 - rho) * (3.0 - rho)).sqrt() } else { r };
+            v3(x, r, 20.0 - over)
+        };
+        let mesh = tessellate(&out, &TessParams::for_size(40.0)).unwrap();
+        let mut looked = 0;
+        for f in out.faces.iter().filter(|f| f.tag.feature == 9) {
+            for p in mesh.positions.iter().copied().filter(|p| f.surface.sdf(*p).abs() < 1e-5 && p.y < r && p.z > 20.0 - r && p.x > 1.0 && p.x < 39.0) {
+                let far = |x: f64| center(x).dist(p);
+                let near = (0..=4000).map(|k| p.x - 4.0 + k as f64 * 0.002).map(far).fold(f64::MAX, f64::min);
+                close(near, r, 1e-3, &format!("the ball of {r} by a hole at {y}, at {p:?}"));
+                looked += 1;
+            }
+        }
+        assert!(looked > 20, "{looked}");
+    }
+}
+
+#[test]
+fn a_boss_that_a_plate_ends_beside() {
+    // A boss of radius 6, 2 from the plate's side. Moved, the side rises to the round; kept, the round stays under the rim.
+    let body = union(&block(v3(0.0, 0.0, 0.0), v3(40.0, 30.0, 10.0), 1), &cylinder(&at(20.0, 8.0, 10.0), 6.0, 15.0, 2).unwrap()).unwrap();
+    for r in [3.0, 4.0] {
+        let out = told(&body, v3(20.0, 14.0, 10.0), r, Overflow::Move).unwrap();
+        let more = integral(6.0, 6.0 + r, |rho| {
+            let round = if rho <= 8.0 { 2.0 * PI } else { 2.0 * PI - 2.0 * (8.0 / rho).acos() };
+            (r - (r * r - (6.0 + r - rho).powi(2)).max(0.0).sqrt()) * rho * round
+        });
+        close(volume(&out), volume(&body) + more, 1e-3, &format!("radius {r}"));
+        assert!(!has_edge_at(&out, v3(20.0, 0.0, 10.0)));
+        let kept = told(&body, v3(20.0, 14.0, 10.0), r, Overflow::Keep).unwrap();
+        assert!(has_edge_at(&kept, v3(20.0, 0.0, 10.0)));
+        assert!(volume(&kept) < volume(&out));
+    }
+}
+
+#[test]
+fn nothing_in_the_way_makes_no_difference() {
+    let body = block(v3(0.0, 0.0, 0.0), v3(40.0, 30.0, 20.0), 1);
+    for p in [v3(20.0, 0.0, 20.0), v3(0.0, 0.0, 10.0)] {
+        let plain = fillet(&body, &[edge_at(&body, p)], 3.0, 9).unwrap();
+        for overflow in [Overflow::Keep, Overflow::Move] {
+            assert_eq!(format!("{:?}", told(&body, p, 3.0, overflow).unwrap()), format!("{plain:?}"));
+        }
+    }
+}
+
+#[test]
+fn what_it_refuses() {
+    // A pocket's corners, which the ball would have to go round.
+    let pocket = subtract(&block(v3(0.0, 0.0, 0.0), v3(40.0, 30.0, 20.0), 1), &block(v3(15.0, 3.0, 15.0), v3(10.0, 30.0, 10.0), 2)).unwrap();
+    let why = told(&pocket, v3(1.0, 0.0, 20.0), 4.0, Overflow::Keep).unwrap_err().to_string();
+    assert!(why.contains("stay as it is"), "{why}");
+    assert!(told(&pocket, v3(1.0, 0.0, 20.0), 4.0, Overflow::Move).is_ok());
+}
