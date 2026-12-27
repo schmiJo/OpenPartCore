@@ -32,6 +32,8 @@ pub enum Category {
     Distances,
     Ellipses,
     Splines,
+    /// Points held on splines. Not in `ALL_CATEGORIES`, as PlaneGCS has no such constraint to compare with.
+    OnSplines,
 }
 
 pub const ALL_CATEGORIES: [Category; 15] = [
@@ -66,6 +68,7 @@ impl Category {
             Category::Distances => "distances",
             Category::Ellipses => "ellipses",
             Category::Splines => "splines",
+            Category::OnSplines => "on_splines",
             Category::Large => "large",
             Category::Redundant => "redundant",
             Category::Conflict => "conflict",
@@ -74,7 +77,7 @@ impl Category {
     }
 
     pub fn parse(text: &str) -> Option<Category> {
-        ALL_CATEGORIES.iter().copied().find(|c| c.name() == text)
+        ALL_CATEGORIES.iter().copied().chain([Category::OnSplines]).find(|c| c.name() == text)
     }
 }
 
@@ -187,6 +190,47 @@ fn spline_of(s: &Sketch, id: EntityId) -> Option<std::sync::Arc<SplineShape>> {
 }
 
 /// An ellipse's center, unit major direction and two radii.
+/// How far a point is from a spline between its ends: by looking all along it, then closer and closer within each stretch
+/// between two looks, unless that's too short to come nearer than what's found.
+fn off_spline(shape: &SplineShape, p: P2) -> f64 {
+    const N: usize = 160;
+    let d = |t: f64| dist(shape.eval(t).0, p);
+    let mut stretches: Vec<(f64, [f64; 2])> = Vec::new();
+    let mut best = f64::INFINITY;
+    for w in shape.breaks().windows(2) {
+        let at = |i: usize| w[0] + (w[1] - w[0]) * i as f64 / N as f64;
+        let mut last = shape.eval(w[0]).0;
+        best = best.min(dist(last, p));
+        for i in 1..=N {
+            let next = shape.eval(at(i)).0;
+            best = best.min(dist(next, p));
+            stretches.push((dist(last, p).min(dist(next, p)) - 1.5 * dist(last, next), [at(i - 1), at(i)]));
+            last = next;
+        }
+    }
+    stretches.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (bound, [from, to]) in stretches {
+        if bound >= best {
+            break;
+        }
+        let (mut at, mut step) = ((from + to) / 2.0, (to - from) / 2.0);
+        let mut least = d(at);
+        for _ in 0..30 {
+            let middle = at;
+            for k in -10..=10 {
+                let t = (middle + step * k as f64 / 10.0).clamp(from, to);
+                let v = d(t);
+                if v < least {
+                    (least, at) = (v, t);
+                }
+            }
+            step /= 4.0;
+        }
+        best = best.min(least);
+    }
+    best
+}
+
 fn ellipse_of(s: &Sketch, id: EntityId) -> Option<(P2, P2, f64, f64)> {
     match s.entity(id)?.geometry {
         Geometry::Ellipse { center, major, minor } | Geometry::EllipticalArc { center, major, minor, .. } => {
@@ -286,6 +330,8 @@ pub fn violation(s: &Sketch, rule: &Rule) -> Option<f64> {
                         dist(p, nearest_on_ellipse(e, p).1)
                     } else if let Some((c, r)) = curve_of(s, edge) {
                         (dist(p, c) - r).abs()
+                    } else if let Some(shape) = spline_of(s, edge) {
+                        off_spline(&shape, p)
                     } else {
                         let (u, v) = line_of(s, edge)?;
                         signed_distance(p, u, v).abs()
@@ -870,6 +916,102 @@ impl Gen<'_> {
         made
     }
 
+    /// A spline of any degree, some with uneven weights, some with corners, some closed.
+    fn any_spline(&mut self, c: P2) -> SplineShape {
+        let degree = self.rng.int(1, 5) as usize;
+        let spans = self.rng.int(1, 5) as usize;
+        let mut knots = vec![0.0; degree + 1];
+        for i in 1..spans {
+            let times = if self.rng.chance(0.25) { self.rng.int(1, degree as i64) as usize } else { 1 };
+            knots.extend(vec![i as f64 + self.rng.range(-0.3, 0.3); times]);
+        }
+        knots.extend(vec![spans as f64; degree + 1]);
+        let n = knots.len() - degree - 1;
+        let turn = self.rng.range(0.0, TAU);
+        let mut points: Vec<P2> = match self.rng.int(0, 2) {
+            // Wandering along, going round, or anywhere.
+            0 => (0..n).map(|i| [c[0] + 8.0 * i as f64, c[1] + self.rng.range(-8.0, 8.0)]).collect(),
+            1 => (0..n).map(|i| polar(c, self.rng.range(8.0, 16.0), turn + TAU * i as f64 / n as f64)).collect(),
+            _ => (0..n).map(|_| [c[0] + self.rng.range(-20.0, 20.0), c[1] + self.rng.range(-20.0, 20.0)]).collect(),
+        };
+        if n > 3 && self.rng.chance(0.2) {
+            points[n - 1] = points[0];
+        }
+        let uneven = self.rng.chance(0.4);
+        let weights = (0..n).map(|_| if uneven { self.rng.range(0.3, 4.0) } else { 1.0 }).collect();
+        SplineShape::new(degree, knots, points, weights).expect("a spline")
+    }
+
+    /// Points, ends of lines, centers of arcs and other splines' control points on splines that are fixed or that move, with
+    /// what else can hold them there.
+    fn on_splines(&mut self, c: P2) -> Vec<EntityId> {
+        let mut made = Vec::new();
+        for block in 0..self.rng.int(1, 3) {
+            let base = [c[0] + 70.0 * block as f64, c[1]];
+            let shape = self.any_spline(base);
+            let fixed = self.rng.chance(0.6);
+            let curve = if fixed {
+                let id = self.s.project(crate::json::Value::Null);
+                self.s.place_projected(id, Geometry::Spline(shape.clone().into())).expect("it's projected");
+                id
+            } else {
+                self.s.spline(shape.clone())
+            };
+            made.push(curve);
+            let (t0, t1) = shape.domain();
+            let mut before: Option<(Ref, P2)> = None;
+            for _ in 0..self.rng.int(1, 4) {
+                // Now and then right at an end or at a knot.
+                let stops = shape.breaks();
+                let t = if self.rng.chance(0.15) { stops[self.rng.int(0, stops.len() as i64 - 1) as usize] } else { self.rng.range(t0, t1) };
+                let at = shape.eval(t).0;
+                let far = polar(at, self.rng.range(5.0, 25.0), self.rng.range(0.0, TAU));
+                let (id, r) = match self.rng.int(0, 3) {
+                    0 => {
+                        let id = self.s.point(at[0], at[1]);
+                        (id, id.whole())
+                    }
+                    1 => {
+                        let id = self.s.line(far, at);
+                        if self.rng.chance(0.5) {
+                            self.length_of(id);
+                        }
+                        if self.rng.chance(0.4) {
+                            self.pin_somewhere(id.start());
+                        }
+                        (id, id.end())
+                    }
+                    2 => {
+                        let id = self.s.arc(at, self.rng.range(2.0, 6.0), self.rng.range(0.0, 90.0), self.rng.range(120.0, 300.0));
+                        (id, id.center())
+                    }
+                    _ => {
+                        let id = self.s.spline(SplineShape::uniform(2, vec![far, at, [at[0] + 9.0, at[1] - 4.0]]).expect("a spline"));
+                        (id, id.control(1))
+                    }
+                };
+                self.on(Rule::Coincident { a: r, b: curve.whole() });
+                match self.rng.int(0, 4) {
+                    0 => {
+                        self.on(Rule::HorizontalDistance { a: ORIGIN.whole(), b: r, value: at[0].into() });
+                    }
+                    1 => {
+                        self.on(Rule::VerticalDistance { a: ORIGIN.whole(), b: r, value: at[1].into() });
+                    }
+                    2 => {
+                        if let Some((other, q)) = before.filter(|(_, q)| dist(*q, at) > 1.0) {
+                            self.on(Rule::Distance { a: other, b: Some(r), value: dist(q, at).into() });
+                        }
+                    }
+                    _ => {}
+                }
+                before = Some((r, at));
+                made.push(id);
+            }
+        }
+        made
+    }
+
     /// Ellipses and elliptical arcs, with everything that can hold them.
     fn ellipses(&mut self, c: P2) -> Vec<EntityId> {
         let (ra, rb, turn) = (self.rng.range(10.0, 20.0), self.rng.range(4.0, 9.0), self.rng.range(0.0, TAU));
@@ -1297,6 +1439,10 @@ pub fn generate_sized(category: Category, seed: u64, entities: usize) -> Case {
             let c = [gen.rng.range(-20.0, 20.0), gen.rng.range(-20.0, 20.0)];
             gen.splines(c);
         }
+        Category::OnSplines => {
+            let c = [gen.rng.range(-20.0, 20.0), gen.rng.range(-20.0, 20.0)];
+            gen.on_splines(c);
+        }
         Category::Mixed => {
             let blocks = gen.rng.int(2, 5);
             let mut anchors: Vec<EntityId> = Vec::new();
@@ -1375,7 +1521,11 @@ pub fn generate_sized(category: Category, seed: u64, entities: usize) -> Case {
             }
         }
     }
-    let start = perturb(&truth, &mut rng, magnitude);
+    let mut start = perturb(&truth, &mut rng, magnitude);
+    // What's projected from a part is where the part has it.
+    for (e, t) in start.entities.iter_mut().zip(&truth.entities).filter(|(e, _)| e.projection.is_some()) {
+        e.geometry = t.geometry.clone();
+    }
     Case { category, seed, truth, start, expect }
 }
 
@@ -1572,6 +1722,40 @@ pub fn check_case(case: &Case) -> Outcome {
         out.wrong.push("solving changed the sketch it was given".to_string());
     }
     out
+}
+
+/// Drags what's on a fixed spline by itself to places all round, and says what's wrong with where it ends: off the curve, a
+/// constraint broken, or not at the nearest place there is.
+pub fn check_drags_on_splines(case: &Case) -> Vec<String> {
+    let mut wrong = Vec::new();
+    let Ok(solved) = case.start.solve() else { return wrong };
+    let s = &solved.sketch;
+    let mut rng = Rng::new(case.seed ^ 0xD4A6);
+    for c in &s.constraints {
+        let Rule::Coincident { a, b } = c.rule else { continue };
+        let Some(shape) = spline_of(s, b.entity) else { continue };
+        for _ in 0..3 {
+            let middle = shape.points[0];
+            let to = polar(middle, 10f64.powf(rng.range(0.0, 3.0)), rng.range(0.0, TAU));
+            let (moved, report) = match s.drag(crate::Grab::Point(a), to) {
+                Ok(d) => d,
+                Err(e) => {
+                    wrong.push(format!("{} can't be dragged: {}", a.name(), e.message));
+                    continue;
+                }
+            };
+            wrong.extend(violations(&moved, CHECK_TOLERANCE).into_iter().map(|w| format!("dragging {} to {to:?}: {w}", a.name())));
+            let alone = s.constraints.iter().filter(|c| c.rule.entities().contains(&a.entity)).count() == 1;
+            let fixed = s.entity(b.entity).is_some_and(|e| e.projection.is_some());
+            if alone && fixed {
+                let (got, best) = (dist(point_of(&moved, a).expect("a point"), to), off_spline(&shape, to));
+                if got > best + 1e-5 {
+                    wrong.push(format!("dragging {} to {to:?} left it {got} away, where {best} is possible, after {} steps", a.name(), report.iterations));
+                }
+            }
+        }
+    }
+    wrong
 }
 
 fn describe_failure(e: &SketchError) -> String {

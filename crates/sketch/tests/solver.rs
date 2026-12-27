@@ -1091,17 +1091,12 @@ fn tangent_at_an_end_goes_along_its_first_or_last_leg() {
     t.constrain(Rule::Tangent { a: x, b: y });
     let solved = t.solve().unwrap();
     assert!(violations(&solved.sketch, 1e-8).is_empty(), "{:?}", violations(&solved.sketch, 1e-8));
-    // Tangent with nothing shared, or a point on the curve, is refused for now and says so.
+    // Tangent with nothing shared is refused for now and says so.
     let mut u = Sketch::new();
     let k = u.spline(sample_spline());
     let l = u.line([0.0, 20.0], [30.0, 20.0]);
     u.constrain(Rule::Tangent { a: l, b: k });
     assert!(u.solve().unwrap_err().message.contains("needs an end of it joined"));
-    let mut u = Sketch::new();
-    let k = u.spline(sample_spline());
-    let p = u.point(10.0, 3.0);
-    u.constrain(Rule::Coincident { a: p.whole(), b: k.whole() });
-    assert!(u.solve().unwrap_err().message.contains("isn't available yet"));
 }
 
 #[test]

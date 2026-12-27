@@ -82,12 +82,33 @@ A spline is its control points, 2 lengths each, with its weights and knots stayi
 | Works with | How |
 |---|---|
 | `7.start`, `7.end`, `7.p2` | Points like any other, for `coincident`, `distance`, `horizontal`, `fix` and the rest. A clamped spline passes through its first and last |
+| `coincident` with the whole spline | A point on the curve, between its ends. It takes one freedom |
 | `tangent` | At an end it shares with a line, arc, circle, ellipse or spline. That's along its first or last control leg, whatever its weights, so the leg acts as a line in the equation |
 | `fix` | The whole thing, with all its control points in order |
 | `drag` | By any control point. By the edge, it moves the whole thing |
 
 `SplineShape::through(points)`, or `"through"` in a file, makes the smooth cubic through some points by chord length. Only the control points stay in the sketch, so moving one
 later doesn't keep the curve on those points.
+
+**A point on a spline** is one equation, the point's distance from the curve, with a sign for its side: `nearest.rs`. There's no unknown for the
+place along the curve. The nearest place is found anew at each evaluation, among all the spans, by halving each into pieces until they're nearly
+straight and leaving out those whose control points are all further off. The distance doesn't change to first order as that place slides, so the
+gradient is just the direction to the point, shared out over the control points if the spline moves. The curve ends at its ends, so what only its
+continuation would meet is a conflict.
+
+A drag of such a point goes to the place on a fixed curve that's nearest the pointer. While the pointer moves, it leaves its stretch of the curve for
+another only when that brings it a fifth nearer, so it doesn't flicker between two. A single request goes to the nearest place there is, if the other
+constraints let it. Corners, where a knot repeats as often as the degree, are gone round like any other place.
+
+2,500 random sketches of points on splines of degree 1 to 5, fixed or moving, some rational, with corners or closed, gave no refusals and no wrong
+answers, nor did dragging each point to three places near and far: `ONLY_CATEGORY=on_splines cargo run --release -p coreshape-sketch --example fuzz -- 1500 10000`.
+
+What it doesn't do:
+
+- A spline's own control points can't be put on it. Its ends always are.
+- On a spline that moves, dragging a point where the free control points have little say, or that others hold close by, can throw those control
+  points a long way, with every constraint still holding. Fix or dimension the control points that should stay.
+- A `tangent` away from an end, `normal`, and a `distance` to the whole spline are refused.
 
 **In regions** a spline is cut at its crossings with anything, and with itself, and these checks found two real bugs on the way to passing: a curve crossing itself
 wasn't cut at all, and where two strands of one curve pass close together, the search for a contact could land on the wrong strand and lose it.

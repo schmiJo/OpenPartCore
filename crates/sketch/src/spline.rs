@@ -179,7 +179,7 @@ impl SplineShape {
     }
 
     /// The knot interval holding `t`.
-    fn span_of(&self, t: f64) -> usize {
+    pub(crate) fn span_of(&self, t: f64) -> usize {
         let (p, n) = (self.degree, self.points.len());
         let mut k = if t >= self.knots[n] { n - 1 } else { self.knots.partition_point(|&u| u <= t).saturating_sub(1).clamp(p, n - 1) };
         while k > p && self.knots[k + 1] <= self.knots[k] {
@@ -188,7 +188,7 @@ impl SplineShape {
         k
     }
 
-    fn basis(&self, span: usize, t: f64) -> Vec<f64> {
+    pub(crate) fn basis(&self, span: usize, t: f64) -> Vec<f64> {
         let p = self.degree;
         let mut out = vec![0.0; p + 1];
         out[0] = 1.0;
@@ -211,10 +211,15 @@ impl SplineShape {
     pub fn eval(&self, t: f64) -> (P2, P2) {
         let (u0, u1) = self.domain();
         let t = t.clamp(u0, u1);
-        let (p, k) = (self.degree, self.span_of(t));
+        self.eval_in(self.span_of(t), t, |i| self.points[i])
+    }
+
+    /// As `eval`, as part of knot span `k`, which `t` is in or at an end of, with control points from elsewhere.
+    pub(crate) fn eval_in(&self, k: usize, t: f64, point: impl Fn(usize) -> P2) -> (P2, P2) {
+        let p = self.degree;
         let mut d = [[0.0f64; 3]; MAX_DEGREE + 1];
         for i in 0..=p {
-            let (q, w) = (self.points[k - p + i], self.weights[k - p + i]);
+            let (q, w) = (point(k - p + i), self.weights[k - p + i]);
             d[i] = [q[0] * w, q[1] * w, w];
         }
         let mut last_difference = [0.0; 3];
