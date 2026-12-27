@@ -7,10 +7,10 @@
 //! exception is an edge that's the odd one out at a corner, convex among concave or the other way round, which always goes
 //! first, as nothing else can run around a corner like that.
 
-use crate::blend::{edge_is_convex, edges_left_in, fillet_route, odd_ones_at_corners, propagate_tangents, same_edges_in};
+use crate::blend::{edge_is_convex, edges_left_in, fillet_route, fillet_with, BlendOptions, odd_ones_at_corners, propagate_tangents, same_edges_in};
 use crate::error::{Error, Result};
 use crate::math::*;
-use crate::rolling::{along_spans, blend_varying, fillet_running_out, opposites_meet, Varying};
+use crate::rolling::{along_spans, blend_varying, fillet_running_out, opposites_meet, radii_for_width, Varying};
 use crate::topo::Body;
 
 /// What radius a set of edges has.
@@ -180,6 +180,43 @@ pub fn fillet_radii(body: &Body, sets: &[(Vec<usize>, Radius)], feature: u32) ->
         work = done;
     }
     Ok(work)
+}
+
+/// Fillets edges so that the round is as wide as this from one of its rims to the other, measured straight across, wherever
+/// along an edge that is. Between faces at one angle all along that's one radius, and otherwise the radius changes with it.
+pub fn fillet_width(body: &Body, edges: &[usize], width: f64, options: BlendOptions, feature: u32) -> Result<Body> {
+    body.needs_solid("a fillet")?;
+    if !(width.is_finite() && width >= MIN_FEATURE) {
+        return Err(Error::InvalidInput(format!("fillet width {width} is too small")));
+    }
+    if edges.is_empty() {
+        return Ok(body.clone());
+    }
+    let radii = radii_for_width(body, edges, width)?;
+    let level: Option<Vec<(usize, f64)>> = radii.iter().map(|(e, table)| Some((*e, table.level()?))).collect();
+    if let Some(((_, first), rest)) = level.as_deref().and_then(|l| l.split_first()) {
+        if rest.iter().all(|x| (x.1 - first).abs() <= 1e-9 * first) {
+            return fillet_with(body, edges, *first, options, feature);
+        }
+    }
+    if !options.propagate {
+        if let Some((e, _)) = radii.iter().find(|x| !edges.contains(&x.0)) {
+            return Err(Error::Unsupported("a fillet given by its width, with a radius that isn't the same everywhere, only goes along whole smooth chains of edges, so it has to follow tangent neighbours".into()).at(body.edges[*e].eval_mid()));
+        }
+    }
+    let Some(level) = level else {
+        let all: Vec<usize> = radii.iter().map(|x| x.0).collect();
+        return blend_varying(body, &all, &Varying::Tables(radii), feature);
+    };
+    let mut sets: Vec<(Vec<usize>, Radius)> = Vec::new();
+    for (e, r) in level {
+        let same = sets.iter_mut().find(|s| (s.1.largest() - r).abs() <= 1e-9 * r);
+        match same {
+            Some(set) => set.0.push(e),
+            None => sets.push((vec![e], Radius::Constant(r))),
+        }
+    }
+    fillet_radii(body, &sets, feature)
 }
 
 /// Where convex blends meet concave ones at a corner of four or more edges, no order of doing them works, so they're all done

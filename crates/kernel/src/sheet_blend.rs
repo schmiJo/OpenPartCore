@@ -10,7 +10,7 @@ use crate::blend::{chamfer_two, chamfer_with, first_faces, fillet_with, BlendOpt
 use crate::boolean::ssi;
 use crate::error::{Error, Result};
 use crate::math::*;
-use crate::radii::{fillet_radii, Radius};
+use crate::radii::{fillet_radii, fillet_width, Radius};
 use crate::sheet::{sheet_from_faces, turned_over};
 use crate::sheet_move::{at, finished, meets_smoothly, samples};
 use crate::sheet_offset::slab;
@@ -158,6 +158,11 @@ fn blended(sheet: &Body, edges: &[usize], what: &str, work: &dyn Fn(&Body, &[usi
 /// Rounds edges between a sheet's faces with one radius. Where the blend reaches the sheet's boundary it ends there.
 pub fn fillet_sheet(sheet: &Body, edges: &[usize], radius: f64, options: BlendOptions, feature: u32) -> Result<Body> {
     blended(sheet, edges, "a fillet", &|solid, list| fillet_with(solid, list, radius, options, feature))
+}
+
+/// The same by how wide the round is from rim to rim.
+pub fn fillet_sheet_width(sheet: &Body, edges: &[usize], width: f64, options: BlendOptions, feature: u32) -> Result<Body> {
+    blended(sheet, edges, "a fillet", &|solid, list| fillet_width(solid, list, width, options, feature))
 }
 
 /// Cuts edges between a sheet's faces off flat, `distance` back along each face.

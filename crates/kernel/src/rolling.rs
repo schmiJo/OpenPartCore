@@ -1402,6 +1402,8 @@ pub(crate) enum Varying {
     /// Edges in the chain with none take it smoothly from the radius before them to the one after, as with `ByEdge`, and one
     /// that goes from a radius to nothing starts level.
     Spans(Vec<(usize, Vec<(f64, f64)>)>),
+    /// By edge, for every edge of the chains: a table of radii from its start to its end.
+    Tables(Vec<(usize, Table)>),
 }
 
 /// Each edge's part of a radius that varies along the chains it's in, worked out on the chains as picked, before they're
@@ -1427,6 +1429,7 @@ fn laws_of(body: &Body, chains: &[Chain], varying: &Varying) -> Result<Laws> {
 fn without_nothing(chain: Chain, laws: &Laws) -> Vec<Chain> {
     let nothing = |e: &Element| match laws.get(&e.edge) {
         Some((Span::Lines(points), _)) => points.iter().all(|p| p.1 <= 0.0),
+        Some((Span::Table(_), _)) => false,
         Some((Span::Smooth { from, to, .. } | Span::Fading { from, to }, _)) => *from <= 0.0 && *to <= 0.0,
         None => false,
     };
@@ -1534,6 +1537,156 @@ enum Span {
     /// on smoothly from there, and comes to nothing in a point. Level there as well, it would be a cusp, so thin for so long
     /// that nothing could tell its two sides apart.
     Fading { from: f64, to: f64 },
+    /// By a table of them along the element.
+    Table(Table),
+}
+
+/// A radius along an edge, from its start at 0 to its end at 1: in each piece, by where it ends, the polynomial through values
+/// at even steps. An edge's parameter can change its pace at the places it was traced through, so those are where pieces meet.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Table(Vec<(f64, [f64; Table::NODES])>);
+
+impl Table {
+    const NODES: usize = 7;
+
+    fn at(&self, s: f64) -> f64 {
+        let k = self.0.partition_point(|piece| piece.0 < s).min(self.0.len() - 1);
+        let from = if k == 0 { 0.0 } else { self.0[k - 1].0 };
+        let (to, values) = &self.0[k];
+        let x = ((s - from) / (to - from)).clamp(0.0, 1.0) * (Table::NODES - 1) as f64;
+        // Lagrange's form.
+        (0..Table::NODES).map(|i| (0..Table::NODES).filter(|j| *j != i).fold(values[i], |w, j| w * (x - j as f64) / (i as f64 - j as f64))).sum()
+    }
+
+    fn reversed(&self) -> Table {
+        let starts = std::iter::once(0.0).chain(self.0.iter().map(|p| p.0));
+        let mut out: Vec<(f64, [f64; Table::NODES])> = starts.zip(&self.0).map(|(from, (_, values))| { let mut v = *values; v.reverse(); (1.0 - from, v) }).collect();
+        out.reverse();
+        Table(out)
+    }
+
+    fn largest(&self) -> f64 {
+        self.0.iter().flat_map(|p| p.1).fold(0.0, f64::max)
+    }
+
+    /// The one radius it is, if it's the same all along.
+    pub(crate) fn level(&self) -> Option<f64> {
+        let r = self.0[0].1[Table::NODES / 2];
+        self.0.iter().flat_map(|p| p.1).all(|x| (x - r).abs() <= 1e-9 * r).then_some(r)
+    }
+}
+
+/// Where along an edge, as fractions, its parameter can change its pace: at least every sixteenth, and at its end.
+fn paces(e: &Edge) -> Vec<f64> {
+    let span = e.t1 - e.t0;
+    let own: Vec<f64> = match &e.curve {
+        Curve::Sampled(_) => (e.t0.ceil() as i64..=e.t1.floor() as i64).map(|t| t as f64).collect(),
+        Curve::Spline(s) => s.knots().to_vec(),
+        _ => Vec::new(),
+    };
+    let mut out: Vec<f64> = own.iter().map(|t| (t - e.t0) / span).chain((1..16).map(|k| k as f64 / 16.0)).filter(|s| *s > 1e-6 && *s < 1.0 - 1e-6).collect();
+    out.sort_by(f64::total_cmp);
+    out.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+    out.push(1.0);
+    out
+}
+
+/// How far a table may be from the radius it stands for between its values, as a share of it.
+const TABLE: f64 = 1e-7;
+
+/// For each of the edges, and what carries on smoothly from it, the radius that makes a fillet `width` wide from rim to rim,
+/// measured straight across: as a table of it from the edge's start to its end.
+pub(crate) fn radii_for_width(body: &Body, edges: &[usize], width: f64) -> Result<Vec<(usize, Table)>> {
+    let uses = body.edge_uses();
+    let mut at_vertex: Vec<Vec<usize>> = vec![Vec::new(); body.vertices.len()];
+    for (i, e) in body.edges.iter().enumerate() {
+        at_vertex[e.v0].push(i);
+        at_vertex[e.v1].push(i);
+    }
+    let index = Index::new(body);
+    let mut out: Vec<(usize, Table)> = Vec::new();
+    for chain in chains_of(body, edges, &uses, &at_vertex)? {
+        let side = side_of(body, &chain).map_err(|e| e.at(chain.middle(body)))?;
+        let mut ends: Vec<(f64, f64)> = Vec::with_capacity(chain.elements.len());
+        for e in &chain.elements {
+            let place = |s: f64| e.point(body, s);
+            let at = |s: f64| -> Result<f64> {
+                let (p, n) = (e.point(body, s), e.tangent(body, s));
+                let turn = {
+                    let (a, b) = (out_normal(&body.faces[e.left], p), out_normal(&body.faces[e.right], p));
+                    a.cross(b).norm().atan2(a.dot(b))
+                };
+                if turn < 1e-3 {
+                    return Err(Error::InvalidInput(format!("a fillet {width} wide can't be made where its two faces are nearly in line with each other: its radius would grow without end")).at(p));
+                }
+                // Between flat faces that's it. Between others it's close, and the way from there is by how the width grows.
+                let mut r = width / (2.0 * (turn / 2.0).sin());
+                let across = |r: f64| -> Option<f64> {
+                    let solver = Solver { lefts: vec![e.left], rights: vec![e.right], kind: Kind::Fillet(r), side, body, index: &index };
+                    let st = solver.station(p, n, None)?;
+                    Some(st.section[0].point().dist(st.section[2].point()))
+                };
+                let misfit = || Error::InvalidInput(format!("a fillet {width} wide doesn't fit on this edge")).at(p);
+                let mut off = across(r).ok_or_else(misfit)? - width;
+                let mut before: Option<(f64, f64)> = None;
+                for _ in 0..40 {
+                    if off.abs() <= 1e-12 * width.max(1.0) {
+                        break;
+                    }
+                    let slope = match before {
+                        Some((q, was)) if (r - q).abs() > 1e-13 * r && ((off - was) / (r - q)).abs() > 1e-6 => (off - was) / (r - q),
+                        _ => width / r,
+                    };
+                    let next = (r - off / slope).clamp(r / 3.0, r * 3.0);
+                    before = Some((r, off));
+                    if (next - r).abs() <= 1e-15 * r {
+                        break;
+                    }
+                    r = next;
+                    off = across(r).ok_or_else(misfit)? - width;
+                }
+                if off.abs() > 1e-10 * width.max(1.0) {
+                    return Err(misfit());
+                }
+                Ok(r)
+            };
+            // The edge's own fractions, whichever way the chain runs along it.
+            let along = |s: f64| at(if e.forward { s } else { 1.0 - s });
+            let mut table = Table(Vec::new());
+            let mut from = 0.0;
+            for to in paces(&body.edges[e.edge]) {
+                let mut values = [0.0; Table::NODES];
+                for (k, v) in values.iter_mut().enumerate() {
+                    *v = along(from + (to - from) * k as f64 / (Table::NODES - 1) as f64)?;
+                }
+                table.0.push((to, values));
+                from = to;
+            }
+            if table.level().is_none() {
+                let mut from = 0.0;
+                for (to, _) in &table.0 {
+                    let s = from + (to - from) * 0.083;
+                    let r = along(s)?;
+                    if (table.at(s) - r).abs() > TABLE * r {
+                        return Err(Error::Unsupported(format!("a fillet {width} wide along an edge where its radius has to change this suddenly isn't available yet")).at(place(if e.forward { s } else { 1.0 - s })));
+                    }
+                    from = *to;
+                }
+            }
+            let (a, z) = (table.at(0.0), table.at(1.0));
+            ends.push(if e.forward { (a, z) } else { (z, a) });
+            out.push((e.edge, table));
+        }
+        // Where one edge goes on smoothly in the next, a face can start to bend, and the radius would have to jump.
+        let n = ends.len();
+        for k in 0..if chain.closed { n } else { n - 1 } {
+            let (a, b) = (ends[k].1, ends[(k + 1) % n].0);
+            if (a - b).abs() > 1e-7 * a {
+                return Err(Error::Unsupported(format!("a fillet {width} wide would need its radius to jump from {a:.4} to {b:.4}, as a face beside its edge starts to bend there. Give it a radius")).at(chain.elements[k].point(body, 1.0)));
+            }
+        }
+    }
+    Ok(out)
 }
 
 impl Law {
@@ -1654,6 +1807,16 @@ impl Law {
                     kinks.push(here);
                 }
                 Ok(Law { spans, kinks })
+            }
+            Varying::Tables(list) => {
+                let of = |e: &Element| -> Result<Span> {
+                    let table = &list.iter().find(|x| x.0 == e.edge).ok_or_else(|| Error::Internal("an edge of a chain has no radius worked out".into()))?.1;
+                    Ok(match table.level() {
+                        Some(r) => Span::Lines(vec![(0.0, r), (1.0, r)]),
+                        None => Span::Table(if e.forward { table.clone() } else { table.reversed() }),
+                    })
+                };
+                Ok(Law { spans: els.iter().map(of).collect::<Result<_>>()?, kinks: vec![Vec::new(); els.len()] })
             }
             Varying::Spans(list) => {
                 // Each element's own radii, the way it runs.
@@ -1797,6 +1960,7 @@ impl Law {
                 from + (to - from) * x * x * (3.0 - 2.0 * x)
             }
             Span::Fading { from, to } => from * (1.0 - s * s) + to * s * (2.0 - s),
+            Span::Table(table) => table.at(s),
         }
     }
 }
@@ -1807,6 +1971,7 @@ pub(crate) fn blend_varying(body: &Body, edges: &[usize], varying: &Varying, fea
         Varying::Along { stations, .. } => stations.iter().map(|s| s.1).fold(0.0, f64::max),
         Varying::ByEdge(list) => list.iter().map(|x| x.1).fold(0.0, f64::max),
         Varying::Spans(list) => list.iter().flat_map(|x| x.1.iter().map(|p| p.1)).fold(0.0, f64::max),
+        Varying::Tables(list) => list.iter().map(|x| x.1.largest()).fold(0.0, f64::max),
     };
     blend_with(body, edges, Kind::Fillet(largest), &Firsts::default(), Some(varying), feature)
 }
