@@ -111,11 +111,11 @@ fn change(r: &mut Rng, next: u32) -> (&'static str, Value) {
     }
 }
 
-/// Whether the last build fails at a feature that didn't fail in `before`.
+/// Whether the last build fails at a feature that was built in `before`, or wasn't there.
 fn newly_failed(before: &mut Session, after: &mut Session) -> Option<FeatureId> {
     let o = after.outcome().clone();
     let id = o.steps[o.failed?].id;
-    let was = before.outcome().steps.iter().any(|s| s.id == id && matches!(s.state, StepState::Failed(_)));
+    let was = before.outcome().steps.iter().any(|s| s.id == id && matches!(s.state, StepState::Failed(_) | StepState::Blocked));
     (!was).then_some(id)
 }
 
@@ -315,14 +315,24 @@ fn a_new_failure_is_given_to_the_step_that_made_it() {
             assert_eq!((fault.get("sketch").unwrap().as_f64(), fault.get("reason").unwrap().as_str()), (Some(4.0), Some("in_no_region")));
         }
     }
-    // One that failed already may go on failing, and one that was behind it may not.
+    // One that failed already may go on failing, for another reason too, and so may one that was behind it.
     let mut s = start();
     call(&mut s, "parameter_set", &v(r#"{"name": "d", "value": 0}"#)).unwrap();
     edit(&mut s, vec![set("w", 43.0)], false).unwrap();
     call(&mut s, "feature_edit", &v(r#"{"id": 5, "feature": {"type": "extrude", "sketch": 4, "length": 0, "mode": "add"}}"#)).unwrap();
-    let e = edit(&mut s, vec![set("d", 4.0)], false).unwrap_err();
-    assert!(e.get("error").unwrap().as_str().unwrap().contains("keep_failed"), "{e:?}");
-    edit(&mut s, vec![set("d", 4.0)], true).unwrap();
+    let state_of = |done: &Value, k: usize| done.get("features").unwrap().as_array().unwrap()[k].clone();
+    let done = edit(&mut s, vec![set("d", 4.0)], false).unwrap();
+    assert_eq!(state_of(&done, 4).get("state").unwrap().as_str(), Some("failed"), "{done:?}");
+    let first = state_of(&done, 4).get("error").unwrap().to_text();
+    let done = edit(&mut s, vec![break_region()], false).unwrap();
+    assert_ne!(state_of(&done, 4).get("error").unwrap().to_text(), first);
+    // A feature that's new is refused if it fails, unless failures are kept, and one that was built is again.
+    let mut s = start();
+    let bad = || step("feature_add", &v(r#"{"feature": {"type": "extrude", "sketch": 4, "length": 0, "mode": "add"}}"#));
+    let e = edit(&mut s, vec![set("w", 41.0), bad()], false).unwrap_err();
+    assert_eq!((e.get("step").unwrap().as_f64(), e.get("feature").unwrap().as_f64()), (Some(1.0), Some(7.0)), "{e:?}");
+    let done = edit(&mut s, vec![set("w", 41.0), bad()], true).unwrap();
+    assert_eq!(state_of(&done, 6).get("state").unwrap().as_str(), Some("failed"), "{done:?}");
 }
 
 #[test]
