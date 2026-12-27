@@ -141,3 +141,46 @@ fn a_faces_area_is_its_own_and_not_its_facets() {
     ]);
     assert!((ball.iter().map(|f| f.1).sum::<f64>() - 4.0 * PI * 49.0).abs() < 1e-5, "{ball:?}");
 }
+
+#[test]
+fn an_edges_length_is_its_own_and_not_its_pieces() {
+    use std::f64::consts::PI;
+    let lengths = |features: &[&str]| -> Vec<(String, f64)> {
+        let mut s = Session::new(PathBuf::from("."));
+        for f in features {
+            call(&mut s, "feature_add", &format!(r#"{{"feature":{f}}}"#));
+        }
+        let list = json::parse(&call(&mut s, "edges_list", "{}")).unwrap();
+        list.as_array().unwrap().iter().map(|e| (e.get("curve").and_then(Value::as_str).unwrap().to_string(), e.get("length").and_then(Value::as_f64).unwrap())).collect()
+    };
+    let of = |list: &[(String, f64)], kind: &str| list.iter().filter(|e| e.0 == kind).map(|e| e.1).sum::<f64>();
+    // A cylinder of radius 10 cut at 45 degrees: a circle at one end and at the other an ellipse, whose length is a series.
+    let cut = lengths(&[
+        r#"{"type":"sketch","regions":[{"outer":{"type":"circle","r":10}}]}"#,
+        r#"{"type":"extrude","sketch":1,"length":40}"#,
+        r#"{"type":"sketch","plane":{"origin":[0,0,0],"z":[0,-1,0],"x":[1,0,0]},"regions":[{"outer":{"type":"polygon","points":[[-20,0],[20,40],[20,60],[-20,60]]}}]}"#,
+        r#"{"type":"extrude","sketch":3,"start":-20,"length":40,"mode":"remove"}"#,
+    ]);
+    assert!((of(&cut, "circle") - 20.0 * PI).abs() < 1e-9, "{cut:?}");
+    // 2 pi a (1 - sum of ((2n-1)!!/(2n)!!)^2 e^2n / (2n-1)), with a = 10 sqrt 2 and e^2 = 1/2.
+    let (mut sum, mut c, mut e) = (1.0, 1.0, 1.0);
+    for n in 1..60 {
+        let k = n as f64;
+        c *= (2.0 * k - 1.0) / (2.0 * k);
+        e *= 0.5;
+        sum -= c * c * e / (2.0 * k - 1.0);
+    }
+    assert!((of(&cut, "ellipse") - 2.0 * PI * 10.0 * 2f64.sqrt() * sum).abs() < 1e-9, "{cut:?}");
+
+    // Where a bar of radius 3 goes through one of radius 10, each mouth is the curve (3 cos t, 3 sin t, sqrt(100 - 9 cos^2 t)).
+    let crossed = lengths(&[
+        r#"{"type":"sketch","regions":[{"outer":{"type":"circle","r":10}}]}"#,
+        r#"{"type":"extrude","sketch":1,"length":40}"#,
+        r#"{"type":"sketch","plane":{"origin":[0,0,20],"z":[0,-1,0],"x":[1,0,0]},"regions":[{"outer":{"type":"circle","r":3}}]}"#,
+        r#"{"type":"extrude","sketch":3,"start":-20,"length":40,"mode":"remove"}"#,
+    ]);
+    // The mean of a smooth periodic function over even steps is as good as exact.
+    let speed = |t: f64| (9.0 + (9.0 * t.cos() * t.sin()).powi(2) / (100.0 - 9.0 * t.cos().powi(2))).sqrt();
+    let mouth = (0..400).map(|k| speed(2.0 * PI * k as f64 / 400.0)).sum::<f64>() * 2.0 * PI / 400.0;
+    assert!((of(&crossed, "traced") - 2.0 * mouth).abs() < 1e-4, "{} for {}: {crossed:?}", of(&crossed, "traced"), 2.0 * mouth);
+}
