@@ -19,6 +19,7 @@ under the root, which is the current folder unless given. A path that leaves it,
 | `document_new`, `document_open`, `document_save`, `document_show` | The whole document. `document_show` with `omit_texts_over` gives a large text, such as an imported STEP file's, by its size and SHA-256, and `document_open` takes the text back in `blobs`: see [FILE_FORMAT.md](FILE_FORMAT.md#features). The text keeps its SHA-256, so it's worked out once. `document_open` keeps what the open document built for every feature the new one has with the same id and the same inputs, so opening a document again builds only what differs, and lets go of the rest before it builds anything |
 | `parameter_set`, `parameter_remove` | Named values and expressions. `values` sets several at once, all or none |
 | `feature_add`, `feature_edit`, `feature_rename`, `feature_suppress`, `feature_delete`, `feature_move`, `features_list` | The history. Each change rebuilds and reports what happened. `feature_add` with an `id` puts a deleted feature back under the id it had, as an undo does, refused if a feature has that id, and what it built when it was deleted comes back with it if nothing it depends on has changed. What the last eight deleted features built is kept for that |
+| `document_edit` | Several changes at once, all or none, with one rebuild: see [below](#several-changes-at-once) |
 | `rebuild` | Each feature's state, and the solid's volume, area, size and validity. `upto` shows an earlier state. A feature that built but has something to say, such as the parts of a STEP file it left out and why, has `notes`, and they're in the summary's `notes` too |
 | `bodies_list` | With several bodies: each one's id, its `name` where it has one, such as a STEP part's, what made it, volume, area, faces and size |
 | `faces_list` | Stable names, surface type, area, center, normal, radius, and a round face's axis. The area is exact where `surface` is `plane`, `cylinder`, `cone`, `sphere` or `torus`, and approximate for any other, from its facets and up to about 1% off. With several bodies, whose each is, and `body` keeps to one |
@@ -46,6 +47,104 @@ Each face in `faces_list` has a `key` as well as a `name`, since a name can cove
 would fit several edges, and where even those fit several places, what's at its ends or its place among them: see
 [FILE_FORMAT.md](FILE_FORMAT.md#face-keys) and [edge selections](FILE_FORMAT.md#edge-selections). A whole round face's two
 halves share one key, so picking either picks the face.
+
+## Several changes at once
+
+`document_edit` takes a list of changes, makes them in order and rebuilds once at the end. Either all of them are kept or none.
+
+```
+document_edit { "steps": [
+  { "tool": "parameter_set", "args": { "name": "w", "value": 12 } },
+  { "tool": "feature_add", "args": { "feature": { "type": "solid", "shape": "box", "dx": "w", "dy": 5, "dz": 5, "mode": "new_body" } }, "as": "box" },
+  { "tool": "feature_add", "args": { "feature": { "type": "fillet", "edges": { "between": ["f$box:end", "f$box:side.0"] }, "radius": 1 } } },
+  { "tool": "feature_rename", "args": { "id": "$box", "name": "Base" } }
+], "keep_failed": false }
+```
+
+**A step** is a tool and its arguments, and does what calling that tool does. The tools are `parameter_set`, `parameter_remove`, `feature_add`, `feature_edit`, `feature_rename`, `feature_suppress`, `feature_delete`, `feature_move`, `app_set` and `bend_edit`. Tools that only read, that write files, that open documents, or that change tabs, assemblies and drawings are refused.
+
+**Naming a feature that an earlier step adds:** give the `feature_add` step a label in `as`, a letter and then letters, digits and `_`. In later steps `"$box"` is that feature's id, as a number, and within a longer text it's the id's digits: `"f$box:end"`, `"f$box.2"`. A label that no earlier step gives is refused. In the fields `name`, `text`, `font` and `app` a `$` is only a `$`. An `id` of your own in `feature_add` works as well, as it does alone.
+
+**The answer** is what a single change gives, with `added` at its end: `[{"step": 1, "id": 7, "as": "box"}, {"step": 2, "id": 8}]`.
+
+**A refusal** changes nothing: not the document, the ids it gives out next, what's built and kept, or the tab that's selected. Going on from there builds nothing again. The error is JSON, and steps are counted from 0, as positions are:
+
+```json
+{ "step": 3, "feature": 8, "error": "f8 (Boss): invalid profile: c25 (midpoint): 3 is not a point", "faults": [{ "sketch": 8, "constraint": 25, "entities": [3], "reason": "not_a_point" }] }
+```
+
+- **A step that's refused** gives its `step`, with the tool's own words as `error`, and `feature` if it named one there is. A misspelt field in a step counts as one. If `steps` itself is missing or empty, the error is plain text.
+- **A feature that fails after the rebuild, and didn't fail before,** gives `feature`, and as `step` the one from which on it fails that way. With `"keep_failed": true` the changes are kept instead, as the single tools keep them. One that failed before may go on failing. One that was behind a failure before, and so wasn't built, counts as new, and the error says so.
+- **`step` is left out** where it can't be told: where another feature failed first at some point between the steps. Where several steps could have done it, finding out which takes rebuilds up to that feature, so a refusal like this can take longer than the change.
+
+**Rebuilds in between** are done in one case. A sketch with [projected](FILE_FORMAT.md#projected-geometry) entities is saved with them where its last good build put them. If such a sketch isn't built at the end, because it's suppressed or behind a failure, and more than one step changed something, the steps are made again with a rebuild after each, so that it's saved as the single tools would leave it.
+
+## What's wrong with a sketch, as data
+
+An error about a sketch says it in words, and in `faults` as data, for showing it at the constraint or entity. Each is `{"constraint": 25, "entities": [3], "reason": "not_a_point"}`:
+
+- **`constraint`** is left out if it's about none. Where several can't all hold, there's a fault for each.
+- **`entities`** are those it's about, which can be none. The origin and the axes aren't listed.
+- **`pick`** is there for one of the `picked_regions`, counted from 0.
+- **`sketch`** is the sketch feature's id, where a document is concerned. A feature can fail over the sketch it uses.
+- **`reason`** is one of the words below. What a word means doesn't change, and there can be new ones.
+
+| Where | `faults` is |
+|---|---|
+| `sketch_solve`, `sketch_drag`, `sketch_regions` that fail | In the error, beside `kind`, `message`, `constraints` and `entities` |
+| A failed feature | In its entry in `features`, beside `error` |
+| `document_edit` that's refused | In the error, beside `error` |
+| Any other refusal, as of a sketch that can't be read | In the result's `structuredContent`, `{"faults": [...]}`, beside the text |
+
+| `reason` | Means |
+|---|---|
+| `unknown_field` | A field that isn't known there |
+| `missing_field` | A field that has to be there isn't |
+| `unknown_type` | There's no entity or constraint of that type |
+| `bad_value` | A value of the wrong kind, or an expression that can't be read or worked out |
+| `bad_reference` | A reference that isn't written like `"7"`, `"7.start"` or `"origin"` |
+| `not_whole` | A part of an entity where a whole one is needed |
+| `id_twice` | Two entities, texts or constraints with one id |
+| `no_value` | A reference dimension of a kind with no value |
+| `bad_spline` | Points, knots, weights or a degree that don't go together |
+| `bad_projection` | What a projected entity is from can't be read |
+| `point_taken` | A text placed by one point twice, or by a point that places another |
+| `unknown_font` | A text in a font there isn't |
+| `no_such_entity` | It names an entity that doesn't exist |
+| `no_such_parameter` | Its expression uses a parameter that doesn't exist |
+| `not_a_point` | The entity, or the part of it named, isn't a point |
+| `not_a_line` | It isn't a line, or where an axis is wanted, not round either |
+| `not_a_circle` | It's neither a circle nor an arc |
+| `not_an_ellipse` | It's neither an ellipse nor an elliptical arc |
+| `not_a_curve` | It isn't a curve, or for a coincident constraint nothing a point can be on |
+| `needs_a_point` | Neither of the two is a point, and one has to be |
+| `not_alike` | Two that have to be of one kind, as for `equal` |
+| `two_lines` | Two lines, where one has to be a curve |
+| `not_joined` | Two that have to have a point in common first. Of a sweep's path, curves that don't meet the rest |
+| `no_angle` | It has no angle of its own |
+| `not_positive` | A size that has to be more than 0 |
+| `bad_number` | A number that isn't finite, or is beyond all sense |
+| `wrong_count` | A `fix` with another number of values than its entity takes |
+| `not_supported` | The constraint doesn't take this kind of entity, or not yet |
+| `not_placed` | A projected entity that nothing has placed: give the sketch tool a `context` |
+| `projection_lost` | A projected entity whose edge or corner can't be found, or can't be projected |
+| `cant_be_moved` | A drag of the origin, an axis or projected geometry |
+| `conflict` | One of a smallest set of constraints that can't all hold |
+| `no_solution` | One of those still unmet when no solution was found |
+| `collapsed` | These entities shrink to nothing, by this constraint if one is named |
+| `free_end` | A curve's end meets nothing, so no region is closed |
+| `no_length` | A curve with no length |
+| `no_area` | A loop round no area |
+| `no_regions` | There are no curves to close a region |
+| `no_such_region` | The region picked by its id isn't there |
+| `on_a_boundary` | The point that picks a region is on the boundary of one, along these entities |
+| `in_no_region` | The point that picks a region is in none |
+| `picked_twice` | One region or curve is picked twice |
+| `too_close` | The sketch's curves or a face's edges are too near each other to tell the regions |
+| `branches` | Curves of a sweep's path that all meet at one point |
+| `closed_by_itself` | A closed curve among several of a sweep's path |
+
+What the kernel says of an outline as a whole, such as that it crosses itself, names no entity and has no faults.
 
 ## Progress
 
@@ -135,7 +234,7 @@ A body is a part, as in Onshape: one connected solid. A feature acts on all of t
 
 ## Extrude ends
 
-`feature_add` takes an extrude's `regions` from `sketch_arrangement`, those with `"imprint": true` as `{"sketch": 4, "region": "r...", "imprint": true}`, its `faces` of parts, its `end` and `opposite`, the `regions` of a revolve, sweep, helix, fill or sheet metal, a loft's sections as regions, each with a `start` where asked for, and a sweep's `path` along a sketch's curves, all of them or those in `curves`, or a part's edges, with a twist, a guide or a face to keep to: see [FILE_FORMAT.md](FILE_FORMAT.md#extrude-regions-and-ends). `edges_list` names each edge's ends as `start_vertex` and `end_vertex`, ready for `up_to_vertex`, and `faces_list` gives a cylinder, cone or torus its `axis`, with a `point` and a `direction`, and a cone its `half_angle` in degrees.
+`feature_add` takes an extrude's `regions` from `sketch_arrangement`, those with `"imprint": true` as `{"sketch": 4, "region": "r...", "imprint": true}`, or by a point in each as `{"sketch": 4, "inside": [12, 4]}`, its `faces` of parts, its `end` and `opposite`, the `regions` of a revolve, sweep, helix, fill or sheet metal, a loft's sections as regions, each with a `start` where asked for, and a sweep's `path` along a sketch's curves, all of them or those in `curves`, or a part's edges, with a twist, a guide or a face to keep to: see [FILE_FORMAT.md](FILE_FORMAT.md#extrude-regions-and-ends). `edges_list` names each edge's ends as `start_vertex` and `end_vertex`, ready for `up_to_vertex`, and `faces_list` gives a cylinder, cone or torus its `axis`, with a `point` and a `direction`, and a cone its `half_angle` in degrees.
 
 ## Meshes for an app
 

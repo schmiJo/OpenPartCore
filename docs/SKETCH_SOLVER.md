@@ -124,7 +124,7 @@ leave to another curve is still 1e-7 mm. A region whose outline had such a piece
 beside it that has other corners a few 1e-6 mm long. `crates/document/tests/tangent_regions.rs` extrudes regions made this way.
 
 **Picking.** `region_at(point)` finds what was clicked. `pick_regions(&[id])` stores the choice in the sketch, and it's saved
-as `picked_regions`. If a picked region stops existing, `regions` refuses and lists what's there, so a part can't silently
+as `picked_regions`. `pick_regions_by` takes points as well as ids, each point picking whichever region it's in once solved. If a picked region stops existing, `regions` refuses and lists what's there, so a part can't silently
 turn into something else. Regions sharing an edge and both in use merge into one solid when extruded.
 
 **Tested** against a raster that shares nothing with the walk: draw the curves on a 0.1 mm grid, flood-fill from outside, and

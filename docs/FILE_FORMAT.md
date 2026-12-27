@@ -86,7 +86,7 @@ Common fields: `id`, `name`, `suppressed` (default false), `bodies` (default all
 | `join` | `edges`, one at the end of each of two sheet metal walls, `bend_radius` (default the part's) and `bends`. See [Sheet metal](#sheet-metal) |
 | `rip` | `sketch`, holding lines on the plane of a sheet metal wall, and `gap` (default the part's minimal gap). See [Sheet metal](#sheet-metal) |
 | `extrude` | `sketch`, `length`, `start` (default 0), `mode` (default `add`), and optionally `regions`, `faces`, `end`, `opposite` and `thin`: see [below](#extrude-regions-and-ends) and [Thin walls](#thin-walls) |
-| `loft` | `sections`, in order, each a sketch id, for a sketch holding one outline, or a region `{"sketch": 2, "region": "r..."}`, with `"imprint": true` for one closed by [a face's edges](#regions-with-the-edges-of-a-face), so that one sketch with several outlines can feed it, and `mode`. Either form can say where the section [starts](#lofts): `{"sketch": 2, "start": [15, 0, 40]}`. Straight between two, and a smooth cubic through three or more. A region that has gone fails the feature, saying what's there. Optionally `thin`: see [Thin walls](#thin-walls), and the options in [Lofts](#lofts) below: to a point, round in a ring, along guides, and square or rounded ends |
+| `loft` | `sections`, in order, each a sketch id, for a sketch holding one outline, or a region `{"sketch": 2, "region": "r..."}` or `{"sketch": 2, "inside": [12, 4]}`, with `"imprint": true` for one closed by [a face's edges](#regions-with-the-edges-of-a-face), so that one sketch with several outlines can feed it, and `mode`. Either form can say where the section [starts](#lofts): `{"sketch": 2, "start": [15, 0, 40]}`. Straight between two, and a smooth cubic through three or more. A region that has gone fails the feature, saying what's there. Optionally `thin`: see [Thin walls](#thin-walls), and the options in [Lofts](#lofts) below: to a point, round in a ring, along guides, and square or rounded ends |
 | `revolve` | `sketch`, `degrees` (default 360), `mode`, and `axis`: `{"point": [x, y], "direction": [dx, dy]}`, a line in the sketch's plane, in its coordinates, to turn around as drawn, right-handed around its direction, or any [line](#planes) lying in the sketch's plane, which the revolve then follows: `{"sketch": 3, "line": 7}` for a line of its sketch, or a straight edge. One out of the plane is refused, saying how far off it is. Without an `axis`, profile x is the distance from the sketch's Z axis, and profile y the height along it. Optionally `regions`, as an extrude has them: see [below](#extrude-regions-and-ends), and `thin`: see [Thin walls](#thin-walls) |
 | `sweep` | `sketch`, `path`, `mode`, and optionally `regions`, as an extrude has them: see [below](#extrude-regions-and-ends), and `thin`: see [Thin walls](#thin-walls). `path` is a list of steps, `{"sketch": 5}`, `{"sketch": 5, "curves": [3, 7]}` or `{"edges": selection}`, and one of `orientation`, `twist_degrees`, `twist_turns`, `guide` or `keep_to_face` can say how the profile turns along it: see below |
 | `helix` | `sketch`, `pitch` (how far along the axis one turn goes), `turns`, `point` (default origin) and `axis` (default +z) for the axis, or `axis` alone naming any [line](#planes), which it then follows, `left_handed` (default false), `mode`. The sketch can hold the axis, for a spring or a thread, or lie across it, for a twisted bar. Optionally `regions`, as an extrude has them: see [below](#extrude-regions-and-ends) |
@@ -489,6 +489,20 @@ A plain id is from `sketch`, and `{"sketch", "region"}` is from any constrained 
 - **Sheet metal:** a plate from one region. More are refused. Its sketch can have other regions and open lines in it, which it leaves alone.
 
 These four refuse a region picked twice.
+
+### A region by a point in it
+
+`{"sketch": 4, "inside": [12, 4]}` picks whichever region of the sketch that point is in, in place of a `region` id, wherever a region is picked: in `regions`, in a loft's sections, and with `"imprint": true` among the regions [a face's edges](#regions-with-the-edges-of-a-face) close. A constrained sketch's own `picked_regions` takes `{"inside": [12, 4]}` beside its ids.
+
+```json
+{ "id": 5, "type": "extrude", "sketch": 4, "regions": [{"sketch": 4, "inside": [12, 4]}, "r0123456789ab"], "length": 10, "mode": "new_body" }
+```
+
+- **The point** is two numbers in the sketch's own coordinates. They can't be expressions, as no place in a constrained sketch can.
+- **It's kept as the point,** and looked up in the solved sketch at each rebuild. So when a dimension moves another region under it, that's the one it picks. An id stays with its region, and is the better choice where dimensions change a lot.
+- **In a hole of a region it isn't in that region,** but it can be in the one that fills the hole.
+- **On a boundary,** to within 1e-7 mm, it picks neither side, and in no region it picks nothing. Both fail the feature, saying which regions there are.
+- **Two picks that come to one region** are refused, whether both are points or one is an id.
 
 ### Regions with the edges of a face
 
@@ -1149,7 +1163,8 @@ are left out without failing. A sketch with no closed region at all, such as a f
 by, or a sweep's path, still builds, so that planes, sweeps and constraints can name its points and lines. Only a feature
 that needs a region from it fails: an extrude, revolve, loft, sweep, helix, fill or trim says that it needs one, and why
 the sketch has none, such as a free end. To build from particular regions, list them in an optional top-level
-`"picked_regions": ["r0123456789ab"]`. If one of them stops existing, the feature fails and says so. The
+`"picked_regions": ["r0123456789ab", {"inside": [12, 4]}]`, each by its id or [by a point in it](#a-region-by-a-point-in-it).
+If one of them stops existing, the feature fails and says so. The
 field is only written when something is picked, so sketches with no picks are saved as before. The geometry
 is only a starting position: it needn't meet the constraints, and the nearer it is, the likelier it lands on
 the solution you meant.
