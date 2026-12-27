@@ -255,12 +255,18 @@ impl Curve {
                     }
                     h *= 0.6;
                 }
-                // Newton on the curve itself from there, which takes few steps from so close.
+                // Newton on the curve itself from there, which takes few steps from so close. Each step needs the point of the
+                // curve the last one ended at, which is kept, as finding one is nearly all the work.
                 let cubic = |t: f64| {
                     let (i, s) = c.segment(t);
                     c.hermite_local(i, s)
                 };
-                let mut result = best(result.0);
+                let best_at = |t: f64| {
+                    let t = t.clamp(t0, t1);
+                    let q = self.eval(t);
+                    ((t, q.dist(p)), q)
+                };
+                let (mut result, mut on_curve) = best_at(result.0);
                 let mut unsettled = 0.0;
                 for _ in 0..6 {
                     let t = result.0;
@@ -273,12 +279,12 @@ impl Curve {
                     if !(speed2 > 0.0) {
                         break;
                     }
-                    let next = best(t + (p - self.eval(t)).dot(along) / speed2);
+                    let (next, there) = best_at(t + (p - on_curve).dot(along) / speed2);
                     unsettled = if (next.0 - t).abs() * speed2.sqrt() > 1e-9 { (next.0 - t).abs() } else { 0.0 };
                     if next.1 >= result.1 {
                         break;
                     }
-                    result = next;
+                    (result, on_curve) = (next, there);
                 }
                 // Where the curve has a corner, as where one of its surfaces carries on straight past its side, the cubic
                 // goes another way than the curve and those steps close in slowly, or not at all. What's left is settled by

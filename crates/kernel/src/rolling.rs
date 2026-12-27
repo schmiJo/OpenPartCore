@@ -2145,7 +2145,11 @@ fn blend_chains(body: &Body, edges: &[usize], kind: Kind, firsts: &Firsts, varyi
     for m in &mut mitres {
         m.slight = slight;
     }
-    let fitted: Vec<Fitted> = chains.iter().map(|chain| fit_chain(body, &index, chain, kind, laws.as_ref(), &uses, &at_vertex, &balls, &mitres, &pyramids).map_err(|e| e.at(chain.middle(body)))).collect::<Result<_>>()?;
+    // Each chain's fit goes by what's there already and by nothing of the others', so they can be done side by side. The first
+    // to be refused is the one that's told of, in the chains' order.
+    let fit = |chain: &Chain| fit_chain(body, &index, chain, kind, laws.as_ref(), &uses, &at_vertex, &balls, &mitres, &pyramids).map_err(|e| e.at(chain.middle(body)));
+    let mut fits = crate::par::ahead(&chains, true, fit);
+    let fitted: Vec<Fitted> = chains.iter().enumerate().map(|(i, chain)| fits.take(i, || fit(chain))).collect::<Result<_>>()?;
     for m in &mut mitres {
         let corner = body.vertices[m.vertex];
         meet(body, &chains, &fitted, m, kind).map_err(|e| e.at(corner))?;
@@ -3436,10 +3440,10 @@ fn fit_chain(
     // A closed chain's patches join partway along elements, and each part needs enough for a cubic.
     let least = if chain.closed { 8 } else { 4 };
     let mut per_element: Vec<usize> = lengths.iter().map(|l| ((l / (0.75 * size)).ceil() as usize).clamp(least, 64)).collect();
-    let crossings: Vec<Vec<f64>> = els
-        .iter()
-        .enumerate()
-        .map(|(i, e)| {
+    let numbered: Vec<(usize, &Element)> = els.iter().enumerate().collect();
+    let crossings: Vec<Vec<f64>> = crate::par::map(
+        &numbered,
+        |&(i, e)| {
             let mut list = knot_crossings(body, e, &solver_at(e), &|s| kind_at(i, s), &|s| plane_at(i, s));
             // Not right by a joint or another restart: where a side moves onto the next face just past a joint, it crosses
             // that face's edge a hair along, and a stretch that short has stations nearly on top of each other, which a
@@ -3454,8 +3458,9 @@ fn fit_chain(
                 list.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
             }
             list
-        })
-        .collect();
+        },
+        |_| {},
+    );
     // Which way its sides head where it ends at a corner that's filled, from the sections right by there.
     let heading = |finish: &Option<Finish>, i: usize, s: f64, step: f64| -> Option<[Vec3; 2]> {
         match finish {
