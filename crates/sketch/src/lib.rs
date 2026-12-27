@@ -21,6 +21,7 @@ pub mod drag;
 pub mod expr;
 pub mod font;
 pub mod fuzz;
+pub mod imprint;
 pub mod json;
 pub mod measure;
 pub mod model;
@@ -36,6 +37,7 @@ mod system;
 
 pub use data::*;
 pub use drag::{DragReport, DragSession, Grab};
+pub use imprint::FaceEdge;
 pub use model::*;
 pub use regions::{Arrangement, Ignored, Loop, Region, RegionId, Seg, SegKind, WhyIgnored};
 pub use solve::{Analysis, ErrorKind, Redundancy, SketchError, Solved};

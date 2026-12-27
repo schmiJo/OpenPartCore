@@ -10,6 +10,7 @@
 //! one you arrived on, which keeps the area on your left. A walk that runs counter-clockwise goes
 //! round one region. A walk that runs clockwise goes round the outside of a connected group.
 
+use crate::imprint::FaceEdge;
 use crate::model::*;
 use crate::solve::{ErrorKind, SketchError};
 use crate::spline::SplineShape;
@@ -19,7 +20,7 @@ use std::sync::Arc;
 
 /// Points this close count as one junction, and a curve's end this close to another curve lands on it.
 /// Within the kernel's tolerance, and far above the solver's.
-const JOIN: f64 = 1e-7;
+pub(crate) const JOIN: f64 = 1e-7;
 
 /// A profile takes no piece shorter than this, which is the kernel's `MIN_FEATURE`, with room for rounding. So the junctions at
 /// the two ends of one are made one.
@@ -109,6 +110,27 @@ impl Seg {
         Some((p[1] - from[1]).atan2(p[0] - from[0]))
     }
 
+    /// The point this far along its range, from 0 at its start to 1 at its end.
+    pub(crate) fn part_way(&self, f: f64) -> P2 {
+        let (t0, t1) = self.range();
+        point_at(&self.kind, t0 + (t1 - t0) * f)
+    }
+
+    /// The parameters it runs between: 0 to 1 on a line.
+    pub(crate) fn range(&self) -> (f64, f64) {
+        match self.kind {
+            SegKind::Line { .. } => (0.0, 1.0),
+            SegKind::Arc { a0, a1, .. } | SegKind::Ellipse { a0, a1, .. } => (a0, a1),
+            SegKind::Spline { t0, t1, .. } => (t0, t1),
+        }
+    }
+
+    /// How long it is, roughly.
+    pub(crate) fn length(&self) -> f64 {
+        let (t0, t1) = self.range();
+        length_of(&self.kind, t0, t1)
+    }
+
     /// The point halfway along.
     pub(crate) fn middle(&self) -> P2 {
         match self.kind {
@@ -189,7 +211,7 @@ impl Loop {
     }
 
     /// Whether a point not on the loop is inside it, by exact winding number.
-    fn contains(&self, p: P2) -> bool {
+    pub(crate) fn contains(&self, p: P2) -> bool {
         let mut winding = 0.0;
         let turn = |a: P2, b: P2| {
             let (u, v) = ([a[0] - p[0], a[1] - p[1]], [b[0] - p[0], b[1] - p[1]]);
@@ -275,6 +297,12 @@ pub struct Region {
     pub depth: u32,
     pub outer: Loop,
     pub holes: Vec<Loop>,
+    /// Whether an edge of the face the sketch is on cuts or closes it: see [`Sketch::arrangement_on`].
+    pub imprint: bool,
+    /// Whether nothing but such edges is on its boundary.
+    pub face_only: bool,
+    /// Whether it lies beside that face, or in a hole of it, rather than on it.
+    pub off_face: bool,
 }
 
 impl Region {
@@ -324,6 +352,8 @@ pub struct Ignored {
 pub struct Arrangement {
     pub regions: Vec<Region>,
     pub ignored: Vec<Ignored>,
+    /// The edges of a face that took part, for the pieces that are of one: see [`EntityId::face_edge`]. Empty without.
+    pub edges: Vec<FaceEdge>,
 }
 
 impl Arrangement {
@@ -342,7 +372,7 @@ impl Arrangement {
     }
 }
 
-fn dist(a: P2, b: P2) -> f64 {
+pub(crate) fn dist(a: P2, b: P2) -> f64 {
     (a[0] - b[0]).hypot(a[1] - b[1])
 }
 
@@ -379,7 +409,7 @@ fn line_param(a: P2, b: P2, p: P2) -> f64 {
 
 /// Where along a curve a point lies, if it's within `JOIN` of the curve: a fraction on a line and an
 /// angle on an arc.
-fn param_on(kind: &SegKind, p: P2) -> Option<f64> {
+pub(crate) fn param_on(kind: &SegKind, p: P2) -> Option<f64> {
     match *kind {
         SegKind::Spline { ref shape, t0, t1 } => {
             // A scan along each knot interval, then Newton from every dip in the distance, since two strands
@@ -753,6 +783,37 @@ fn length_of(kind: &SegKind, t0: f64, t1: f64) -> f64 {
     (0..8).map(|i| dist(at(i), at(i + 1))).sum()
 }
 
+/// Whether two curves are one spline, drawn the same way or the other.
+fn same_spline(s: &SegKind, t: &SegKind) -> bool {
+    let (SegKind::Spline { shape: a, .. }, SegKind::Spline { shape: b, .. }) = (s, t) else { return false };
+    let n = a.points.len();
+    if a.degree != b.degree || n != b.points.len() || a.knots.len() != b.knots.len() {
+        return false;
+    }
+    let (first, last) = (a.knots[0], a.knots[a.knots.len() - 1]);
+    let (from, to) = (b.knots[0], b.knots[b.knots.len() - 1]);
+    let scale = (last - first).abs().max(1e-300);
+    let knots = |turned: bool| {
+        (0..a.knots.len()).all(|i| {
+            let there = if turned { to - b.knots[b.knots.len() - 1 - i] } else { b.knots[i] - from };
+            (a.knots[i] - first - there).abs() <= 1e-9 * scale
+        })
+    };
+    let points = |turned: bool| {
+        (0..n).all(|i| {
+            let j = if turned { n - 1 - i } else { i };
+            dist(a.points[i], b.points[j]) <= 1e-9 && (a.weights[i] - b.weights[j]).abs() <= 1e-9
+        })
+    };
+    [false, true].into_iter().any(|turned| knots(turned) && points(turned))
+}
+
+/// Whether two pieces in one place run opposite ways.
+fn runs_against(a: &Seg, b: &Seg) -> bool {
+    let q = a.part_way(0.25);
+    dist(q, b.part_way(0.75)) < dist(q, b.part_way(0.25))
+}
+
 /// What each curve passes through, and which of those places are one junction.
 struct Junctions<'a> {
     curves: &'a [(EntityId, SegKind, bool)],
@@ -979,6 +1040,37 @@ struct Walk {
     starts: Vec<f64>,
     group: usize,
     area: f64,
+    marks: Marks,
+}
+
+/// What a face's edges have to do with a walk, or with a region.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Marks {
+    /// Whether any of its pieces is one of the face's edges, and whether any is the sketch's own.
+    pub edges: bool,
+    pub own: bool,
+    /// For each piece along an edge, whether the face is on this side of it, and the piece's middle.
+    pub on: Vec<(bool, P2)>,
+    /// The outer walk's steps: each curve and whether it's walked forward, or for an edge, whether that's with the face on this
+    /// side.
+    pub steps: Vec<(u32, bool)>,
+    /// Where it starts along the lowest-numbered of the sketch's curves round it, if it has one.
+    pub along: Option<f64>,
+}
+
+impl Marks {
+    /// `sides` says for a walk's step whether the face is on its left, if it's along an edge.
+    fn of(segs: &[Seg], steps: &[(u32, bool)], starts: &[f64], sides: &[Option<bool>]) -> Marks {
+        let edge = |e: u32| EntityId(e).face_edge().is_some();
+        let lowest = (0..steps.len()).filter(|&k| !edge(steps[k].0)).min_by(|&a, &b| steps[a].0.cmp(&steps[b].0).then(starts[a].total_cmp(&starts[b])));
+        Marks {
+            edges: steps.iter().any(|s| edge(s.0)),
+            own: steps.iter().any(|s| !edge(s.0)),
+            on: segs.iter().zip(sides).filter_map(|(s, on)| Some(((*on)?, s.middle()))).collect(),
+            steps: steps.iter().zip(sides).map(|(s, on)| (s.0, if edge(s.0) { on.unwrap_or(s.1) } else { s.1 })).collect(),
+            along: lowest.map(|k| starts[k]),
+        }
+    }
 }
 
 impl Walk {
@@ -1007,19 +1099,28 @@ fn is_whole_circle(l: &Loop) -> bool {
         && matches!(l.segs[0].kind, SegKind::Arc { a0, a1, .. } | SegKind::Ellipse { a0, a1, .. } if (a1 - a0).abs() >= TAU - 1e-9)
 }
 
+/// A whole circle or ellipse as two halves.
+fn halves(kind: &SegKind) -> Vec<SegKind> {
+    match *kind {
+        SegKind::Arc { center, radius, a0, a1 } => [(a0, a0 + PI), (a0 + PI, a1)].map(|(a0, a1)| SegKind::Arc { center, radius, a0, a1 }).into(),
+        SegKind::Ellipse { center, x, major, minor, a0, a1 } => [(a0, a0 + PI), (a0 + PI, a1)].map(|(a0, a1)| SegKind::Ellipse { center, x, major, minor, a0, a1 }).into(),
+        _ => vec![kind.clone()],
+    }
+}
+
 /// An ellipse's unit major direction and major radius, if it's a real ellipse.
 fn ellipse_axes(center: P2, major: P2, minor: f64) -> Option<(P2, f64)> {
     let a = dist(center, major);
     (a > JOIN && a.is_finite() && minor > JOIN && minor.is_finite()).then(|| ([(major[0] - center[0]) / a, (major[1] - center[1]) / a], a))
 }
 
-fn refusal(message: String, entities: Vec<EntityId>) -> SketchError {
+pub(crate) fn refusal(message: String, entities: Vec<EntityId>) -> SketchError {
     SketchError { kind: ErrorKind::Regions, message, constraints: Vec::new(), entities }
 }
 
 /// All of an entity's curve, from its start to its end, and whether it's closed by itself, as a circle is. None for a point,
 /// and for a curve with no length.
-fn whole_curve(geometry: &Geometry) -> Option<(SegKind, bool)> {
+pub(crate) fn whole_curve(geometry: &Geometry) -> Option<(SegKind, bool)> {
     match *geometry {
         Geometry::Spline(ref shape) => {
             let (t0, t1) = shape.domain();
@@ -1071,6 +1172,12 @@ impl Sketch {
     /// Every closed region of the sketch's geometry as it stands, and the curves that make none. Solve
     /// first: gaps the constraints would close are still gaps here. This never refuses a sketch.
     pub fn arrangement(&self) -> Arrangement {
+        self.cells(&[]).0
+    }
+
+    /// The arrangement of the sketch's curves and a face's edges, whose ids are still to be given, with what the edges have to
+    /// do with each region, and how long all the pieces are together. Without edges it's the sketch's own, ids and all.
+    pub(crate) fn cells(&self, edges: &[FaceEdge]) -> (Arrangement, Vec<Marks>, f64) {
         let mut ignored: Vec<Ignored> = Vec::new();
         let mut curves: Vec<(EntityId, SegKind, bool)> = Vec::new();
         for e in &self.entities {
@@ -1089,6 +1196,17 @@ impl Sketch {
         for t in &self.texts {
             text_curves(self, t, &mut curves, &mut ignored);
         }
+        // After the sketch's own, so that a sketch's curve along an edge is the one that's kept.
+        let own = curves.len();
+        let mut edge_of: Vec<usize> = Vec::new();
+        for (k, e) in edges.iter().enumerate() {
+            let Some((kind, closed)) = whole_curve(&e.geometry) else { continue };
+            // A whole circle in two halves, so that a circle of the sketch in the same place has somewhere to meet it.
+            for half in if closed { halves(&kind) } else { vec![kind] } {
+                curves.push((EntityId::of_face_edge(k), half, false));
+                edge_of.push(k);
+            }
+        }
 
         // Every point where something happens along a curve. Ends come first, so that a junction
         // takes its position from a curve's end when it has one.
@@ -1105,7 +1223,10 @@ impl Sketch {
                 SegKind::Arc { a0, a1, .. } | SegKind::Ellipse { a0, a1, .. } => (a0, a1),
                 SegKind::Spline { t0, t1, .. } => (t0, t1),
             };
-            for (p, t) in [(seg.start(), first), (seg.end(), last)] {
+            // Edges that meet have one vertex between them.
+            let vertices = (i >= own).then(|| &edges[edge_of[i - own]]).filter(|e| !matches!(e.geometry, Geometry::Circle { .. } | Geometry::Ellipse { .. }));
+            let (from, to) = vertices.map_or((seg.start(), seg.end()), |e| e.ends_along(&seg));
+            for (p, t) in [(from, first), (to, last)] {
                 points.push(p);
                 ends[i].push(points.len() - 1);
                 marks[i].push((t, points.len() - 1));
@@ -1126,7 +1247,9 @@ impl Sketch {
                     continue;
                 }
                 let (s, t) = (&curves[i].1, &curves[j].1);
-                for p in crossings(s, t) {
+                // A face's edges meet at their ends alone. And a spline along itself crosses itself everywhere.
+                let apart = j < own || (i < own && !same_spline(s, t));
+                for p in if apart { crossings(s, t) } else { Vec::new() } {
                     if let (Some(u), Some(v)) = (param_on(s, p), param_on(t, p)) {
                         points.push(p);
                         marks[i].push((u, points.len() - 1));
@@ -1181,6 +1304,8 @@ impl Sketch {
         // A stretch drawn twice counts once. The first curve to reach it keeps it.
         let mut alive = vec![true; pieces.len()];
         let mut dropped: Vec<(usize, WhyIgnored)> = Vec::new();
+        // For a piece along an edge of the face, whether the face is on its left and on its right.
+        let mut sides: Vec<Option<[bool; 2]>> = pieces.iter().map(|p| (p.curve >= own).then(|| edges[edge_of[p.curve - own]].on)).collect();
         let mut by_ends: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
         for (i, p) in pieces.iter().enumerate() {
             let key = (p.from.min(p.to), p.from.max(p.to));
@@ -1188,6 +1313,11 @@ impl Sketch {
             if let Some(&k) = same.iter().find(|&&k| dist(pieces[k].seg.middle(), p.seg.middle()) <= 10.0 * JOIN) {
                 alive[i] = false;
                 dropped.push((i, WhyIgnored::Overlap { with: pieces[k].seg.entity }));
+                if let Some([left, right]) = sides[i] {
+                    let [l, r] = sides[k].unwrap_or_default();
+                    let turned = runs_against(&pieces[k].seg, &p.seg);
+                    sides[k] = Some(if turned { [l || right, r || left] } else { [l || left, r || right] });
+                }
             } else {
                 same.push(i);
             }
@@ -1304,13 +1434,11 @@ impl Sketch {
                 let g = group_of_node[&pieces[walk[0] / 2].from];
                 root(&mut parent, g)
             };
-            let w = Walk {
-                segs,
-                steps: walk.iter().map(|&h| (pieces[h / 2].seg.entity.0, h % 2 == 0)).collect(),
-                starts: walk.iter().map(|&h| pieces[h / 2].start).collect(),
-                group,
-                area,
-            };
+            let steps: Vec<(u32, bool)> = walk.iter().map(|&h| (pieces[h / 2].seg.entity.0, h % 2 == 0)).collect();
+            let starts: Vec<f64> = walk.iter().map(|&h| pieces[h / 2].start).collect();
+            let on: Vec<Option<bool>> = walk.iter().map(|&h| sides[h / 2].map(|s| s[h % 2])).collect();
+            let marks = if edges.is_empty() { Marks::default() } else { Marks::of(&segs, &steps, &starts, &on) };
+            let w = Walk { segs, steps, starts, group, area, marks };
             if area >= MIN_AREA {
                 outers.push(w);
             } else if area <= -MIN_AREA {
@@ -1335,8 +1463,11 @@ impl Sketch {
                 ignored.push(Ignored { entity, whole: true, why: WhyIgnored::NoArea, pieces: vec![seg] });
                 continue;
             }
-            outers.push(Walk { segs: vec![seg.clone()], steps: vec![(entity.0, true)], starts: vec![0.0], group, area });
-            inners.push(Walk { segs: vec![seg.reversed()], steps: vec![(entity.0, false)], starts: vec![0.0], group, area: -area });
+            for (list, seg, forward, area) in [(&mut outers, seg.clone(), true, area), (&mut inners, seg.reversed(), false, -area)] {
+                let (segs, steps, starts) = (vec![seg], vec![(entity.0, forward)], vec![0.0]);
+                let marks = if edges.is_empty() { Marks::default() } else { Marks::of(&segs, &steps, &starts, &[None]) };
+                list.push(Walk { segs, steps, starts, group, area, marks });
+            }
         }
 
         // The ids: from the outer walk alone, so holes coming and going don't rename a region.
@@ -1401,16 +1532,24 @@ impl Sketch {
             let lowest = l.segs.iter().map(|s| s.entity.0).min().unwrap_or(0);
             (!is_whole_circle(l), lowest)
         };
+        let inner_marks: Vec<Marks> = inners.iter().map(|w| w.marks.clone()).collect();
         let inner_loops: Vec<Option<Loop>> = inners.into_iter().map(|w| Some(w.into_loop())).collect();
         let mut inner_loops = inner_loops;
-        let mut regions: Vec<Region> = Vec::with_capacity(outers.len());
+        let mut regions: Vec<(Region, Marks)> = Vec::with_capacity(outers.len());
         for (o, outer) in outers.into_iter().enumerate() {
             let depth = depth_of(outer.group);
             let mut holes: Vec<Loop> = holes_of[o].iter().filter_map(|&n| inner_loops[n].take()).collect();
             holes.sort_by_key(|l| order_of(l));
-            regions.push(Region { id: ids[o], depth, outer: outer.into_loop(), holes });
+            let mut marks = outer.marks.clone();
+            for &n in &holes_of[o] {
+                marks.edges |= inner_marks[n].edges;
+                marks.own |= inner_marks[n].own;
+                marks.on.extend(&inner_marks[n].on);
+            }
+            regions.push((Region { id: ids[o], depth, outer: outer.into_loop(), holes, imprint: false, face_only: false, off_face: false }, marks));
         }
-        regions.sort_by_key(|r| (order_of(&r.outer), r.id));
+        regions.sort_by_key(|(r, _)| (order_of(&r.outer), r.id));
+        let (regions, marks): (Vec<Region>, Vec<Marks>) = regions.into_iter().unzip();
 
         // What was left over, by entity and reason.
         let remaining: Vec<usize> = curves
@@ -1420,13 +1559,19 @@ impl Sketch {
             .collect();
         for (i, why) in dropped {
             let p = &pieces[i];
+            // An edge of the face isn't the sketch's to leave over.
+            if p.curve >= own {
+                continue;
+            }
             let whole = remaining[p.curve] == 0;
             match ignored.iter_mut().find(|g| g.entity == p.seg.entity && g.why == why) {
                 Some(group) => group.pieces.push(p.seg.clone()),
                 None => ignored.push(Ignored { entity: p.seg.entity, whole, why, pieces: vec![p.seg.clone()] }),
             }
         }
-        Arrangement { regions, ignored }
+        ignored.retain(|i| i.entity.face_edge().is_none());
+        let length = if edges.is_empty() { 0.0 } else { pieces.iter().map(|p| p.seg.length()).sum() };
+        (Arrangement { regions, ignored, edges: edges.to_vec() }, marks, length)
     }
 
     /// The regions to use: those picked with [`Sketch::pick_regions`], or if none are picked, every
