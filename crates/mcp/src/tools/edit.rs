@@ -14,7 +14,7 @@ use coreshape_document::SketchFault;
 pub(super) const TOOLS: &[(&str, &str, &str, &str)] = &[(
     "document_edit",
     "Makes several changes to the document in order, then rebuilds once: all of them or none. Each step is a tool that changes the document and its arguments, as for calling it: parameter_set, parameter_remove, feature_add, feature_edit, feature_rename, feature_suppress, feature_delete, feature_move, app_set or bend_edit. Steps are counted from 0. A feature_add step can have \"as\", a label, and later steps then name the feature by it: \"$box\" is its id, and \"f$box:end\" and \"f$box.2\" its face and body. If a step is refused, or a feature fails that was built before or is new, nothing is changed: a new feature that fails is refused here, where feature_add keeps it. One that wasn't built before, as it failed or came after one that did, may fail still, and the answer says why. The error is {\"step\": 3, \"feature\": 8, \"error\": \"...\"}, without \"step\" where it can't be told which one did it, with \"faults\" for what's wrong in a sketch and \"query_fault\" for what a query found. On success it gives what one change gives, and \"added\", the id of each feature added and its step.",
-    r#"{"steps": {"type": "array", "minItems": 1, "items": {"type": "object", "properties": {"tool": {"type": "string"}, "args": {"type": "object"}, "as": {"type": "string", "description": "For feature_add: a label for the new feature, a letter and then letters, digits and _."}}, "required": ["tool"]}, "description": "Like [{\"tool\": \"parameter_set\", \"args\": {\"name\": \"w\", \"value\": 12}}, {\"tool\": \"feature_add\", \"args\": {\"feature\": {...}}, \"as\": \"box\"}, {\"tool\": \"feature_rename\", \"args\": {\"id\": \"$box\", \"name\": \"Base\"}}]."}, "keep_failed": {"type": "boolean", "description": "Keep the changes even if a feature fails that was built before or is new. A refused step still undoes them all."}}"#,
+    r#"{"steps": {"type": "array", "minItems": 1, "items": {"type": "object", "properties": {"tool": {"type": "string"}, "args": {"type": "object"}, "as": {"type": "string", "description": "For feature_add: a label for the new feature, a letter and then letters, digits and _."}}, "required": ["tool"]}, "description": "Like [{\"tool\": \"parameter_set\", \"args\": {\"name\": \"w\", \"value\": 12}}, {\"tool\": \"feature_add\", \"args\": {\"feature\": {...}}, \"as\": \"box\"}, {\"tool\": \"feature_rename\", \"args\": {\"id\": \"$box\", \"name\": \"Base\"}}]."}, "keep_failed": {"type": "boolean", "description": "Keep the changes even if a feature fails that was built before or is new. A refused step still undoes them all."}, "mass": {"type": "boolean", "description": "False leaves volumes and areas out and doesn't work them out: see mass_properties."}}"#,
     r#"["steps"]"#,
 )];
 
@@ -100,7 +100,7 @@ impl Session {
         if name == "document_edit" {
             return Some(self.document_edit(args));
         }
-        // Looked at first, as nothing is to be changed if it's wrong. Only those that take it get this far with it.
+        // Looked at first, as nothing is to be changed if it's wrong. A tool that doesn't take it never gets this far with it.
         let mass = match mass_arg(args) {
             Ok(mass) => mass,
             Err(why) => return Some(Err(why)).filter(|_| CHANGES.contains(&name)),
@@ -236,6 +236,7 @@ impl Session {
             None => false,
             Some(b) => b.as_bool().ok_or("\"keep_failed\" is true or false")?,
         };
+        let mass = mass_arg(args)?;
         let steps = args.get("steps").and_then(Value::as_array).filter(|s| !s.is_empty()).ok_or("\"steps\" is a list of changes, each {\"tool\": \"feature_edit\", \"args\": {...}}")?;
         // Everything is worked out in the document's place and only its results are kept, so that a refusal has nothing to undo:
         // the document as it was still has all that was built for it.
@@ -244,7 +245,7 @@ impl Session {
         let refused = match ran {
             Ok(Ok((outcome, added))) => {
                 self.outcome = Some(outcome);
-                let Value::Obj(mut items) = self.summary(true) else { return Err("a rebuild gave no summary, which is a bug".into()) };
+                let Value::Obj(mut items) = self.summary(mass) else { return Err("a rebuild gave no summary, which is a bug".into()) };
                 items.push(("added".into(), Value::Arr(added)));
                 return Ok(vec![text(Value::Obj(items).to_pretty())]);
             }
@@ -272,7 +273,7 @@ impl Session {
             let (edit, label) = read_step(step, &labels).map_err(|why| Refused::at(k, why))?;
             forget_faults();
             if edit.args.get("mass").is_some() {
-                return Err(Refused::at(k, "\"mass\" is for a tool called by itself: document_edit gives volumes and areas always".into()));
+                return Err(Refused::at(k, "\"mass\" goes beside \"steps\", for all of them together, and not in a step".into()));
             }
             let done = known_fields(&edit.tool, &edit.args).and_then(|()| self.change(&edit.tool, &edit.args).unwrap_or_else(|| Err(not_a_change(&edit.tool))));
             let done = done.map_err(|error| {

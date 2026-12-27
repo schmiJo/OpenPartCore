@@ -430,9 +430,9 @@ fn volumes_can_be_left_out_and_asked_for_afterwards() {
     c.ok("rebuild", r#"{"upto":0,"mass":false}"#);
     let earlier = json::parse(&c.ok("mass_properties", "{}")).unwrap();
     assert!((earlier.get("volume").and_then(Value::as_f64).unwrap() - 1000.0).abs() < 1e-6 && earlier.get("bodies").is_none());
-    // Several changes together always give them, and say so.
+    // For several changes together it goes beside them.
     let step = format!(r#"{{"steps":[{{"tool":"feature_edit","args":{{"id":1,"feature":{},"mass":false}}}}]}}"#, block(11.0, 0.0));
-    assert!(c.refused("document_edit", &step).contains("document_edit gives volumes"));
+    assert!(c.refused("document_edit", &step).contains("beside"));
     c.ok("document_new", "{}");
     assert!(c.refused("mass_properties", "{}").contains("no solid"));
 }
