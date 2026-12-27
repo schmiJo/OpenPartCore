@@ -43,6 +43,7 @@ are named by the feature that made them:
 | `f2:side.3` | Swept from segment 3 of the outer wire |
 | `f2:hole.1.side.0` | Swept from segment 0 of hole 1 |
 | `f2:region.2.side.0` | Swept from segment 0 of the outer wire of region 2 |
+| `f2:edge_wall.0[f1:end\|f1:side.3]` | Swept from an edge of the face a sketch is on, the one between those two faces: see [Regions with the edges of a face](#regions-with-the-edges-of-a-face) |
 | `f2:wall.0` | The walls an extrude swept from the edges of the first face in its `faces`: see [below](#extruding-faces) |
 | `f2:inner.side.3`, `f2:start_of.side.0`, `f2:end_of.side.4` | A thin wall's side to the left of segment 3, and the ends of a wall along an open curve: see [Thin walls](#thin-walls) |
 | `f2:bore.7`, `f2:cbore.7`, `f2:cbore_floor.7`, `f2:csink.7`, `f2:tip.7`, `f2:floor.7`, `f2:top.7` | The faces of hole 7 of a hole feature: see [Holes](#holes) |
@@ -85,7 +86,7 @@ Common fields: `id`, `name`, `suppressed` (default false), `bodies` (default all
 | `join` | `edges`, one at the end of each of two sheet metal walls, `bend_radius` (default the part's) and `bends`. See [Sheet metal](#sheet-metal) |
 | `rip` | `sketch`, holding lines on the plane of a sheet metal wall, and `gap` (default the part's minimal gap). See [Sheet metal](#sheet-metal) |
 | `extrude` | `sketch`, `length`, `start` (default 0), `mode` (default `add`), and optionally `regions`, `faces`, `end`, `opposite` and `thin`: see [below](#extrude-regions-and-ends) and [Thin walls](#thin-walls) |
-| `loft` | `sections`, in order, each a sketch id, for a sketch holding one outline, or a region `{"sketch": 2, "region": "r..."}`, so that one sketch with several outlines can feed it, and `mode`. Either form can say where the section [starts](#lofts): `{"sketch": 2, "start": [15, 0, 40]}`. Straight between two, and a smooth cubic through three or more. A region that has gone fails the feature, saying what's there. Optionally `thin`: see [Thin walls](#thin-walls), and the options in [Lofts](#lofts) below: to a point, round in a ring, along guides, and square or rounded ends |
+| `loft` | `sections`, in order, each a sketch id, for a sketch holding one outline, or a region `{"sketch": 2, "region": "r..."}`, with `"imprint": true` for one closed by [a face's edges](#regions-with-the-edges-of-a-face), so that one sketch with several outlines can feed it, and `mode`. Either form can say where the section [starts](#lofts): `{"sketch": 2, "start": [15, 0, 40]}`. Straight between two, and a smooth cubic through three or more. A region that has gone fails the feature, saying what's there. Optionally `thin`: see [Thin walls](#thin-walls), and the options in [Lofts](#lofts) below: to a point, round in a ring, along guides, and square or rounded ends |
 | `revolve` | `sketch`, `degrees` (default 360), `mode`, and `axis`: `{"point": [x, y], "direction": [dx, dy]}`, a line in the sketch's plane, in its coordinates, to turn around as drawn, right-handed around its direction, or any [line](#planes) lying in the sketch's plane, which the revolve then follows: `{"sketch": 3, "line": 7}` for a line of its sketch, or a straight edge. One out of the plane is refused, saying how far off it is. Without an `axis`, profile x is the distance from the sketch's Z axis, and profile y the height along it. Optionally `regions`, as an extrude has them: see [below](#extrude-regions-and-ends), and `thin`: see [Thin walls](#thin-walls) |
 | `sweep` | `sketch`, `path`, `mode`, and optionally `regions`, as an extrude has them: see [below](#extrude-regions-and-ends), and `thin`: see [Thin walls](#thin-walls). `path` is a list of steps, `{"sketch": 5}`, `{"sketch": 5, "curves": [3, 7]}` or `{"edges": selection}`, and one of `orientation`, `twist_degrees`, `twist_turns`, `guide` or `keep_to_face` can say how the profile turns along it: see below |
 | `helix` | `sketch`, `pitch` (how far along the axis one turn goes), `turns`, `point` (default origin) and `axis` (default +z) for the axis, or `axis` alone naming any [line](#planes), which it then follows, `left_handed` (default false), `mode`. The sketch can hold the axis, for a spring or a thread, or lie across it, for a twisted bar. Optionally `regions`, as an extrude has them: see [below](#extrude-regions-and-ends) |
@@ -488,6 +489,26 @@ A plain id is from `sketch`, and `{"sketch", "region"}` is from any constrained 
 - **Sheet metal:** a plate from one region. More are refused. Its sketch can have other regions and open lines in it, which it leaves alone.
 
 These four refuse a region picked twice.
+
+### Regions with the edges of a face
+
+A sketch on a face, by `on_face` or `on_plane`, can have the face's edges close its regions, so that a line from edge to edge cuts the face in two without the outline being drawn again. Nothing is added to the sketch. `"imprint": true` on a pick says it's one of those, for everything that takes `regions` and for a loft's sections, next to ordinary picks of the same sketch if need be:
+
+```json
+{ "id": 6, "type": "extrude", "regions": [{"sketch": 4, "region": "r0123456789ab", "imprint": true}, "r00000000abcd"], "sketch": 4, "length": 10, "mode": "new_body" }
+```
+
+The ids are from `sketch_arrangement` with `"imprint": true`. The edges are those of the face as the features before the sketch leave it, holes and cuts included. Where the face's name covers several faces, it's all of them that lie in the sketch's plane. Construction geometry takes no part, as ever.
+
+- **A region the edges don't touch** is the sketch's own, with the id it has without them. So is one the sketch closes by itself with curves lying on the edges: where a curve lies on an edge, it's the curve that counts.
+- **A region with an edge on its boundary** has `"imprint": true` and an id made from the sketch's curves and the names of the edges round it, and never from an order. An edge's name is the [keys](#face-keys) of the two faces it's between. Ids last through changes to dimensions and to the rest of the part. Where the same curves and edges go round several regions, they're told apart by what the edges run between, and failing that by their order along the sketch's curve and how many there are, so that one more or one fewer makes the pick fail rather than land on another region.
+- **`"face_only": true`** marks one with no curve of the sketch on its outline or holes, and **`"off_face": true`** one that isn't on the face: in a hole of it, or beside it. The others add up to the face.
+- **A segment** of an edge has `"edge"`, a selection that picks the edge, where a curve's has `"entity"`.
+- **Ends are joined to an edge** within 1e-7, as to another curve. A line that stops shorter closes nothing there, and is listed in `ignored`.
+
+A pick that has gone fails its feature, saying which regions there are. The features that pick such a region are rebuilt when an edge of the face changes; a sketch nothing picks one from is built, and stored, as it always was.
+
+A wall swept from an edge follows no curve of the sketch, so it's named by the edge: `f6:edge_wall.0[f2:end|f2:side.3]`, with the faces either side in the brackets as in any [key](#face-keys). The number is the sketch's place among those the feature takes from, 0 for the first. A thin wall's other side is `f6:inner.edge_wall.0[...]`. Walls on several pieces of one edge share a name, and so do the walls of two regions on the same edge. The sketch's curves keep the names they have without the edges, and numbers for them stay as they were.
 
 **`end`** says where it stops, in place of `length`. If there's a `length` as well, it's kept, unused, for going back to it.
 
