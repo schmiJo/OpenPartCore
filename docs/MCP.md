@@ -23,6 +23,7 @@ under the root, which is the current folder unless given. A path that leaves it,
 | `bodies_list` | With several bodies: each one's id, its `name` where it has one, such as a STEP part's, what made it, volume, area, faces and size |
 | `faces_list` | Stable names, surface type, area, center, normal, radius, and a round face's axis. The area is exact where `surface` is `plane`, `cylinder`, `cone`, `sphere` or `torus`, and approximate for any other, from its facets and up to about 1% off. With several bodies, whose each is, and `body` keeps to one |
 | `edges_list` | Stable names, curve type, length and ends, the length measured along the curve itself, a selection ready to use in a fillet or chamfer, and each end named as `up_to_vertex` takes it. `body` keeps to one |
+| `find` | Edges or faces by what they are, for trying a [query](FILE_FORMAT.md#queries) out before a feature keeps it: `{"edges": Q}` or `{"faces": F}`, with `count`, and `before`, a feature's id, for the model as that feature finds it. Gives `[{"select", "name", "body", "midpoint"}]` for edges and `[{"key", "name", "body", "center"}]` for faces, each whole one once, in the order of `edges_list` and `faces_list`. `[]` if nothing fits, and an error if it isn't as many as `count` says |
 | `export` | STEP, STL or the native format. Every body, or the one `body` names. STEP has each part's name, and its color if `part_colors` gives one |
 | `render` | A PNG: iso, front, back, left, right, top, bottom, four views at once, or any angle. Optional face labels, one tint per face, a color for each part, and highlighted faces and edges |
 | `sketch_solve`, `sketch_drag`, `sketch_regions`, `sketch_arrangement` | The sketch solver, without changing the document. `sketch_arrangement` lists every closed region with its id, and the curves that make none. With `"imprint": true` and a `context` on a face, the edges of that face close regions too: see [FILE_FORMAT.md](FILE_FORMAT.md#regions-with-the-edges-of-a-face). A sketch with [projected](FILE_FORMAT.md#projected-geometry) entities takes `"context": {"plane": placement, "position": n}`, `n` being where the sketch is or will go in the history, and they're put where the parts made by the features before `n` put them. `plane` defaults to XY and `position` to the end, and `plane` can be `{"on_plane": 4}`, a plane as a sketch's can |
@@ -132,6 +133,21 @@ measures quickly works out again for the parts where they can differ. An app tha
 ## Several bodies
 
 A body is a part, as in Onshape: one connected solid. A feature acts on all of them unless it lists `"bodies": ["f3.2"]`, and leaves alone any it doesn't reach. `"mode": "new_body"` makes parts that stay separate, and `import_step` with that mode makes one for each solid in the file. `transform`, `delete_bodies` and `boolean` are features too. `bodies_list` gives the names, and `render` tints each body differently unless told otherwise with `colors`, and takes `body` to show just one. `app_set` keeps data for an app with a feature or the document, without touching the model. See the format guide for the details.
+
+## Queries
+
+A feature can keep a question in place of picks, "the rims of all M3 holes on top", and look it up again at every rebuild: see [Queries](FILE_FORMAT.md#queries). `find` tries one out.
+With `before`, it looks where that feature would take edges or faces from, as the feature's own query would, or on everything there is if the feature takes none. If a feature
+before that one fails, `find` says so.
+
+`most` goes by an edge's lowest point along the direction, so the topmost edges are those that lie at the top, and an upright edge that only reaches it isn't among them. For faces
+it goes by the center in `faces_list`, and `largest` and `smallest` by the area there, each part measured by itself, as with `body`.
+
+A feature that fails because its query finds nothing, or not as many as `count` says, has a `query_fault` beside its `error` in what a rebuild reports:
+
+```json
+{"query": {"on": {"hole": "M3"}}, "found": 8, "expected": [4, 4], "which": [{"between": ["f2:end", "f3:bore.0"]}, "..."]}
+```
 
 ## Extrude ends
 

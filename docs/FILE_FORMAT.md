@@ -82,7 +82,7 @@ Common fields: `id`, `name`, `suppressed` (default false), `bodies` (default all
 | `hem` | `edges`, `kind` (`straight`, `rounded`, `teardrop` or `rolled`), `length` (not for `rolled`), `gap` (`straight` only, default the part's minimal gap, 0 to fold it shut), `bend_radius` (not for `straight`, default the part's), `degrees` (`teardrop`, default 225, and `rolled`, default 270), `alignment`, `flip`, `span`, `relief`, `corner_relief`, `corners` and [`bends`](#sheet-metal). See [Sheet metal](#sheet-metal) |
 | `tab` | `sketch`, whose regions are drawn on the plane of a sheet metal wall, and `relief` beside bends. See [Sheet metal](#sheet-metal) |
 | `bend` | `sketch`, holding one line on the plane of a sheet metal wall, `degrees` (default 90), `bend_radius` (default the part's), `position` (`center`, the default, or `start`), `moves` (`left`, the default, or `right`), `flip`, and [`bends`](#sheet-metal). See [Sheet metal](#sheet-metal) |
-| `convert` | `faces` of a part to keep, by name or [key](#face-keys), `bend_edges` between them as an [edge selection](#edge-selections), `thickness`, and `bend_radius`, `k_factor`, `minimal_gap`, `corner`, `flip`, `relief`, `corner_relief` and `bends`. Turns the part into sheet metal. See [Sheet metal](#sheet-metal) |
+| `convert` | `faces` of a part to keep, by name or [key](#face-keys) or by a [query](#queries), `bend_edges` between them as an [edge selection](#edge-selections), `thickness`, and `bend_radius`, `k_factor`, `minimal_gap`, `corner`, `flip`, `relief`, `corner_relief` and `bends`. Turns the part into sheet metal. See [Sheet metal](#sheet-metal) |
 | `join` | `edges`, one at the end of each of two sheet metal walls, `bend_radius` (default the part's) and `bends`. See [Sheet metal](#sheet-metal) |
 | `rip` | `sketch`, holding lines on the plane of a sheet metal wall, and `gap` (default the part's minimal gap). See [Sheet metal](#sheet-metal) |
 | `extrude` | `sketch`, `length`, `start` (default 0), `mode` (default `add`), and optionally `regions`, `faces`, `end`, `opposite` and `thin`: see [below](#extrude-regions-and-ends) and [Thin walls](#thin-walls) |
@@ -101,10 +101,10 @@ Common fields: `id`, `name`, `suppressed` (default false), `bodies` (default all
 | `transform` | `motion`, the `bodies` to move, and `copy` (default false), which leaves them and adds moved copies as new parts. `motion` is `{"type": "translate", "by": [x, y, z]}`, `{"type": "rotate", "point": [x, y, z], "axis": [x, y, z], "degrees": d}`, or with `axis` naming any [line](#planes) and no `point`: `{"type": "rotate", "axis": {"axis_of": "f4:side.0"}, "degrees": 90}`; `{"type": "frames", "from": placement, "to": placement}`; or `{"type": "scale", "factor": k, "point": p}`, the same in every direction about any [point](#planes) (default the origin), so 25.4 brings a part drawn in inches to millimetres. A scaled face keeps its name and its kind of surface. A factor from 1e-6 to 1e6 is allowed, and one that would take the part beyond 10 km or shrink an edge below 1e-6 mm is refused. Or `{"type": "stretch", "axis": [x, y, z], "point": p, "factor": k}`, or with `axis` naming any [line](#planes) and no `point`: stretched along that direction only, about the plane through the point square to it, which stays put, everything else going `k` times as far from it. Three stretches make any x, y and z scale. Every face keeps its name. A round face whose axis isn't along the stretch is no longer round, and becomes the free-form surface it exactly is; a face moved by an offset or a shell is refused, as stretched it's no longer a surface moved by a distance |
 | `delete_bodies` | The `bodies` to delete, which it has to name |
 | `boolean` | `operation`: `union`, `subtract` or `intersect`, `tools`: a list of bodies, solids or [sheets](#sheets), and `keep_tools` (default false). `subtract` cuts the tools from the `bodies`, its targets, which it has to name. The others take the `bodies` and `tools` together, and what's left has the first one's name. Bodies that don't meet are refused |
-| `delete_face` | `faces` (names or keys): those faces go, and their neighbours grow to close the gap. It takes holes, pockets, bosses, fillets, chamfers, rabbets, slots and corner notches, and refuses by name what it can't close. With `"leave_open": true` they just go, and what's left is a [sheet](#sheets) |
-| `thicken` | `faces` (names or keys), `thickness` (outward, or inward if negative), `mode` (default `add`). A solid between the faces and a copy moved along their normals. Near faces are this feature's `start`, far ones its `end`, and walls its `side.N`. Each keeps the face it came from in its key |
+| `delete_face` | `faces` (names or keys, or a [query](#queries)): those faces go, and their neighbours grow to close the gap. It takes holes, pockets, bosses, fillets, chamfers, rabbets, slots and corner notches, and refuses by name what it can't close. With `"leave_open": true` they just go, and what's left is a [sheet](#sheets) |
+| `thicken` | `faces` (names or keys, or a [query](#queries)), `thickness` (outward, or inward if negative), `mode` (default `add`). A solid between the faces and a copy moved along their normals. Near faces are this feature's `start`, far ones its `end`, and walls its `side.N`. Each keeps the face it came from in its key |
 | `fill` | `sketch`: a flat [sheet](#sheets) filling each of its regions, facing along the sketch's normal, named as this feature's end cap: `f3:end`. Optionally `regions`, as an extrude has them: see [below](#extrude-regions-and-ends) |
-| `copy_faces` | `faces` (names or keys): a copy of them as a sheet. What they're on stays as it is |
+| `copy_faces` | `faces` (names or keys, or a [query](#queries)): a copy of them as a sheet. What they're on stays as it is |
 | `sew` | `tolerance` (default 1e-6), and the `bodies` to join, by default every sheet. See [Sheets](#sheets) |
 | `rib` | `sketch`, holding open curves; `thickness`; `direction`, `parallel` (the default) or `normal`; `flip` (default false); `extend` (default true). A wall along each curve that runs until it meets the parts the rib acts on, and joins them: see [Ribs](#ribs) |
 | `hole` | Where: `sketch`, a constrained sketch, with `points` naming its points as constraints do (`"7"`, `"9.center"`), or without them every point in it; or `plane`, any [plane](#planes), with `points` as `[x, y]` in its coordinates; or `face`, a cylinder's, with `points` as `[along, degrees]`. What: `style` (`simple`, the default, `counterbore`, `countersink`, `spot_face` or `counterdrill`), `size` (`"M1.6"` to `"M36"`, or `{"metric": "screw_d"}` for one from an expression, `"#0"` to `"2"` in inches, `"1/4-20 UNC"`, `"1/4 NPT"`, `"G 1/4"`, `"Rp 1/4"`), `fit` (`close`, `normal` or `loose`), `tapped`, `diameter`, `cbore_diameter`, `cbore_depth`, `csink_diameter`, `csink_angle`, `tip_angle`. How deep: `end` (`blind`, the default, with `depth`, `through_all`, `up_to_next`, or `{"type": "up_to_face"}`, `up_to_part` or `up_to_vertex` as an extrude's). And `from_sketch` and `opposite` (both default false). Cuts a hole at each point, from the parts it acts on: see [Holes](#holes) |
@@ -114,8 +114,8 @@ Common fields: `id`, `name`, `suppressed` (default false), `bodies` (default all
 | `extend` | `edges` of a sheet's boundary, as a fillet picks them, and one of `distance`, `up_to_face` (a face's name or key, or any [plane](#planes)) or `up_to_part` (a part's name, a solid or a sheet). Moves them along the sheet's surface: out, or in if the distance is negative. Edges between two faces don't count, so a whole face can be picked. See [Sheets](#sheets) |
 | `mutual_trim` | `tool`, a sheet's name; `keep` and `keep_tool`, each `outside` (the default) or `inside`. Trims the sheet it acts on and the tool by each other and joins what's kept into one, under the first one's name. See [Sheets](#sheets) |
 | `offset` | `distance`: every face moves out, or in if negative. Sharp edges stay sharp. |
-| `shell` | `thickness`, `open` (face names, default none). An inner wall is named for this feature, with the slot of the face it follows: `f9:side.3` lies behind `f2:side.3`. |
-| `draft` | `faces` (names), `degrees`, and `neutral`: the plane where faces stay put, any [plane](#planes), whose normal is the pull, or a point on it, `[x, y, z]` (default the origin), with `pull` (default +z). A positive angle narrows the part along the pull, and widens a hole, so a negative one drafts the other way. Planes along the pull, cylinders on it, faces extruded from a curve along it, faces turned about it and free-form faces can be drafted; the last three become the ruled surface through their curve on the neutral plane, which they have to cross |
+| `shell` | `thickness`, `open` (face names or a [query](#queries), default none). An inner wall is named for this feature, with the slot of the face it follows: `f9:side.3` lies behind `f2:side.3`. |
+| `draft` | `faces` (names or a [query](#queries)), `degrees`, and `neutral`: the plane where faces stay put, any [plane](#planes), whose normal is the pull, or a point on it, `[x, y, z]` (default the origin), with `pull` (default +z). A positive angle narrows the part along the pull, and widens a hole, so a negative one drafts the other way. Planes along the pull, cylinders on it, faces extruded from a curve along it, faces turned about it and free-form faces can be drafted; the last three become the ruled surface through their curve on the neutral plane, which they have to cross |
 
 A file's text can be large: a 711-part assembly is 114 MB. An app that keeps a document between visits can keep the text
 apart from it. `document_show` with `"omit_texts_over": 100000` gives each such `text` as
@@ -446,6 +446,7 @@ Repeats make copies, each of which counts as its own region:
 | `{"parallel": [x, y, z]}` | Straight edges along a direction |
 | `{"radius": r}` | Circular edges of a radius |
 | `{"any": [...]}`, `{"both": [...]}` | Union and intersection of selections |
+| `{"query": Q, "count": [4, 4]}` | Whatever a question finds: see [Queries](#queries) |
 
 A place where two faces meet is a chain of edges on one curve, end to end, such as both halves of a rim, and a selection picks all of it.
 
@@ -455,6 +456,96 @@ if the names fit other places, `ends` or `nth` if even the keys do, and `near` o
 **A list of picks needs each one.** In `{"any": [...]}`, a pick that names something, `between`, `on_face` or `near`, and picks nothing now
 makes the feature refuse, naming the pick, rather than leaving that edge out without saying so. A query that asks for whatever fits,
 `radius`, `parallel` or `in_box`, may pick nothing. A selection on its own that picks nothing is refused, as before.
+
+## Queries
+
+Edges and faces can be asked for by what they are, and not by name: "the top edges of the lid", "the walls of all M3 holes". The document keeps the
+question, and the kernel answers it at every rebuild, in the model as the feature finds it. Any [edge selection](#edge-selections) can be one:
+
+```json
+{"id": 7, "type": "chamfer", "edges": {"query": {"both": [{"on": {"hole": "M3"}}, {"on": {"face": "f2:end"}}]}, "count": [4, 4]}, "distance": 0.5}
+```
+
+And so can the list of faces that a feature works on, `open` of a `shell` and `faces` of a `draft`, `delete_face`, `thicken`, `copy_faces`, `extrude` and `convert`:
+
+```json
+{"id": 8, "type": "shell", "open": {"faces": {"most": [0, 0, 1], "of": {"facing": [0, 0, 1]}}, "count": [1, 1]}, "thickness": 2}
+```
+
+`count` can be left out. It's the fewest and the most the query may find, from 1 up. The `find` tool tries a query out.
+
+**Edges,** after `"query"`. `Q` is another of these, and `F` one for faces.
+
+| Form | Finds |
+|---|---|
+| `"all"` | Every edge |
+| `{"between": [a, b]}`, `{"on_face": a}`, `{"near": p, "tolerance": d}`, `{"in_box": [p, q]}`, `{"parallel": d}`, `{"radius": r}` | As in an [edge selection](#edge-selections). A name whose face has gone finds nothing here |
+| `{"on": F}` | Edges of any of these faces |
+| `{"between": [F, F]}` | Edges between one of the first faces and one of the second. A face's name can stand for either |
+| `{"curve": "line"}` | By the curve `edges_list` gives: `line`, `circle`, `ellipse`, `traced` or `spline` |
+| `{"length": x}` | Edges this long, to 0.0001 mm |
+| `{"convex": true}` | Edges with less than half a turn of material round them, as a box's are. With `false`, the inside corners. One that faces go smoothly over, to within 0.06 degrees, is neither, and nor is a sheet's boundary |
+| `{"made_by": 6}` | Edges of the faces feature 6 made |
+| `{"body": "f6"}` | Edges of this [part](#bodies) |
+| `{"most": [0, 0, 1], "of": Q}` | Of these edges, those furthest along a direction, **each by its lowest point along it** |
+| `{"longest": Q}`, `{"shortest": Q}` | Of these edges, by the length in `edges_list` |
+| `{"tangent_to": Q}` | These edges, and those that carry on smoothly from them, as a fillet's `propagate` follows them |
+| `{"not": Q}`, `{"any": [Q, ...]}`, `{"both": [Q, ...]}` | All but these, those in any, and those in every one |
+
+**Faces,** after `"faces"`, and wherever an edge query has `F`:
+
+| Form | Finds |
+|---|---|
+| `"all"` | Every face |
+| `{"face": "f6:end"}` | By name or [key](#face-keys) |
+| `{"surface": "plane"}` | By the surface `faces_list` gives: `plane`, `cylinder`, `cone`, `sphere`, `torus`, `extrusion`, `revolution` or `free-form` |
+| `{"radius": x}` | Cylinders, spheres and cones, by the radius `faces_list` gives |
+| `{"facing": [x, y, z]}` | Flat faces that face this way, out of the part |
+| `{"hole": "M3"}` | The bores of the holes of a size, whatever [hole](#holes) features made them. `{"hole": {"metric": "screw_d"}}` follows a parameter |
+| `{"made_by": 6}` | The faces feature 6 made |
+| `{"body": "f6"}` | Faces of this part |
+| `{"touching": F}` | Faces that share an edge with any of these, without these |
+| `{"most": [0, 0, 1], "of": F}` | Of these faces, those furthest along a direction, **each by the center `faces_list` gives** |
+| `{"largest": F}`, `{"smallest": F}` | Of these faces, by the area `faces_list` gives |
+| `{"not": F}`, `{"any": [F, ...]}`, `{"both": [F, ...]}` | As for edges |
+
+Every number can be an expression over parameters. A direction can have any length.
+
+- **The topmost edges are those that lie at the top.** `most` for edges goes by each edge's lowest point along the direction, exactly, along curves too. So
+  an upright edge that only reaches the top isn't among them, though its upper end is as high as any. `{"most": [0, 0, 1], "of": "all"}` on a box
+  finds the four edges round its top face. To get the upright ones, ask for them: `{"parallel": [0, 0, 1]}`.
+- **Ties are all taken:** whatever is within 0.0001 mm of the best, or 0.0001 mm² for areas.
+- **A round rim or face the kernel keeps in two halves is one,** for `count` too. A form that goes by something the halves differ in finds the whole if
+  it finds either: `length`, `longest` and `shortest` go by the lengths `edges_list` shows, which for a whole rim are its halves', and
+  `largest` and `smallest` by the areas of the halves. The lines where such halves meet, which `edges_list` has as well, are never found.
+- **`made_by`** goes by names: the faces called `f6:...`, wherever patterns and mirrors have copied them. For a pattern or a mirror, it's the copies it made and not
+  what it copied. So with a hole `f2` that `f3` patterns, `{"made_by": 2}` finds all of them, `{"made_by": 3}` the copies, and
+  `{"both": [{"made_by": 2}, {"not": {"made_by": 3}}]}` the first one. A face keeps its name when a later feature cuts it, and a fillet's faces are the fillet's.
+- **`hole`** goes by the feature's `size`, not by what the bore measures, and finds the wall at the hole's own diameter: not a counterbore, countersink, drill point or floor.
+  A clearance hole and a tapped one of a size both have it, and so do copies. `1/4` finds holes of either thread, and
+  `1/4-28` only of that one. A hole given by `diameter` alone has no size.
+- **Where a query looks** is where its feature could take edges or faces from. With `bodies`, that's those. Without:
+
+  | Feature | Looks on |
+  |---|---|
+  | `fillet`, `chamfer` | Edges between two faces, on solids, and on sheets if it finds none there |
+  | `draft`, `delete_face` | Solids, and sheets if it finds none there |
+  | `shell`, `convert` | Solids. `bend_edges` looks on the part whose faces are kept |
+  | `flange`, `hem`, `join` | Sheet metal parts |
+  | `extend` | The boundaries of sheets |
+  | `thicken`, `copy_faces` | All parts and sheets |
+
+  An extrude's `faces`, a sweep's path, and lines, axes, planes and projected edges come from everything there is, whatever `bodies` says. So `{"most": [0, 0, 1], "of": "all"}` is the
+  top of the tallest part, and with `{"both": [..., {"body": "f2"}]}` inside `of` the top of that one.
+- **A query that finds nothing fails its feature,** and so does a number outside `count`. The error says what it finds, and for nothing, which parts of a `both` find
+  nothing by themselves. The step has the same as data beside its `error`:
+  `"query_fault": {"query": Q, "found": 5, "expected": [4, 4], "which": [...], "empty": [...]}`, with a selection for each edge in `which`, or a key for each face, up to 200,
+  `expected` only if there's a `count`, and `empty`, the parts of a `both` that find nothing, only if there are any.
+- **It names what it names.** A feature in `made_by`, `body` or a face's name has to come before, and can't be deleted while the query names it. If it's
+  suppressed, the query finds none of its faces. A `hole` names no feature.
+- **In place of a list, a query is one entry.** Walls an extrude makes from faces a query finds are all `f9:wall.0`, told apart by their keys.
+- **In a list of edges,** `{"any": [...]}` outside a query, a query can stand beside picks, as for a `join`, whose edges go in the order listed. Each has to find something.
+- **At most** 32 deep and 1000 parts.
 
 ## Bodies
 
@@ -526,7 +617,7 @@ A wall swept from an edge follows no curve of the sketch, so it's named by the e
 
 ### Extruding faces
 
-**`faces`** takes flat faces of parts, by name or [key](#face-keys), as Onshape's extrude takes faces as well as sketch regions. It can be on its own, with no `sketch`, or with `regions` or a `sketch`, whose regions go as they always did. Each face goes along its own outward normal, holes and all, so the top of a block goes up and its side goes sideways. `start`, `end` and `opposite` work as they do for a sketch, with the face where the sketch would be: `"opposite": true` and `"mode": "remove"` cut into the part.
+**`faces`** takes flat faces of parts, by name or [key](#face-keys), as Onshape's extrude takes faces as well as sketch regions. It can be on its own, with no `sketch`, or with `regions` or a `sketch`, whose regions go as they always did. Each face goes along its own outward normal, holes and all, so the top of a block goes up and its side goes sideways. `start`, `end` and `opposite` work as they do for a sketch, with the face where the sketch would be: `"opposite": true` and `"mode": "remove"` cut into the part. `faces` can be a [query](#queries) too: `{"faces": {"facing": [0, 0, 1]}}`.
 
 ```json
 { "id": 6, "type": "extrude", "faces": ["f2:end", "f3:side.1"], "length": 5, "mode": "add" }
