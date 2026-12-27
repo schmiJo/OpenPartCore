@@ -256,3 +256,53 @@ fn walls_at_a_fold_whose_straight_foot_is_in_two_pieces() {
         }
     }
 }
+
+/// A box 10 by 30 by 20 with one long edge rounded by `r`, and a cylinder of radius 20 cut 4 deep into its end. The face the
+/// cylinder leaves has a traced edge where it meets the fillet, with steps of very different lengths. Its number comes along.
+fn cut_through_a_fillet(r: f64) -> (Body, usize) {
+    let block = box_solid(&Frame::WORLD, 10.0, 30.0, 20.0, 1).unwrap();
+    let edge = (0..block.edges.len()).find(|&i| block.edges[i].curve.closest(v3(0.0, 15.0, 20.0), block.edges[i].t0, block.edges[i].t1).1 < 1e-9).unwrap();
+    let round = fillet(&block, &[edge], r, 2).unwrap();
+    let tool = cylinder(&Frame { origin: v3(-1.0, -16.0, 10.0), x: Vec3::Y, y: Vec3::Z, z: Vec3::X }, 20.0, 12.0, 3).unwrap();
+    let cut = subtract(&round, &tool).unwrap();
+    let face = cut.faces.iter().position(|f| f.tag.feature == 3).unwrap();
+    (cut, face)
+}
+
+/// The area of that face, added up over strips along X: they're 10 long but for what the fillet takes at the top.
+fn area_beside_a_fillet(r: f64) -> f64 {
+    let top = (10.0f64 / 20.0).asin();
+    let bend = ((10.0 - r) / 20.0f64).asin();
+    // `s` goes over the rounded part so that the square root at its end does no harm.
+    let n = 200_000;
+    let rounded: f64 = (0..n)
+        .map(|i| {
+            let s = (i as f64 + 0.5) / n as f64;
+            let a = top - (top - bend) * s * s;
+            let up = 20.0 * a.sin() - (10.0 - r);
+            (10.0 - r + (r * r - up * up).max(0.0).sqrt()) * 20.0 * (top - bend) * 2.0 * s / n as f64
+        })
+        .sum();
+    rounded + 10.0 * 20.0 * (bend + top)
+}
+
+#[test]
+fn a_face_beside_a_fillet() {
+    for r in [1.0, 3.0] {
+        let (cut, face) = cut_through_a_fillet(r);
+        let area = area_beside_a_fillet(r);
+        for t in [2.0f64, 0.1, -1.0] {
+            let wall = thicken(&cut, &[face], t, 9).unwrap();
+            validate(&wall).unwrap();
+            // Outward is toward the axis, as the face curves inward.
+            close(volume(&wall), area * t.abs() * (1.0 - t / 40.0), 1e-5, &format!("beside a fillet of {r}, {t} thick"));
+        }
+        // A sheet of it that's moved has the same walls round it, and stays a piece of a cylinder.
+        let sheet = sheet_from_faces(&cut, &[face]).unwrap();
+        for d in [2.0, -1.0] {
+            let moved = offset_sheet(&sheet, d).unwrap();
+            validate(&moved).unwrap();
+            close(mass_properties(&moved).area, area * (1.0 - d / 20.0), 1e-5, &format!("a sheet beside a fillet of {r}, moved by {d}"));
+        }
+    }
+}

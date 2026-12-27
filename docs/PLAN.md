@@ -64,6 +64,7 @@ progress happens on the `next` branch in `.worktrees/next`, so the main working 
 
 | Commit | Change | What to do |
 |---|---|---|
+| Walls along a traced edge | Nothing breaking. `thicken`, a moved sheet, an extended one and a cut with one no longer refuse a face for a traced edge with uneven samples, such as one beside a fillet. What built before is the same to the bit |
 | A point on a spline | Nothing breaking in the format. `coincident` takes a point and a whole spline, drawn or projected from a part, which was refused with "a point on spline 4 isn't available yet". It takes one freedom, slides along the curve when dragged and stops at its ends. A spline's own points on itself are refused. Sketches without it solve and drag as before, bit for bit. In Rust, `SplineShape::nearest` and `fuzz::Category::OnSplines` are new | Older readers load such a sketch and refuse to solve it. Code that matches every `Category` needs the new one |
 | Fillets on part of an edge | Nothing breaking in the format. A `fillet` can have `part`. Documents without it load, save and build as before. In Rust, `Op` has a new variant `FilletPart`, and the kernel `fillet_part`, `Part` and `Place` | Match on `Op::FilletPart` where every variant is matched |
 | Fillets by their width | Nothing breaking in the format. A `fillet` can have `width` in place of `radius`. Documents with a radius load, save and build as before. In Rust, `Op` has a new variant `FilletWidth`, and the kernel `fillet_width` and `fillet_sheet_width` | Match on `Op::FilletWidth` where every variant is matched |

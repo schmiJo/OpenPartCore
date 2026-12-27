@@ -116,6 +116,16 @@ pub(crate) fn ruled(t0: f64, t1: f64, breaks: &[f64], from: &dyn Fn(f64) -> Vec3
     }
 }
 
+/// The samples of a traced curve between `t0` and `t1`. Its parameter goes up by one at each, however far apart they are, so its
+/// speed jumps there, and a cubic fitted across them swings about, back over itself where a short step is next to a long one.
+/// Stopping at them is only for where fitting without has failed, as whatever builds without is to stay as it is.
+pub(crate) fn sample_breaks(c: &Curve, t0: f64, t1: f64) -> Vec<f64> {
+    match c {
+        Curve::Sampled(_) => (t0.floor() as i64 + 1..t1.ceil() as i64).map(|k| k as f64).collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// Where an edge goes, moved `d` along the normals `n`.
 pub(crate) fn lift(edge: &Edge, n: &dyn Fn(Vec3) -> Vec3, d: f64, outward: Vec3) -> Result<Lifted> {
     let same = 1e-9;
@@ -164,7 +174,10 @@ pub(crate) fn lift(edge: &Edge, n: &dyn Fn(Vec3) -> Vec3, d: f64, outward: Vec3)
         let p = edge.curve.eval(t);
         p + n(p) * d
     };
-    let patch = Arc::new(ruled(edge.t0, edge.t1, &breaks, &from, &to)?);
+    let patch = Arc::new(ruled(edge.t0, edge.t1, &breaks, &from, &to).or_else(|why| match sample_breaks(&edge.curve, edge.t0, edge.t1) {
+        at if at.is_empty() => Err(why),
+        at => ruled(edge.t0, edge.t1, &at, &from, &to),
+    })?);
     let top = patch.iso_curve(1.0, true)?;
     let (a, b) = top.domain();
     Ok(Lifted { top: (Curve::Spline(Arc::new(top)), a, b), wall: Wall::Fitted(patch) })
