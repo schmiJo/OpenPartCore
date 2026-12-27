@@ -5,7 +5,7 @@
   "a4_vise": {"state": "whole", "volume": 195682.30016469245, "volume_from": "occt", "trouble": []},
   "a5_line_shaft": {"state": "whole", "volume": 114265.48245743668, "volume_from": "occt", "trouble": []},
   "p01_l_bracket": {"state": "whole", "volume": 36509.47361151931, "volume_from": "occt", "trouble": []},
-  "p02_gusset_bracket": {"state": "whole", "volume": 76326.61033043367, "volume_from": "occt", "trouble": []},
+  "p02_gusset_bracket": {"state": "whole", "volume": 76226.17664403995, "volume_from": "occt", "trouble": []},
   "p03_u_channel": {"state": "whole", "volume": 29398.831611916932, "volume_from": "occt", "trouble": []},
   "p04_shelf_bracket": {"state": "whole", "volume": 59486.03287586065, "volume_from": "occt", "trouble": []},
   "p05_motor_mount": {"state": "whole", "volume": 11817.239037198673, "volume_from": "occt", "trouble": []},
