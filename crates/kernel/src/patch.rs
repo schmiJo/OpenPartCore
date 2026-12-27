@@ -19,7 +19,7 @@ use crate::error::{Error, Result};
 use crate::math::*;
 use crate::measuring::Measuring;
 use crate::spline::{basis_functions, box_distance, find_knot_span, Hom, Spline, MAX_DEGREE};
-use std::cell::Cell as ThreadCell;
+use std::cell::{Cell as ThreadCell, RefCell};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak};
 
@@ -84,6 +84,32 @@ impl<T: Midpoint> Grid<T> {
     }
 }
 
+/// How many rows of a grid are worked on side by side. Each one's numbers come out as they would by itself.
+const AT_ONCE: usize = 4;
+
+/// The rows' numbers side by side: all the first ones, then all the second ones.
+fn side_by_side(rows: &[f64], out: &mut [[f64; AT_ONCE]]) {
+    for (lane, row) in rows.chunks_exact(out.len()).enumerate() {
+        for (x, out) in row.iter().zip(out.iter_mut()) {
+            out[lane] = *x;
+        }
+    }
+}
+
+fn halfway(a: [f64; AT_ONCE], b: [f64; AT_ONCE]) -> [f64; AT_ONCE] {
+    std::array::from_fn(|i| (a[i] + b[i]) / 2.0)
+}
+
+/// The value of a polynomial in the middle, from its coefficients, which are used up.
+fn middle_of(line: &mut [f64]) -> f64 {
+    for level in (1..line.len()).rev() {
+        for k in 0..level {
+            line[k] = (line[k] + line[k + 1]) / 2.0;
+        }
+    }
+    line[0]
+}
+
 /// A grid of coefficients held somewhere else.
 #[derive(Clone, Copy)]
 struct View<'a> {
@@ -101,24 +127,20 @@ impl Grid<f64> {
 impl View<'_> {
     /// The value at the middle of the box.
     fn center_value(&self) -> f64 {
-        let (r, c) = (self.r, self.c);
-        let (mut line, mut work) = ([0.0; MOST_LINES], [0.0; MOST_LINES]);
-        let (line, work) = (&mut line[..r], &mut work[..c]);
-        for (i, out) in line.iter_mut().enumerate() {
-            work.copy_from_slice(&self.a[i * c..(i + 1) * c]);
+        let c = self.c;
+        let mut middles = [0.0; MOST_LINES];
+        for (rows, out) in self.a.chunks(AT_ONCE * c).zip(middles.chunks_mut(AT_ONCE)) {
+            let mut work = [[0.0; AT_ONCE]; MOST_LINES];
+            let work = &mut work[..c];
+            side_by_side(rows, work);
             for level in (1..c).rev() {
                 for k in 0..level {
-                    work[k] = (work[k] + work[k + 1]) / 2.0;
+                    work[k] = halfway(work[k], work[k + 1]);
                 }
             }
-            *out = work[0];
+            out.copy_from_slice(&work[0][..out.len()]);
         }
-        for level in (1..r).rev() {
-            for k in 0..level {
-                line[k] = (line[k] + line[k + 1]) / 2.0;
-            }
-        }
-        line[0]
+        middle_of(&mut middles[..self.r])
     }
 
     fn one_sign(&self) -> bool {
@@ -171,7 +193,8 @@ impl Slopes {
     /// Krawczyk's test: every common root in the box lies in an image of the box worked out from its center,
     /// so an image that misses the box proves there's no root in it. A box right beside the answer gets
     /// settled here in one step, where cutting it up would take many.
-    fn no_root(&self, gs: View, gt: View) -> bool {
+    /// The two values at the center are asked for only if the ranges alone leave it open.
+    fn no_root(&self, center: impl FnOnce() -> (f64, f64)) -> bool {
         let mid = |r: (f64, f64)| (r.0 + r.1) / 2.0;
         let rad = |r: (f64, f64)| (r.1 - r.0) / 2.0;
         let (ma, mb, mc, md) = (mid(self.a), mid(self.b), mid(self.c), mid(self.d));
@@ -180,7 +203,7 @@ impl Slopes {
             return false;
         }
         let (y11, y12, y21, y22) = (md / det, -mb / det, -mc / det, ma / det);
-        let (fs, ft) = (gs.center_value(), gt.center_value());
+        let (fs, ft) = center();
         let (cx, cy) = (0.5 - (y11 * fs + y12 * ft), 0.5 - (y21 * fs + y22 * ft));
         let (ra, rb, rc, rd) = (rad(self.a), rad(self.b), rad(self.c), rad(self.d));
         // The box's half width is a half in each direction.
@@ -377,13 +400,20 @@ const MOST_LINES: usize = 3 * MAX_DEGREE + 1;
 /// the grid's place and the second goes in `right`.
 fn halve(grid: &mut [f64], right: &mut [f64], (r, c): (usize, usize), along_t: bool) {
     if along_t {
-        for (left, right) in grid.chunks_exact_mut(c).zip(right.chunks_exact_mut(c)) {
-            right.copy_from_slice(left);
+        for (left, right) in grid.chunks_mut(AT_ONCE * c).zip(right.chunks_mut(AT_ONCE * c)) {
+            let (mut first, mut second) = ([[0.0; AT_ONCE]; MOST_LINES], [[0.0; AT_ONCE]; MOST_LINES]);
+            let (first, second) = (&mut first[..c], &mut second[..c]);
+            side_by_side(left, second);
             // Each round gives one more of the first half's coefficients, and leaves one more of the second half's in place.
             for level in 0..c {
-                left[level] = right[0];
+                first[level] = second[0];
                 for i in 0..c - 1 - level {
-                    right[i] = (right[i] + right[i + 1]) / 2.0;
+                    second[i] = halfway(second[i], second[i + 1]);
+                }
+            }
+            for (lane, (left, right)) in left.chunks_exact_mut(c).zip(right.chunks_exact_mut(c)).enumerate() {
+                for i in 0..c {
+                    (left[i], right[i]) = (first[i][lane], second[i][lane]);
                 }
             }
         }
@@ -399,6 +429,15 @@ fn halve(grid: &mut [f64], right: &mut [f64], (r, c): (usize, usize), along_t: b
             }
         }
     }
+}
+
+/// The value at the center of a grid that's been halved in `t`, from the first half: its rows end in the middle.
+fn middle_at_end(first_half: &[f64], (r, c): (usize, usize)) -> f64 {
+    let mut middles = [0.0; MOST_LINES];
+    for (row, out) in first_half.chunks_exact(c).zip(&mut middles) {
+        *out = row[c - 1];
+    }
+    middle_of(&mut middles[..r])
 }
 
 /// Weights for multiplying Bernstein polynomials of degrees `a` and `b`.
@@ -924,6 +963,48 @@ pub struct PatchFoot {
 thread_local! {
     /// The last answer, since one point usually gets its distance and then its normal.
     static LAST: ThreadCell<Option<(u64, [u64; 3], PatchFoot)>> = const { ThreadCell::new(None) };
+    static FEET: RefCell<Feet> = const { RefCell::new(Feet { places: Vec::new(), put: 0 }) };
+}
+
+/// What searches have found, each in the one place its patch and point come to, where it stays until another takes it. A
+/// search goes by nothing but the patch and the point, so an old answer is the same as a new one, to the last bit. Building
+/// asks about the same points many times over: a step toward two surfaces asks each for a distance and then for a normal,
+/// and a check of what was built asks about the points it was built from.
+struct Feet {
+    places: Vec<Option<(u64, [u64; 3], PatchFoot)>>,
+    /// How many were put in since there were last made more places.
+    put: usize,
+}
+
+impl Feet {
+    /// How many places there are to begin with, and at most, which takes about 2 MB. Most threads only ask a little.
+    const FEW: usize = 64;
+    const MANY: usize = 1 << 14;
+
+    fn place(&self, id: u64, at: [u64; 3]) -> usize {
+        let mixed = at.iter().fold(id, |h, x| (h.rotate_left(23) ^ x).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        (mixed ^ mixed >> 32) as usize & self.places.len().wrapping_sub(1)
+    }
+
+    fn get(&self, id: u64, at: [u64; 3]) -> Option<PatchFoot> {
+        let (i, p, foot) = self.places.get(self.place(id, at))?.as_ref()?;
+        (*i == id && *p == at).then_some(*foot)
+    }
+
+    fn put(&mut self, id: u64, at: [u64; 3], foot: PatchFoot) {
+        if self.places.is_empty() || self.put > self.places.len() && self.places.len() < Feet::MANY {
+            let more = (self.places.len() * 4).clamp(Feet::FEW, Feet::MANY);
+            let old = std::mem::replace(&mut self.places, vec![None; more]);
+            self.put = 0;
+            for x in old.into_iter().flatten() {
+                let k = self.place(x.0, x.1);
+                self.places[k] = Some(x);
+            }
+        }
+        self.put += 1;
+        let k = self.place(id, at);
+        self.places[k] = Some((id, at, foot));
+    }
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -1649,8 +1730,12 @@ impl Patch {
                 return foot;
             }
         }
-        let foot = self.search(p);
-        let foot = if self.offset == 0.0 { foot } else { self.moved_foot(p, foot) };
+        let foot = FEET.with(|f| f.borrow().get(self.id, key)).unwrap_or_else(|| {
+            let foot = self.search(p);
+            let foot = if self.offset == 0.0 { foot } else { self.moved_foot(p, foot) };
+            FEET.with(|f| f.borrow_mut().put(self.id, key, foot));
+            foot
+        });
         LAST.with(|c| c.set(Some((self.id, key, foot))));
         foot
     }
@@ -1917,7 +2002,20 @@ impl Patch {
             }
             *budget -= 1;
             let slopes = Slopes::of(gs, gt);
-            if slopes.no_root(gs, gt) {
+            // If it's to be halved, it's the way that moves the surface further.
+            let across_s = cell.speed.0 * (s1 - s0) >= cell.speed.1 * (t1 - t0);
+            // Halving it in `t` finds each row's middle on the way, which is most of what its value at the center takes, and
+            // hardly any box is settled by that value. So it's halved first then.
+            let nowhere = if across_s {
+                slopes.no_root(|| (gs.center_value(), gt.center_value()))
+            } else {
+                coefficients.resize(start + 2 * both, 0.0);
+                let (lower, upper) = coefficients[start..].split_at_mut(both);
+                halve(&mut lower[..first], &mut upper[..first], shapes.0, true);
+                halve(&mut lower[first..], &mut upper[first..], shapes.1, true);
+                slopes.no_root(|| (middle_at_end(&lower[..first], shapes.0), middle_at_end(&lower[first..], shapes.1)))
+            };
+            if nowhere {
                 continue;
             }
             // At most one root in here. If Newton finds one in the box, that's it.
@@ -1936,13 +2034,11 @@ impl Patch {
                 *proven = proven.min(d - reach);
                 continue;
             }
-            // Halve the side that moves the surface further.
-            let across_s = cell.speed.0 * (s1 - s0) >= cell.speed.1 * (t1 - t0);
-            coefficients.resize(start + 2 * both, 0.0);
-            let (lower, upper) = coefficients[start..].split_at_mut(both);
-            halve(&mut lower[..first], &mut upper[..first], shapes.0, !across_s);
-            halve(&mut lower[first..], &mut upper[first..], shapes.1, !across_s);
             if across_s {
+                coefficients.resize(start + 2 * both, 0.0);
+                let (lower, upper) = coefficients[start..].split_at_mut(both);
+                halve(&mut lower[..first], &mut upper[..first], shapes.0, false);
+                halve(&mut lower[first..], &mut upper[first..], shapes.1, false);
                 boxes.push((s0, s, t0, t1, depth + 1));
                 boxes.push((s, s1, t0, t1, depth + 1));
             } else {
@@ -2293,7 +2389,7 @@ impl Patch {
                     continue;
                 }
                 let slopes = Slopes::of(g1.view(), g2.view());
-                if slopes.no_root(g1.view(), g2.view()) {
+                if slopes.no_root(|| (g1.view().center_value(), g2.view().center_value())) {
                     continue;
                 }
                 if slopes.regular() {
@@ -3107,6 +3203,62 @@ mod tests {
                     std::thread::yield_now();
                 }
             });
+        }
+    }
+
+    /// An answer that's kept is the one a search gives, to the last bit, also once others have taken its place, on patches one
+    /// after another and on one that's moved off itself.
+    #[test]
+    fn kept_feet_are_what_a_search_finds() {
+        let bits = |f: PatchFoot| [f.u, f.v, f.at.x, f.at.y, f.at.z, f.distance].map(f64::to_bits);
+        let patches = [wavy(), wavy_rational(), wavy().moved_by(0.7).unwrap()];
+        // More than there's room for, so that some push others out.
+        let points: Vec<Vec3> = (0..Feet::MANY / 2).map(|k| k as f64).map(|k| v3((k * 7.3) % 44.0 - 2.0, (k * 3.7) % 36.0 - 2.0, (k * 1.9) % 24.0 - 12.0)).collect();
+        let found: Vec<_> = patches.iter().flat_map(|p| points.iter().map(|&q| bits(p.foot(q)))).collect();
+        let mut kept = 0;
+        for (i, p) in patches.iter().enumerate() {
+            for (k, &q) in points.iter().enumerate().step_by(7) {
+                let key = [q.x.to_bits(), q.y.to_bits(), q.z.to_bits()];
+                kept += usize::from(FEET.with(|f| f.borrow().get(p.id, key)).is_some());
+                let plain = p.search(q);
+                let plain = if p.offset == 0.0 { plain } else { p.moved_foot(q, plain) };
+                assert!(bits(p.foot(q)) == bits(plain) && found[i * points.len() + k] == bits(plain), "patch {i} at {q:?}");
+            }
+        }
+        assert!(kept > 100, "{kept}");
+        // A foot another way gave is for the very next question only, and isn't kept as a search's.
+        let (p, q) = (&patches[0], points[0]);
+        let own = p.foot(q);
+        p.remember(q, PatchFoot { u: own.u + 0.25, ..own });
+        p.foot(points[1]);
+        assert_eq!(bits(p.foot(q)), bits(own));
+    }
+
+    /// Grids worked on several rows at once come out as they do number by number, to the last bit.
+    #[test]
+    fn grids_come_out_the_same_a_row_at_a_time() {
+        for r in 1..=MOST_LINES {
+            for c in 1..=MOST_LINES {
+                let a: Vec<f64> = (0..r * c).map(|k| ((k * 7919 + r * 31 + c) as f64).sin() * 10f64.powi((k % 9) as i32 - 4)).collect();
+                let middle = |list: &[f64]| {
+                    let mut w = list.to_vec();
+                    while w.len() > 1 {
+                        w = w.windows(2).map(|x| (x[0] + x[1]) / 2.0).collect();
+                    }
+                    w[0]
+                };
+                let want = middle(&a.chunks(c).map(middle).collect::<Vec<_>>());
+                assert_eq!(View { r, c, a: &a }.center_value().to_bits(), want.to_bits(), "{r} by {c}");
+                let (mut left, mut right) = (a.clone(), vec![0.0; a.len()]);
+                halve(&mut left, &mut right, (r, c), true);
+                assert_eq!(middle_at_end(&left, (r, c)).to_bits(), want.to_bits(), "{r} by {c}");
+                for (i, row) in a.chunks(c).enumerate() {
+                    for k in 0..c {
+                        assert_eq!(left[i * c + k].to_bits(), middle(&row[..=k]).to_bits());
+                        assert_eq!(right[i * c + k].to_bits(), middle(&row[k..]).to_bits());
+                    }
+                }
+            }
         }
     }
 

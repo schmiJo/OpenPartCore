@@ -18,7 +18,7 @@ use coreshape_document::*;
 use coreshape_render::{render, render_four, Colors, Options, View};
 use coreshape_sketch as sk;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 const GUIDE: &str = include_str!("../../../docs/FILE_FORMAT.md");
 
@@ -95,20 +95,21 @@ fn omit_texts(v: &mut Value, limit: usize) {
 const TOOLS: &[(&str, &str, &str, &str)] = &[
     ("format_guide", "The fields of every feature, constraint and edge selection. Read this once before adding features.", "{}", "[]"),
     ("document_new", "Starts an empty document, replacing the one open now.", "{}", "[]"),
-    ("document_open", "Opens a .coreshape file under the server's root folder, or from text. A feature's text left out by document_show comes back through blobs.", r#"{"path": {"type": "string"}, "text": {"type": "string", "description": "The file's contents, in place of a path."}, "blobs": {"type": "object", "description": "Texts the file gives as {\"bytes\": n, \"sha256\": \"...\"}, each under its SHA-256 in hex."}}"#, "[]"),
+    ("document_open", "Opens a .coreshape file under the server's root folder, or from text. A feature's text left out by document_show comes back through blobs.", r#"{"path": {"type": "string"}, "text": {"type": "string", "description": "The file's contents, in place of a path."}, "blobs": {"type": "object", "description": "Texts the file gives as {\"bytes\": n, \"sha256\": \"...\"}, each under its SHA-256 in hex."}, "mass": {"type": "boolean", "description": "False leaves out every volume and area, and doesn't work them out: mass_properties gives them afterwards. True unless given."}}"#, "[]"),
     ("document_save", "Saves the document as a .coreshape file under the server's root folder.", r#"{"path": {"type": "string"}}"#, r#"["path"]"#),
     ("document_show", "The whole document as JSON, in the file format. With omit_texts_over, a feature's text longer than that many bytes, such as an imported STEP file's, is given as {\"bytes\": n, \"sha256\": \"...\"}, for document_open to take back through blobs.", r#"{"omit_texts_over": {"type": "integer", "description": "Bytes."}}"#, "[]"),
     ("parameter_set", "Creates or changes a named parameter, then rebuilds. The value is a number or an expression over other parameters. Several go in values instead, all of them set or none, with one rebuild.", r#"{"name": {"type": "string"}, "value": {"type": ["number", "string"]}, "values": {"type": "object", "description": "Several, in place of name and value: {\"width\": 12, \"depth\": \"width * 2\"}. They can use each other, in any order."}}"#, "[]"),
     ("parameter_remove", "Removes a parameter nothing uses.", r#"{"name": {"type": "string"}}"#, r#"["name"]"#),
     ("feature_add", "Adds a feature, then rebuilds. Gives its permanent id and what the rebuild did. See format_guide for the fields. An extrude, revolve, sweep, helix, fill or sheet_metal can take single regions of sketches in \"regions\", by the ids sketch_arrangement gives, those it gives with \"imprint\" as {\"sketch\": 4, \"region\": \"r...\", \"imprint\": true}, or by a point in each, {\"sketch\": 4, \"inside\": [12, 4]}, and a sweep's path some of a sketch's curves, {\"sketch\": 5, \"curves\": [3, 7]}. With several bodies it acts on all of them unless the feature lists \"bodies\", like [\"f3.2\"], and it leaves alone any it doesn't reach. The mode new_body makes bodies of their own, so that parts can touch or overlap. On sheets, open surfaces, extend moves boundary edges by a distance or up to a face or part, mutual_trim cuts two by each other and joins them, and delete_face takes leave_open.", r#"{"feature": {"type": "object", "description": "A feature, without id: {\"type\": \"extrude\", \"sketch\": 1, \"length\": 10}."}, "name": {"type": "string"}, "position": {"type": "integer", "description": "Where in the history. The end, if left out."}, "id": {"type": "integer", "description": "Puts a deleted feature back under the id it had, as an undo does, so that what names it still does. Refused if a feature has it. What the feature built comes back with it, if nothing it depends on has changed. A new id, if left out."}}"#, r#"["feature"]"#),
-    ("feature_edit", "Replaces what a feature does, keeping its id, name and position, then rebuilds. It keeps the bodies it acts on unless the feature lists \"bodies\", and an empty list means all of them.", r#"{"id": {"type": "integer"}, "feature": {"type": "object"}}"#, r#"["id", "feature"]"#),
+    ("feature_edit", "Replaces what a feature does, keeping its id, name and position, then rebuilds. It keeps the bodies it acts on unless the feature lists \"bodies\", and an empty list means all of them.", r#"{"id": {"type": "integer"}, "feature": {"type": "object"}, "mass": {"type": "boolean", "description": "False leaves out every volume and area, and doesn't work them out: mass_properties gives them afterwards. True unless given."}}"#, r#"["id", "feature"]"#),
     ("feature_rename", "Renames a feature.", r#"{"id": {"type": "integer"}, "name": {"type": "string"}}"#, r#"["id", "name"]"#),
     ("feature_suppress", "Turns a feature off or on, then rebuilds.", r#"{"id": {"type": "integer"}, "suppressed": {"type": "boolean"}}"#, r#"["id", "suppressed"]"#),
     ("feature_delete", "Deletes a feature nothing refers to, then rebuilds.", r#"{"id": {"type": "integer"}}"#, r#"["id"]"#),
     ("feature_move", "Moves a feature in the history, if that keeps every reference pointing backward, then rebuilds.", r#"{"id": {"type": "integer"}, "position": {"type": "integer"}}"#, r#"["id", "position"]"#),
     ("features_list", "The history: each feature's id, name, type, state and any error.", "{}", "[]"),
-    ("rebuild", "Rebuilds, reusing whatever didn't change. Gives each feature's state and the solid's volume, area, size and validity.", r#"{"upto": {"type": "integer", "description": "Stop after the feature at this position, to see an earlier state."}}"#, "[]"),
+    ("rebuild", "Rebuilds, reusing whatever didn't change. Gives each feature's state and the solid's volume, area, size and validity.", r#"{"upto": {"type": "integer", "description": "Stop after the feature at this position, to see an earlier state."}, "mass": {"type": "boolean", "description": "False leaves out every volume and area, and doesn't work them out: mass_properties gives them afterwards. True unless given."}}"#, "[]"),
     ("bodies_list", "The document's bodies: each one's name, the feature that made it, volume, area, faces and size, and whether it's a sheet, an open surface with no volume. Separate bodies can touch or overlap, as an assembly's parts do.", "{}", "[]"),
+    ("mass_properties", "The solid's volume and area and each body's, as rebuild gives them. For after a rebuild, feature_edit or document_open that left them out with \"mass\": false, and of the same state, so an earlier one if that was given upto. Nothing is built or measured twice.", "{}", "[]"),
     ("app_set", "Keeps data for an app with a feature, or with the document if no id is given. It's stored as it is and changes nothing in the model, so it's for things like where a dimension's label sits.", r#"{"id": {"type": "integer"}, "app": {"description": "Anything. Leave it out to clear what's there."}}"#, "[]"),
     ("faces_list", "The solid's faces with their stable names, surface type, area, center and outward normal, and the axis of a round one, a cylinder's with the direction holes on it count degrees from, zero. One name can cover several faces, such as a pattern's copies. The area is exact for the surfaces plane, cylinder, cone, sphere and torus, and approximate, up to about 1% off, for any other. Each face's key is its own, and an edge selection takes a key wherever it takes a face name.", r#"{"body": {"type": "string", "description": "One body, like f3 or f3.2. bodies_list gives the names. Leave it out for all of them."}}"#, "[]"),
     ("edges_list", "The solid's edges with their stable names, curve type, length and ends, a selection for each, ready to use in a fillet or chamfer, and each end named as an extrude's up_to_vertex takes it.", r#"{"body": {"type": "string", "description": "One body, like f3 or f3.2. bodies_list gives the names. Leave it out for all of them."}}"#, "[]"),
@@ -448,20 +449,28 @@ pub struct Offered {
     pub parts: Vec<(Arc<Body>, Option<(f64, Arc<coreshape::Mesh>)>)>,
 }
 
-/// What a summary says of one body.
-/// A body's volume, its check, and points on it reaching as far as a mesh of it, worked out once.
-fn measure(body: &Body, way: Measuring) -> Facts {
-    let props = measured(way, || mass_properties(body));
+/// A body's check, and points on it reaching as far as a mesh of it, worked out once. Its volume waits until it's asked for.
+fn measure(body: &Body) -> Facts {
     let points = coreshape::reach_points(body, &TessParams::for_size(body.aabb().diagonal()));
-    Facts { props, check: validate(body), points }
+    Facts { props: OnceLock::new(), check: validate(body), points }
 }
 
+/// What a summary says of one body.
 struct Facts {
-    props: coreshape::MassProps,
+    /// Its volume and area, once something has asked. See `Facts::props`.
+    props: OnceLock<coreshape::MassProps>,
     check: Result<coreshape::Report, Vec<String>>,
     /// Points on it reaching as far as its mesh, for its bounds wherever a copy of it is: the B-rep's box is a safe
     /// overestimate around curves. See `reach_points`.
     points: Vec<coreshape::Vec3>,
+}
+
+impl Facts {
+    /// The volume and area of the body these are of, worked out the first time. It's always measured the same way, as facts
+    /// that depend on the way are let go of when that changes.
+    fn props(&self, body: &Body, way: Measuring) -> coreshape::MassProps {
+        *self.props.get_or_init(|| measured(way, || mass_properties(body)))
+    }
 }
 
 impl Session {
@@ -478,9 +487,9 @@ impl Session {
     pub fn saved_import(&self, feature: FeatureId, mesh_of: &dyn Fn(&Arc<Body>) -> Option<(f64, Arc<coreshape::Mesh>)>) -> Result<Vec<u8>, SavedError> {
         let saved = self.doc.import_to_save(feature, &|body| {
             // Saved numbers are always the ones from before, whoever reads them.
-            let facts = if self.measuring != Measuring::AsBefore && depends_on_measuring(body) { Arc::new(measure(body, Measuring::AsBefore)) } else { self.facts_of(body) };
+            let facts = if self.measuring != Measuring::AsBefore && depends_on_measuring(body) { Arc::new(measure(body)) } else { self.facts_of(body) };
             let report = facts.check.clone().map_err(|why| SavedError::NotSaveable(format!("a part of it isn't valid: {}", why.join("; "))))?;
-            Ok(coreshape::saved::Part { body: body.clone(), facts: coreshape::saved::Facts { props: facts.props, report, points: facts.points.clone() }, mesh: mesh_of(body) })
+            Ok(coreshape::saved::Part { body: body.clone(), facts: coreshape::saved::Facts { props: facts.props(body, Measuring::AsBefore), report, points: facts.points.clone() }, mesh: mesh_of(body) })
         })?;
         coreshape::saved::write(&saved)
     }
@@ -636,6 +645,7 @@ impl Session {
                 Ok(vec![text("A new, empty document is open.")])
             }
             "document_open" => {
+                let mass = mass_arg(args)?;
                 let contents = match (args.get("path"), args.get("text")) {
                     (Some(_), Some(_)) => return Err("give a path or text, not both".to_string()),
                     (Some(p), None) => {
@@ -652,7 +662,7 @@ impl Session {
                 };
                 drop(contents);
                 self.replace_project(project, offers);
-                self.rebuilt(None)
+                self.rebuilt(None, mass)
             }
             "document_save" => {
                 let path = self.writable(string_arg(args, "path")?, &["coreshape", "json"])?;
@@ -675,10 +685,14 @@ impl Session {
                 }
                 Ok(vec![text(self.steps_value().to_pretty())])
             }
-            "rebuild" => self.rebuilt(position_arg(args, "upto")?),
+            "rebuild" => self.rebuilt(position_arg(args, "upto")?, mass_arg(args)?),
             "bodies_list" => {
                 self.body()?;
-                Ok(vec![text(self.bodies_value().to_pretty())])
+                Ok(vec![text(self.bodies_value(true).to_pretty())])
+            }
+            "mass_properties" => {
+                self.body()?;
+                Ok(vec![text(self.mass_value().to_pretty())])
             }
             "faces_list" => {
                 let scope = self.scope(args)?;
@@ -920,37 +934,40 @@ impl Session {
         Value::Arr(list)
     }
 
-    /// Each body: its name, what made it, and how big it is.
-    /// A body's volume and check, worked out once for as long as it stays the same body.
+    /// A body's check and reach, worked out once for as long as it stays the same body, as its volume is when it's asked for.
     fn facts_of(&self, body: &Arc<Body>) -> Arc<Facts> {
         let key = Arc::as_ptr(body) as usize;
         if let Some((_, f)) = self.facts.borrow().get(&key) {
             return f.clone();
         }
-        let facts = Arc::new(measure(body, self.measuring));
+        let facts = Arc::new(measure(body));
         self.facts.borrow_mut().insert(key, (body.clone(), facts.clone()));
         facts
     }
 
-    /// Measures every shape among these bodies that isn't measured yet, on every core at once, saying how far it's got.
-    fn measure_new(&self, bodies: &[NamedBody]) {
+    /// Measures every shape among these bodies that isn't measured yet, on every core at once, saying how far it's got. Without
+    /// `mass`, volumes and areas are left for later.
+    fn measure_new(&self, bodies: &[NamedBody], mass: bool) {
         let way = self.measuring;
         for (body, facts) in self.doc.saved_facts() {
             if way != Measuring::AsBefore && depends_on_measuring(body) {
                 continue;
             }
-            let known = || Arc::new(Facts { props: facts.props, check: Ok(facts.report.clone()), points: facts.points.clone() });
+            let known = || Arc::new(Facts { props: OnceLock::from(facts.props), check: Ok(facts.report.clone()), points: facts.points.clone() });
             self.facts.borrow_mut().entry(Arc::as_ptr(body) as usize).or_insert_with(|| (body.clone(), known()));
         }
-        let mut todo: Vec<Arc<Body>> = Vec::new();
+        // Each with what's known of it, if that's all but its volume.
+        type Todo = (Arc<Body>, Option<Arc<Facts>>);
+        let mut todo: Vec<Todo> = Vec::new();
         {
             let known = self.facts.borrow();
             let mut seen = std::collections::HashSet::new();
             for b in bodies {
                 let shape = b.copy_of.as_ref().map_or(&b.body, |c| &c.body);
                 let key = Arc::as_ptr(shape) as usize;
-                if !known.contains_key(&key) && seen.insert(key) {
-                    todo.push(shape.clone());
+                let had = known.get(&key).map(|(_, f)| f);
+                if had.is_none_or(|f| mass && f.props.get().is_none()) && seen.insert(key) {
+                    todo.push((shape.clone(), had.cloned()));
                 }
             }
         }
@@ -961,21 +978,28 @@ impl Session {
             let free = b.faces.iter().filter(|f| matches!(f.surface, Surface::Free { .. })).count();
             traced >= 32 || free >= 32 || b.faces.len() >= 500
         };
-        let (big, small): (Vec<Arc<Body>>, Vec<Arc<Body>>) = todo.into_iter().partition(|b| heavy(b));
+        let look = |(b, had): &Todo| {
+            let facts = had.clone().unwrap_or_else(|| Arc::new(measure(b)));
+            if mass {
+                facts.props(b, way);
+            }
+            facts
+        };
+        let (big, small): (Vec<Todo>, Vec<Todo>) = todo.into_iter().partition(|(b, _)| heavy(b));
         let n = big.len() + small.len();
         let mut done = 0;
-        let mut made: Vec<(Arc<Body>, Facts)> = Vec::with_capacity(n);
+        let mut made: Vec<(Arc<Body>, Arc<Facts>)> = Vec::with_capacity(n);
         for b in big {
-            let facts = measure(&b, way);
-            made.push((b, facts));
+            let facts = look(&b);
+            made.push((b.0, facts));
             done += 1;
             coreshape::progress::report("measuring", done, n);
         }
-        let rest = coreshape::par::map(&small, |b| measure(b, way), |k| coreshape::progress::report("measuring", done + k, n));
-        made.extend(small.into_iter().zip(rest));
+        let rest = coreshape::par::map(&small, look, |k| coreshape::progress::report("measuring", done + k, n));
+        made.extend(small.into_iter().map(|b| b.0).zip(rest));
         let mut known = self.facts.borrow_mut();
         for (body, facts) in made {
-            known.insert(Arc::as_ptr(&body) as usize, (body, Arc::new(facts)));
+            known.insert(Arc::as_ptr(&body) as usize, (body, facts));
         }
     }
 
@@ -1009,24 +1033,32 @@ impl Session {
         self.bounds.borrow_mut().retain(|k, _| shown.contains(k));
     }
 
-    fn bodies_value(&self) -> Value {
+    /// The volume and area of one of the bodies: a copy's are those of what it's a copy of.
+    fn props_of(&self, b: &NamedBody) -> coreshape::MassProps {
+        let shape = b.copy_of.as_ref().map_or(&b.body, |c| &c.body);
+        self.facts_of(shape).props(shape, self.measuring)
+    }
+
+    /// Each body: its name, what made it, and how big it is, without its volume and area unless `mass`.
+    fn bodies_value(&self, mass: bool) -> Value {
         let Some(o) = &self.outcome else { return Value::Arr(Vec::new()) };
         Value::Arr(
             o.bodies
                 .iter()
                 .map(|b| {
                     // The same bounds the summary gives, by the mesh, kept for as long as the body stays the same.
-                    let (facts, bounds) = self.measured(b);
-                    let props = facts.props;
+                    let (_, bounds) = self.measured(b);
                     let maker = self.doc.feature(b.id.feature).map_or(String::new(), |f| f.name.clone());
                     let mut items = vec![("body", Value::str(b.id.text()))];
                     if let Some(name) = &b.name {
                         items.push(("name", Value::str(name)));
                     }
+                    items.push(("made_by", Value::str(maker)));
+                    if mass {
+                        let props = self.props_of(b);
+                        items.extend([("volume", brief(props.volume)), ("area", brief(props.area))]);
+                    }
                     items.extend([
-                        ("made_by", Value::str(maker)),
-                        ("volume", brief(props.volume)),
-                        ("area", brief(props.area)),
                         ("faces", Value::Num(b.body.faces.len() as f64)),
                         ("box_min", brief3(bounds.min)),
                         ("box_max", brief3(bounds.max)),
@@ -1041,9 +1073,43 @@ impl Session {
         )
     }
 
-    fn rebuilt(&mut self, upto: Option<usize>) -> R<Vec<Value>> {
+    /// The volumes and areas a summary without them leaves out, and what it would say of them.
+    fn mass_value(&self) -> Value {
+        let Some(o) = &self.outcome else { return Value::Null };
+        self.measure_new(&o.bodies, true);
+        let (volume, area, note) = self.mass_of(&o.bodies);
+        let mut items = vec![("volume", brief(volume)), ("area", brief(area))];
+        if o.bodies.len() > 1 {
+            items.push(("volume_note", Value::str(COUNTS_TWICE)));
+        }
+        if let Some(note) = note {
+            items.push(("notes", Value::Arr(vec![Value::str(note)])));
+        }
+        if o.bodies.len() > 1 {
+            let each = o.bodies.iter().map(|b| {
+                let props = self.props_of(b);
+                Value::obj(vec![("body", Value::str(b.id.text())), ("volume", brief(props.volume)), ("area", brief(props.area))])
+            });
+            items.push(("bodies", Value::Arr(each.collect())));
+        }
+        Value::obj(items)
+    }
+
+    /// The bodies' volume and area together. A volume that can't be worked out closely says so, with how far out it can be: as
+    /// where an edge is traced between faces that come near tangent along it, and what's integrated along it is thrown out.
+    fn mass_of(&self, bodies: &[NamedBody]) -> (f64, f64, Option<String>) {
+        let (mut volume, mut area, mut error) = (0.0, 0.0, 0.0);
+        for props in bodies.iter().map(|b| self.props_of(b)) {
+            volume += props.volume;
+            area += props.area;
+            error += props.volume_error;
+        }
+        (volume, area, loosely_measured(volume, error))
+    }
+
+    fn rebuilt(&mut self, upto: Option<usize>, mass: bool) -> R<Vec<Value>> {
         self.outcome = Some(self.doc.rebuild(upto));
-        Ok(vec![text(self.summary().to_pretty())])
+        Ok(vec![text(self.summary(mass).to_pretty())])
     }
 
     fn steps_value(&self) -> Value {
@@ -1076,8 +1142,8 @@ impl Session {
         )
     }
 
-    /// What a rebuild did, and what the solid is now.
-    fn summary(&self) -> Value {
+    /// What a rebuild did, and what the solid is now. Without `mass`, no volume or area is in it or worked out for it.
+    fn summary(&self, mass: bool) -> Value {
         let Some(o) = &self.outcome else { return Value::Null };
         let mut items = vec![("features", self.steps_value())];
         if let Some(i) = o.failed {
@@ -1117,14 +1183,11 @@ impl Session {
                 // Body by body, as the outcome's body is them all side by side, and one that hasn't changed needn't be
                 // measured again. One body is the whole.
                 // Hundreds of parts can take a while the first time, so it says how far it's got.
-                self.measure_new(&o.bodies);
+                self.measure_new(&o.bodies, mass);
                 let measured: Vec<(Arc<Facts>, coreshape::Aabb)> = o.bodies.iter().map(|b| self.measured(b)).collect();
                 self.keep_facts_of(&o.bodies);
-                let (mut volume, mut area) = (0.0, 0.0);
                 let mut bounds: Option<coreshape::Aabb> = None;
-                for (f, b) in &measured {
-                    volume += f.props.volume;
-                    area += f.props.area;
+                for (_, b) in &measured {
                     bounds = Some(match bounds {
                         None => *b,
                         Some(a) => coreshape::Aabb { min: a.min.min(b.min), max: a.max.max(b.max) },
@@ -1132,23 +1195,20 @@ impl Session {
                 }
                 let facts: Vec<Arc<Facts>> = measured.into_iter().map(|m| m.0).collect();
                 let bounds = bounds.unwrap_or_else(|| body.aabb());
-                // A volume that can't be worked out closely says so, with how far out it can be: as where an edge is traced
-                // between faces that come near tangent along it, and what's integrated along it is thrown out.
-                let error: f64 = facts.iter().map(|f| f.props.volume_error).sum();
-                if let Some(note) = loosely_measured(volume, error).map(Value::str) {
+                let whole = mass.then(|| self.mass_of(&o.bodies));
+                if let Some(note) = whole.as_ref().and_then(|w| w.2.as_ref()).map(Value::str) {
                     match items.iter_mut().find(|(k, _)| *k == "notes") {
                         Some((_, Value::Arr(list))) => list.push(note),
                         _ => items.push(("notes", Value::Arr(vec![note]))),
                     }
                 }
-                let mut solid = vec![
-                    ("volume", brief(volume)),
-                    ("area", brief(area)),
+                let mut solid: Vec<(&str, Value)> = whole.iter().flat_map(|(volume, area, _)| [("volume", brief(*volume)), ("area", brief(*area))]).collect();
+                solid.extend([
                     ("bounds_min", brief3(bounds.min)),
                     ("bounds_max", brief3(bounds.max)),
                     ("faces", Value::Num(body.faces.len() as f64)),
                     ("edges", Value::Num(body.edges.len() as f64)),
-                ];
+                ]);
                 let defects: Vec<Value> = if o.bodies.len() == 1 {
                     facts[0].check.as_ref().err().map_or(Vec::new(), |d| d.iter().map(Value::str).collect())
                 } else {
@@ -1177,8 +1237,10 @@ impl Session {
                     solid.push(("sheet_note", Value::str("a sheet is an open surface: it has area, and no volume unless it closes")));
                 }
                 if o.bodies.len() > 1 {
-                    solid.push(("volume_note", Value::str("the bodies are separate, so this counts twice wherever they overlap")));
-                    items.push(("bodies", self.bodies_value()));
+                    if mass {
+                        solid.push(("volume_note", Value::str(COUNTS_TWICE)));
+                    }
+                    items.push(("bodies", self.bodies_value(mass)));
                 }
                 items.push(("solid", Value::obj(solid)));
             }
@@ -1619,6 +1681,17 @@ fn read_grab(v: &Value) -> R<sk::Grab> {
     Ok(sk::Grab::Edge { entity: sk::EntityId(edge as u32), at })
 }
 
+/// What's said beside several bodies' volume.
+const COUNTS_TWICE: &str = "the bodies are separate, so this counts twice wherever they overlap";
+
+/// Whether volumes and areas are wanted in the answer, as they are unless it's said they aren't.
+fn mass_arg(args: &Value) -> R<bool> {
+    match args.get("mass") {
+        None | Some(Value::Null) => Ok(true),
+        Some(b) => b.as_bool().ok_or_else(|| "\"mass\" is true or false".to_string()),
+    }
+}
+
 /// What to say of a volume that's only known to within `error`, if that's worth saying.
 fn loosely_measured(volume: f64, error: f64) -> Option<String> {
     (error > 1e-6 * volume.abs().max(1.0)).then(|| format!("the volume is only good to within {error:.3}: an edge on the part can't be traced closely enough to measure it, as where faces meet nearly tangent"))
@@ -1627,6 +1700,32 @@ fn loosely_measured(volume: f64, error: f64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With `"mass": false`, nothing is measured at all, not just left out of the answer, until something asks.
+    #[test]
+    fn volumes_left_out_are_not_worked_out() {
+        let mut s = Session::new(PathBuf::from("."));
+        let mut call = |name: &str, args: &str| {
+            let done = s.call(name, &json::parse(args).unwrap()).unwrap();
+            assert!(!done.is_empty());
+            let facts = s.facts.borrow();
+            (facts.len(), facts.values().filter(|(_, f)| f.props.get().is_some()).count())
+        };
+        let file = |w: f64| format!(r#"{{"type":"sketch","regions":[{{"outer":{{"type":"rect","w":{w},"h":10}}}}]}}"#);
+        call("feature_add", &format!(r#"{{"feature":{}}}"#, file(20.0)));
+        assert_eq!(call("feature_add", r#"{"feature":{"type":"extrude","sketch":1,"length":5}}"#), (1, 1));
+        assert_eq!(call("feature_edit", &format!(r#"{{"id":1,"feature":{},"mass":false}}"#, file(30.0))), (1, 0));
+        assert_eq!(call("rebuild", r#"{"mass":false}"#), (1, 0));
+        assert_eq!(call("mass_properties", "{}"), (1, 1));
+        // What's known already isn't let go of.
+        assert_eq!(call("rebuild", r#"{"mass":false}"#), (1, 1));
+        let saved = s.doc.save_text();
+        let mut s = Session::new(PathBuf::from("."));
+        s.call("document_open", &Value::obj(vec![("text", Value::str(saved)), ("mass", Value::Bool(false))])).unwrap();
+        assert!(s.facts.borrow().len() == 1 && s.facts.borrow().values().all(|(_, f)| f.props.get().is_none()));
+        s.call("bodies_list", &Value::obj(vec![])).unwrap();
+        assert!(s.facts.borrow().values().all(|(_, f)| f.props.get().is_some()));
+    }
 
     #[test]
     fn a_volume_that_cant_be_measured_closely_says_so() {

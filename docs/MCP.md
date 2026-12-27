@@ -20,7 +20,8 @@ under the root, which is the current folder unless given. A path that leaves it,
 | `parameter_set`, `parameter_remove` | Named values and expressions. `values` sets several at once, all or none |
 | `feature_add`, `feature_edit`, `feature_rename`, `feature_suppress`, `feature_delete`, `feature_move`, `features_list` | The history. Each change rebuilds and reports what happened. `feature_add` with an `id` puts a deleted feature back under the id it had, as an undo does, refused if a feature has that id, and what it built when it was deleted comes back with it if nothing it depends on has changed. What the last eight deleted features built is kept for that |
 | `document_edit` | Several changes at once, all or none, with one rebuild: see [below](#several-changes-at-once) |
-| `rebuild` | Each feature's state, and the solid's volume, area, size and validity. `upto` shows an earlier state. A feature that built but has something to say, such as the parts of a STEP file it left out and why, has `notes`, and they're in the summary's `notes` too |
+| `rebuild` | Each feature's state, and the solid's volume, area, size and validity, or with `"mass": false` all but volume and area. `upto` shows an earlier state. A feature that built but has something to say, such as the parts of a STEP file it left out and why, has `notes`, and they're in the summary's `notes` too |
+| `mass_properties` | The volumes and areas that a `rebuild`, `feature_edit` or `document_open` with `"mass": false` left out: the solid's, and with several bodies each one's. See [below](#leaving-out-volumes-and-areas) |
 | `bodies_list` | With several bodies: each one's id, its `name` where it has one, such as a STEP part's, what made it, volume, area, faces and size |
 | `faces_list` | Stable names, surface type, area, center, normal, radius, and a round face's axis. The area is exact where `surface` is `plane`, `cylinder`, `cone`, `sphere` or `torus`, and approximate for any other, from its facets and up to about 1% off. With several bodies, whose each is, and `body` keeps to one |
 | `edges_list` | Stable names, curve type, length and ends, the length measured along the curve itself, a selection ready to use in a fillet or chamfer, and each end named as `up_to_vertex` takes it. `body` keeps to one |
@@ -229,6 +230,24 @@ Building a part always goes as before, so no feature, name, refusal, saved step 
 measures quickly works out again for the parts where they can differ. An app that calls the kernel itself chooses with
 `coreshape::measured(way, || mass_properties(&body))`, and gets the way from before if it doesn't.
 [How far the two are apart](KNOWN_LIMITS.md#two-ways-of-measuring).
+
+## Leaving out volumes and areas
+
+Working out volumes and areas can take a good part of a rebuild's time on a part with many free-form faces, and an app often
+wants to show the part first. `rebuild`, `feature_edit` and `document_open` take `"mass": false` for that. The answer is then
+the same without the solid's `volume`, `area` and `volume_note`, without each body's `volume` and `area`, and without the note
+about a volume that's only known roughly. None of it is worked out. The features' states and notes, sizes, face and edge counts
+and whether the solid is valid are all there.
+
+`mass_properties`, which takes nothing, then gives what was left out, for what was built last, with `upto` too:
+
+```json
+{ "volume": 5728, "area": 2728, "volume_note": "the bodies are separate, so ...", "bodies": [{ "body": "f1", "volume": 1200, "area": 680 }, ...] }
+```
+
+`volume_note` and `bodies` are there with several bodies, and `notes` if a volume is only known roughly. What's worked out is
+kept for as long as the body stays the same, whichever tool asked. `bodies_list`, and any other change that rebuilds, still
+gives volumes and works out what's missing. `document_edit` always gives them, and refuses `"mass"` in a step.
 
 ## Several bodies
 
