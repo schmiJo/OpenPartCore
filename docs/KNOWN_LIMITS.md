@@ -1033,7 +1033,8 @@ are no faster than before. 400 holes: 0.44 s at once, 7.9 s one by one, and 19.7
   200 MB for earlier ones. With `set_earlier_limit(600000000)` it took 4 s then too, and the memory came to the same 1,180 MB, as
   a rebuild holds both states for a while anyway.
 - **Breaking off, measured** on 2026-12-27: on a part of 148 features the answer came 0.5 ms after the flag was set in the middle case
-  and 22 ms at worst, and on a STEP file of 114 MB within 0.2 s. Looking at the flag costs nothing that could be measured.
+  and 22 ms at worst, and on a STEP file of 114 MB within 0.2 s. Looking at the flag costs nothing that could be measured. On a
+  plate with 2,400 holes cut at once it was 41 ms at worst.
 - **After a break, the text of a sketch that isn't built** can differ in one place: projected entities of a sketch behind a failure, or a
   suppressed one, are saved where the last rebuild that got to them put them, and a broken off one may not have got there.
 - **Saved answers, measured** on 2026-12-27 on a part of 148 features, natively on one thread: with its steps from bytes, the first edit

@@ -386,6 +386,7 @@ fn run_from(a: &Body, b: &Body, plan: Plan, apart: bool) -> Result<Body> {
     };
     let near: [Vec<usize>; 2] = [0, 1].map(|s| (0..bodies[s].edges.len()).filter(|&i| index[s].edge_boxes[i].inflated(2.0 * MERGE).overlaps(&overlap)).collect());
     for v in 0..arr.vertices.len() {
+        crate::breaking::look();
         let p = arr.vertices[v];
         if !overlap.contains(p) {
             continue;
@@ -544,7 +545,9 @@ fn run_from(a: &Body, b: &Body, plan: Plan, apart: bool) -> Result<Body> {
     let numbers: Vec<usize> = (0..pieces.len()).filter(|&i| plan != Plan::Split || pieces[i].source == 1).collect();
     let classify = |&i: &usize| classify_piece(&pieces[i], bodies, &index, &arr);
     let slow = bodies.iter().any(|b| b.faces.iter().any(|f| is_slow(&f.surface)));
-    let mut classes = crate::par::ahead(&numbers, slow, classify);
+    // Many plain pieces against many plain faces, as with a plate full of holes, add up as well.
+    let many = numbers.len() * (a.faces.len() + b.faces.len()) >= 1_000_000;
+    let mut classes = crate::par::ahead(&numbers, slow || many, classify);
     let mut classes = numbers.iter().enumerate().map(|(k, i)| classes.take(k, || classify(i)));
     let mut class_of_next = || classes.next().unwrap_or_else(|| Err(Error::Internal("a region was not classified".into())));
     for (i, piece) in pieces.iter().enumerate() {
@@ -1145,6 +1148,7 @@ fn sampled_pieces(
 }
 
 fn classify_piece(piece: &Piece, bodies: [&Body; 2], index: &[Index; 2], arr: &Arrangement) -> Result<Class> {
+    crate::breaking::look();
     let face = &bodies[piece.source].faces[piece.face];
     let other = 1 - piece.source;
     // A face entirely outside the other body's bounding box needs no testing. In a

@@ -124,6 +124,7 @@ impl Cdt {
     /// Inserts a point and returns its vertex id. Returns `None` if the point lies
     /// on a constraint and `allow_on_constraint` is false.
     pub fn insert(&mut self, q: [i64; 2], allow_on_constraint: bool) -> Option<u32> {
+        crate::breaking::look();
         if let Some(&v) = self.lookup.get(&q) {
             return Some(v);
         }
@@ -281,6 +282,7 @@ impl Cdt {
 
     /// Makes the segment between two vertices an edge of the triangulation.
     pub fn constrain(&mut self, a: u32, b: u32) -> Result<(), Crossing> {
+        crate::breaking::look();
         if a == b {
             return Ok(());
         }

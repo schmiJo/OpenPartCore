@@ -333,15 +333,23 @@ pub fn trace_faces(
 
     outers.sort_by(|a, b| a.2.total_cmp(&b.2));
     let mut faces: Vec<Vec<Vec<Coedge>>> = outers.iter().map(|o| vec![o.0.clone()]).collect();
+    // A point outside a polygon's box is outside the polygon, which spares winding round every hole's own region for every
+    // other hole.
+    let boxes: Vec<(Vec2, Vec2)> = outers
+        .iter()
+        .map(|(_, poly, _)| poly.iter().fold((v2(f64::INFINITY, f64::INFINITY), v2(f64::NEG_INFINITY, f64::NEG_INFINITY)), |(lo, hi), p| (v2(lo.x.min(p.x), lo.y.min(p.y)), v2(hi.x.max(p.x), hi.y.max(p.y)))))
+        .collect();
+    let outside = |(lo, hi): &(Vec2, Vec2), p: Vec2| p.x < lo.x || p.x > hi.x || p.y < lo.y || p.y > hi.y;
     for (cycle, _) in holes {
+        crate::breaking::look();
         // Test from the middle of an edge: holes may touch outer loops at vertices.
         let c = cycle[0];
         let e = &edges[c.edge];
         let probe = fc.view(e.curve.eval((e.t0 + e.t1) / 2.0));
         // A region holding the other side of this edge is inside the hole, and the
         // probe lies exactly on its boundary, so the winding test says nothing there.
-        let home = outers.iter().position(|(loop_edges, poly, _)| {
-            !loop_edges.iter().any(|o| o.edge == c.edge) && winding_of(poly, probe).abs() > 0.5
+        let home = outers.iter().zip(&boxes).position(|((loop_edges, poly, _), bounds)| {
+            !outside(bounds, probe) && !loop_edges.iter().any(|o| o.edge == c.edge) && winding_of(poly, probe).abs() > 0.5
         });
         match home {
             Some(f) => faces[f].push(cycle),
@@ -496,6 +504,7 @@ fn points_at_resolution(
     let search = |scans: usize, widest: usize, alongs: &[f64]| -> Vec<(f64, Vec2)> {
         let mut candidates: Vec<(f64, Vec2)> = Vec::new();
         for k in 0..scans {
+            crate::breaking::look();
             // The offset keeps scan lines off vertices and symmetry planes.
             let y = lo + (hi - lo) * ((k as f64 + 0.5) / scans as f64) + (hi - lo) * 1.37e-5;
             let mut xs = Vec::new();
