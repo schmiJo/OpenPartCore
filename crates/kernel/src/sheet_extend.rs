@@ -27,7 +27,7 @@ use crate::sheet::sew;
 use crate::spline::Spline;
 use crate::sheet_move::{at, finished, meets_smoothly, samples, Move, Path, Stuck, Uses};
 use crate::surface::Surface;
-use crate::thicken::ruled;
+use crate::thicken::{ruled, sample_breaks};
 use crate::topo::{Body, Edge};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -68,6 +68,21 @@ fn breaks_of(c: &Curve) -> Vec<f64> {
         Curve::Spline(s) => s.bezier_spans().iter().map(|x| x.1).collect(),
         _ => Vec::new(),
     }
+}
+
+/// [`standing`] on an edge's curve or one that goes along with it. For a traced edge that can't be fitted, it's tried again
+/// stopping at the samples too.
+fn standing_along(edge: &Edge, curve: &dyn Fn(f64) -> Vec3, normal: &dyn Fn(Vec3) -> Vec3, breaks: &[f64], size: f64) -> Result<Arc<Patch>> {
+    standing(curve, normal, edge.t0, edge.t1, breaks, size).or_else(|why| {
+        let mut all = sample_breaks(&edge.curve, edge.t0, edge.t1);
+        if all.is_empty() {
+            return Err(why);
+        }
+        all.extend_from_slice(breaks);
+        all.sort_by(f64::total_cmp);
+        all.dedup_by(|a, b| (*a - *b).abs() <= 1e-5 * (edge.t1 - edge.t0));
+        standing(curve, normal, edge.t0, edge.t1, &all, size)
+    })
 }
 
 /// A strip standing on a curve, along a surface's normals, reaching a little either side of it.
@@ -130,7 +145,7 @@ pub(crate) fn natural_wall(surface: &Surface, edge: &Edge, size: f64) -> Result<
         }
     }
     let length: f64 = probes.windows(2).map(|w| w[0].dist(w[1])).sum();
-    let patch = standing(&|t| edge.curve.eval(t), &|p| surface.normal(p), edge.t0, edge.t1, &breaks_of(&edge.curve), 0.25 * length)?;
+    let patch = standing_along(edge, &|t| edge.curve.eval(t), &|p| surface.normal(p), &breaks_of(&edge.curve), 0.25 * length)?;
     Ok(Surface::Free { frame: Frame::WORLD, patch })
 }
 
@@ -451,7 +466,7 @@ fn moved_edge(s: &Surface, edge: &Edge, out: &dyn Fn(f64) -> Vec3, d: f64) -> Re
     breaks.extend(cells_change(s, edge, out, d));
     breaks.sort_by(f64::total_cmp);
     breaks.dedup_by(|a, b| (*a - *b).abs() <= 1e-5 * (edge.t1 - edge.t0));
-    let patch = standing(&at_t, &|p| s.normal(p), edge.t0, edge.t1, &breaks, 0.1 * length);
+    let patch = standing_along(edge, &at_t, &|p| s.normal(p), &breaks, 0.1 * length);
     if *missed.borrow() {
         return Err(lost());
     }

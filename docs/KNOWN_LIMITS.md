@@ -673,6 +673,7 @@ A profile carried by a screw motion: a spring, a thread, or with the section acr
 
 A solid between faces of a body and a copy of them moved along their normals, with walls along those normals.
 
+- **Walls along a traced edge, since 2026-12-27** (`tests/m15`), as where a cylinder cuts through a fillet: the samples along such an edge can be very unevenly spaced, and a wall fitted across them could swing back over itself and be refused ("it folds over itself"). Where that fails, the fit now stops at every sample. The same goes for moving, extending and cutting with a sheet that has such an edge. Whatever built before is as it was.
 - **Faces of a solid or a sheet.** Faces meeting at a sharp edge stay sharp on the far side, since 2026-12-23, if the walls either side of the fold meet along one line there: they stand along the normals, or in the plane both boundary edges are in. Where neither does, it's refused.
 - **Far faces are exact on every surface type,** including free-form ones, as those are a surface moved by a distance.
 - **Walls are exact where they have a form of their own:** a plane from a straight edge whose normal doesn't change, and a plane, cylinder or cone from a round edge whose normal keeps its angle to the axis. Elsewhere they're ruled patches through the true normals, fitted to within 1.5e-7, with up to 1024 stations.
