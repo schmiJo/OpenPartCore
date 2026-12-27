@@ -8,11 +8,14 @@
 use crate::dual::{D, V2};
 use crate::expr::{Env, Expr};
 use crate::model::*;
+use crate::nearest::Curve;
 use crate::fault::{bad, Bad, Reason};
-use crate::solve::{ErrorKind, SketchError};
+use crate::solve::{tolerance_for, ErrorKind, SketchError, COLLAPSED};
+use crate::spline::SplineShape;
 use std::collections::HashMap;
+use std::sync::Arc;
 
-/// Most variables one equation uses.
+/// Most variables one equation uses, but for a point on a spline: see `OnSpline`.
 pub(crate) const MAX_VARS: usize = 12;
 
 /// What one equation computes. The comments list its variables, in order, as points where
@@ -59,6 +62,30 @@ pub(crate) enum Eq {
     CircleTangentEllipseAt { scale: f64 },
     /// p, then two ellipses: at a point on both, their normals in line.
     EllipsesTangentAt { scale: f64 },
+    /// p, and then every control point of a spline that moves: how far p is off the curve, whose control points are more than
+    /// a row holds. So the row has p alone, and the rest is in `System::on_splines`, at this place. `System::vars_of` and
+    /// `System::eval` know of both.
+    OnSpline { index: u32 },
+}
+
+/// The rest of an `Eq::OnSpline`.
+pub(crate) struct OnSpline {
+    pub shape: Arc<SplineShape>,
+    /// The first of its control points' variables.
+    base: u32,
+    /// Whether they move. A spline projected from a part doesn't.
+    moves: bool,
+}
+
+/// Where a spline with a point on it is nearest some other place.
+pub(crate) struct Nearest {
+    /// The variables of the point that's on it.
+    pub point: [u32; 2],
+    pub at: P2,
+    /// Whether sliding there from where the point is brings it nearer all the way.
+    pub further_along: bool,
+    /// Whether the spline can move.
+    pub moves: bool,
 }
 
 /// One scalar equation.
@@ -80,8 +107,8 @@ fn wrap(a: f64) -> f64 {
 const TINY: f64 = 1e-14;
 
 impl Row {
-    /// The equation's value, with its gradient written into `g` in the order of `vars`.
-    pub fn eval(&self, x: &[f64], g: &mut [f64; MAX_VARS]) -> f64 {
+    /// The equation's value, with its gradient written into `g` in the order of `vars`. For any but a point on a spline.
+    fn eval(&self, x: &[f64], g: &mut [f64; MAX_VARS]) -> f64 {
         let v = |i: usize| x[self.vars[i] as usize];
         let p = |i: usize| [v(i), v(i + 1)];
         match self.eq {
@@ -308,6 +335,7 @@ impl Row {
                 let n1 = ellipse_normal(p(0), p(7), p(9), v(11), 0, 7, 9, 11);
                 finish(g, n0.cross(n1) * scale)
             }
+            Eq::OnSpline { .. } => unreachable!("System::eval does these"),
         }
     }
 }
@@ -417,6 +445,10 @@ pub(crate) struct System {
     pub spans: Vec<[u32; 4]>,
     pub size: f64,
     pub constraint_ids: Vec<ConstraintId>,
+    pub on_splines: Vec<OnSpline>,
+    /// The first variable of each spline with a point on it that starts and ends in one place. Its ends being together is no
+    /// collapse.
+    pub closed: Vec<u32>,
 }
 
 /// A fault of an entity, found before any constraint is looked at.
@@ -451,6 +483,8 @@ impl System {
             spans: Vec::new(),
             size: sketch.size(),
             constraint_ids: sketch.constraints.iter().map(|c| c.id).collect(),
+            on_splines: Vec::new(),
+            closed: Vec::new(),
         };
         let mut seen = std::collections::HashSet::new();
         for e in &sketch.entities {
@@ -561,6 +595,73 @@ impl System {
         Ok(builder.sys)
     }
 
+    /// Every variable of a row, in the order of its gradient.
+    pub fn vars_of(&self, row: usize) -> impl Iterator<Item = u32> + '_ {
+        let r = &self.rows[row];
+        let more = match r.eq {
+            Eq::OnSpline { index } => {
+                let on = &self.on_splines[index as usize];
+                on.base..on.base + if on.moves { 2 * on.shape.points.len() as u32 } else { 0 }
+            }
+            _ => 0..0,
+        };
+        r.vars[..r.count as usize].iter().copied().chain(more)
+    }
+
+    /// Room for the gradient of any row.
+    pub fn gradient(&self) -> Vec<f64> {
+        let widest = self.on_splines.iter().filter(|on| on.moves).map(|on| 2 + 2 * on.shape.points.len()).max().unwrap_or(0);
+        vec![0.0; widest.max(MAX_VARS)]
+    }
+
+    /// A row's value, with its gradient written into `g`, which `gradient` made, in the order of `vars_of`.
+    pub fn eval(&self, row: usize, x: &[f64], g: &mut [f64]) -> f64 {
+        let r = &self.rows[row];
+        let Eq::OnSpline { index } = r.eq else {
+            return r.eval(x, (&mut g[..MAX_VARS]).try_into().expect("room for a row"));
+        };
+        let on = &self.on_splines[index as usize];
+        let count = 2 + if on.moves { 2 * on.shape.points.len() } else { 0 };
+        self.curve(on, x).off([x[r.vars[0] as usize], x[r.vars[1] as usize]], tolerance_for(self), &mut g[..count])
+    }
+
+    fn curve<'a>(&self, on: &'a OnSpline, x: &'a [f64]) -> Curve<'a> {
+        let from = on.base as usize;
+        Curve { shape: &on.shape, coords: &x[from..from + 2 * on.shape.points.len()] }
+    }
+
+    /// If this row puts a point on a spline, where that is nearest `to`.
+    pub fn nearest_on_spline(&self, row: usize, x: &[f64], to: P2) -> Option<Nearest> {
+        let r = &self.rows[row];
+        let Eq::OnSpline { index } = r.eq else { return None };
+        let on = &self.on_splines[index as usize];
+        let curve = self.curve(on, x);
+        let point = [r.vars[0], r.vars[1]];
+        let (now, t) = (curve.nearest(point.map(|v| x[v as usize])), curve.nearest(to));
+        Some(Nearest { point, at: curve.foot(t).at, further_along: curve.gets_nearer_all_the_way(now, t, to), moves: on.moves })
+    }
+
+    /// If this row puts a point on a spline: the point's variables with each of some places all along the curve, the nearest to
+    /// where the point is first.
+    pub fn places_along_spline(&self, row: usize, x: &[f64]) -> Vec<([u32; 2], P2)> {
+        let r = &self.rows[row];
+        let Eq::OnSpline { index } = r.eq else { return Vec::new() };
+        let on = &self.on_splines[index as usize];
+        let curve = self.curve(on, x);
+        let point = [r.vars[0], r.vars[1]];
+        let from = point.map(|v| x[v as usize]);
+        // A few in each span, and not many more on a curve with a great many of them.
+        let stops = on.shape.breaks();
+        let each = (24 / (stops.len() - 1)).clamp(1, 6);
+        let mut out: Vec<P2> = Vec::new();
+        for w in stops.windows(2).step_by((stops.len() - 1).div_ceil(48)) {
+            out.extend((0..each).map(|i| curve.foot(w[0] + (w[1] - w[0]) * (i as f64 + 0.5) / each as f64).at));
+        }
+        let far = |q: &P2| norm2(diff(from, *q));
+        out.sort_by(|a, b| far(a).total_cmp(&far(b)));
+        out.into_iter().map(|q| (point, q)).collect()
+    }
+
     /// Splits into independent parts. Rows with no moving variable are left out.
     pub fn components(&self) -> Vec<Component> {
         let n = self.x0.len();
@@ -572,9 +673,9 @@ impl System {
             }
             v
         }
-        for r in &self.rows {
+        for r in 0..self.rows.len() {
             let mut first = None;
-            for &v in &r.vars[..r.count as usize] {
+            for v in self.vars_of(r) {
                 if self.frozen[v as usize] {
                     continue;
                 }
@@ -597,8 +698,8 @@ impl System {
         }
         let mut index: HashMap<u32, usize> = HashMap::new();
         let mut out: Vec<Component> = Vec::new();
-        for (i, r) in self.rows.iter().enumerate() {
-            let Some(&v) = r.vars[..r.count as usize].iter().find(|&&v| !self.frozen[v as usize]) else {
+        for i in 0..self.rows.len() {
+            let Some(v) = self.vars_of(i).find(|&v| !self.frozen[v as usize]) else {
                 continue;
             };
             let root = find(&mut parent, v);
@@ -611,8 +712,7 @@ impl System {
         let mut touched = vec![false; n];
         for c in &mut out {
             for &i in &c.rows {
-                let r = &self.rows[i];
-                for &v in &r.vars[..r.count as usize] {
+                for v in self.vars_of(i) {
                     if !self.frozen[v as usize] && !touched[v as usize] {
                         touched[v as usize] = true;
                         c.vars.push(v);
@@ -627,10 +727,7 @@ impl System {
     /// Rows that touch only reference geometry, such as a constraint between two axes.
     pub fn constant_rows(&self) -> Vec<usize> {
         (0..self.rows.len())
-            .filter(|&i| {
-                let r = &self.rows[i];
-                r.vars[..r.count as usize].iter().all(|&v| self.frozen[v as usize])
-            })
+            .filter(|&i| self.vars_of(i).all(|v| self.frozen[v as usize]))
             .collect()
     }
 
@@ -865,8 +962,8 @@ impl Builder<'_> {
                         self.same.insert(ra, rb);
                     }
                 }
-                (Ok(pa), Err(_)) if self.is_curve(b.entity) || self.is_ellipse(b.entity) => self.on_curve.push((pa[0], b.entity)),
-                (Err(_), Ok(pb)) if self.is_curve(a.entity) || self.is_ellipse(a.entity) => self.on_curve.push((pb[0], a.entity)),
+                (Ok(pa), Err(_)) if self.is_curve(b.entity) || self.is_ellipse(b.entity) || self.is_spline(b.entity) => self.on_curve.push((pa[0], b.entity)),
+                (Err(_), Ok(pb)) if self.is_curve(a.entity) || self.is_ellipse(a.entity) || self.is_spline(a.entity) => self.on_curve.push((pb[0], a.entity)),
                 _ => {}
             }
         }
@@ -955,9 +1052,25 @@ impl Builder<'_> {
                     let scale = self.ellipse_scale(e);
                     self.push(row(Some(i), Eq::PointEllipse { scale }, &[p[0], p[1], e.0[0], e.0[1], e.1[0], e.1[1], e.2]));
                 } else if self.is_spline(b.entity) && b.part == Part::Whole {
-                    return Err(bad(Reason::NotSupported, &[b.entity], format!("a point on spline {} isn't available yet: join to its ends or control points", b.entity.0)));
+                    if a.entity == b.entity {
+                        return Err(bad(Reason::NotSupported, &[b.entity], format!(
+                            "{} is one of spline {}'s own points, so it can't be put on it: its ends are always on it, and the control points between them shape it",
+                            a.name(),
+                            b.entity.0
+                        )));
+                    }
+                    let base = self.sys.base[&b.entity];
+                    let index = self.sys.on_splines.len() as u32;
+                    if let Some(Geometry::Spline(shape)) = self.geometry(b.entity)? {
+                        let end = base + 2 * (shape.points.len() as u32 - 1);
+                        if self.length([base, base + 1], [end, end + 1]) < COLLAPSED && !self.sys.closed.contains(&base) {
+                            self.sys.closed.push(base);
+                        }
+                        self.sys.on_splines.push(OnSpline { shape, base, moves: !self.sys.frozen[base as usize] });
+                        self.push(row(Some(i), Eq::OnSpline { index }, &p));
+                    }
                 } else {
-                    return Err(bad(Reason::NotACurve, &[b.entity], format!("{} is not a point, line, circle, arc or ellipse", b.name())));
+                    return Err(bad(Reason::NotACurve, &[b.entity], format!("{} is not a point, line, circle, arc, ellipse or spline", b.name())));
                 }
             }
             Rule::Horizontal { a, b } | Rule::Vertical { a, b } => {

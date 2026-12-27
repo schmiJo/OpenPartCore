@@ -702,6 +702,8 @@ A sketch can project a part's corners and edges onto its plane, worked out again
 
 - **A hole's rim comes in as two arcs,** one for each of the kernel's half edges, each projected on its own. Onshape's Use gives the whole circle.
 - **An edge held as samples comes in as a spline fitted to it,** within 2e-8 mm, such as where a plane cuts a free-form face, as Onshape does.
+- **A point can be on an edge that comes in as a spline,** and a tangency works at its ends. A tangency elsewhere along it, `normal`, and
+  a distance to the whole of it are refused: see [SKETCH_SOLVER.md](SKETCH_SOLVER.md#splines).
 - **Only edges and vertices project.** Onshape's Use also takes a whole face's outline, and its intersection takes where a part cuts the sketch plane. Neither is built.
 - **A projection follows its edge or vertex by name,** so it lasts as long as the names do: see [FILE_FORMAT.md](FILE_FORMAT.md#face-keys). An edge selection by place, `near`, picks whatever is there after a change.
 

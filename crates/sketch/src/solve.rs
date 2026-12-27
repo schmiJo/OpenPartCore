@@ -94,8 +94,12 @@ pub(crate) struct Compiled {
     pub hard: Vec<usize>,
     /// Single-variable soft equations, for dragging: the column of each.
     pub soft: Vec<u32>,
-    /// Where each position of each hard row writes in `vals`. `u32::MAX` for reference geometry.
-    slots: Vec<[u32; MAX_VARS]>,
+    /// Where each position of each hard row writes in `vals`, row after row. `u32::MAX` for reference geometry.
+    slots: Vec<u32>,
+    /// Where each hard row begins in `slots`, and where the last ends.
+    starts: Vec<u32>,
+    /// Room for a row's gradient.
+    g: Vec<f64>,
     /// The matrix's values: variable diagonals, row diagonals, then the Jacobian.
     pub vals: Vec<f64>,
     pub ldl: Ldl,
@@ -118,26 +122,29 @@ impl Compiled {
             col_of.insert(v, c as u32);
         }
         let mut triplets: Vec<(u32, u32)> = (0..total as u32).map(|i| (i, i)).collect();
-        let mut slots = Vec::with_capacity(hard.len());
+        let mut slots: Vec<u32> = Vec::with_capacity(8 * hard.len());
+        let mut starts = vec![0];
+        let mut in_row: Vec<u32> = Vec::new();
         for (r, &ri) in hard.iter().enumerate() {
-            let row = &sys.rows[ri];
-            let mut s = [u32::MAX; MAX_VARS];
-            for i in 0..row.count as usize {
-                let v = row.vars[i];
+            let first = slots.len();
+            in_row.clear();
+            in_row.extend(sys.vars_of(ri));
+            for (i, &v) in in_row.iter().enumerate() {
                 if sys.frozen[v as usize] {
+                    slots.push(u32::MAX);
                     continue;
                 }
                 // The same variable twice in one row shares one entry.
-                let earlier = (0..i).find(|&k| row.vars[k] == v);
-                s[i] = match earlier {
-                    Some(k) => s[k],
+                let earlier = (0..i).find(|&k| in_row[k] == v);
+                slots.push(match earlier {
+                    Some(k) => slots[first + k],
                     None => {
                         triplets.push((col_of[&v], (n + r) as u32));
                         triplets.len() as u32 - 1
                     }
-                };
+                });
             }
-            slots.push(s);
+            starts.push(slots.len() as u32);
         }
         let first_soft = (n + hard.len()) as u32;
         let mut soft = Vec::with_capacity(soft_vars.len());
@@ -159,6 +166,8 @@ impl Compiled {
             hard: hard.to_vec(),
             soft,
             slots,
+            starts,
+            g: sys.gradient(),
             vals,
             ldl,
             f: vec![0.0; hard.len()],
@@ -178,20 +187,19 @@ impl Compiled {
             let r = x[self.vars[col as usize] as usize].max(1e-12);
             self.weights[col as usize] = (start / r).powi(2).max(1.0).min(1e12);
         }
-        let mut g = [0.0; MAX_VARS];
+        let g = &mut self.g;
         let mut cost = 0.0;
         for (r, &ri) in self.hard.iter().enumerate() {
-            let row = &sys.rows[ri];
-            let s = &self.slots[r];
-            for &slot in s.iter().take(row.count as usize) {
+            let s = &self.slots[self.starts[r] as usize..self.starts[r + 1] as usize];
+            for &slot in s {
                 if slot != u32::MAX {
                     self.vals[slot as usize] = 0.0;
                 }
             }
-            let v = row.eval(x, &mut g);
-            for i in 0..row.count as usize {
-                if s[i] != u32::MAX {
-                    self.vals[s[i] as usize] += g[i];
+            let v = sys.eval(ri, x, g);
+            for (&slot, &d) in s.iter().zip(g.iter()) {
+                if slot != u32::MAX {
+                    self.vals[slot as usize] += d;
                 }
             }
             self.f[r] = v;
@@ -217,10 +225,10 @@ impl Compiled {
 
 /// The value of the equations at `x`, without touching the matrix.
 pub(crate) fn cost_at(sys: &System, hard: &[usize], x: &[f64]) -> (f64, f64) {
-    let mut g = [0.0; MAX_VARS];
+    let mut g = sys.gradient();
     let (mut sum, mut largest) = (0.0, 0.0f64);
     for &ri in hard {
-        let v = sys.rows[ri].eval(x, &mut g);
+        let v = sys.eval(ri, x, &mut g);
         sum += v * v;
         largest = largest.max(v.abs());
     }
@@ -248,11 +256,11 @@ pub(crate) fn tolerance_for(sys: &System) -> f64 {
 fn newton_to(sys: &System, c: &mut Compiled, x: &mut [f64], tol: f64, limit: usize, target: Option<&[f64]>) -> Result<usize, usize> {
     let n = c.vars.len();
     let goal = |r: usize| target.map_or(0.0, |t| t[r]);
-    let cost_of = |x: &[f64], hard: &[usize]| -> f64 {
-        let mut g = [0.0; MAX_VARS];
+    let mut g = sys.gradient();
+    let mut cost_of = |x: &[f64], hard: &[usize]| -> f64 {
         let mut sum = 0.0;
         for (r, &ri) in hard.iter().enumerate() {
-            let v = sys.rows[ri].eval(x, &mut g) - goal(r);
+            let v = sys.eval(ri, x, &mut g) - goal(r);
             sum += v * v;
         }
         sum
@@ -368,7 +376,7 @@ fn follow_path(sys: &System, c: &mut Compiled, x: &mut [f64], tol: f64, stages: 
 pub(crate) fn has_collapsed(sys: &System, vars: &[u32], x: &[f64]) -> bool {
     let inside = |v: u32| vars.binary_search(&v).is_ok();
     sys.radii.iter().any(|&r| inside(r) && x[r as usize] < COLLAPSED)
-        || sys.spans.iter().any(|s| {
+        || sys.spans.iter().filter(|s| !sys.closed.contains(&s[0])).any(|s| {
             s.iter().any(|&v| inside(v)) && (x[s[2] as usize] - x[s[0] as usize]).hypot(x[s[3] as usize] - x[s[1] as usize]) < COLLAPSED
         })
 }
@@ -395,16 +403,15 @@ fn feature_size(sys: &System, vars: &[u32], x: &[f64]) -> f64 {
 /// The variables in equations that aren't met, or in anything that has collapsed: where a stalled
 /// solve is actually stuck.
 fn trouble_vars(sys: &System, vars: &[u32], rows: &[usize], x: &[f64], tol: f64) -> Vec<u32> {
-    let mut g = [0.0; MAX_VARS];
+    let mut g = sys.gradient();
     let mut out: Vec<u32> = Vec::new();
     for &ri in rows {
-        let row = &sys.rows[ri];
-        if row.eval(x, &mut g).abs() > tol {
-            out.extend(row.vars[..row.count as usize].iter().copied().filter(|&v| !sys.frozen[v as usize]));
+        if sys.eval(ri, x, &mut g).abs() > tol {
+            out.extend(sys.vars_of(ri).filter(|&v| !sys.frozen[v as usize]));
         }
     }
     let inside = |v: u32| vars.binary_search(&v).is_ok();
-    for s in &sys.spans {
+    for s in sys.spans.iter().filter(|s| !sys.closed.contains(&s[0])) {
         if s.iter().any(|&v| inside(v)) && (x[s[2] as usize] - x[s[0] as usize]).hypot(x[s[3] as usize] - x[s[1] as usize]) < COLLAPSED {
             out.extend(s.iter().copied().filter(|&v| inside(v)));
         }
@@ -422,19 +429,19 @@ fn trouble_vars(sys: &System, vars: &[u32], rows: &[usize], x: &[f64], tol: f64)
 /// The variables within two steps of `trouble`, going through equations, and the equations entirely
 /// among them.
 fn neighbourhood(sys: &System, rows: &[usize], trouble: &[u32]) -> (Vec<u32>, Vec<usize>) {
-    let moving = |r: &Row| -> Vec<u32> { r.vars[..r.count as usize].iter().copied().filter(|&v| !sys.frozen[v as usize]).collect() };
+    let moving = |r: usize| -> Vec<u32> { sys.vars_of(r).filter(|&v| !sys.frozen[v as usize]).collect() };
     let mut near: std::collections::BTreeSet<u32> = trouble.iter().copied().collect();
     for _ in 0..2 {
         let mut grown = near.clone();
         for &ri in rows {
-            let list = moving(&sys.rows[ri]);
+            let list = moving(ri);
             if list.iter().any(|v| near.contains(v)) {
                 grown.extend(list);
             }
         }
         near = grown;
     }
-    let inside: Vec<usize> = rows.iter().copied().filter(|&ri| moving(&sys.rows[ri]).iter().all(|v| near.contains(v))).collect();
+    let inside: Vec<usize> = rows.iter().copied().filter(|&ri| moving(ri).iter().all(|v| near.contains(v))).collect();
     (near.into_iter().collect(), inside)
 }
 
@@ -523,6 +530,21 @@ pub(crate) fn solve_rows(sys: &System, vars: &[u32], rows: &[usize], x0: &[f64],
             return Ok(total);
         }
     }
+    // A point on a spline that's stuck where the curve turns back: from places all along it, the nearest first.
+    for &ri in rows {
+        for (point, at) in sys.places_along_spline(ri, x0).into_iter().filter(|(p, _)| trouble.contains(&p[0]) || trouble.contains(&p[1])) {
+            out.copy_from_slice(x0);
+            for k in 0..2 {
+                if !sys.frozen[point[k] as usize] {
+                    out[point[k] as usize] = at[k];
+                }
+            }
+            let result = newton(sys, &mut c, out, tol, 60);
+            if finish(result, out, &mut total) {
+                return Ok(total);
+            }
+        }
+    }
     // Nothing better than an answer that collapses something. The caller reports it as that.
     if let Some(answer) = collapsed_answer {
         *out = answer;
@@ -565,13 +587,11 @@ pub(crate) fn rank_of(sys: &System, vars: &[u32], rows: &[usize], x: &[f64]) -> 
     }
     let mut pivots: Vec<Pivot> = Vec::new();
     let mut dependent = Vec::new();
-    let mut g = [0.0; MAX_VARS];
+    let mut g = sys.gradient();
     for (r, &ri) in rows.iter().enumerate() {
-        let row = &sys.rows[ri];
-        row.eval(x, &mut g);
+        sys.eval(ri, x, &mut g);
         let mut norm = 0.0;
-        for i in 0..row.count as usize {
-            let v = row.vars[i];
+        for (i, v) in sys.vars_of(ri).enumerate() {
             if sys.frozen[v as usize] {
                 continue;
             }
@@ -768,8 +788,8 @@ fn explain(sketch: &Sketch, sys: &System, comp: &Component, stuck: &[f64], gone:
     // Dependent rows whose values don't cancel are a proof of conflict at this point. At a stall,
     // the leftover error is itself such a combination, so its support is a fallback.
     let rank = rank_of(sys, &comp.vars, &comp.rows, stuck);
-    let mut g = [0.0; MAX_VARS];
-    let values: Vec<f64> = comp.rows.iter().map(|&ri| sys.rows[ri].eval(stuck, &mut g)).collect();
+    let mut g = sys.gradient();
+    let values: Vec<f64> = comp.rows.iter().map(|&ri| sys.eval(ri, stuck, &mut g)).collect();
     let mut suspects: Vec<usize> = Vec::new();
     let add = |suspects: &mut Vec<usize>, r: usize| {
         if let Some(o) = sys.rows[comp.rows[r]].owner {
@@ -883,8 +903,7 @@ fn explain(sketch: &Sketch, sys: &System, comp: &Component, stuck: &[f64], gone:
         // Only what these constraints touch moves, scattered over the size of those parts.
         let mut involved: Vec<u32> = Vec::new();
         for &ri in &rows {
-            let r = &sys.rows[ri];
-            involved.extend(r.vars[..r.count as usize].iter().copied().filter(|&v| !sys.frozen[v as usize]));
+            involved.extend(sys.vars_of(ri).filter(|&v| !sys.frozen[v as usize]));
         }
         involved.sort_unstable();
         involved.dedup();
@@ -975,9 +994,9 @@ impl Sketch {
         let sys = System::build(self, env)?;
         let comps = sys.components();
         let tol = tolerance_for(&sys);
-        let mut g = [0.0; MAX_VARS];
+        let mut g = sys.gradient();
         for &ri in &sys.constant_rows() {
-            let v = sys.rows[ri].eval(&sys.x0, &mut g);
+            let v = sys.eval(ri, &sys.x0, &mut g);
             if v.abs() > tol {
                 if let Some(o) = sys.rows[ri].owner {
                     let id = sys.constraint_ids[o];

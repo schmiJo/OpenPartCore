@@ -4,7 +4,7 @@
 
 use coreshape::*;
 use coreshape_document::*;
-use coreshape_sketch::{EntityId, Geometry, Rule, Sketch};
+use coreshape_sketch::{EntityId, Geometry, Rule, Sketch, ORIGIN};
 
 fn ok(doc: &mut Document) -> Outcome {
     let o = doc.rebuild(None);
@@ -351,5 +351,84 @@ fn edges_that_arent_pieces_of_one_curve_are_refused() {
     for (a, b) in [(1, 2), (1, 3)] {
         let why = projected_from(square, &pair(a, b)).unwrap_err();
         assert!(why.contains("picks 2 edges") && why.contains("meet end to end"), "{why}");
+    }
+}
+
+/// A shaft of radius 10 with a hole of radius `d` slanting out of it upward, its axis leaving the middle of the shaft 25 degrees
+/// up from level. Seen from the front, half of the rim where the hole comes out is a spline.
+fn shaft_with_a_slanted_hole() -> (Document, Placement) {
+    let mut doc = Document::new();
+    doc.set_parameter("d", 4.0).unwrap();
+    doc.add(Op::solid(Primitive::Cylinder { radius: 10.0.into(), height: 40.0.into() }, Placement::xy(0.0), Mode::Add)).unwrap();
+    let (s, c) = 25f64.to_radians().sin_cos();
+    let along = Placement::new(point3(0.0, 0.0, 15.0), point3(0.0, -c, s), point3(1.0, 0.0, 0.0));
+    doc.add(Op::solid(Primitive::Cylinder { radius: "d".into(), height: 20.0.into() }, along, Mode::Remove)).unwrap();
+    (doc, Placement::new(point3(0.0, -10.0, 0.0), point3(0.0, -1.0, 0.0), point3(1.0, 0.0, 0.0)))
+}
+
+/// How high the rim's upper half is at `x`: on the shaft, and `d` from the hole's axis.
+fn rim_at(x: f64, d: f64) -> f64 {
+    let (s, c) = 25f64.to_radians().sin_cos();
+    15.0 + ((d * d - x * x).sqrt() + (100.0 - x * x).sqrt() * s) / c
+}
+
+const UPPER_RIM: &str = r#"{"edge": {"both": [{"between": ["f1:side.0", "f2:side.0"]}, {"in_box": [[-20, -20, 18.7], [20, 20, 60]]}]}}"#;
+
+#[test]
+fn a_point_on_an_edge_that_comes_in_as_a_spline_follows_it() {
+    let (mut doc, plane) = shaft_with_a_slanted_hole();
+    let mut s = Sketch::new();
+    let rim = s.project(from(UPPER_RIM));
+    let c = s.circle([2.0, 30.0], 0.5);
+    s.constrain(Rule::Coincident { a: c.center(), b: rim.whole() });
+    s.constrain(Rule::Radius { of: c, value: 0.5.into() });
+    let there = doc.sketch_in_context(&s, &plane, 2).unwrap();
+    assert!(matches!(there.entity(rim).unwrap().geometry, Geometry::Spline(_)), "{:?}", there.entity(rim));
+    assert_eq!(there.solve().unwrap().analysis.dof, 1, "along the edge");
+    s.constrain(Rule::HorizontalDistance { a: ORIGIN.whole(), b: c.center(), value: 1.5.into() });
+    let sk = doc.add(Op::ConstrainedSketch { plane, sketch: s }).unwrap();
+    doc.add(Op::extrude(sk, 0.0, 2.0, Mode::NewBody)).unwrap();
+    for d in [4.0, 5.5, 3.0] {
+        doc.set_parameter("d", d).unwrap();
+        let o = ok(&mut doc);
+        let b = bounds(&o, 1);
+        let at = [(b.min.x + b.max.x) / 2.0, (b.min.z + b.max.z) / 2.0];
+        assert!((at[0] - 1.5).abs() < 1e-7 && (at[1] - rim_at(1.5, d)).abs() < 1e-6, "{d}: {at:?} isn't at {}", rim_at(1.5, d));
+    }
+    // A hole too narrow to reach there leaves no place for it, and says which constraints.
+    doc.set_parameter("d", 1.0).unwrap();
+    let why = failure(&mut doc);
+    assert!(why.contains("c1 (coincident)") && why.contains("c3 (horizontal_distance = 1.5)"), "{why}");
+}
+
+#[test]
+fn lines_ending_on_such_an_edge_close_a_region_with_it() {
+    // Between the rim and a level line at z = 36, from x = -1 to 2.5.
+    let (mut doc, plane) = shaft_with_a_slanted_hole();
+    let mut s = Sketch::new();
+    let rim = s.project(from(UPPER_RIM));
+    s.set_construction(rim, false).unwrap();
+    let (left, top, right) = (s.line([-1.0, 25.0], [-1.0, 36.0]), s.line([-1.0, 36.0], [2.5, 36.0]), s.line([2.5, 36.0], [2.5, 25.0]));
+    s.constrain(Rule::Coincident { a: left.start(), b: rim.whole() });
+    s.constrain(Rule::Coincident { a: left.end(), b: top.start() });
+    s.constrain(Rule::Coincident { a: top.end(), b: right.start() });
+    s.constrain(Rule::Coincident { a: right.end(), b: rim.whole() });
+    s.constrain(Rule::Vertical { a: left.whole(), b: None });
+    s.constrain(Rule::Vertical { a: right.whole(), b: None });
+    s.constrain(Rule::Fix { what: top.start(), at: vec![-1.0, 36.0] });
+    s.constrain(Rule::Fix { what: top.end(), at: vec![2.5, 36.0] });
+    let sk = doc.add(Op::ConstrainedSketch { plane, sketch: s }).unwrap();
+    let e = doc.add(Op::extrude(sk, 0.0, 2.0, Mode::NewBody)).unwrap();
+    for d in [4.0, 5.5, 3.0] {
+        doc.set_parameter("d", d).unwrap();
+        let o = ok(&mut doc);
+        // Simpson's rule over the height between them.
+        let n = 2000;
+        let h = 3.5 / n as f64;
+        let area: f64 = (0..=n).map(|i| (36.0 - rim_at(-1.0 + h * i as f64, d)) * if i == 0 || i == n { 1.0 } else if i % 2 == 1 { 4.0 } else { 2.0 }).sum::<f64>() * h / 3.0;
+        let volume = mass_properties(&o.bodies[1].body).volume;
+        assert!((volume - 2.0 * area).abs() < 1e-5, "{d}: {volume} isn't {}", 2.0 * area);
+        let names: Vec<String> = face_keys(&o.bodies[1].body).iter().map(|k| k.face.name()).collect();
+        assert!(names.contains(&e.side(rim.0).name()), "{names:?}");
     }
 }
