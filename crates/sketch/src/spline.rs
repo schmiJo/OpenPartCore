@@ -266,6 +266,56 @@ impl SplineShape {
         }
     }
 
+    /// The bounds of the control points behind each knot interval, which hold that piece of the curve.
+    pub(crate) fn hulls(&self) -> Vec<[f64; 4]> {
+        let (p, n) = (self.degree, self.points.len());
+        let held = |k: usize| self.points[k - p..=k].iter().fold([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], |b, q| [b[0].min(q[0]), b[1].min(q[1]), b[2].max(q[0]), b[3].max(q[1])]);
+        (p..n).filter(|&k| self.knots[k + 1] > self.knots[k]).map(held).collect()
+    }
+
+    /// Whether it's certain that no two places at least `step` apart by parameter are within `gap` of each other. It says no
+    /// where that can't be told this way, as for one with different weights, or one that closes on itself.
+    ///
+    /// Two knot intervals whose control points are apart are apart themselves. For two that are nearer, it goes by how the
+    /// curve moves from one to the other: its derivative is always a mean of the derivative's own control vectors there, so if
+    /// all of those go forward along one direction by at least some speed, so does the curve.
+    pub(crate) fn keeps_apart(&self, step: f64, gap: f64) -> bool {
+        let (p, n) = (self.degree, self.points.len());
+        if self.weights.iter().any(|w| *w != self.weights[0]) {
+            return false;
+        }
+        // One vector between each two control points. Where the curve could jump there's none.
+        let mut speeds = Vec::with_capacity(n - 1);
+        for i in 0..n - 1 {
+            let over = self.knots[i + p + 1] - self.knots[i + 1];
+            if !(over > 0.0) {
+                return false;
+            }
+            let (a, b) = (self.points[i], self.points[i + 1]);
+            speeds.push([(b[0] - a[0]) * p as f64 / over, (b[1] - a[1]) * p as f64 / over]);
+        }
+        let intervals: Vec<usize> = (p..n).filter(|&k| self.knots[k + 1] > self.knots[k]).collect();
+        let hulls = self.hulls();
+        let size = self.points.iter().flatten().fold(0.0f64, |m, v| m.max(v.abs()));
+        let clear = gap + 1e-9 * (1.0 + size);
+        for (i, &from) in intervals.iter().enumerate() {
+            for (j, &to) in intervals.iter().enumerate().skip(i) {
+                let (a, b) = (&hulls[i], &hulls[j]);
+                if a[2] + clear < b[0] || b[2] + clear < a[0] || a[3] + clear < b[1] || b[3] + clear < a[1] {
+                    continue;
+                }
+                let (first, last) = (self.points[from - p], self.points[to]);
+                let way = [last[0] - first[0], last[1] - first[1]];
+                let long = way[0].hypot(way[1]);
+                let slowest = speeds[from - p..to].iter().map(|v| (v[0] * way[0] + v[1] * way[1]) / long).fold(f64::INFINITY, f64::min);
+                if !(slowest * step > clear) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// The bounds of its control points, which hold the curve.
     pub fn bounds(&self) -> [f64; 4] {
         let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];

@@ -16,6 +16,7 @@ use crate::json::Value;
 use crate::model::*;
 use crate::solve::{ErrorKind, SketchError};
 use crate::spline::SplineShape;
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
 use std::sync::Arc;
@@ -530,25 +531,87 @@ fn line_param(a: P2, b: P2, p: P2) -> f64 {
 /// Where along a curve a point lies, if it's within `JOIN` of the curve: a fraction on a line and an
 /// angle on an arc.
 pub(crate) fn param_on(kind: &SegKind, p: P2) -> Option<f64> {
+    param_on_known(kind, p, &Known::default())
+}
+
+/// What's worked out about a spline once and asked for again and again: a face's edge can have hundreds of knots, and every
+/// other curve is held against it.
+#[derive(Default)]
+struct Known {
+    /// Along each knot interval, for finding the nearest place.
+    scan: OnceCell<Vec<(f64, P2)>>,
+    /// A box round each knot interval's control points, which that piece of the curve can't leave.
+    hulls: OnceCell<Vec<[f64; 4]>>,
+    /// Evenly along the whole of it, for finding crossings.
+    stations: OnceCell<Chords>,
+}
+
+/// Points along a curve, with the chords between them in blocks that can be passed over together.
+struct Chords {
+    points: Vec<P2>,
+    /// For each block, the box round its chords, and the longest of them.
+    blocks: Vec<([f64; 4], f64)>,
+}
+
+/// How many chords go in a block.
+const BLOCK: usize = 32;
+
+impl Chords {
+    fn of(points: Vec<P2>) -> Chords {
+        let n = points.len() - 1;
+        let block = |b: usize| {
+            let held = &points[b * BLOCK..=((b + 1) * BLOCK).min(n)];
+            (box_of(held), held.windows(2).map(|w| dist(w[0], w[1])).fold(0.0, f64::max))
+        };
+        let blocks = (0..n.div_ceil(BLOCK)).map(block).collect();
+        Chords { points, blocks }
+    }
+
+    /// The chords from number `from` on that may come within a margin of the chord from `a` to `b`, in order. The margin
+    /// grows with the other chord's length, so a block that's further away than its longest allows has none.
+    fn near<'a>(&'a self, a: P2, b: P2, from: usize, margin: impl Fn(f64) -> f64 + 'a) -> impl Iterator<Item = usize> + 'a {
+        let n = self.points.len() - 1;
+        let chord = box_of(&[a, b]);
+        (from / BLOCK..self.blocks.len()).filter(move |k| !apart(&chord, &self.blocks[*k].0, margin(self.blocks[*k].1))).flat_map(move |k| (k * BLOCK).max(from)..((k + 1) * BLOCK).min(n))
+    }
+}
+
+fn box_of(points: &[P2]) -> [f64; 4] {
+    points.iter().fold([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], |b, q| [b[0].min(q[0]), b[1].min(q[1]), b[2].max(q[0]), b[3].max(q[1])])
+}
+
+/// Whether two boxes are further apart than this, one way or the other.
+fn apart(a: &[f64; 4], b: &[f64; 4], margin: f64) -> bool {
+    a[2] + margin < b[0] || b[2] + margin < a[0] || a[3] + margin < b[1] || b[3] + margin < a[1]
+}
+
+/// `param_on`, with what's known about the curve from before.
+fn param_on_known(kind: &SegKind, p: P2, known: &Known) -> Option<f64> {
     match *kind {
         SegKind::Spline { ref shape, t0, t1 } => {
+            // Nowhere near any of its control points, it isn't near the curve. A little more than `JOIN` allows for rounding.
+            let hulls = known.hulls.get_or_init(|| shape.hulls());
+            let clear = JOIN + 1e-9 * (1.0 + p[0].abs() + p[1].abs());
+            if hulls.iter().all(|b| apart(b, &[p[0], p[1], p[0], p[1]], clear)) {
+                return None;
+            }
             // A scan along each knot interval, then Newton from every dip in the distance, since two strands
             // of a curve can pass close together and the nearest sample may be on the wrong one.
-            let mut stops = vec![t0];
-            for k in shape.breaks() {
-                if k > t0 && k < t1 {
-                    stops.push(k);
+            let scan = known.scan.get_or_init(|| {
+                let mut stops = vec![t0];
+                stops.extend(shape.breaks().into_iter().filter(|&k| k > t0 && k < t1));
+                stops.push(t1);
+                let mut scan = Vec::with_capacity(48 * stops.len());
+                for w in stops.windows(2) {
+                    for i in 0..48 {
+                        let t = w[0] + (w[1] - w[0]) * i as f64 / 48.0;
+                        scan.push((t, shape.eval(t).0));
+                    }
                 }
-            }
-            stops.push(t1);
-            let mut samples: Vec<(f64, f64)> = Vec::new();
-            for w in stops.windows(2) {
-                for i in 0..48 {
-                    let t = w[0] + (w[1] - w[0]) * i as f64 / 48.0;
-                    samples.push((t, dist(shape.eval(t).0, p)));
-                }
-            }
-            samples.push((t1, dist(shape.eval(t1).0, p)));
+                scan.push((t1, shape.eval(t1).0));
+                scan
+            });
+            let samples: Vec<(f64, f64)> = scan.iter().map(|&(t, q)| (t, dist(q, p))).collect();
             let (mut t, mut d) = (t0, f64::INFINITY);
             for i in 0..samples.len() {
                 let before = if i > 0 { samples[i - 1].1 } else { f64::INFINITY };
@@ -625,7 +688,7 @@ pub(crate) fn param_on(kind: &SegKind, p: P2) -> Option<f64> {
 
 /// Where two curves meet when no closed form is at hand: wherever pieces of them come close, Newton's
 /// method from there on the two parameters, in a form that still settles where the curves only touch.
-fn crossings_numeric(s: &SegKind, t: &SegKind) -> Vec<P2> {
+fn crossings_numeric(s: &SegKind, t: &SegKind, known: [&Known; 2]) -> Vec<P2> {
     fn stations(kind: &SegKind) -> (f64, f64, usize) {
         match *kind {
             SegKind::Spline { ref shape, t0, t1 } => (t0, t1, (shape.breaks().len() * 24).max(32)),
@@ -640,22 +703,19 @@ fn crossings_numeric(s: &SegKind, t: &SegKind) -> Vec<P2> {
     let (s0, s1, ns) = stations(s);
     let (t0, t1, nt) = stations(t);
     let along = |lo: f64, hi: f64, n: usize, i: usize| lo + (hi - lo) * i as f64 / n as f64;
-    let (ps, pt): (Vec<P2>, Vec<P2>) = (
-        (0..=ns).map(|i| point_at(s, along(s0, s1, ns, i))).collect(),
-        (0..=nt).map(|j| point_at(t, along(t0, t1, nt, j))).collect(),
+    let (cs, ct) = (
+        known[0].stations.get_or_init(|| Chords::of((0..=ns).map(|i| point_at(s, along(s0, s1, ns, i))).collect())),
+        known[1].stations.get_or_init(|| Chords::of((0..=nt).map(|j| point_at(t, along(t0, t1, nt, j))).collect())),
     );
+    let (ps, pt) = (&cs.points, &ct.points);
     let mut out: Vec<P2> = Vec::new();
     for i in 0..ns {
         let (a, b) = (ps[i], ps[i + 1]);
         let margin_s = dist(a, b) * 0.2 + JOIN;
-        for j in 0..nt {
+        for j in ct.near(a, b, 0, move |longest| margin_s + longest * 0.2) {
             let (c, d) = (pt[j], pt[j + 1]);
             let margin = margin_s + dist(c, d) * 0.2;
-            if a[0].max(b[0]) + margin < c[0].min(d[0])
-                || c[0].max(d[0]) + margin < a[0].min(b[0])
-                || a[1].max(b[1]) + margin < c[1].min(d[1])
-                || c[1].max(d[1]) + margin < a[1].min(b[1])
-            {
+            if apart(&box_of(&[a, b]), &box_of(&[c, d]), margin) {
                 continue;
             }
             // Start where the chords cross, if they do, and from the middles if not. Newton stays near
@@ -744,9 +804,9 @@ fn touching_beside(s: &SegKind, t: &SegKind, u: f64, v: f64) -> Option<(f64, f64
 
 /// Where two curves cross or touch, leaving out where they run together: the ends of an overlap are
 /// found by testing each curve's ends against the other curve.
-fn crossings(s: &SegKind, t: &SegKind) -> Vec<P2> {
+fn crossings(s: &SegKind, t: &SegKind, known: [&Known; 2]) -> Vec<P2> {
     match (s, t) {
-        (SegKind::Ellipse { .. } | SegKind::Spline { .. }, _) | (_, SegKind::Ellipse { .. } | SegKind::Spline { .. }) => crossings_numeric(s, t),
+        (SegKind::Ellipse { .. } | SegKind::Spline { .. }, _) | (_, SegKind::Ellipse { .. } | SegKind::Spline { .. }) => crossings_numeric(s, t, known),
         (&SegKind::Line { a, b }, &SegKind::Line { a: c, b: d }) => {
             let (u, v) = ([b[0] - a[0], b[1] - a[1]], [d[0] - c[0], d[1] - c[1]]);
             let cross = u[0] * v[1] - u[1] * v[0];
@@ -789,19 +849,21 @@ fn self_crossings(kind: &SegKind) -> Vec<(f64, f64)> {
         return Vec::new();
     };
     let n = (shape.breaks().len() * 24).max(48);
+    // What counts as a crossing is two places at least this far apart along it, within `JOIN` of each other.
+    if shape.keeps_apart((t1 - t0).abs() / n as f64, 2.0 * JOIN) {
+        return Vec::new();
+    }
     let at = |i: usize| t0 + (t1 - t0) * i as f64 / n as f64;
-    let points: Vec<P2> = (0..=n).map(|i| point_at(kind, at(i))).collect();
+    let chords = Chords::of((0..=n).map(|i| point_at(kind, at(i))).collect());
+    let points = &chords.points;
     let mut out: Vec<(f64, f64)> = Vec::new();
     for i in 0..n {
         let (a, b) = (points[i], points[i + 1]);
-        for j in i + 2..n {
+        let long = dist(a, b);
+        for j in chords.near(a, b, i + 2, move |longest| (long + longest) * 0.2 + JOIN) {
             let (c, d) = (points[j], points[j + 1]);
-            let margin = (dist(a, b) + dist(c, d)) * 0.2 + JOIN;
-            if a[0].max(b[0]) + margin < c[0].min(d[0])
-                || c[0].max(d[0]) + margin < a[0].min(b[0])
-                || a[1].max(b[1]) + margin < c[1].min(d[1])
-                || c[1].max(d[1]) + margin < a[1].min(b[1])
-            {
+            let margin = (long + dist(c, d)) * 0.2 + JOIN;
+            if apart(&box_of(&[a, b]), &box_of(&[c, d]), margin) {
                 continue;
             }
             let (mut u, mut v) = ((at(i) + at(i + 1)) / 2.0, (at(j) + at(j + 1)) / 2.0);
@@ -1360,6 +1422,7 @@ impl Sketch {
             }
         }
         let boxes: Vec<[f64; 4]> = curves.iter().map(|c| bounds(&c.1)).collect();
+        let known: Vec<Known> = curves.iter().map(|_| Known::default()).collect();
         for i in 0..curves.len() {
             for j in i + 1..curves.len() {
                 let (a, b) = (boxes[i], boxes[j]);
@@ -1369,20 +1432,20 @@ impl Sketch {
                 let (s, t) = (&curves[i].1, &curves[j].1);
                 // A face's edges meet at their ends alone. And a spline along itself crosses itself everywhere.
                 let apart = j < own || (i < own && !same_spline(s, t));
-                for p in if apart { crossings(s, t) } else { Vec::new() } {
-                    if let (Some(u), Some(v)) = (param_on(s, p), param_on(t, p)) {
+                for p in if apart { crossings(s, t, [&known[i], &known[j]]) } else { Vec::new() } {
+                    if let (Some(u), Some(v)) = (param_on_known(s, p, &known[i]), param_on_known(t, p, &known[j])) {
                         points.push(p);
                         marks[i].push((u, points.len() - 1));
                         marks[j].push((v, points.len() - 1));
                     }
                 }
                 for &end in &ends[i] {
-                    if let Some(v) = param_on(t, points[end]) {
+                    if let Some(v) = param_on_known(t, points[end], &known[j]) {
                         marks[j].push((v, end));
                     }
                 }
                 for &end in &ends[j] {
-                    if let Some(u) = param_on(s, points[end]) {
+                    if let Some(u) = param_on_known(s, points[end], &known[i]) {
                         marks[i].push((u, end));
                     }
                 }
@@ -1808,5 +1871,139 @@ fn text_curves(sketch: &Sketch, t: &Text, curves: &mut Vec<(EntityId, SegKind, b
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Numbers from 0 to 1, the same every time.
+    fn numbers(mut seed: u64) -> impl FnMut() -> f64 {
+        move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as f64 / (1u64 << 31) as f64
+        }
+    }
+
+    /// Splines of all kinds: wandering ones that cross themselves, gentle ones, weighted ones, and some with double knots.
+    fn splines() -> Vec<SplineShape> {
+        let mut out = Vec::new();
+        for seed in 0..60 {
+            let mut next = numbers(seed + 1);
+            let n = 5 + (next() * 30.0) as usize;
+            let wild = if seed % 2 == 0 { 12.0 } else { 1.5 };
+            let points: Vec<P2> = (0..n).map(|i| [i as f64 * 3.0 + wild * next(), wild * next()]).collect();
+            let mut shape = SplineShape::uniform(1 + seed as usize % 4, points).unwrap();
+            if seed % 5 == 0 {
+                shape.weights.iter_mut().for_each(|w| *w = 0.5 + next());
+            }
+            if seed % 7 == 0 && shape.degree > 1 && n > shape.degree + 3 {
+                shape.knots[shape.degree + 2] = shape.knots[shape.degree + 1];
+            }
+            shape.check().unwrap();
+            out.push(shape);
+        }
+        out
+    }
+
+    /// How it was looked for before anything was kept or passed over.
+    fn plainly(shape: &SplineShape, p: P2) -> Option<f64> {
+        let (t0, t1) = shape.domain();
+        let mut samples: Vec<(f64, f64)> = Vec::new();
+        for w in shape.breaks().windows(2) {
+            samples.extend((0..48).map(|i| w[0] + (w[1] - w[0]) * i as f64 / 48.0).map(|t| (t, dist(shape.eval(t).0, p))));
+        }
+        samples.push((t1, dist(shape.eval(t1).0, p)));
+        let (mut t, mut d) = (t0, f64::INFINITY);
+        for i in 0..samples.len() {
+            let beside = [i.checked_sub(1), Some(i + 1)].map(|k| k.and_then(|k| samples.get(k)).map_or(f64::INFINITY, |s| s.1));
+            if samples[i].1 > beside[0] || samples[i].1 > beside[1] {
+                continue;
+            }
+            let mut u = samples[i].0;
+            for _ in 0..16 {
+                let (q, v) = shape.eval(u);
+                let speed = v[0] * v[0] + v[1] * v[1];
+                if speed <= 0.0 {
+                    break;
+                }
+                let step = ((p[0] - q[0]) * v[0] + (p[1] - q[1]) * v[1]) / speed;
+                u = (u + step).clamp(t0, t1);
+                if step.abs() < 1e-14 * (t1 - t0) {
+                    break;
+                }
+            }
+            let here = dist(shape.eval(u).0, p);
+            if here < d {
+                (t, d) = (u, here);
+            }
+        }
+        (d <= JOIN).then_some(t)
+    }
+
+    #[test]
+    fn what_is_kept_about_a_spline_changes_no_answer() {
+        let mut found = 0;
+        for (k, shape) in splines().into_iter().enumerate() {
+            let (t0, t1) = shape.domain();
+            let kind = SegKind::Spline { shape: Arc::new(shape.clone()), t0, t1 };
+            let known = Known::default();
+            let mut next = numbers(k as u64 + 100);
+            for _ in 0..60 {
+                let q = shape.eval(t0 + (t1 - t0) * next()).0;
+                // On it, just within reach, just out of it, and somewhere else.
+                for off in [0.0, 0.7 * JOIN, 1.5 * JOIN, 4.0 * next()] {
+                    let p = [q[0] + off * 0.6, q[1] - off * 0.8];
+                    let was = plainly(&shape, p);
+                    assert_eq!(param_on_known(&kind, p, &known).map(f64::to_bits), was.map(f64::to_bits), "spline {k} at {p:?}");
+                    found += usize::from(was.is_some());
+                }
+            }
+        }
+        assert!(found > 5000, "{found}");
+    }
+
+    #[test]
+    fn a_block_passed_over_has_no_chord_in_reach() {
+        for (k, shape) in splines().into_iter().enumerate() {
+            let (t0, t1) = shape.domain();
+            let n = 400;
+            let chords = Chords::of((0..=n).map(|i| shape.eval(t0 + (t1 - t0) * i as f64 / n as f64).0).collect());
+            let p = &chords.points;
+            for i in (0..n).step_by(7) {
+                let margin = |long: f64| (dist(p[i], p[i + 1]) + long) * 0.2 + JOIN;
+                let near = |j: &usize| !apart(&box_of(&[p[i], p[i + 1]]), &box_of(&[p[*j], p[*j + 1]]), margin(dist(p[*j], p[*j + 1])));
+                let kept: Vec<usize> = chords.near(p[i], p[i + 1], i + 2, margin).filter(|j| near(j)).collect();
+                assert_eq!(kept, (i + 2..n).filter(near).collect::<Vec<_>>(), "spline {k}, chord {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_spline_said_to_keep_apart_does() {
+        let (mut sure, mut crossing) = (0, 0);
+        for (k, shape) in splines().into_iter().enumerate() {
+            let (t0, t1) = shape.domain();
+            let n = (shape.breaks().len() * 24).max(48);
+            let step = (t1 - t0) / n as f64;
+            let kind = SegKind::Spline { shape: Arc::new(shape.clone()), t0, t1 };
+            // The search as it is where nothing's known beforehand. A weight a hair off keeps it from being told.
+            let mut told = shape.clone();
+            told.weights[0] *= 1.0 + 1e-15;
+            let looked = self_crossings(&SegKind::Spline { shape: Arc::new(told), t0, t1 });
+            crossing += usize::from(!looked.is_empty());
+            if shape.keeps_apart(step, 2.0 * JOIN) {
+                sure += 1;
+                assert!(looked.is_empty() && self_crossings(&kind).is_empty(), "spline {k}: {looked:?}");
+                let at: Vec<P2> = (0..=n).map(|i| shape.eval(t0 + step * i as f64).0).collect();
+                for i in 0..=n {
+                    for j in i + 1..=n {
+                        assert!(dist(at[i], at[j]) > 2.0 * JOIN, "spline {k}: {i} and {j}");
+                    }
+                }
+            }
+        }
+        assert!(sure >= 10 && crossing >= 5, "{sure} sure, {crossing} crossing");
     }
 }

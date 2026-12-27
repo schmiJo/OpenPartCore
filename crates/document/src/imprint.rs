@@ -101,9 +101,11 @@ pub(crate) fn face_edges(plane: &Placement, frame: &Frame, look: &Looker, picks:
     let key = face_under(plane)
         .ok_or_else(|| Error::InvalidInput("a sketch's regions with the edges of the face it's on need a sketch on a face, and this one's plane has no \"on_face\"".into()))?;
     let (body, found) = look.picked_faces(key)?;
+    // Asked for over and over, and on a part with many edges it takes a while to work out.
+    let size = body.rough_size();
     // Whether a face is in the plane, and if it is, whether it faces the way the sketch does.
     let facing = |face: &Face| match &face.surface {
-        Surface::Plane(p) if p.z.cross(frame.z).norm() <= 1e-9 && (p.origin - frame.origin).dot(frame.z).abs() <= 1e-9 * body.rough_size() => {
+        Surface::Plane(p) if p.z.cross(frame.z).norm() <= 1e-9 && (p.origin - frame.origin).dot(frame.z).abs() <= 1e-9 * size => {
             Some((p.z.dot(frame.z) > 0.0) != face.flipped)
         }
         _ => None,
@@ -150,7 +152,7 @@ pub(crate) fn face_edges(plane: &Placement, frame: &Frame, look: &Looker, picks:
         };
         let names: Vec<String> = uses[e].iter().map(|u| name(u.0)).collect();
         edges.push(FaceEdge {
-            geometry: project_edge(body, edge, frame)?,
+            geometry: project_edge(body, size, edge, frame)?,
             ends: [flat(edge.v0), flat(edge.v1)],
             on: if turned { [right, left] } else { [left, right] },
             name: joined(names, "|"),
