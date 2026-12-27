@@ -3,6 +3,7 @@
 mod assembly;
 mod drawing;
 mod mesh;
+mod edit;
 mod sheet;
 
 pub use mesh::{FlatMesh, InstanceMesh};
@@ -91,7 +92,7 @@ const TOOLS: &[(&str, &str, &str, &str)] = &[
     ("document_show", "The whole document as JSON, in the file format. With omit_texts_over, a feature's text longer than that many bytes, such as an imported STEP file's, is given as {\"bytes\": n, \"sha256\": \"...\"}, for document_open to take back through blobs.", r#"{"omit_texts_over": {"type": "integer", "description": "Bytes."}}"#, "[]"),
     ("parameter_set", "Creates or changes a named parameter, then rebuilds. The value is a number or an expression over other parameters. Several go in values instead, all of them set or none, with one rebuild.", r#"{"name": {"type": "string"}, "value": {"type": ["number", "string"]}, "values": {"type": "object", "description": "Several, in place of name and value: {\"width\": 12, \"depth\": \"width * 2\"}. They can use each other, in any order."}}"#, "[]"),
     ("parameter_remove", "Removes a parameter nothing uses.", r#"{"name": {"type": "string"}}"#, r#"["name"]"#),
-    ("feature_add", "Adds a feature, then rebuilds. Gives its permanent id and what the rebuild did. See format_guide for the fields. An extrude, revolve, sweep, helix, fill or sheet_metal can take single regions of sketches in \"regions\", by the ids sketch_arrangement gives, those it gives with \"imprint\" as {\"sketch\": 4, \"region\": \"r...\", \"imprint\": true}, and a sweep's path some of a sketch's curves, {\"sketch\": 5, \"curves\": [3, 7]}. With several bodies it acts on all of them unless the feature lists \"bodies\", like [\"f3.2\"], and it leaves alone any it doesn't reach. The mode new_body makes bodies of their own, so that parts can touch or overlap. On sheets, open surfaces, extend moves boundary edges by a distance or up to a face or part, mutual_trim cuts two by each other and joins them, and delete_face takes leave_open.", r#"{"feature": {"type": "object", "description": "A feature, without id: {\"type\": \"extrude\", \"sketch\": 1, \"length\": 10}."}, "name": {"type": "string"}, "position": {"type": "integer", "description": "Where in the history. The end, if left out."}, "id": {"type": "integer", "description": "Puts a deleted feature back under the id it had, as an undo does, so that what names it still does. Refused if a feature has it. What the feature built comes back with it, if nothing it depends on has changed. A new id, if left out."}}"#, r#"["feature"]"#),
+    ("feature_add", "Adds a feature, then rebuilds. Gives its permanent id and what the rebuild did. See format_guide for the fields. An extrude, revolve, sweep, helix, fill or sheet_metal can take single regions of sketches in \"regions\", by the ids sketch_arrangement gives, those it gives with \"imprint\" as {\"sketch\": 4, \"region\": \"r...\", \"imprint\": true}, or by a point in each, {\"sketch\": 4, \"inside\": [12, 4]}, and a sweep's path some of a sketch's curves, {\"sketch\": 5, \"curves\": [3, 7]}. With several bodies it acts on all of them unless the feature lists \"bodies\", like [\"f3.2\"], and it leaves alone any it doesn't reach. The mode new_body makes bodies of their own, so that parts can touch or overlap. On sheets, open surfaces, extend moves boundary edges by a distance or up to a face or part, mutual_trim cuts two by each other and joins them, and delete_face takes leave_open.", r#"{"feature": {"type": "object", "description": "A feature, without id: {\"type\": \"extrude\", \"sketch\": 1, \"length\": 10}."}, "name": {"type": "string"}, "position": {"type": "integer", "description": "Where in the history. The end, if left out."}, "id": {"type": "integer", "description": "Puts a deleted feature back under the id it had, as an undo does, so that what names it still does. Refused if a feature has it. What the feature built comes back with it, if nothing it depends on has changed. A new id, if left out."}}"#, r#"["feature"]"#),
     ("feature_edit", "Replaces what a feature does, keeping its id, name and position, then rebuilds. It keeps the bodies it acts on unless the feature lists \"bodies\", and an empty list means all of them.", r#"{"id": {"type": "integer"}, "feature": {"type": "object"}}"#, r#"["id", "feature"]"#),
     ("feature_rename", "Renames a feature.", r#"{"id": {"type": "integer"}, "name": {"type": "string"}}"#, r#"["id", "name"]"#),
     ("feature_suppress", "Turns a feature off or on, then rebuilds.", r#"{"id": {"type": "integer"}, "suppressed": {"type": "boolean"}}"#, r#"["id", "suppressed"]"#),
@@ -117,7 +118,7 @@ const TOOLS: &[(&str, &str, &str, &str)] = &[
 ];
 
 pub fn exists(name: &str) -> bool {
-    TOOLS.iter().chain(assembly::TOOLS).chain(drawing::TOOLS).chain(sheet::TOOLS).any(|t| t.0 == name)
+    TOOLS.iter().chain(assembly::TOOLS).chain(drawing::TOOLS).chain(sheet::TOOLS).chain(edit::TOOLS).any(|t| t.0 == name)
 }
 
 pub fn list() -> Value {
@@ -126,7 +127,7 @@ pub fn list() -> Value {
             .iter()
             .chain(assembly::TOOLS)
             .chain(drawing::TOOLS)
-            .chain(sheet::TOOLS)
+            .chain(sheet::TOOLS).chain(edit::TOOLS)
             .map(|(name, description, properties, required)| {
                 Value::obj(vec![
                     ("name", Value::str(*name)),
@@ -186,7 +187,7 @@ fn point2(p: coreshape::Vec2) -> Value {
 /// Refuses a field the tool doesn't have, which would otherwise be left out without a word: a misspelt "view" drew the
 /// usual one.
 fn known_fields(name: &str, args: &Value) -> R<()> {
-    let (Value::Obj(given), Some(tool)) = (args, TOOLS.iter().chain(assembly::TOOLS).chain(drawing::TOOLS).chain(sheet::TOOLS).find(|t| t.0 == name)) else {
+    let (Value::Obj(given), Some(tool)) = (args, TOOLS.iter().chain(assembly::TOOLS).chain(drawing::TOOLS).chain(sheet::TOOLS).chain(edit::TOOLS).find(|t| t.0 == name)) else {
         return Ok(());
     };
     let Ok(Value::Obj(fields)) = json::parse(tool.2) else { return Err(format!("the fields of {name} can't be read, which is a bug")) };
@@ -588,16 +589,26 @@ impl Session {
     /// Calls a tool. Whatever happens, the server carries on: a refusal or even a kernel bug comes
     /// back as a failed result, not a dead connection.
     pub fn call_safely(&mut self, name: &str, args: &Value) -> Value {
+        coreshape_document::faults::forget_faults();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.call(name, args)));
+        let mut faults = Vec::new();
         let (content, failed) = match result {
             Ok(Ok(content)) => (content, false),
-            Ok(Err(why)) => (vec![text(why)], true),
+            Ok(Err(why)) => {
+                faults = coreshape_document::faults::faults_behind(&why);
+                (vec![text(why)], true)
+            }
             Err(cause) => {
                 let what = cause.downcast_ref::<String>().cloned().or_else(|| cause.downcast_ref::<&str>().map(|s| s.to_string()));
                 (vec![text(format!("the kernel hit an internal error, which is a bug: {}", what.unwrap_or_default()))], true)
             }
         };
-        Value::obj(vec![("content", Value::Arr(content)), ("isError", Value::Bool(failed))])
+        let mut items = vec![("content", Value::Arr(content)), ("isError", Value::Bool(failed))];
+        // What's wrong in a sketch, as data beside the words.
+        if !faults.is_empty() {
+            items.push(("structuredContent", Value::obj(vec![("faults", edit::faults_value(&faults))])));
+        }
+        Value::obj(items)
     }
 
     fn call(&mut self, name: &str, args: &Value) -> R<Vec<Value>> {
@@ -648,94 +659,6 @@ impl Session {
                 }
                 Some(_) => Err("\"omit_texts_over\" must be a number of bytes".to_string()),
             },
-            "parameter_set" => {
-                let read = |v: Option<&Value>, what: &str| match v {
-                    Some(Value::Num(n)) => Ok(Expr::number(*n)),
-                    Some(Value::Str(s)) => Expr::parse(s).map_err(|why| format!("{what}: {why}")),
-                    _ => Err(format!("{what} must be a number or an expression")),
-                };
-                match args.get("values") {
-                    None => self.doc.set_parameter(string_arg(args, "name")?, read(args.get("value"), "\"value\"")?).map_err(e)?,
-                    Some(_) if args.get("name").is_some() || args.get("value").is_some() => return Err("give name and value, or values, not both".to_string()),
-                    Some(Value::Obj(items)) if !items.is_empty() => {
-                        let list = items.iter().map(|(k, v)| Ok((k.clone(), read(Some(v), &format!("parameter \"{k}\""))?))).collect::<R<Vec<_>>>()?;
-                        self.doc.set_parameters(list).map_err(e)?;
-                    }
-                    Some(_) => return Err("\"values\" is an object of parameters, like {\"width\": 12, \"depth\": \"width * 2\"}".to_string()),
-                }
-                self.rebuilt(None)
-            }
-            "parameter_remove" => {
-                self.doc.remove_parameter(string_arg(args, "name")?).map_err(e)?;
-                Ok(vec![text("Removed.")])
-            }
-            "feature_add" => {
-                let spec = args.get("feature").ok_or("\"feature\" is needed")?;
-                let op = read_op(spec, &["bodies", "app"]).map_err(e)?;
-                let scope = read_body_list(spec, "bodies").map_err(e)?;
-                let at = position_arg(args, "position")?.unwrap_or(self.doc.features().len());
-                let name = args.get("name").and_then(Value::as_str).map(str::to_string);
-                let id = match args.get("id") {
-                    None | Some(Value::Null) => None,
-                    Some(_) => Some(id_arg(args)?),
-                };
-                let id = self.doc.insert_as(op, name, at, id).map_err(e)?;
-                // It's no use with a body it can't have.
-                if let Err(why) = self.doc.set_scope(id, scope) {
-                    self.doc.delete(id).map_err(e)?;
-                    return Err(why.to_string());
-                }
-                if let Some(app) = spec.get("app") {
-                    self.doc.set_app(Some(id), Some(app.clone())).map_err(e)?;
-                }
-                let mut out = vec![text(format!("Added feature f{} (id {}).", id.0, id.0))];
-                out.extend(self.rebuilt(None)?);
-                Ok(out)
-            }
-            "feature_edit" => {
-                let spec = args.get("feature").ok_or("\"feature\" is needed")?;
-                let op = read_op(spec, &["bodies", "app"]).map_err(e)?;
-                let id = id_arg(args)?;
-                let before = self.doc.feature(id).cloned();
-                self.doc.edit(id, op).map_err(e)?;
-                // What it says about its bodies and its app data changes; what it doesn't say stays.
-                if spec.get("bodies").is_some() {
-                    let scope = read_body_list(spec, "bodies").map_err(e);
-                    if let Err(why) = scope.and_then(|list| self.doc.set_scope(id, list).map_err(e)) {
-                        // All of it or none of it.
-                        if let Some(mut old) = before {
-                            if let coreshape_document::Op::Hole { numbers, .. } = &mut old.op {
-                                *numbers = std::mem::take(numbers).as_given();
-                            }
-                            self.doc.edit(id, old.op).map_err(e)?;
-                        }
-                        return Err(why);
-                    }
-                }
-                if let Some(app) = spec.get("app") {
-                    self.doc.set_app(Some(id), Some(app.clone())).map_err(e)?;
-                }
-                self.rebuilt(None)
-            }
-            "feature_rename" => {
-                self.doc.rename(id_arg(args)?, string_arg(args, "name")?).map_err(e)?;
-                self.outcome = None;
-                Ok(vec![text("Renamed.")])
-            }
-            "feature_suppress" => {
-                let on = args.get("suppressed").and_then(Value::as_bool).ok_or("\"suppressed\" must be true or false")?;
-                self.doc.suppress(id_arg(args)?, on).map_err(e)?;
-                self.rebuilt(None)
-            }
-            "feature_delete" => {
-                self.doc.delete(id_arg(args)?).map_err(e)?;
-                self.rebuilt(None)
-            }
-            "feature_move" => {
-                let to = position_arg(args, "position")?.ok_or("\"position\" is needed")?;
-                self.doc.reorder(id_arg(args)?, to).map_err(e)?;
-                self.rebuilt(None)
-            }
             "features_list" => {
                 if self.outcome.is_none() {
                     self.outcome = Some(self.doc.rebuild(None));
@@ -743,11 +666,6 @@ impl Session {
                 Ok(vec![text(self.steps_value().to_pretty())])
             }
             "rebuild" => self.rebuilt(position_arg(args, "upto")?),
-            "app_set" => {
-                let id = if args.get("id").is_some() { Some(id_arg(args)?) } else { None };
-                self.doc.set_app(id, args.get("app").cloned()).map_err(e)?;
-                Ok(vec![text("Kept.")])
-            }
             "bodies_list" => {
                 self.body()?;
                 Ok(vec![text(self.bodies_value().to_pretty())])
@@ -840,7 +758,7 @@ impl Session {
                 };
                 Ok(vec![text(found.to_json().to_text())])
             }
-            other => self.call_assembly(other, args).or_else(|| self.call_drawing(other, args)).or_else(|| self.call_sheet(other, args)).unwrap_or_else(|| Err(format!("there is no tool named \"{other}\""))),
+            other => self.call_edit(other, args).or_else(|| self.call_assembly(other, args)).or_else(|| self.call_drawing(other, args)).or_else(|| self.call_sheet(other, args)).unwrap_or_else(|| Err(format!("there is no tool named \"{other}\""))),
         }
     }
 
@@ -1084,6 +1002,9 @@ impl Session {
                     ];
                     if let StepState::Failed(why) = &s.state {
                         items.push(("error", Value::str(why)));
+                    }
+                    if !s.faults.is_empty() {
+                        items.push(("faults", edit::faults_value(&s.faults)));
                     }
                     if !s.notes.is_empty() {
                         items.push(("notes", Value::Arr(s.notes.iter().map(Value::str).collect())));
@@ -1640,7 +1561,10 @@ fn read_sketch(args: &Value) -> R<sk::Sketch> {
         }
         other => other.clone(),
     };
-    sk::Sketch::from_json(&with_header).map_err(|x| x.message)
+    sk::Sketch::from_json(&with_header).map_err(|x| {
+        coreshape_document::faults::note_faults(&x.message, None, &x.faults);
+        x.message
+    })
 }
 
 /// Adds a call's own parameters to these.
