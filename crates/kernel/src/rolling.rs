@@ -693,7 +693,7 @@ impl<'a> Solver<'a> {
             Kind::Fillet(r) => self.fillet_station(p, n, r, near),
             Kind::Chamfer(d) => self.chamfer_station(p, n, d, d),
             Kind::Bevel(left, right) => self.chamfer_station(p, n, left, right),
-            Kind::Shaped(left, right, bulge) => self.shaped_station(p, n, left, right, bulge, near),
+            Kind::Shaped(left, right, bulge, _) => self.shaped_station(p, n, left, right, bulge, near),
         }
     }
 
@@ -1318,9 +1318,10 @@ fn too_big(kind: Kind) -> String {
         Kind::Fillet(r) => format!("a fillet of radius {r} doesn't fit on this edge"),
         Kind::Chamfer(d) => format!("a chamfer of {d} doesn't fit on this edge"),
         Kind::Bevel(a, b) => format!("a chamfer of {a} by {b} doesn't fit on this edge"),
-        Kind::Shaped(a, b, Bulge::Curved(_)) if a == b => format!("a curvature-continuous fillet of radius {a} doesn't fit on this edge"),
-        Kind::Shaped(a, b, _) if a == b => format!("a conic fillet of radius {a} doesn't fit on this edge"),
-        Kind::Shaped(a, b, _) => format!("a fillet of radii {a} and {b} doesn't fit on this edge"),
+        Kind::Shaped(a, b, Bulge::Curved(_), _) if a == b => format!("a curvature-continuous fillet of radius {a} doesn't fit on this edge"),
+        Kind::Shaped(a, b, Bulge::Round, _) if a == b => format!("a fillet of radius {a} doesn't fit on this edge"),
+        Kind::Shaped(a, b, ..) if a == b => format!("a conic fillet of radius {a} doesn't fit on this edge"),
+        Kind::Shaped(a, b, ..) => format!("a fillet of radii {a} and {b} doesn't fit on this edge"),
     }
 }
 
@@ -2573,7 +2574,7 @@ fn corners_of(body: &Body, chains: &[Chain], kind: Kind, laws: Option<&Laws>, at
                 }
                 match kind {
                     Kind::Bevel(..) if (ea.left == shared) != (eb.left == shared) => return refuse("as chamfers with different distances on the face they share"),
-                    Kind::Shaped(a, b, _) if a != b && (ea.left == shared) != (eb.left == shared) => return refuse("as fillets with different radii on the face they share"),
+                    Kind::Shaped(a, b, ..) if a != b && (ea.left == shared) != (eb.left == shared) => return refuse("as fillets with different radii on the face they share"),
                     _ => {}
                 }
                 mitres.push(Mitre {
@@ -2620,6 +2621,10 @@ fn corners_of(body: &Body, chains: &[Chain], kind: Kind, laws: Option<&Laws>, at
             }
         }
         let Kind::Fillet(largest) = kind else {
+            if matches!(kind, Kind::Shaped(.., true)) && whole {
+                balls.push(filled(&vec![kind.size(); here.len()])?);
+                continue;
+            }
             match kind {
                 Kind::Bevel(..) => return refuse(&format!("where {} chamfers with two distances end", here.len())),
                 Kind::Shaped(..) => return refuse(&format!("where {} fillets with two radii, or conic ones, end", here.len())),
@@ -3755,7 +3760,7 @@ fn fit_chain(
                     let v = if s == 0.0 { e.start } else { e.end };
                     let p = body.vertices[v];
                     let section = match kind_at(i, s) {
-                        Kind::Shaped(_, _, Bulge::Curved(_)) => vec![Hom::of(p, 1.0); 6],
+                        Kind::Shaped(_, _, Bulge::Curved(_), _) => vec![Hom::of(p, 1.0); 6],
                         Kind::Fillet(_) | Kind::Shaped(..) => vec![Hom::of(p, 1.0); 3],
                         Kind::Chamfer(_) | Kind::Bevel(..) => vec![Hom::of(p, 1.0); 2],
                     };

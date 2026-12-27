@@ -25,8 +25,9 @@ const KINK: f64 = 5e-5;
 
 /// The patches filling a hole. Patch `j` has the corner where side `j` starts at `u = v = 0`, with side `j`'s first half
 /// along `v = 0` and the last half of the side before it along `u = 0`. The sides `u = 1` and `v = 1` run from the middles of
-/// those two to the middle of the hole. With `smooth` false, it only has to meet what's around it.
-pub(crate) fn fill_hole(sides: &[Side], smooth: bool) -> Result<Vec<Patch>> {
+/// those two to the middle of the hole. With `smooth` false, it only has to meet what's around it. With `near`, its rim has to be
+/// that near to the sides, too, as far as finer patches can bring it.
+pub(crate) fn fill_hole(sides: &[Side], smooth: bool, near: Option<f64>) -> Result<Vec<Patch>> {
     let n = sides.len();
     if n < 3 {
         return Err(Error::Internal(format!("a hole with {n} sides")));
@@ -44,12 +45,25 @@ pub(crate) fn fill_hole(sides: &[Side], smooth: bool) -> Result<Vec<Patch>> {
     let mut last = f64::INFINITY;
     for spans in [4, 6, 9] {
         let (patches, kink) = Grid::new(spans).solve(sides, &frame, smooth)?;
-        if kink <= KINK {
+        if kink <= KINK && near.is_none_or(|near| spans == 9 || off_sides(&patches, sides) <= near) {
             return Ok(patches);
         }
         last = kink;
     }
     Err(Error::NearDegenerate(format!("the patch filling a corner turns by {last:.1e} radians where it should be smooth")))
+}
+
+/// The most the patches' rims are away from the sides they stand for.
+fn off_sides(patches: &[Patch], sides: &[Side]) -> f64 {
+    let mut off = 0.0f64;
+    for (j, p) in patches.iter().enumerate() {
+        let before = &sides[(j + sides.len() - 1) % sides.len()];
+        for k in 0..=48 {
+            let t = k as f64 / 48.0;
+            off = off.max(p.eval(t, 0.0).dist((sides[j].0)(t / 2.0).0)).max(p.eval(0.0, t).dist((before.0)(1.0 - t / 2.0).0));
+        }
+    }
+    off
 }
 
 /// The direction that's most nearly square to the surface all the way round the hole.
@@ -481,7 +495,7 @@ mod tests {
         let f = |x: f64, y: f64| (0.1 * (x * x * x - 3.0 * x * y * y), 0.3 * (x * x - y * y), -0.6 * x * y);
         let corners: Vec<Vec2> = (0..5).map(|k| v2((TAU * k as f64 / 5.0).cos() + 0.2, 1.2 * (TAU * k as f64 / 5.0).sin())).collect();
         let sides = over(&corners, &f);
-        let patches = fill_hole(&sides, true).unwrap();
+        let patches = fill_hole(&sides, true, None).unwrap();
         for (j, p) in patches.iter().enumerate() {
             for i in 0..=20 {
                 // Along the side's first half, both where the side is and the way it faces.

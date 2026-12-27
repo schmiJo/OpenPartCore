@@ -67,7 +67,8 @@ pub(super) fn gap_at(body: &Body, v: usize, here: &[(Element, f64, f64)], kind: 
     let reach_of = |e: usize| reach.iter().find(|x| x.0 == e).map_or((0.0, 0.0), |x| (x.1, x.2));
     // On each face, how far out along its two edges their blends' sides cross.
     let mut out: Vec<(usize, f64)> = Vec::new();
-    let mut exact = level;
+    // A smooth corner always has room to turn in.
+    let mut exact = level && !matches!(kind, Kind::Shaped(..));
     for &(f, a, b) in &sectors {
         let (da, db) = (leaving(body, a, v), leaving(body, b, v));
         let n = out_normal(&body.faces[f], point);
@@ -257,7 +258,7 @@ impl Gap {
             return Ok(vec![place(work, Surface::Plane(Frame::new(c, n, n.any_perpendicular())), lp)]);
         }
         let (coedges, sides): (Vec<Vec<Coedge>>, Vec<Side>) = edging.into_iter().map(|e| (e.coedges, e.side)).unzip();
-        let patches = fill_hole(&sides, self.smooth)?;
+        let patches = fill_hole(&sides, self.smooth, matches!(kind, Kind::Shaped(..)).then_some(0.5 * TOL))?;
         let n = patches.len();
         let centre = work.add_vertex(patches[0].eval(1.0, 1.0));
         let mut spokes = Vec::with_capacity(n);

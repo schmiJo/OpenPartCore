@@ -194,7 +194,12 @@ tangent but its curvature square to the edge too, which on a flat face is none, 
 kink. The number is the magnitude: 0 is the flattest, and more is sharper, nearer to the edge that was there. It goes with one
 radius or two, and what's refused is the same. It's `{"type": "fillet", "edges": …, "radius": 6, "curvature": 0.5}`.
 
-**Refused:** together with `width` or `part`; an edge that sticks out and one that goes in, meeting at one corner; corners of
+**Smooth corners.** With `"smooth_corners": true`, a corner where every edge is rounded is filled with one surface tangent to
+all the fillets and faces round it, in place of a ball. The fillets stop a little further back to give it room. It goes with
+one radius or two, and with `rho` or `curvature`, which have no other corner where three edges or more meet. Edges that stick
+out and edges that go in can meet there too. Where two of a corner's three edges are rounded, they still meet in a mitre.
+
+**Refused,** the corners unless they're smooth ones: together with `width` or `part`; an edge that sticks out and one that goes in, meeting at one corner; corners of
 three such fillets or more, and corners of two with different radii on the face they share; and `"propagate": false` where the
 edge carries on smoothly.
 

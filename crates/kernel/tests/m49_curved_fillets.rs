@@ -8,7 +8,7 @@ use coreshape::*;
 const ON: BlendOptions = BlendOptions { propagate: true };
 
 fn curved(first: f64, second: f64, magnitude: f64) -> FilletShape {
-    FilletShape { first, second, turned: vec![], rho: None, curvature: Some(magnitude) }
+    FilletShape { first, second, turned: vec![], rho: None, curvature: Some(magnitude), smooth_corners: false }
 }
 
 fn volume(b: &Body) -> f64 {

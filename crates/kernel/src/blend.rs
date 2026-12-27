@@ -30,8 +30,9 @@ pub(crate) enum Kind {
     Chamfer(f64),
     /// A chamfer with two distances: on the first side of each edge, which `Firsts` has, and on the second.
     Bevel(f64, f64),
-    /// A fillet with a radius for either side, as with `Bevel`, and how far its section bulges toward the edge: see `Bulge`.
-    Shaped(f64, f64, Bulge),
+    /// A fillet with a radius for either side, as with `Bevel`, how far its section bulges toward the edge, as `Bulge` has it, and
+    /// whether its corners are filled with one smooth surface in place of a ball.
+    Shaped(f64, f64, Bulge, bool),
 }
 
 /// How a shaped fillet's section goes between where it touches the two faces, always tangent to both.
@@ -54,7 +55,7 @@ impl Kind {
     pub(crate) fn size(self) -> f64 {
         match self {
             Kind::Fillet(r) | Kind::Chamfer(r) => r,
-            Kind::Bevel(a, b) | Kind::Shaped(a, b, _) => a.max(b),
+            Kind::Bevel(a, b) | Kind::Shaped(a, b, ..) => a.max(b),
         }
     }
 
@@ -67,9 +68,9 @@ impl Kind {
                 let k = size / a.max(b);
                 Kind::Bevel(a * k, b * k)
             }
-            Kind::Shaped(a, b, bulge) => {
+            Kind::Shaped(a, b, bulge, smooth) => {
                 let k = size / a.max(b);
-                Kind::Shaped(a * k, b * k, bulge)
+                Kind::Shaped(a * k, b * k, bulge, smooth)
             }
         }
     }
@@ -85,7 +86,7 @@ impl Kind {
     pub(crate) fn has_first_side(&self) -> bool {
         match self {
             Kind::Bevel(..) => true,
-            Kind::Shaped(a, b, _) => a != b,
+            Kind::Shaped(a, b, ..) => a != b,
             Kind::Fillet(_) | Kind::Chamfer(_) => false,
         }
     }
@@ -1051,6 +1052,9 @@ pub struct FilletShape {
     /// The section as curved at its ends as the faces are there, in place of a conic, which leaves flat faces with a jump: from 0,
     /// flattest, to 0.999, sharpest.
     pub curvature: Option<f64>,
+    /// Whether a corner where all the edges are rounded is filled with one surface that runs smoothly into every fillet, which stop
+    /// a little further back for it. Without, it's a ball's, or for any but plain fillets refused.
+    pub smooth_corners: bool,
 }
 
 /// Rounds edges with a section other than one circle's arc. These are fitted surfaces on every edge.
@@ -1070,7 +1074,7 @@ pub fn fillet_shaped(body: &Body, edges: &[usize], shape: &FilletShape, options:
     if shape.rho.is_some() && shape.curvature.is_some() {
         return Err(Error::InvalidInput("a fillet's section is a conic, by its rho, or matches the curvature of its faces, not both".into()));
     }
-    if shape.first == shape.second && shape.rho.is_none() && shape.curvature.is_none() {
+    if shape.first == shape.second && shape.rho.is_none() && shape.curvature.is_none() && !shape.smooth_corners {
         return fillet_with(body, edges, shape.first, options, feature);
     }
     let one = shape.first == shape.second;
@@ -1080,14 +1084,16 @@ pub fn fillet_shaped(body: &Body, edges: &[usize], shape: &FilletShape, options:
     }
     let selected = propagate_tangents(body, edges)?;
     if let (false, Some(e)) = (options.propagate, selected.iter().find(|e| !edges.contains(e))) {
-        return Err(Error::Unsupported("a fillet with two radii, or a conic one, only goes along whole smooth chains of edges, so it has to follow tangent neighbours".into()).at(body.edges[*e].eval_mid()));
+        return Err(Error::Unsupported("a fillet with two radii, a conic one, or one with smooth corners only goes along whole smooth chains of edges, so it has to follow tangent neighbours".into()).at(body.edges[*e].eval_mid()));
     }
     let kind = Kind::Shaped(shape.first, shape.second, match (shape.rho, shape.curvature) {
         (_, Some(m)) => Bulge::Curved(m),
         (Some(rho), _) => Bulge::Conic(rho),
         _ => Bulge::Round,
-    });
-    opposites_apart(body, &selected, "a fillet with two radii, or a conic one,")?;
+    }, shape.smooth_corners);
+    if !shape.smooth_corners {
+        opposites_apart(body, &selected, "a fillet with two radii, or a conic one,")?;
+    }
     crate::rolling::blend(body, edges, kind, &firsts, feature).or_else(|why| crate::rolling::blend_round_slight_corners(body, edges, kind, &firsts, feature).map_err(|_| why))
 }
 

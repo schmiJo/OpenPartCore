@@ -139,6 +139,28 @@ fn as_curved_as_its_faces() {
 }
 
 #[test]
+fn smooth_corners() {
+    // Every edge of a block, whose corners a ball would fill. What a smooth one takes is a little more or less than that.
+    let plain = built(&mut read(r#""edges":"all","radius":3"#).unwrap());
+    for extra in ["", r#","rho":0.5"#, r#","radius2":2"#, r#","curvature":0.5"#] {
+        let mut doc = read(&format!(r#""edges":"all","radius":3{extra},"smooth_corners":true"#)).unwrap();
+        let smooth = built(&mut doc);
+        assert!((smooth - plain).abs() < if extra.is_empty() { 8.0 * 0.3 * 27.0 } else { 400.0 }, "{extra}: {smooth} beside {plain}");
+        assert_eq!(Document::from_json(&doc.to_json()).unwrap().to_json().to_text(), doc.to_json().to_text());
+    }
+    // Said to be off, it's as if it hadn't been said.
+    assert_eq!(built(&mut read(r#""edges":"all","radius":3,"smooth_corners":false"#).unwrap()), plain);
+    for (fillet, said) in [
+        (r#""edges":"all","width":3,"smooth_corners":true"#, "width"),
+        (r#""edges":"all","radius":3,"smooth_corners":"yes""#, "true or false"),
+        (r#""edges":"all","radius":3,"rho":0.5,"curvature":0.5,"smooth_corners":true"#, "not both"),
+    ] {
+        let why = read(fillet).err().unwrap().to_string();
+        assert!(why.contains(said), "{why}");
+    }
+}
+
+#[test]
 fn a_full_round() {
     let text = |round: &str| {
         format!(

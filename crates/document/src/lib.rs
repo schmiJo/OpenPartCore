@@ -1064,9 +1064,9 @@ pub enum Op {
     /// A fillet whose section isn't one circle's arc. With a `second` radius each side of an edge has its own, the first along
     /// the face a chamfer's first distance would be, `flip` and `flipped` turning that round as there. With `rho` it's a conic.
     FilletShaped { edges: EdgeSelect, radius: Expr, second: Option<Expr>, flip: bool, flipped: Option<EdgeSelect>, rho: Option<Expr>, propagate: bool },
-    /// A fillet as curved at each of its sides as the face it ends on is there, by a magnitude from 0 to 0.999, with one radius or
-    /// two as in `FilletShaped`.
-    FilletCurved { edges: EdgeSelect, radius: Expr, second: Option<Expr>, flip: bool, flipped: Option<EdgeSelect>, magnitude: Expr, propagate: bool },
+    /// The same with a `magnitude` from 0 to 0.999, by which it's as curved at each of its sides as the face it ends on is there, or
+    /// with `smooth_corners`, or both.
+    FilletCurved { edges: EdgeSelect, radius: Expr, second: Option<Expr>, flip: bool, flipped: Option<EdgeSelect>, rho: Option<Expr>, magnitude: Option<Expr>, smooth_corners: bool, propagate: bool },
     /// A round in place of the `middle` faces, tangent to them and to the faces on either side.
     FullRound { side1: Vec<FaceKey>, middle: Vec<FaceKey>, side2: Vec<FaceKey> },
     /// A fillet with more than one radius: on different edges, which can meet at a corner, or varying along a chain.
@@ -2058,10 +2058,10 @@ impl Op {
                 out.extend(second.iter().chain(rho));
                 flipped.iter().for_each(|f| f.collect_exprs(&mut out));
             }
-            Op::FilletCurved { edges, radius, second, flipped, magnitude, .. } => {
+            Op::FilletCurved { edges, radius, second, flipped, rho, magnitude, .. } => {
                 edges.collect_exprs(&mut out);
                 out.push(radius);
-                out.extend(second.iter().chain([magnitude]));
+                out.extend(second.iter().chain(rho).chain(magnitude));
                 flipped.iter().for_each(|f| f.collect_exprs(&mut out));
             }
             Op::ChamferTwo { edges, distance, second, flipped, .. } => {
@@ -5443,15 +5443,15 @@ impl Document {
                 if let Some((at, _)) = turned.iter().find(|t| !lists.iter().any(|l| l.0 == t.0)) {
                     return Err(Error::InvalidInput(format!("\"flipped\" picks edges on {}, where this {what} has none", scope[*at].0.text())));
                 }
-                let (one, other, flip, rho, curvature) = match feature.op.plain() {
-                    Op::ChamferTwo { distance, second, flip, .. } => (num(distance, env)?, num(second, env)?, *flip, None, None),
+                let (one, other, flip, rho, curvature, smooth_corners) = match feature.op.plain() {
+                    Op::ChamferTwo { distance, second, flip, .. } => (num(distance, env)?, num(second, env)?, *flip, None, None, false),
                     Op::FilletShaped { radius, second, flip, rho, .. } => {
                         let r = num(radius, env)?;
-                        (r, second.as_ref().map_or(Ok(r), |x| num(x, env))?, *flip, rho.as_ref().map(|x| num(x, env)).transpose()?, None)
+                        (r, second.as_ref().map_or(Ok(r), |x| num(x, env))?, *flip, rho.as_ref().map(|x| num(x, env)).transpose()?, None, false)
                     }
-                    Op::FilletCurved { radius, second, flip, magnitude, .. } => {
+                    Op::FilletCurved { radius, second, flip, rho, magnitude, smooth_corners, .. } => {
                         let r = num(radius, env)?;
-                        (r, second.as_ref().map_or(Ok(r), |x| num(x, env))?, *flip, None, Some(num(magnitude, env)?))
+                        (r, second.as_ref().map_or(Ok(r), |x| num(x, env))?, *flip, rho.as_ref().map(|x| num(x, env)).transpose()?, magnitude.as_ref().map(|x| num(x, env)).transpose()?, *smooth_corners)
                     }
                     _ => return Err(Error::Internal("a blend with two sides that isn't one".into())),
                 };
@@ -5459,8 +5459,8 @@ impl Document {
                 let work = |body: &Body, list: &[usize], turned: Vec<usize>| match (what, body.sheet) {
                     ("chamfer", false) => chamfer_two(body, list, &TwoDistances { first, second, turned }, options, tag),
                     ("chamfer", true) => coreshape::chamfer_sheet_two(body, list, &TwoDistances { first, second, turned }, options, tag),
-                    (_, false) => coreshape::fillet_shaped(body, list, &coreshape::FilletShape { first, second, turned, rho, curvature }, options, tag),
-                    (_, true) => coreshape::fillet_sheet_shaped(body, list, &coreshape::FilletShape { first, second, turned, rho, curvature }, options, tag),
+                    (_, false) => coreshape::fillet_shaped(body, list, &coreshape::FilletShape { first, second, turned, rho, curvature, smooth_corners }, options, tag),
+                    (_, true) => coreshape::fillet_sheet_shaped(body, list, &coreshape::FilletShape { first, second, turned, rho, curvature, smooth_corners }, options, tag),
                 };
                 let mut out = Changes::default();
                 for (at, list) in lists {
@@ -7899,12 +7899,14 @@ pub fn op_value(op: &Op) -> Value {
             items.push(("propagate", Value::Bool(*propagate)));
             Value::obj(items)
         }
-        Op::FilletCurved { edges, radius, second, flip, flipped, magnitude, propagate } => {
+        Op::FilletCurved { edges, radius, second, flip, flipped, rho, magnitude, smooth_corners, propagate } => {
             let mut items = vec![("type", Value::str("fillet")), ("edges", edge_select_value(edges)), ("radius", expr_value(radius))];
             items.extend(second.iter().map(|x| ("radius2", expr_value(x))));
             items.extend(flip.then_some(("flip", Value::Bool(true))));
             items.extend(flipped.iter().map(|f| ("flipped", edge_select_value(f))));
-            items.push(("curvature", expr_value(magnitude)));
+            items.extend(rho.iter().map(|x| ("rho", expr_value(x))));
+            items.extend(magnitude.iter().map(|x| ("curvature", expr_value(x))));
+            items.extend(smooth_corners.then_some(("smooth_corners", Value::Bool(true))));
             items.push(("propagate", Value::Bool(*propagate)));
             Value::obj(items)
         }
@@ -8719,7 +8721,11 @@ fn read_plain_op(v: &Value, extra: &[&str], asked: bool) -> Result<Op> {
             })
         }
         "fillet" => {
-            with(&["type", "edges", "radius", "radius2", "flip", "flipped", "rho", "curvature", "width", "part", "overflow", "propagate"])?;
+            with(&["type", "edges", "radius", "radius2", "flip", "flipped", "rho", "curvature", "smooth_corners", "width", "part", "overflow", "propagate"])?;
+            let smooth_corners = match v.get("smooth_corners") {
+                None => false,
+                Some(s) => s.as_bool().ok_or_else(|| Error::InvalidInput("\"smooth_corners\" must be true or false".into()))?,
+            };
             let edges = read_edge_select(field(v, "edges", "a fillet")?)?;
             let propagate = match v.get("propagate") {
                 None => true,
@@ -8731,12 +8737,12 @@ fn read_plain_op(v: &Value, extra: &[&str], asked: bool) -> Result<Op> {
                     Some("move") => coreshape::Overflow::Move,
                     _ => return Err(Error::InvalidInput("a fillet's \"overflow\" is \"keep\", for the edges it runs into to stay where they are, or \"move\", for them to give way".into())),
                 };
-                if let Some(other) = ["radius2", "rho", "curvature", "width", "part"].into_iter().find(|k| v.get(k).is_some()) {
+                if let Some(other) = ["radius2", "rho", "curvature", "smooth_corners", "width", "part"].into_iter().find(|k| v.get(k).is_some()) {
                     return Err(Error::InvalidInput(format!("a fillet can't have \"overflow\" together with \"{other}\" yet")));
                 }
                 return Ok(Op::FilletOverflow { edges, radius: expr_field(v, "radius", "a fillet")?, overflow, propagate });
             }
-            let shaped = ["radius2", "rho", "curvature"].into_iter().find(|k| v.get(k).is_some());
+            let shaped = ["radius2", "rho", "curvature", "smooth_corners"].into_iter().find(|k| v.get(k).is_some() && (*k != "smooth_corners" || smooth_corners));
             if let (None, Some(key)) = (v.get("radius2"), ["flip", "flipped"].into_iter().find(|k| v.get(k).is_some())) {
                 return Err(Error::InvalidInput(format!("\"{key}\" says which way round a fillet's two radii go, and this one has no \"radius2\"")));
             }
@@ -8745,11 +8751,11 @@ fn read_plain_op(v: &Value, extra: &[&str], asked: bool) -> Result<Op> {
             }
             if shaped.is_some() {
                 let maybe = |key: &str| v.get(key).map(|_| expr_field(v, key, "a fillet")).transpose();
-                if v.get("curvature").is_some() {
-                    if v.get("rho").is_some() {
+                if v.get("curvature").is_some() || smooth_corners {
+                    if v.get("rho").is_some() && v.get("curvature").is_some() {
                         return Err(Error::InvalidInput("a fillet's section is a conic, by its \"rho\", or matches the \"curvature\" of its faces, not both".into()));
                     }
-                    return Ok(Op::FilletCurved { edges, radius: expr_field(v, "radius", "a fillet")?, second: maybe("radius2")?, flip: read_flip(v)?, flipped: v.get("flipped").map(read_edge_select).transpose()?, magnitude: expr_field(v, "curvature", "a fillet")?, propagate });
+                    return Ok(Op::FilletCurved { edges, radius: expr_field(v, "radius", "a fillet")?, second: maybe("radius2")?, flip: read_flip(v)?, flipped: v.get("flipped").map(read_edge_select).transpose()?, rho: maybe("rho")?, magnitude: maybe("curvature")?, smooth_corners, propagate });
                 }
                 return Ok(Op::FilletShaped { edges, radius: expr_field(v, "radius", "a fillet")?, second: maybe("radius2")?, flip: read_flip(v)?, flipped: v.get("flipped").map(read_edge_select).transpose()?, rho: maybe("rho")?, propagate });
             }
