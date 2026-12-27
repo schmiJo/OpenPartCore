@@ -71,7 +71,7 @@ fn region_of_area(doc: &Document, sketch: FeatureId, area: f64) -> RegionId {
 }
 
 fn extrude_regions(sketch: FeatureId, picks: &[(FeatureId, RegionId)], length: f64, mode: Mode) -> Op {
-    let regions = picks.iter().map(|(sketch, region)| RegionPick { sketch: *sketch, region: *region }).collect();
+    let regions = picks.iter().map(|(sketch, region)| RegionPick { sketch: *sketch, region: *region, imprint: false }).collect();
     Op::Extrude { sketch: Some(sketch), start: 0.0.into(), length: length.into(), mode, regions, faces: Vec::new(), end: ExtrudeEnd::Blind, opposite: false, thin: None }
 }
 
@@ -752,7 +752,7 @@ fn regions_and_an_end_work_together_and_start_counts() {
     let plate = doc.add(solid(100.0, 100.0, 2.0, [0.0, 0.0, 30.0])).unwrap();
     let s = sketch_on(&mut doc, Placement::xy(0.0), three_regions());
     let circle = region_of_area(&doc, s, PI * 25.0);
-    let op = Op::Extrude { sketch: Some(s), start: 10.0.into(), length: 0.0.into(), mode: Mode::NewBody, regions: vec![RegionPick { sketch: s, region: circle }], faces: Vec::new(), end: ExtrudeEnd::UpToFace(FaceKey::plain(plate.start_cap())), opposite: false, thin: None };
+    let op = Op::Extrude { sketch: Some(s), start: 10.0.into(), length: 0.0.into(), mode: Mode::NewBody, regions: vec![RegionPick { sketch: s, region: circle, imprint: false }], faces: Vec::new(), end: ExtrudeEnd::UpToFace(FaceKey::plain(plate.start_cap())), opposite: false, thin: None };
     doc.add(op).unwrap();
     near(vol(&ok(&mut doc).bodies[1].body), PI * 25.0 * 20.0, 1e-6, "from 10 up to 30");
 }
@@ -835,7 +835,7 @@ fn every_kind_of_end_comes_back_from_a_file() {
     ];
     for end in ends {
         let mut d = doc.clone();
-        let regions = vec![RegionPick { sketch: a, region: ra }, RegionPick { sketch: b, region: rb }];
+        let regions = vec![RegionPick { sketch: a, region: ra, imprint: false }, RegionPick { sketch: b, region: rb, imprint: false }];
         d.add(Op::Extrude { sketch: Some(a), start: 0.0.into(), length: 5.0.into(), mode: Mode::NewBody, regions, faces: Vec::new(), end: end.clone(), opposite: true, thin: None }).unwrap();
         let text = d.save_text();
         let back = Document::load_text(&text).unwrap_or_else(|e| panic!("{end:?}: {e}\n{text}"));
@@ -894,7 +894,7 @@ fn a_file_with_a_bad_end_or_pick_is_refused_and_says_why() {
 // ----- With sheets -----
 
 fn surface_of(sketch: FeatureId, picks: &[(FeatureId, RegionId)], length: f64, opposite: bool) -> Op {
-    let regions = picks.iter().map(|(sketch, region)| RegionPick { sketch: *sketch, region: *region }).collect();
+    let regions = picks.iter().map(|(sketch, region)| RegionPick { sketch: *sketch, region: *region, imprint: false }).collect();
     Op::Extrude { sketch: Some(sketch), start: 0.0.into(), length: length.into(), mode: Mode::Surface, regions, faces: Vec::new(), end: ExtrudeEnd::Blind, opposite, thin: None }
 }
 

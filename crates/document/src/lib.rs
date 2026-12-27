@@ -50,6 +50,7 @@ mod file_text;
 mod gear;
 mod hole;
 mod hole_tables;
+mod imprint;
 mod keys;
 mod picks;
 mod planes;
@@ -72,6 +73,7 @@ pub use sheet_metal::{Alignment, BendPosition, Corner, CornerRelief, HemKind, Re
 pub use sheet_table::BendRow;
 pub use sweep::{SweepHow, SweepTurning};
 use sweep::{how_items, path_from_sketch, path_of_curves, read_curves, read_how, surface_to_keep_to, HOW_FIELDS};
+use imprint::{face_edges, name_edge_walls, Imprinted};
 use hole::{listed_on, CopyMove, HoleId, Listed};
 use keys::Keys;
 pub use file_text::FileText;
@@ -110,6 +112,10 @@ const MAX_THIN_REGIONS: u32 = 200;
 /// A hole feature's faces come after a thin wall's: `f9:bore.3`, `f9:cbore.3`, `f9:tip.3`, `HOLE_PARTS` to a hole.
 const SLOT_HOLE_BASE: u32 = SLOT_THIN_BASE + MAX_THIN_REGIONS * REGION_SLOTS;
 const _: () = assert!(SLOT_HOLE_BASE as u64 + hole::MAX_HOLE_NUMBER as u64 * hole::HOLE_PARTS as u64 <= u32::MAX as u64);
+/// The walls swept from the edges of the face a sketch is on, for each sketch a feature takes regions from, come after a gear's
+/// faces: `f9:edge_wall.0`, and after those a thin wall's on the left of such edges, `f9:inner.edge_wall.0`.
+const SLOT_EDGE_BASE: u32 = 4_250_000_000;
+const _: () = assert!(gear::SLOT_GEAR_BASE as u64 + 8 * (coreshape::gear::MAX_TEETH as u64 + 2) <= SLOT_EDGE_BASE as u64);
 
 // ----- Names -----
 
@@ -154,6 +160,13 @@ impl FeatureId {
         FaceRef { feature: self, slot: SLOT_WALL_BASE + entry }
     }
 
+    /// The walls swept from edges of the face a sketch is on, for the region picks with `imprint`. `sketch` is that sketch's
+    /// place among those the feature takes regions from. Each wall's key also holds the faces its edge is between:
+    /// `f9:edge_wall.0[f2:end|f2:side.3]`.
+    pub fn edge_wall(self, sketch: u32) -> FaceRef {
+        FaceRef { feature: self, slot: SLOT_EDGE_BASE + sketch }
+    }
+
     /// A face of hole `number` of a hole feature: `f9:bore.3`.
     pub fn hole_face(self, number: u32, face: HoleFace) -> FaceRef {
         FaceRef { feature: self, slot: SLOT_HOLE_BASE + number * hole::HOLE_PARTS + face.part() }
@@ -185,11 +198,19 @@ impl FaceRef {
     /// `f2:region.1.side.0`, `f2:wall.0` for an extruded face's walls, and for a thin wall `f2:inner.side.3`,
     /// `f2:start_of.side.0` and `f2:end_of.side.4`. A gear's are `f2:tip`, `f2:bore`, `f2:rim`, and `f2:left.3`, `f2:right.3`,
     /// `f2:left_foot.3`, `f2:right_foot.3` and `f2:root.3` for its third tooth.
+    /// `f2:edge_wall.0` is for the walls on the edges of a sketch's face.
     pub fn name(self) -> String {
         let f = self.feature.0;
         match self.slot {
             SLOT_START_CAP => format!("f{f}:start"),
             SLOT_END_CAP => format!("f{f}:end"),
+            slot if slot >= SLOT_EDGE_BASE => {
+                let sketch = slot - SLOT_EDGE_BASE;
+                match sketch.checked_sub(MAX_REGIONS as u32) {
+                    None => format!("f{f}:edge_wall.{sketch}"),
+                    Some(inner) => format!("f{f}:inner.edge_wall.{inner}"),
+                }
+            }
             slot if slot >= gear::SLOT_GEAR_BASE => match gear::face_name(slot - gear::SLOT_GEAR_BASE) {
                 Some(name) => format!("f{f}:{name}"),
                 None => format!("f{f}:slot.{slot}"),
@@ -257,6 +278,14 @@ impl FaceRef {
                 return Err(bad());
             }
             return Ok(feature.wall(entry));
+        }
+        let (inner, plain) = slot.strip_prefix("inner.").map_or((0, slot), |rest| (MAX_REGIONS as u32, rest));
+        if let Some(sketch) = plain.strip_prefix("edge_wall.") {
+            let sketch: u32 = sketch.parse().map_err(|_| bad())?;
+            if sketch as usize >= MAX_REGIONS {
+                return Err(bad());
+            }
+            return Ok(feature.edge_wall(inner + sketch));
         }
         if let Some(slot) = gear::face_slot(slot) {
             return Ok(FaceRef { feature, slot });
@@ -1217,6 +1246,9 @@ pub enum VertexRef {
 pub struct RegionPick {
     pub sketch: FeatureId,
     pub region: coreshape_sketch::RegionId,
+    /// Whether it's a region of the sketch's curves and the edges of the face the sketch is on together, by its id from
+    /// `sketch_arrangement` with `imprint`.
+    pub imprint: bool,
 }
 
 /// How a loft goes besides through its sections in order. The default is a plain loft, written as one always was.
@@ -1259,6 +1291,8 @@ pub enum LoftEndSpec {
 pub struct LoftSection {
     pub sketch: FeatureId,
     pub region: Option<coreshape_sketch::RegionId>,
+    /// Whether that region is one of the sketch's curves and its face's edges together: see `RegionPick`.
+    pub imprint: bool,
     pub start: Option<PointRef>,
 }
 
@@ -1267,17 +1301,22 @@ impl LoftSection {
     pub fn starting_at(self, start: PointRef) -> LoftSection {
         LoftSection { start: Some(start), ..self }
     }
+
+    /// The region it picks, if it picks one.
+    fn pick(&self) -> Option<RegionPick> {
+        self.region.map(|region| RegionPick { sketch: self.sketch, region, imprint: self.imprint })
+    }
 }
 
 impl From<FeatureId> for LoftSection {
     fn from(sketch: FeatureId) -> LoftSection {
-        LoftSection { sketch, region: None, start: None }
+        LoftSection { sketch, region: None, imprint: false, start: None }
     }
 }
 
 impl From<RegionPick> for LoftSection {
     fn from(pick: RegionPick) -> LoftSection {
-        LoftSection { sketch: pick.sketch, region: Some(pick.region), start: None }
+        LoftSection { sketch: pick.sketch, region: Some(pick.region), imprint: pick.imprint, start: None }
     }
 }
 
@@ -3038,6 +3077,8 @@ struct SketchOutput {
     /// Why it has no closed regions, when it has none. Such a sketch still builds, so that its points and lines can be
     /// named, and only what needs a region from it fails.
     no_regions: Option<String>,
+    /// The regions its curves make with the edges of the face it's on, if a feature picks any of those.
+    imprint: Option<Arc<Imprinted>>,
 }
 
 impl SketchOutput {
@@ -3352,6 +3393,13 @@ impl Document {
     /// `plane`, and at `position` in the history, which is where the sketch is or will go. The parts are those the
     /// features before that position make.
     pub fn sketch_in_context(&mut self, sketch: &coreshape_sketch::Sketch, plane: &Placement, position: usize) -> Result<coreshape_sketch::Sketch> {
+        let (env, held) = self.context_at(position)?;
+        let frame = Looker::new(self, &env, &held).placement(plane)?;
+        placed_sketch(sketch, &frame, &held, &env)
+    }
+
+    /// What there is at a position in the history: the parameters, and the parts the features before it make.
+    fn context_at(&mut self, position: usize) -> Result<(Env, Vec<Held>)> {
         let env = self.environment()?;
         let held: Vec<Held> = if position == 0 {
             Vec::new()
@@ -3359,8 +3407,7 @@ impl Document {
             let o = self.rebuild(Some(position - 1));
             o.bodies.iter().map(|b| Held { id: b.id, body: b.body.clone(), key: Key::default(), name: b.name.clone(), copy_of: b.copy_of.clone() }).collect()
         };
-        let frame = Looker::new(self, &env, &held).placement(plane)?;
-        placed_sketch(sketch, &frame, &held, &env)
+        Ok((env, held))
     }
 
     /// Where a plane feature's plane is, or a sketch's, as the last rebuild that reached it left it.
@@ -3976,6 +4023,16 @@ impl Document {
             if matches!(feature.op, Op::ConstrainedSketch { .. }) && self.features.iter().any(|f| f.op.uses_open_curves_of(feature.id)) {
                 own.push_str(" for a surface");
             }
+            // Regions made with the edges of the face it's on depend on those edges.
+            if let Op::ConstrainedSketch { plane, .. } = &feature.op {
+                if self.features.iter().any(|f| f.op.uses_imprint_of(feature.id)) {
+                    let look = Looker::new(self, &env, &held);
+                    match look.placement(plane).and_then(|frame| face_edges(plane, &frame, &look, false)) {
+                        Ok(edges) => own.push_str(&edges.text()),
+                        Err(why) => own.push_str(&format!(" with no edges: {why}")),
+                    }
+                }
+            }
             // The bodies it acts on: those it names, or all of them. One that isn't there is for it to say so.
             let missing = feature.scope.iter().find(|id| !held.iter().any(|h| h.id == **id));
             if let (Some(id), false) = (missing, feature.op.is_reference()) {
@@ -4221,7 +4278,7 @@ impl Document {
                     p.validate()?;
                 }
                 let no_regions = list.is_empty().then(|| "the sketch has no closed regions".to_string());
-                Ok(sketched(SketchOutput { frame: look.placement(plane)?, profiles: Arc::new(list), by_entity: false, solved: None, open: Arc::new(open), no_regions }))
+                Ok(sketched(SketchOutput { frame: look.placement(plane)?, profiles: Arc::new(list), by_entity: false, solved: None, open: Arc::new(open), no_regions, imprint: None }))
             }
             Op::ConstrainedSketch { plane, sketch } => {
                 let frame = look.placement(plane)?;
@@ -4256,7 +4313,11 @@ impl Document {
                         notes.push(format!("text {} has characters its font hasn't got, left out with a space's room: {list}", t.id.0));
                     }
                 }
-                let mut out = sketched(SketchOutput { frame, profiles: Arc::new(list), by_entity: true, solved: Some(Arc::new(solved.sketch)), open: Arc::new(open), no_regions });
+                // Without a face under it, it's for the features that pick such regions to say so.
+                let imprint = self.features.iter().any(|f| f.op.uses_imprint_of(feature.id)).then(|| {
+                    Arc::new(face_edges(plane, &frame, &look, false).map_or_else(|why| Imprinted::refused(why.to_string()), |edges| edges.with(&solved.sketch)))
+                });
+                let mut out = sketched(SketchOutput { frame, profiles: Arc::new(list), by_entity: true, solved: Some(Arc::new(solved.sketch)), open: Arc::new(open), no_regions, imprint });
                 out.notes = notes;
                 Ok(out)
             }
@@ -4308,7 +4369,7 @@ impl Document {
                         let shifted = Frame { origin: out.frame.origin + out.frame.z * offset, ..out.frame };
                         for (wall, region) in thin_walls(*id, order, &out, regions, left, right, "a thin extrude")? {
                             for b in made_from(&wall, &shifted)? {
-                                tools.push(thin_tagged(b, region, tag));
+                                tools.push(thin_tagged(name_edge_walls(b, tag, order, &out), region, tag));
                             }
                         }
                         continue;
@@ -4332,6 +4393,7 @@ impl Document {
                         // Entities are unique within a sketch, so another sketch's faces need telling apart from these.
                         let region = if out.by_entity { order as u32 } else { k as u32 };
                         for b in made_from(p, &shifted)? {
+                            let b = name_edge_walls(b, tag, order, &out);
                             tools.push(with_region(if surface { sides_of(&b)? } else { b }, region));
                         }
                     }
@@ -4403,7 +4465,7 @@ impl Document {
                         let (frame, moved) = around(walls.iter().map(|w| w.0.clone()).collect())?;
                         for (p, (_, region)) in moved.iter().zip(&walls) {
                             let made = revolve(p, &frame, a, tag).map_err(|e| thin_refused(e, "revolve"))?;
-                            tools.push(thin_tagged(made, *region, tag));
+                            tools.push(thin_tagged(name_edge_walls(made, tag, order, &out), *region, tag));
                         }
                         continue;
                     }
@@ -4430,7 +4492,7 @@ impl Document {
                     for (k, p) in closed.iter().enumerate() {
                         // Entities are unique within a sketch, so another sketch's faces need telling apart from these.
                         let region = if out.by_entity { order as u32 } else { k as u32 };
-                        let made = revolve(p, &frame, a, tag)?;
+                        let made = name_edge_walls(revolve(p, &frame, a, tag)?, tag, order, &out);
                         tools.push(with_region(if surface { sides_of(&made)? } else { made }, region));
                     }
                 }
@@ -4449,13 +4511,15 @@ impl Document {
                 let options = coreshape::LoftOptions { closed: shape.closed, guides, start: loft_end(&shape.start, env)?, end: loft_end(&shape.end, env)?, starts };
                 let started = !options.starts.is_empty();
                 let (left, right) = t.sides(env)?;
+                // The walls are named by the first section's segments.
+                let named_by = sketch_output(&sections[0].sketch)?;
                 // Each section's walls, in its own plane: the rings round its outlines and the strips along its open curves.
                 let mut walls: Vec<(Vec<(Profile, u32)>, Frame)> = Vec::with_capacity(sections.len());
                 // And what each follows, which is what the guides run through.
                 let mut drawn: Vec<Vec<Wire>> = Vec::with_capacity(sections.len());
                 for section in sections {
                     let out = sketch_output(&section.sketch)?;
-                    let picked: Vec<RegionPick> = section.region.iter().map(|&region| RegionPick { sketch: section.sketch, region }).collect();
+                    let picked: Vec<RegionPick> = section.pick().into_iter().collect();
                     walls.push((thin_walls(section.sketch, 0, &out, &picked, left, right, "a thin loft's section")?, out.frame));
                     drawn.push(thin_follows(section.sketch, &out, &picked)?);
                 }
@@ -4480,7 +4544,7 @@ impl Document {
                     let (from, to) = (shape.from.as_ref().map(|p| look.point(p)).transpose()?, shape.to.as_ref().map(|p| look.point(p)).transpose()?);
                     let sections: Vec<coreshape::WallSection> = walls.iter().zip(&drawn).map(|((list, frame), d)| coreshape::WallSection { drawn: &d[0], ring: &list[0].0, frame: *frame }).collect();
                     let made = coreshape::loft_walls_to_point(&sections, from, to, (left, right), &options, tag).map_err(|e| thin_refused(e, "loft"))?;
-                    return applied(vec![thin_tagged(made, walls[0].0[0].1, tag)], *mode);
+                    return applied(vec![thin_tagged(name_edge_walls(made, tag, 0, &named_by), walls[0].0[0].1, tag)], *mode);
                 }
                 // Of several outlines and curves a sketch, a guide is along the one it meets, and bends only that one's wall.
                 let lines: Vec<(&Wire, Frame)> = drawn[0].iter().map(|w| (w, walls[0].1)).collect();
@@ -4497,7 +4561,7 @@ impl Document {
                         coreshape::loft::loft_walls(&through, &along, &options, tag)
                     }
                     .map_err(|e| thin_refused(e, "loft"))?;
-                    tools.push(thin_tagged(made, walls[0].0[i].1, tag));
+                    tools.push(thin_tagged(name_edge_walls(made, tag, 0, &named_by), walls[0].0[i].1, tag));
                 }
                 applied(tools, *mode)
             }
@@ -4554,8 +4618,8 @@ impl Document {
                 let mut list: Vec<(Profile, Frame)> = Vec::with_capacity(sections.len());
                 for section in sections {
                     let out = sketch_output(&section.sketch)?;
-                    let profile = match section.region {
-                        Some(region) => picked_profiles(section.sketch, &out, &[RegionPick { sketch: section.sketch, region }])?.remove(0),
+                    let profile = match section.pick() {
+                        Some(pick) => picked_profiles(section.sketch, &out, &[pick])?.remove(0),
                         None => match out.closed(section.sketch, "a loft's section")?.as_slice() {
                             [one] => one.clone(),
                             many => {
@@ -4594,7 +4658,9 @@ impl Document {
                     end: loft_end(&shape.end, env)?,
                     starts,
                 };
-                applied(vec![coreshape::loft::loft_through(&through, &options, tag)?], *mode)
+                // Its sides are named by the first section's segments.
+                let made = coreshape::loft::loft_through(&through, &options, tag)?;
+                applied(vec![name_edge_walls(made, tag, 0, &sketch_output(&sections[0].sketch)?)], *mode)
             }
             Op::Sweep { sketch, path, mode, regions, thin } => {
                 if thin.is_some() && *mode == Mode::Surface {
@@ -4683,7 +4749,8 @@ impl Document {
                     face: face.as_ref(),
                 };
                 let mut tools = Vec::new();
-                for ((id, frame, list), pieces) in taken.iter().zip(&paths) {
+                for (order, ((id, frame, list), pieces)) in taken.iter().zip(&paths).enumerate() {
+                    let out = sketch_output(id)?;
                     for (p, region) in list {
                         let made = match pieces {
                             Some(pieces) => sweep_path(p, frame, pieces, &options, tag),
@@ -4691,9 +4758,9 @@ impl Document {
                         };
                         tools.push(if thin.is_some() {
                             let made = made.map_err(|e| thin_refused(e, "sweep")).map_err(|e| from_another(e, *id, *sketch))?;
-                            thin_tagged(made, *region, tag)
+                            thin_tagged(name_edge_walls(made, tag, order, &out), *region, tag)
                         } else {
-                            with_region(made.map_err(|e| from_another(e, *id, *sketch))?, *region)
+                            with_region(name_edge_walls(made.map_err(|e| from_another(e, *id, *sketch))?, tag, order, &out), *region)
                         });
                     }
                 }
@@ -4708,9 +4775,11 @@ impl Document {
                 let (origin, axis) = look.line(axis)?;
                 let motion = Helix { origin, axis, pitch: num(pitch, env)?, turns: num(turns, env)?, left_handed: *left_handed };
                 let mut tools = Vec::new();
-                for (id, frame, list) in &taken {
+                for (order, (id, frame, list)) in taken.iter().enumerate() {
+                    let out = sketch_output(id)?;
                     for (p, region) in list {
-                        tools.push(with_region(helix(p, frame, &motion, tag).map_err(|e| from_another(e, *id, *sketch))?, *region));
+                        let made = helix(p, frame, &motion, tag).map_err(|e| from_another(e, *id, *sketch))?;
+                        tools.push(with_region(name_edge_walls(made, tag, order, &out), *region));
                     }
                 }
                 applied(tools, *mode)
@@ -5250,7 +5319,8 @@ impl Document {
                     let out = sketch_output(&pick.sketch)?;
                     let Sheet { t, .. } = sheet_settings(&feature.op, feature.id, env)?;
                     let picked = picked_profiles(pick.sketch, &out, regions)?;
-                    return applied(vec![extrude(&picked[0], &out.frame, if *flip { -t } else { t }, tag)?], Mode::NewBody);
+                    let plate = extrude(&picked[0], &out.frame, if *flip { -t } else { t }, tag)?;
+                    return applied(vec![name_edge_walls(plate, tag, 0, &out)], Mode::NewBody);
                 }
                 let out = sketch_output(sketch)?;
                 let Sheet { t, r, .. } = sheet_settings(&feature.op, feature.id, env)?;
@@ -5704,7 +5774,8 @@ impl Document {
     }
 }
 
-/// Kernel profiles from a solved sketch's closed regions. Each segment's id is its entity's id.
+/// Kernel profiles from a solved sketch's closed regions. Each segment's id is its entity's id, or for one along an edge of the
+/// sketch's face, a number from 1,000,000,000 up.
 pub fn profiles_from_regions(regions: &[coreshape_sketch::Region]) -> Vec<Profile> {
     regions
         .iter()
@@ -5734,7 +5805,7 @@ fn wire_from_segs(pieces: &[coreshape_sketch::Seg], closed: bool) -> Wire {
     };
     let mut segs = Vec::with_capacity(n);
     for (i, s) in pieces.iter().enumerate() {
-        let id = s.entity.0;
+        let id = s.entity.face_edge().map_or(s.entity.0, |k| imprint::EDGE_IDS + k as u32);
         match s.kind {
             SegKind::Line { .. } => {
                 let a = if !closed && i == 0 { v2(s.start()[0], s.start()[1]) } else { joint((i + n - 1) % n) };
@@ -5783,15 +5854,28 @@ fn wire_from_segs(pieces: &[coreshape_sketch::Seg], closed: bool) -> Wire {
 /// The profiles of the regions picked from one sketch. One that has gone is refused, saying what's there.
 fn picked_profiles(id: FeatureId, out: &SketchOutput, regions: &[RegionPick]) -> Result<Vec<Profile>> {
     let solved = out.solved.as_ref().ok_or_else(|| Error::InvalidInput(format!("regions can only be picked from a constrained sketch, and f{} isn't one", id.0)))?;
-    let found = solved.arrangement();
+    let mine = || regions.iter().filter(|r| r.sketch == id);
+    let own = mine().any(|r| !r.imprint).then(|| solved.arrangement());
+    let on_face = match mine().any(|r| r.imprint) {
+        false => None,
+        true => {
+            let imprint = out.imprint.as_ref().ok_or_else(|| Error::Internal(format!("sketch f{} was built without the edges of its face", id.0)))?;
+            Some(imprint.found.as_ref().map_err(|why| Error::InvalidProfile(format!("the regions sketch f{} makes with the edges of its face: {why}", id.0)))?)
+        }
+    };
     let mut list = Vec::new();
-    for pick in regions.iter().filter(|r| r.sketch == id) {
+    for pick in mine() {
+        let (found, with) = match (&own, on_face) {
+            (_, Some(found)) if pick.imprint => (found, "With the edges of its face it"),
+            (Some(found), _) => (found, "It"),
+            _ => unreachable!("worked out above"),
+        };
         match found.region(pick.region) {
             Some(region) => list.push(region.clone()),
             None => {
                 let there: Vec<String> = found.regions.iter().map(|r| r.id.name()).collect();
                 let names = if there.is_empty() { "none".to_string() } else { there.join(", ") };
-                return Err(Error::InvalidProfile(format!("picked region {} isn't in sketch f{} any more. It has: {names}", pick.region.name(), id.0)));
+                return Err(Error::InvalidProfile(format!("picked region {} isn't in sketch f{} any more. {with} has: {names}", pick.region.name(), id.0)));
             }
         }
     }
@@ -5807,7 +5891,7 @@ fn picked_profiles(id: FeatureId, out: &SketchOutput, regions: &[RegionPick]) ->
 fn sketches_of(sketch: FeatureId, regions: &[RegionPick]) -> Result<Vec<FeatureId>> {
     let mut sketches = Vec::new();
     for (i, pick) in regions.iter().enumerate() {
-        if regions[..i].contains(pick) {
+        if regions[..i].iter().any(|r| (r.sketch, r.region) == (pick.sketch, pick.region)) {
             return Err(Error::InvalidInput(format!("region {} of sketch f{} is picked twice", pick.region.name(), pick.sketch.0)));
         }
         if !sketches.contains(&pick.sketch) {
@@ -5847,7 +5931,7 @@ fn from_another(e: Error, id: FeatureId, own: FeatureId) -> Error {
 /// Only the faces `feature` made move: a rib cut against a part has some of the part's faces too, and they keep theirs.
 fn thin_tagged(mut body: Body, region: u32, feature: u32) -> Body {
     for f in &mut body.faces {
-        if f.tag.feature == feature && f.tag.slot >= SLOT_SEG_BASE {
+        if f.tag.feature == feature && (SLOT_SEG_BASE..SLOT_EDGE_BASE).contains(&f.tag.slot) {
             let id = f.tag.slot - SLOT_SEG_BASE;
             f.tag.slot = if id >= thin::INNER { SLOT_THIN_BASE + region * REGION_SLOTS + (id - thin::INNER) } else { SLOT_SEG_BASE + region * REGION_SLOTS + id };
         }
@@ -5928,7 +6012,7 @@ fn thin_refused(e: Error, what: &str) -> Error {
 fn with_region(mut body: Body, region: u32) -> Body {
     if region > 0 {
         for f in &mut body.faces {
-            if f.tag.slot >= SLOT_SEG_BASE {
+            if (SLOT_SEG_BASE..SLOT_EDGE_BASE).contains(&f.tag.slot) {
                 f.tag.slot += region * REGION_SLOTS;
             }
         }
@@ -6229,7 +6313,7 @@ fn read_region_picks(v: &Value, sketch: Option<FeatureId>, what: &str) -> Result
         out.push(match item.as_str() {
             Some(id) => {
                 let sketch = sketch.ok_or_else(|| Error::InvalidInput(format!("a region named by its id alone needs {what}'s \"sketch\". From several sketches, each is {{\"sketch\": 4, \"region\": \"r...\"}}")))?;
-                RegionPick { sketch, region: coreshape_sketch::RegionId::parse(id).map_err(Error::InvalidInput)? }
+                RegionPick { sketch, region: coreshape_sketch::RegionId::parse(id).map_err(Error::InvalidInput)?, imprint: false }
             }
             None => read_region_pick(item)?,
         });
@@ -6237,24 +6321,25 @@ fn read_region_picks(v: &Value, sketch: Option<FeatureId>, what: &str) -> Result
     Ok(out)
 }
 
-/// `{"sketch": 4, "region": "r..."}`.
+/// `{"sketch": 4, "region": "r..."}`, with `"imprint": true` for one the edges of the sketch's face make too.
 fn read_region_pick(item: &Value) -> Result<RegionPick> {
-    known_keys(item, &["sketch", "region"])?;
+    known_keys(item, &["sketch", "region", "imprint"])?;
     let id = item.get("region").and_then(Value::as_str).ok_or_else(|| Error::InvalidInput("a picked region is an id, or {\"sketch\": 4, \"region\": \"r...\"}".into()))?;
-    Ok(RegionPick { sketch: read_sketch_id(item)?, region: coreshape_sketch::RegionId::parse(id).map_err(Error::InvalidInput)? })
+    Ok(RegionPick { sketch: read_sketch_id(item)?, region: coreshape_sketch::RegionId::parse(id).map_err(Error::InvalidInput)?, imprint: read_yes(item, "imprint")? })
 }
 
-/// Picked regions, each as its id alone when it's from `sketch`.
+/// Picked regions, each as its id alone when it's one of `sketch`'s own.
 fn region_picks_value(regions: &[RegionPick], sketch: Option<FeatureId>) -> Value {
     Value::Arr(
         regions
             .iter()
             .map(|r| {
-                if Some(r.sketch) == sketch {
-                    Value::str(r.region.name())
-                } else {
-                    Value::obj(vec![("sketch", Value::Num(r.sketch.0 as f64)), ("region", Value::str(r.region.name()))])
+                if Some(r.sketch) == sketch && !r.imprint {
+                    return Value::str(r.region.name());
                 }
+                let mut items = vec![("sketch", Value::Num(r.sketch.0 as f64)), ("region", Value::str(r.region.name()))];
+                items.extend(r.imprint.then_some(("imprint", Value::Bool(true))));
+                Value::obj(items)
             })
             .collect(),
     )
@@ -7168,6 +7253,7 @@ pub fn op_value(op: &Op) -> Value {
                                 }
                                 let mut items = vec![("sketch", Value::Num(s.sketch.0 as f64))];
                                 items.extend(s.region.map(|r| ("region", Value::str(r.name()))));
+                                items.extend(s.imprint.then_some(("imprint", Value::Bool(true))));
                                 items.extend(s.start.as_ref().map(|p| ("start", planes::point_ref_value(p))));
                                 Value::obj(items)
                             })
@@ -7765,16 +7851,17 @@ fn read_plain_op(v: &Value, extra: &[&str]) -> Result<Op> {
                 .map(|x| match x.as_f64() {
                     Some(n) => Some(n).filter(|n| n.fract() == 0.0 && *n >= 1.0 && *n < u32::MAX as f64).map(|n| LoftSection::from(FeatureId(n as u32))).ok_or_else(bad),
                     None if x.get("sketch").is_some() => {
-                        known_keys(x, &["sketch", "region", "start"])?;
+                        known_keys(x, &["sketch", "region", "imprint", "start"])?;
                         let region = match x.get("region") {
                             None => None,
                             Some(r) => Some(coreshape_sketch::RegionId::parse(r.as_str().ok_or_else(bad)?).map_err(Error::InvalidInput)?),
                         };
                         let start = x.get("start").map(planes::read_point_ref).transpose()?;
-                        if region.is_none() && start.is_none() {
+                        let imprint = read_yes(x, "imprint")?;
+                        if region.is_none() && (start.is_none() || imprint) {
                             return Err(bad());
                         }
-                        Ok(LoftSection { sketch: read_sketch_id(x)?, region, start })
+                        Ok(LoftSection { sketch: read_sketch_id(x)?, region, imprint, start })
                     }
                     None => Err(bad()),
                 })

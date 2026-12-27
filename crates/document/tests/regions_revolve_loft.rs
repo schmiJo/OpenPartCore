@@ -72,7 +72,7 @@ fn region_of_area(doc: &Document, sketch: FeatureId, area: f64) -> RegionId {
 }
 
 fn pick(sketch: FeatureId, region: RegionId) -> RegionPick {
-    RegionPick { sketch, region }
+    RegionPick { sketch, region, imprint: false }
 }
 
 /// About the sketch's y axis.

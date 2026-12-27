@@ -547,7 +547,7 @@ fn take<T: Clone>(list: &mut Vec<T>, gone: &[HoleId], new: &[T], id_of: fn(&T) -
 pub(crate) fn listed_on(body: &Body) -> HashSet<HoleId> {
     body.faces
         .iter()
-        .filter(|f| f.tag.slot >= SLOT_HOLE_BASE)
+        .filter(|f| (SLOT_HOLE_BASE..SLOT_EDGE_BASE).contains(&f.tag.slot))
         .map(|f| match f.tag.slot >= gear::SLOT_GEAR_BASE {
             true => gear::gear_of(f),
             false => (f.tag.feature, (f.tag.slot - SLOT_HOLE_BASE) / HOLE_PARTS, f.origin.copies.clone()),
