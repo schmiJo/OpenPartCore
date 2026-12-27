@@ -19,6 +19,7 @@
 pub mod data;
 pub mod drag;
 pub mod expr;
+pub mod fault;
 pub mod font;
 pub mod fuzz;
 pub mod imprint;
@@ -37,8 +38,9 @@ mod system;
 
 pub use data::*;
 pub use drag::{DragReport, DragSession, Grab};
+pub use fault::{Fault, Reason};
 pub use imprint::FaceEdge;
 pub use model::*;
-pub use regions::{Arrangement, Ignored, Loop, Region, RegionId, Seg, SegKind, WhyIgnored};
+pub use regions::{Arrangement, Ignored, Loop, Region, RegionBy, RegionId, Seg, SegKind, WhyIgnored};
 pub use solve::{Analysis, ErrorKind, Redundancy, SketchError, Solved};
 pub use spline::SplineShape;

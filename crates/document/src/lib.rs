@@ -38,7 +38,7 @@ use coreshape::thicken::thicken;
 use coreshape::tweak::{draft, offset, shell};
 pub use coreshape_sketch::expr::{self, Env, Expr};
 pub use coreshape_sketch::json::{self, Value};
-use coreshape_sketch::EntityId;
+use coreshape_sketch::{EntityId, Fault, Reason, RegionBy, RegionId};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -46,6 +46,7 @@ mod earlier;
 pub use earlier::EARLIER_LIMIT;
 #[doc(hidden)]
 pub mod follow;
+pub mod faults;
 mod file_text;
 mod gear;
 mod hole;
@@ -76,6 +77,8 @@ use sweep::{how_items, path_from_sketch, path_of_curves, read_curves, read_how, 
 use imprint::{face_edges, name_edge_walls, Imprinted};
 use hole::{listed_on, CopyMove, HoleId, Listed};
 use keys::Keys;
+pub use faults::SketchFault;
+use faults::{note_faults, noted, unsolved};
 pub use file_text::FileText;
 pub use rib::RibDirection;
 pub use hole::{on_cylinder, Fit, HoleAt, HoleCallout, HoleEnd, HoleFace, HoleNumbers, HoleSize, HoleSpec, HoleStyle, Tapped, ThreadCallout};
@@ -1241,11 +1244,12 @@ pub enum VertexRef {
     Point(Point3),
 }
 
-/// A region of a constrained sketch, by its id from `sketch_arrangement`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A region of a constrained sketch, by its id from `sketch_arrangement`, or by a point in it, which is looked up in the solved
+/// sketch at each build.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RegionPick {
     pub sketch: FeatureId,
-    pub region: coreshape_sketch::RegionId,
+    pub region: RegionBy,
     /// Whether it's a region of the sketch's curves and the edges of the face the sketch is on together, by its id from
     /// `sketch_arrangement` with `imprint`.
     pub imprint: bool,
@@ -1290,7 +1294,7 @@ pub enum LoftEndSpec {
 #[derive(Clone, Debug, PartialEq)]
 pub struct LoftSection {
     pub sketch: FeatureId,
-    pub region: Option<coreshape_sketch::RegionId>,
+    pub region: Option<RegionBy>,
     /// Whether that region is one of the sketch's curves and its face's edges together: see `RegionPick`.
     pub imprint: bool,
     pub start: Option<PointRef>,
@@ -1959,6 +1963,8 @@ pub struct Step {
     pub state: StepState,
     /// What the feature had to say about what it did, though it built: such as the parts of a file it left out, and why.
     pub notes: Vec<String>,
+    /// If it failed over a sketch, its own or one it uses, what in that sketch is at fault.
+    pub faults: Vec<SketchFault>,
 }
 
 /// The outcome of a rebuild.
@@ -2270,7 +2276,7 @@ fn placed_sketch(sketch: &coreshape_sketch::Sketch, frame: &Frame, all: &[Held],
     let mut everything: Option<Arc<Body>> = None;
     for e in sketch.projected() {
         let from = &e.projection.as_ref().expect("projected").from;
-        let fail = |why: String| Error::InvalidProfile(format!("entity {} is projected from {}, and {why}", e.id.0, from.to_text()));
+        let fail = |why: String| Error::InvalidProfile(noted(format!("entity {} is projected from {}, and {why}", e.id.0, from.to_text()), None, Reason::ProjectionLost, &[e.id]));
         let geometry = match read_projection(from).map_err(|why| fail(why.to_string()))? {
             ProjectFrom::Vertex(vertex) => {
                 let at = up_to::vertex_at(&vertex, all, env).map_err(|why| fail(why.to_string()))?;
@@ -3076,7 +3082,7 @@ struct SketchOutput {
     open: Arc<Vec<Wire>>,
     /// Why it has no closed regions, when it has none. Such a sketch still builds, so that its points and lines can be
     /// named, and only what needs a region from it fails.
-    no_regions: Option<String>,
+    no_regions: Option<(String, Vec<Fault>)>,
     /// The regions its curves make with the edges of the face it's on, if a feature picks any of those.
     imprint: Option<Arc<Imprinted>>,
 }
@@ -3085,7 +3091,8 @@ impl SketchOutput {
     /// Its closed regions, for a feature that needs one. With none, an error saying so, and why.
     fn closed(&self, id: FeatureId, what: &str) -> Result<Arc<Vec<Profile>>> {
         if self.profiles.is_empty() {
-            let why = self.no_regions.as_deref().unwrap_or("it has none");
+            let why = self.no_regions.as_ref().map_or("it has none", |(why, _)| why);
+            note_faults(why, Some(id), self.no_regions.as_ref().map_or(&[], |(_, faults)| faults));
             return Err(Error::InvalidInput(format!("{what} needs a closed region, and the sketch f{} has none: {why}", id.0)));
         }
         Ok(self.profiles.clone())
@@ -3250,7 +3257,7 @@ pub struct Document {
     deleted: Vec<(FeatureId, Cached)>,
     /// Why features failed, each by its step's key and those of all the bodies there were, so that a failure that took long
     /// isn't worked out again until something it could depend on changes.
-    failures: HashMap<FeatureId, (u64, String)>,
+    failures: HashMap<FeatureId, (u64, String, Vec<SketchFault>)>,
     /// The bodies side by side, as the last rebuild left them.
     whole: Whole,
     /// Saved imports the next rebuild can take in place of reading a file.
@@ -3371,7 +3378,7 @@ impl Document {
             return Err(Error::InvalidInput(format!("f{} isn't a constrained sketch", id.0)));
         };
         let env = self.environment()?;
-        let solved = self.as_last_placed(id, sketch).solve_with(&env).map_err(|e| Error::InvalidProfile(e.message))?;
+        let solved = self.as_last_placed(id, sketch).solve_with(&env).map_err(|e| unsolved(e, Some(id)))?;
         Ok(solved.sketch.arrangement())
     }
 
@@ -3387,6 +3394,15 @@ impl Document {
             }
         }
         out
+    }
+
+    /// Whether what's saved depends on more than the document as it is and this, its last rebuild: a sketch with projected
+    /// entities that didn't build this time is saved with them where an earlier rebuild put them.
+    pub fn keeps_an_earlier_place(&self, last: &Outcome) -> bool {
+        self.features.iter().any(|f| {
+            matches!(&f.op, Op::ConstrainedSketch { sketch, .. } if sketch.projected().next().is_some())
+                && !last.steps.iter().any(|s| s.id == f.id && matches!(s.state, StepState::Rebuilt | StepState::Reused))
+        })
     }
 
     /// A sketch with its projected entities put where the parts put them now, as the sketch tools need it to solve: on
@@ -3951,7 +3967,7 @@ impl Document {
             Err(e) => {
                 let why = e.to_string();
                 for f in &self.features {
-                    steps.push(Step { id: f.id, name: f.name.clone(), kind: f.op.kind(), state: StepState::Blocked, notes: Vec::new() });
+                    steps.push(Step { id: f.id, name: f.name.clone(), kind: f.op.kind(), state: StepState::Blocked, notes: Vec::new(), faults: Vec::new() });
                 }
                 if let Some(first) = steps.first_mut() {
                     first.state = StepState::Failed(why);
@@ -3969,7 +3985,7 @@ impl Document {
         for i in 0..n {
             let feature = self.features[i].clone();
             let kind = feature.op.kind();
-            let step = |state: StepState| Step { id: feature.id, name: feature.name.clone(), kind, state, notes: Vec::new() };
+            let step = |state: StepState| Step { id: feature.id, name: feature.name.clone(), kind, state, notes: Vec::new(), faults: Vec::new() };
             if i >= last {
                 steps.push(step(StepState::RolledBack));
                 continue;
@@ -3983,11 +3999,20 @@ impl Document {
                 continue;
             }
             trace::feature(feature.id.0);
+            faults::forget_faults();
+            // A failure, with what's at fault in a sketch, which is this feature if nothing says otherwise.
+            let failure = |why: String| {
+                let mut faults = faults::faults_behind(&why);
+                for f in faults.iter_mut().filter(|_| matches!(feature.op, Op::ConstrainedSketch { .. })) {
+                    f.sketch.get_or_insert(feature.id);
+                }
+                Step { faults, ..step(StepState::Failed(why)) }
+            };
             let mut own = match Self::own_text(&feature, &env) {
                 Ok(text) => text,
                 Err(e) => {
                     failed = Some(i);
-                    steps.push(step(StepState::Failed(e.to_string())));
+                    steps.push(failure(e.to_string()));
                     continue;
                 }
             };
@@ -3998,7 +4023,7 @@ impl Document {
                 Ok(text) => own.push_str(&text),
                 Err(e) => {
                     failed = Some(i);
-                    steps.push(step(StepState::Failed(e.to_string())));
+                    steps.push(failure(e.to_string()));
                     continue;
                 }
             }
@@ -4013,7 +4038,7 @@ impl Document {
                         }
                         Err(e) => {
                             failed = Some(i);
-                            steps.push(step(StepState::Failed(e.to_string())));
+                            steps.push(failure(e.to_string()));
                             continue;
                         }
                     }
@@ -4155,9 +4180,9 @@ impl Document {
             }
             // What it says of why it failed can name any body, not only those that a result would depend on.
             let failure_key = held.iter().fold(key, |sum, h| hash_text(sum ^ h.key.short, &h.id.text()));
-            if let Some((_, why)) = self.failures.get(&feature.id).filter(|f| f.0 == failure_key) {
+            if let Some((_, why, faults)) = self.failures.get(&feature.id).filter(|f| f.0 == failure_key) {
                 failed = Some(i);
-                steps.push(step(StepState::Failed(why.clone())));
+                steps.push(Step { faults: faults.clone(), ..step(StepState::Failed(why.clone())) });
                 continue;
             }
             coreshape::progress::feature(Some(feature.id.0));
@@ -4208,11 +4233,12 @@ impl Document {
                 // earlier inputs reuses it.
                 Err(e) => {
                     failed = Some(i);
+                    let failure = failure(e.to_string());
                     // An import can be offered what it needs by the next time.
                     if !matches!(feature.op.plain(), Op::ImportStep { .. } | Op::ImportStepParts { .. }) {
-                        self.failures.insert(feature.id, (failure_key, e.to_string()));
+                        self.failures.insert(feature.id, (failure_key, e.to_string(), failure.faults.clone()));
                     }
-                    steps.push(step(StepState::Failed(e.to_string())));
+                    steps.push(failure);
                 }
             }
         }
@@ -4277,7 +4303,7 @@ impl Document {
                 for p in &list {
                     p.validate()?;
                 }
-                let no_regions = list.is_empty().then(|| "the sketch has no closed regions".to_string());
+                let no_regions = list.is_empty().then(|| ("the sketch has no closed regions".to_string(), Vec::new()));
                 Ok(sketched(SketchOutput { frame: look.placement(plane)?, profiles: Arc::new(list), by_entity: false, solved: None, open: Arc::new(open), no_regions, imprint: None }))
             }
             Op::ConstrainedSketch { plane, sketch } => {
@@ -4289,7 +4315,7 @@ impl Document {
                 } else {
                     sketch
                 };
-                let solved = sketch.solve_with(env).map_err(|e| Error::InvalidProfile(e.message))?;
+                let solved = sketch.solve_with(env).map_err(|e| unsolved(e, Some(feature.id)))?;
                 // Curves that close nothing are refused, unless a surface is going to sweep them.
                 let open = if self.features.iter().any(|f| f.op.uses_open_curves_of(feature.id)) { open_chains(&solved.sketch.arrangement()) } else { Vec::new() };
                 for wire in &open {
@@ -4297,8 +4323,8 @@ impl Document {
                 }
                 let (regions, no_regions) = match solved.sketch.regions() {
                     Ok(regions) => (regions, None),
-                    Err(e) if solved.sketch.picked_regions().is_empty() => (Vec::new(), Some(e.message)),
-                    Err(e) => return Err(Error::InvalidProfile(e.message)),
+                    Err(e) if solved.sketch.picked_regions().is_empty() => (Vec::new(), Some((e.message, e.faults))),
+                    Err(e) => return Err(unsolved(e, Some(feature.id))),
                 };
                 let list = profiles_from_regions(&regions);
                 for p in &list {
@@ -5860,24 +5886,31 @@ fn picked_profiles(id: FeatureId, out: &SketchOutput, regions: &[RegionPick]) ->
         false => None,
         true => {
             let imprint = out.imprint.as_ref().ok_or_else(|| Error::Internal(format!("sketch f{} was built without the edges of its face", id.0)))?;
-            Some(imprint.found.as_ref().map_err(|why| Error::InvalidProfile(format!("the regions sketch f{} makes with the edges of its face: {why}", id.0)))?)
+            Some(imprint.found.as_ref().map_err(|(why, faults)| {
+                note_faults(why, Some(id), faults);
+                Error::InvalidProfile(format!("the regions sketch f{} makes with the edges of its face: {why}", id.0))
+            })?)
         }
     };
-    let mut list = Vec::new();
+    let mut list: Vec<coreshape_sketch::Region> = Vec::new();
+    let mut taken: Vec<&RegionPick> = Vec::new();
     for pick in mine() {
         let (found, with) = match (&own, on_face) {
             (_, Some(found)) if pick.imprint => (found, "With the edges of its face it"),
             (Some(found), _) => (found, "It"),
             _ => unreachable!("worked out above"),
         };
-        match found.region(pick.region) {
-            Some(region) => list.push(region.clone()),
-            None => {
-                let there: Vec<String> = found.regions.iter().map(|r| r.id.name()).collect();
-                let names = if there.is_empty() { "none".to_string() } else { there.join(", ") };
-                return Err(Error::InvalidProfile(format!("picked region {} isn't in sketch f{} any more. {with} has: {names}", pick.region.name(), id.0)));
-            }
+        let region = found.pick(&pick.region).map_err(|miss| {
+            let why = format!("{}. {with} has: {}", miss.said(&pick.region, &format!("sketch f{}", id.0)), found.listed());
+            Error::InvalidProfile(noted(why, Some(id), miss.reason, &miss.on))
+        })?;
+        // Two ids that are the same have been refused by now, where they are. A point can come to any region.
+        if let Some(k) = list.iter().position(|r| r.id == region.id).filter(|&k| [taken[k], pick].iter().any(|p| matches!(p.region, RegionBy::Inside(_)))) {
+            let why = format!("region {} of sketch f{} is picked twice, by {} and by {}", region.id.name(), id.0, taken[k].region.name(), pick.region.name());
+            return Err(Error::InvalidInput(noted(why, Some(id), Reason::PickedTwice, &[])));
         }
+        list.push(region.clone());
+        taken.push(pick);
     }
     let list = profiles_from_regions(&list);
     for p in &list {
@@ -5891,8 +5924,11 @@ fn picked_profiles(id: FeatureId, out: &SketchOutput, regions: &[RegionPick]) ->
 fn sketches_of(sketch: FeatureId, regions: &[RegionPick]) -> Result<Vec<FeatureId>> {
     let mut sketches = Vec::new();
     for (i, pick) in regions.iter().enumerate() {
-        if regions[..i].iter().any(|r| (r.sketch, r.region) == (pick.sketch, pick.region)) {
-            return Err(Error::InvalidInput(format!("region {} of sketch f{} is picked twice", pick.region.name(), pick.sketch.0)));
+        // Which region a point is in is found when it's looked up, and so is whether that's picked already.
+        let by_id = matches!(pick.region, RegionBy::Id(_));
+        if by_id && regions[..i].iter().any(|r| (r.sketch, r.region) == (pick.sketch, pick.region)) {
+            let why = format!("region {} of sketch f{} is picked twice", pick.region.name(), pick.sketch.0);
+            return Err(Error::InvalidInput(noted(why, Some(pick.sketch), Reason::PickedTwice, &[])));
         }
         if !sketches.contains(&pick.sketch) {
             sketches.push(pick.sketch);
@@ -6303,8 +6339,8 @@ fn read_vertex_ref(on: &Value) -> Result<VertexRef> {
     Ok(VertexRef::Faces { faces, near: on.get("near").map(read_point3).transpose()? })
 }
 
-/// The regions a feature picks: each a region's id, from `sketch`, or `{"sketch": 4, "region": "r..."}`. `what` is
-/// the feature, "an extrude".
+/// The regions a feature picks: each a region's id, from `sketch`, or `{"sketch": 4, "region": "r..."}` or
+/// `{"sketch": 4, "inside": [12, 4]}`. `what` is the feature, "an extrude".
 fn read_region_picks(v: &Value, sketch: Option<FeatureId>, what: &str) -> Result<Vec<RegionPick>> {
     let Some(list) = v.get("regions") else { return Ok(Vec::new()) };
     let list = list.as_array().ok_or_else(|| Error::InvalidInput(format!("{what}'s \"regions\" must be a list of region ids")))?;
@@ -6313,7 +6349,7 @@ fn read_region_picks(v: &Value, sketch: Option<FeatureId>, what: &str) -> Result
         out.push(match item.as_str() {
             Some(id) => {
                 let sketch = sketch.ok_or_else(|| Error::InvalidInput(format!("a region named by its id alone needs {what}'s \"sketch\". From several sketches, each is {{\"sketch\": 4, \"region\": \"r...\"}}")))?;
-                RegionPick { sketch, region: coreshape_sketch::RegionId::parse(id).map_err(Error::InvalidInput)?, imprint: false }
+                RegionPick { sketch, region: RegionId::parse(id).map_err(Error::InvalidInput)?.into(), imprint: false }
             }
             None => read_region_pick(item)?,
         });
@@ -6321,11 +6357,36 @@ fn read_region_picks(v: &Value, sketch: Option<FeatureId>, what: &str) -> Result
     Ok(out)
 }
 
-/// `{"sketch": 4, "region": "r..."}`, with `"imprint": true` for one the edges of the sketch's face make too.
+/// `{"sketch": 4, "region": "r..."}` or `{"sketch": 4, "inside": [12, 4]}`, with `"imprint": true` for one the edges of the
+/// sketch's face make too.
 fn read_region_pick(item: &Value) -> Result<RegionPick> {
-    known_keys(item, &["sketch", "region", "imprint"])?;
-    let id = item.get("region").and_then(Value::as_str).ok_or_else(|| Error::InvalidInput("a picked region is an id, or {\"sketch\": 4, \"region\": \"r...\"}".into()))?;
-    Ok(RegionPick { sketch: read_sketch_id(item)?, region: coreshape_sketch::RegionId::parse(id).map_err(Error::InvalidInput)?, imprint: read_yes(item, "imprint")? })
+    known_keys(item, &["sketch", "region", "inside", "imprint"])?;
+    let region = read_region_by(item)?.ok_or_else(|| Error::InvalidInput("a picked region is an id, {\"sketch\": 4, \"region\": \"r...\"} or {\"sketch\": 4, \"inside\": [12, 4]}".into()))?;
+    Ok(RegionPick { sketch: read_sketch_id(item)?, region, imprint: read_yes(item, "imprint")? })
+}
+
+/// The region an object picks, by its id as `region` or by a point in it as `inside`, if it has either.
+fn read_region_by(item: &Value) -> Result<Option<RegionBy>> {
+    match (item.get("region"), item.get("inside")) {
+        (None, None) => Ok(None),
+        (Some(_), Some(_)) => Err(Error::InvalidInput("a region is picked by its id as \"region\" or by a point in it as \"inside\", not both".into())),
+        (Some(id), None) => {
+            let id = id.as_str().ok_or_else(|| Error::InvalidInput("a picked region's \"region\" is its id, as text".into()))?;
+            Ok(Some(RegionId::parse(id).map_err(Error::InvalidInput)?.into()))
+        }
+        (None, Some(_)) => {
+            let allowed = ["sketch", "region", "inside", "imprint", "start"];
+            Ok(Some(RegionBy::Inside(coreshape_sketch::data::read_inside(item, &allowed).map_err(Error::InvalidInput)?)))
+        }
+    }
+}
+
+/// The field a picked region is written in: its id as `region`, or the point it's picked by as `inside`.
+fn region_item(by: &RegionBy) -> (&'static str, Value) {
+    match by {
+        RegionBy::Id(id) => ("region", Value::str(id.name())),
+        RegionBy::Inside(p) => ("inside", Value::Arr(p.iter().map(|x| Value::Num(*x)).collect())),
+    }
 }
 
 /// Picked regions, each as its id alone when it's one of `sketch`'s own.
@@ -6334,10 +6395,10 @@ fn region_picks_value(regions: &[RegionPick], sketch: Option<FeatureId>) -> Valu
         regions
             .iter()
             .map(|r| {
-                if Some(r.sketch) == sketch && !r.imprint {
-                    return Value::str(r.region.name());
+                if let (true, RegionBy::Id(id)) = (Some(r.sketch) == sketch && !r.imprint, r.region) {
+                    return Value::str(id.name());
                 }
-                let mut items = vec![("sketch", Value::Num(r.sketch.0 as f64)), ("region", Value::str(r.region.name()))];
+                let mut items = vec![("sketch", Value::Num(r.sketch.0 as f64)), region_item(&r.region)];
                 items.extend(r.imprint.then_some(("imprint", Value::Bool(true))));
                 Value::obj(items)
             })
@@ -7252,7 +7313,7 @@ pub fn op_value(op: &Op) -> Value {
                                     return Value::Num(s.sketch.0 as f64);
                                 }
                                 let mut items = vec![("sketch", Value::Num(s.sketch.0 as f64))];
-                                items.extend(s.region.map(|r| ("region", Value::str(r.name()))));
+                                items.extend(s.region.as_ref().map(region_item));
                                 items.extend(s.imprint.then_some(("imprint", Value::Bool(true))));
                                 items.extend(s.start.as_ref().map(|p| ("start", planes::point_ref_value(p))));
                                 Value::obj(items)
@@ -7521,9 +7582,12 @@ fn read_plain_op(v: &Value, extra: &[&str]) -> Result<Op> {
                 None => Placement::xy(0.0),
             };
             let sketch = coreshape_sketch::Sketch::from_json(field(v, "sketch", "a constrained sketch")?)
-                .map_err(|e| Error::InvalidInput(e.message))?;
+                .map_err(|e| {
+                    note_faults(&e.message, None, &e.faults);
+                    Error::InvalidInput(e.message)
+                })?;
             for e in sketch.projected() {
-                read_projection(&e.projection.as_ref().expect("projected").from).map_err(|why| Error::InvalidInput(format!("projected entity {}: {why}", e.id.0)))?;
+                read_projection(&e.projection.as_ref().expect("projected").from).map_err(|why| Error::InvalidInput(noted(format!("projected entity {}: {why}", e.id.0), None, Reason::BadProjection, &[e.id])))?;
             }
             Ok(Op::ConstrainedSketch { plane, sketch })
         }
@@ -7851,11 +7915,11 @@ fn read_plain_op(v: &Value, extra: &[&str]) -> Result<Op> {
                 .map(|x| match x.as_f64() {
                     Some(n) => Some(n).filter(|n| n.fract() == 0.0 && *n >= 1.0 && *n < u32::MAX as f64).map(|n| LoftSection::from(FeatureId(n as u32))).ok_or_else(bad),
                     None if x.get("sketch").is_some() => {
-                        known_keys(x, &["sketch", "region", "imprint", "start"])?;
-                        let region = match x.get("region") {
-                            None => None,
-                            Some(r) => Some(coreshape_sketch::RegionId::parse(r.as_str().ok_or_else(bad)?).map_err(Error::InvalidInput)?),
-                        };
+                        known_keys(x, &["sketch", "region", "inside", "imprint", "start"])?;
+                        if x.get("region").is_some_and(|r| r.as_str().is_none()) {
+                            return Err(bad());
+                        }
+                        let region = read_region_by(x)?;
                         let start = x.get("start").map(planes::read_point_ref).transpose()?;
                         let imprint = read_yes(x, "imprint")?;
                         if region.is_none() && (start.is_none() || imprint) {
@@ -8228,7 +8292,10 @@ fn read_feature(v: &Value) -> Result<Feature> {
         None => false,
         Some(s) => s.as_bool().ok_or_else(|| Error::InvalidInput("\"suppressed\" must be true or false".into()))?,
     };
-    Ok(Feature { id: FeatureId(id as u32), name: name.to_string(), suppressed, scope: read_body_list(v, "bodies")?, app: v.get("app").cloned(), op: read_op(v, &["id", "name", "suppressed", "bodies", "app"])? })
+    let id = FeatureId(id as u32);
+    let scope = read_body_list(v, "bodies")?;
+    let op = read_op(v, &["id", "name", "suppressed", "bodies", "app"]).inspect_err(|_| faults::faults_are_in(id))?;
+    Ok(Feature { id, name: name.to_string(), suppressed, scope, app: v.get("app").cloned(), op })
 }
 
 /// All distinct face names on a body, for listing and checks.

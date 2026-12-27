@@ -158,6 +158,7 @@ pub(crate) fn path_of_curves(id: FeatureId, out: &SketchOutput, curves: &[Entity
     // The solver meets its equations to 1e-9, so ends this near each other are one.
     const JOIN: f64 = 1e-6;
     let refuse = |why: String| Error::InvalidInput(format!("the sweep's path: {why}"));
+    let at_fault = |reason: Reason, entities: &[EntityId], why: String| refuse(noted(why, Some(id), reason, entities));
     let sketch = out.solved.as_ref().ok_or_else(|| refuse(format!("curves can only be picked from a constrained sketch, and f{} isn't one", id.0)))?;
     if curves.is_empty() {
         return Err(refuse(format!("it takes none of the curves of f{}", id.0)));
@@ -165,24 +166,24 @@ pub(crate) fn path_of_curves(id: FeatureId, out: &SketchOutput, curves: &[Entity
     let mut ids = curves.to_vec();
     ids.sort_unstable();
     if let Some(twice) = ids.windows(2).find(|w| w[0] == w[1]) {
-        return Err(refuse(format!("curve {} is picked twice", twice[0].0)));
+        return Err(at_fault(Reason::PickedTwice, &[twice[0]], format!("curve {} is picked twice", twice[0].0)));
     }
     let mut segs = Vec::with_capacity(ids.len());
     for &c in &ids {
         let Some(entity) = sketch.entity(c) else {
             if sketch.texts.iter().any(|t| t.id == c) {
-                return Err(refuse(format!("{} of sketch f{} is a text, and a path goes along lines, arcs and other curves", c.0, id.0)));
+                return Err(at_fault(Reason::NotACurve, &[c], format!("{} of sketch f{} is a text, and a path goes along lines, arcs and other curves", c.0, id.0)));
             }
             const SHOWN: usize = 20;
             let there: Vec<String> = sketch.entities.iter().filter(|e| e.geometry.kind() != "point").map(|e| e.id.0.to_string()).collect();
             let names = if there.is_empty() { "none".to_string() } else { there[..there.len().min(SHOWN)].join(", ") };
             let more = if there.len() > SHOWN { format!(" and {} more", there.len() - SHOWN) } else { String::new() };
-            return Err(refuse(format!("curve {} isn't in sketch f{}. Its curves are: {names}{more}", c.0, id.0)));
+            return Err(at_fault(Reason::NoSuchEntity, &[c], format!("curve {} isn't in sketch f{}. Its curves are: {names}{more}", c.0, id.0)));
         };
         if entity.geometry.kind() == "point" {
-            return Err(refuse(format!("{} of sketch f{} is a point, and a path goes along lines, arcs and other curves", c.0, id.0)));
+            return Err(at_fault(Reason::NotACurve, &[c], format!("{} of sketch f{} is a point, and a path goes along lines, arcs and other curves", c.0, id.0)));
         }
-        segs.push(sketch.curve(c).ok_or_else(|| refuse(format!("curve {} of sketch f{} has no length", c.0, id.0)))?);
+        segs.push(sketch.curve(c).ok_or_else(|| at_fault(Reason::NoLength, &[c], format!("curve {} of sketch f{} has no length", c.0, id.0)))?);
     }
     let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]) <= JOIN;
     let drawn = |chain: &[coreshape_sketch::Seg], closed: bool| -> Result<Vec<PathPiece>> {
@@ -197,7 +198,7 @@ pub(crate) fn path_of_curves(id: FeatureId, out: &SketchOutput, curves: &[Entity
     // A curve that comes back to its own start is a path by itself.
     if let Some(ring) = segs.iter().find(|s| near(s.start(), s.end())) {
         if segs.len() > 1 {
-            return Err(refuse(format!("curve {} is closed by itself, so no other curve can carry on from it", ring.entity.0)));
+            return Err(at_fault(Reason::ClosedByItself, &[ring.entity], format!("curve {} is closed by itself, so no other curve can carry on from it", ring.entity.0)));
         }
         return drawn(&segs, true);
     }
@@ -209,7 +210,7 @@ pub(crate) fn path_of_curves(id: FeatureId, out: &SketchOutput, curves: &[Entity
         if others.len() > 1 {
             let mut all: Vec<EntityId> = others.iter().chain([&e]).map(|o| segs[o / 2].entity).collect();
             all.sort_unstable();
-            return Err(refuse(format!("{} all meet at {}, so it branches there", curves_in_words(&all), spot(ends[e]))));
+            return Err(at_fault(Reason::Branches, &all, format!("{} all meet at {}, so it branches there", curves_in_words(&all), spot(ends[e]))));
         }
     }
     let free = (0..ends.len()).find(|&e| meeting(e).is_empty());
@@ -233,7 +234,7 @@ pub(crate) fn path_of_curves(id: FeatureId, out: &SketchOutput, curves: &[Entity
             Some(_) => format!(", which end at {} and {}", spot(chain[0].start()), spot(chain[chain.len() - 1].end())),
             None => ", which close by themselves".to_string(),
         };
-        return Err(refuse(format!("{} {how} join up with {}{place}. Its curves have to go end to end", curves_in_words(&apart), curves_in_words(&joined))));
+        return Err(at_fault(Reason::NotJoined, &apart, format!("{} {how} join up with {}{place}. Its curves have to go end to end", curves_in_words(&apart), curves_in_words(&joined))));
     }
     drawn(&chain, free.is_none())
 }

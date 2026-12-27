@@ -560,7 +560,7 @@ impl<'a> Looker<'a> {
             PointRef::Vertex { faces, near } => up_to::vertex_at(&VertexRef::Faces { faces: faces.clone(), near: near.clone() }, self.all, self.env),
             PointRef::Sketch { sketch, point } => {
                 let (frame, solved) = self.doc.solved_sketch(*sketch)?;
-                let q = sketch_point(&solved, *point).map_err(|why| bad(format!("sketch f{}'s point {}: {why}", sketch.0, point.name())))?;
+                let q = sketch_point(&solved, *point).map_err(|(why, reason)| bad(noted(format!("sketch f{}'s point {}: {why}", sketch.0, point.name()), Some(*sketch), reason, &[point.entity])))?;
                 Ok(frame.point(q[0], q[1], 0.0))
             }
         }
@@ -585,15 +585,15 @@ impl<'a> Looker<'a> {
                     Some(Geometry::Line { start, end }) => {
                         let (a, b) = (frame.point(start[0], start[1], 0.0), frame.point(end[0], end[1], 0.0));
                         if a.dist(b) <= TOL {
-                            return Err(bad(format!("line {} of sketch f{} has no length, so it has no direction", line.0, sketch.0)));
+                            return Err(bad(noted(format!("line {} of sketch f{} has no length, so it has no direction", line.0, sketch.0), Some(*sketch), Reason::NoLength, &[*line])));
                         }
                         Ok((a, (b - a).normalized()))
                     }
                     Some(Geometry::Circle { center, .. } | Geometry::Arc { center, .. } | Geometry::Ellipse { center, .. } | Geometry::EllipticalArc { center, .. }) => {
                         Ok((frame.point(center[0], center[1], 0.0), frame.z))
                     }
-                    Some(other) => Err(bad(format!("entity {} of sketch f{} is a {}, which is neither a line nor round, so it gives no line", line.0, sketch.0, other.kind()))),
-                    None => Err(bad(format!("sketch f{} has no entity {}", sketch.0, line.0))),
+                    Some(other) => Err(bad(noted(format!("entity {} of sketch f{} is a {}, which is neither a line nor round, so it gives no line", line.0, sketch.0, other.kind()), Some(*sketch), Reason::NotALine, &[*line]))),
+                    None => Err(bad(noted(format!("sketch f{} has no entity {}", sketch.0, line.0), Some(*sketch), Reason::NoSuchEntity, &[*line]))),
                 }
             }
             LineRef::AxisOfFace(key) => {
@@ -757,11 +757,11 @@ impl<'a> Looker<'a> {
 }
 
 /// A point of a solved sketch, in its own coordinates.
-pub(crate) fn sketch_point(sketch: &coreshape_sketch::Sketch, r: Ref) -> std::result::Result<[f64; 2], String> {
+pub(crate) fn sketch_point(sketch: &coreshape_sketch::Sketch, r: Ref) -> std::result::Result<[f64; 2], (String, Reason)> {
     if r.entity == coreshape_sketch::model::ORIGIN && r.part == Part::Whole {
         return Ok([0.0, 0.0]);
     }
-    let e = sketch.entity(r.entity).ok_or_else(|| format!("it has no entity {}", r.entity.0))?;
+    let e = sketch.entity(r.entity).ok_or_else(|| (format!("it has no entity {}", r.entity.0), Reason::NoSuchEntity))?;
     let found = match (&e.geometry, r.part) {
         (Geometry::Point { at }, Part::Whole) => Some(*at),
         (Geometry::Line { start, .. } | Geometry::Arc { start, .. } | Geometry::EllipticalArc { start, .. }, Part::Start) => Some(*start),
@@ -775,7 +775,7 @@ pub(crate) fn sketch_point(sketch: &coreshape_sketch::Sketch, r: Ref) -> std::re
     };
     found.ok_or_else(|| {
         let what = if r.part == Part::Whole { "a point".to_string() } else { format!("a {}", r.name().rsplit('.').next().unwrap_or("")) };
-        format!("entity {} is a {}, which has no {what}", r.entity.0, e.geometry.kind())
+        (format!("entity {} is a {}, which has no {what}", r.entity.0, e.geometry.kind()), Reason::NotAPoint)
     })
 }
 

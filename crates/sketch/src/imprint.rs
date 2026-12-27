@@ -12,6 +12,7 @@
 //! a junction in the wrong order: each region has to have the face on one side of its boundary only, and those on the face have
 //! to add up to the face's area. If they don't, it's refused.
 
+use crate::fault::Reason;
 use crate::json::Value;
 use crate::model::*;
 use crate::regions::*;
@@ -146,7 +147,7 @@ impl Sketch {
             let seg = Seg { entity: EntityId::of_face_edge(k), kind };
             let (from, to) = e.ends_along(&seg);
             if !closed && dist(from, seg.start()).max(dist(to, seg.end())) > OFF_ITS_END {
-                return Err(refusal(format!("the face's edge {} doesn't end at its corners, near {}", e.name, spot(from)), Vec::new()));
+                return Err(refusal(Reason::TooClose, format!("the face's edge {} doesn't end at its corners, near {}", e.name, spot(from)), Vec::new()));
             }
             match e.on {
                 [true, false] => round.push(seg),
@@ -166,6 +167,7 @@ impl Sketch {
                 Some(&(on, _)) => {
                     if let Some(&(_, at)) = m.on.iter().find(|x| x.0 != on) {
                         return Err(refusal(
+                            Reason::TooClose,
                             format!("which areas are on the face can't be told: near {} the sketch's curves and the face's edges run too close together without meeting", spot(at)),
                             Vec::new(),
                         ));
@@ -188,6 +190,7 @@ impl Sketch {
         let slack = 1e-6 + 3e-6 * length + 4.0 * JOIN * far * (round.segs.len() + self.entities.len()) as f64;
         if !((covered - face).abs() <= slack) {
             return Err(refusal(
+                Reason::TooClose,
                 format!("the areas the sketch and the face's edges make come to {covered:.6} on a face of {face:.6}, so some of its curves run too close to an edge, or to each other, without meeting"),
                 Vec::new(),
             ));

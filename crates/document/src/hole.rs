@@ -836,7 +836,7 @@ pub(super) fn drill(
                         let n = numbers.at_ref(k, *r)?;
                         planes::sketch_point(&solved, *r)
                             .map(|q| (n, q))
-                            .map_err(|why| Error::InvalidInput(format!("sketch f{}'s point {}: {why}", sketch.0, r.name())))
+                            .map_err(|(why, reason)| Error::InvalidInput(noted(format!("sketch f{}'s point {}: {why}", sketch.0, r.name()), Some(*sketch), reason, &[r.entity])))
                     })
                     .collect::<Result<_>>()?
             };

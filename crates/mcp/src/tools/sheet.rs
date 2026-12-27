@@ -11,7 +11,6 @@ impl Session {
     pub(super) fn call_sheet(&mut self, name: &str, args: &Value) -> Option<R<Vec<Value>>> {
         match name {
             "bends_list" => Some(self.bends_list(args)),
-            "bend_edit" => Some(self.bend_edit(args)),
             _ => None,
         }
     }
@@ -44,7 +43,8 @@ impl Session {
         Ok(vec![text(Value::Arr(list.collect()).to_pretty())])
     }
 
-    fn bend_edit(&mut self, args: &Value) -> R<Vec<Value>> {
+    /// The change `bend_edit` makes: see `edit`.
+    pub(super) fn bend_edit(&mut self, args: &Value) -> R<()> {
         let get = |key: &str| -> R<Option<Option<Expr>>> {
             match args.get(key) {
                 None => Ok(None),
@@ -58,7 +58,6 @@ impl Session {
         if radius.is_none() && k.is_none() {
             return Err("give a \"bend_radius\" or a \"k_factor\" to change".into());
         }
-        self.doc.edit_bend(string_arg(args, "bend")?, radius, k).map_err(|e| e.to_string())?;
-        self.rebuilt(None)
+        self.doc.edit_bend(string_arg(args, "bend")?, radius, k).map_err(|e| e.to_string())
     }
 }
