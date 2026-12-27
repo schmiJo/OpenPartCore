@@ -1523,6 +1523,12 @@ fn faces_value(body: &Body, of_face: &[String]) -> R<Value> {
             }
         }
     }
+    // The facets give the middle of a face, and the area only of one that's slow to measure: they fall short of a round edge.
+    let plain: Vec<usize> = (0..n).filter(|&i| matches!(body.faces[i].surface, Surface::Plane(_) | Surface::Cylinder { .. } | Surface::Cone { .. } | Surface::Sphere { .. } | Surface::Torus { .. })).collect();
+    let mut shown = area.clone();
+    for (i, exact) in plain.iter().zip(coreshape::mass::face_areas(body, &plain)) {
+        shown[*i] = exact;
+    }
     let mut out = Vec::with_capacity(n);
     let keys = face_keys(body);
     for (i, face) in body.faces.iter().enumerate() {
@@ -1546,7 +1552,7 @@ fn faces_value(body: &Body, of_face: &[String]) -> R<Value> {
             ("name", Value::str(name)),
             ("key", Value::str(keys[i].text())),
             ("surface", Value::str(surface_name(&face.surface))),
-            ("area", brief(area[i])),
+            ("area", brief(shown[i])),
             ("center", vec3(on)),
             ("normal", vec3(normal)),
         ];

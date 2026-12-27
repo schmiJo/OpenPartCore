@@ -918,6 +918,15 @@ pub fn per_face(body: &Body, reference: Vec3) -> Vec<(f64, f64)> {
     out
 }
 
+/// The area of each of these faces, in their order, from its own surface and edges as in [`mass_properties`]. Quick for planes,
+/// cylinders, cones, spheres and tori. A free-form face can take as long as the rest of the body.
+pub fn face_areas(body: &Body, faces: &[usize]) -> Vec<f64> {
+    forget_traced_nodes();
+    let out = integrals_of(body, body.aabb().center(), faces, false).into_iter().map(|e| e.1).collect();
+    forget_traced_nodes();
+    out
+}
+
 /// What a shell's volume comes to with its traced edges taken roughly, and what all its faces' parts of that add up to
 /// regardless of sign, which says how much the first can be trusted.
 pub fn rough_shell_volume(body: &Body, shell: usize) -> (f64, f64) {
