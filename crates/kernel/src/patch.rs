@@ -1049,6 +1049,8 @@ pub struct Patch {
     /// The normal at each of `poles`, when something needs it exactly, as a moved surface does: a moved pole has to land
     /// on one point, and the normal from a little way in is only nearly that.
     pole_normals: Vec<(Vec3, Vec3)>,
+    /// What `boolean::again` calls it, once that has met it.
+    pub(crate) number: std::sync::OnceLock<u64>,
 }
 
 impl std::fmt::Debug for Patch {
@@ -1122,8 +1124,6 @@ pub(crate) fn cut_lines(degree: usize, knots: &[f64], (a, b): (f64, f64), lines:
 }
 
 impl Patch {
-    /// All of it as bits, with what was worked out from the control points, but not its id, which is a new one each time, nor
-    /// the leaves of its cells, which are worked out when first wanted. For `saved`'s comparisons.
     /// About how many bytes it takes in memory, with what's been worked out so far. The leaves are most of it.
     pub(crate) fn memory(&self) -> usize {
         let cell = |c: &BezierCell| size_of::<BezierCell>() + c.h.len() * size_of::<Hom>();
@@ -1131,8 +1131,19 @@ impl Patch {
         size_of::<Patch>() + self.points.len() * 32 + self.cells.iter().map(cell).sum::<usize>() + sides
     }
 
+    /// The part of `every_bit` that the rest follows from: what `new` was given, and what `moved_by` changed.
+    pub(crate) fn what_makes_it(&self, out: &mut Vec<u64>) {
+        let put = |out: &mut Vec<u64>, p: &Vec3| out.extend([p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]);
+        out.extend([self.degree.0, self.degree.1, self.count.0, self.count.1, self.knots.0.len(), self.moved_poles.len(), self.pole_normals.len()].map(|n| n as u64));
+        out.extend([&self.knots.0, &self.knots.1, &self.weights].into_iter().flatten().map(|x| x.to_bits()));
+        self.points.iter().chain(&self.moved_poles).chain(self.pole_normals.iter().flat_map(|(p, n)| [p, n])).chain([&self.lo, &self.hi]).for_each(|p| put(out, p));
+        out.extend([self.scale.0, self.scale.1, self.min_radius, self.offset].map(|x| x.to_bits()));
+    }
+
+    /// All of it as bits, with what was worked out from the control points, but not its id, which is a new one each time, nor
+    /// the leaves of its cells, which are worked out when first wanted. For `saved`'s comparisons.
     pub(crate) fn every_bit(&self, out: &mut Vec<u64>) {
-        let Patch { id: _, degree, knots, count, points, weights, cells, breaks, sides, poles, scale, lo, hi, min_radius, offset, moved_poles, pole_normals } = self;
+        let Patch { id: _, number: _, degree, knots, count, points, weights, cells, breaks, sides, poles, scale, lo, hi, min_radius, offset, moved_poles, pole_normals } = self;
         let put = |out: &mut Vec<u64>, p: &Vec3| out.extend([p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]);
         out.extend([degree.0, degree.1, count.0, count.1, knots.0.len(), knots.1.len(), points.len(), cells.len(), breaks.0.len(), breaks.1.len(), poles.len()].map(|n| n as u64));
         out.extend([&knots.0, &knots.1, weights, &breaks.0, &breaks.1].into_iter().flatten().map(|x| x.to_bits()));
@@ -1307,6 +1318,7 @@ impl Patch {
             hi,
             min_radius,
             offset: 0.0,
+            number: std::sync::OnceLock::new(),
         })
     }
 

@@ -13,6 +13,8 @@
 use crate::curve::Curve;
 use crate::mass::MassProps;
 use crate::math::*;
+use crate::patch::Patch;
+use crate::spline::Spline;
 use crate::streams::{pack, unpack, Reader, Writer, TAIL, TARGET};
 use crate::surface::Surface;
 use crate::tess::Mesh;
@@ -300,6 +302,18 @@ pub(crate) fn frame_bits(f: &Frame) -> [u64; 12] {
 }
 
 fn surface_bits(s: &Surface, out: &mut Vec<u64>) {
+    surface_bits_with(s, out, &EVERY_BIT);
+}
+
+/// How splines and free-form surfaces are put among the bits of what they're in.
+pub(crate) struct Ways {
+    pub(crate) spline: fn(&Spline, &mut Vec<u64>),
+    pub(crate) patch: fn(&Patch, &mut Vec<u64>),
+}
+
+const EVERY_BIT: Ways = Ways { spline: Spline::every_bit, patch: Patch::every_bit };
+
+pub(crate) fn surface_bits_with(s: &Surface, out: &mut Vec<u64>, ways: &Ways) {
     out.extend(frame_bits(s.frame()));
     match s {
         Surface::Plane(_) => out.push(0),
@@ -309,20 +323,26 @@ fn surface_bits(s: &Surface, out: &mut Vec<u64>) {
         Surface::Torus { major, minor, .. } => out.extend([4, major.to_bits(), minor.to_bits()]),
         Surface::Extruded { curve, .. } => {
             out.push(5);
-            curve.every_bit(out);
+            (ways.spline)(&curve.spline, out);
+            out.extend([curve.speed, curve.reach].map(f64::to_bits));
         }
         Surface::Revolved { curve, .. } => {
             out.push(6);
-            curve.every_bit(out);
+            (ways.spline)(&curve.spline, out);
+            out.extend([curve.speed, curve.reach].map(f64::to_bits));
         }
         Surface::Free { patch, .. } => {
             out.push(7);
-            patch.every_bit(out);
+            (ways.patch)(patch, out);
         }
     }
 }
 
 pub(crate) fn curve_bits(c: &Curve, out: &mut Vec<u64>) {
+    curve_bits_with(c, out, &EVERY_BIT);
+}
+
+pub(crate) fn curve_bits_with(c: &Curve, out: &mut Vec<u64>, ways: &Ways) {
     match c {
         Curve::Line { origin, dir } => {
             out.push(0);
@@ -342,12 +362,12 @@ pub(crate) fn curve_bits(c: &Curve, out: &mut Vec<u64>) {
         Curve::Sampled(s) => {
             out.extend([3, s.points.len() as u64, s.tangents.len() as u64]);
             s.points.iter().chain(&s.tangents).for_each(|p| put(out, *p));
-            surface_bits(&s.surfaces.0, out);
-            surface_bits(&s.surfaces.1, out);
+            surface_bits_with(&s.surfaces.0, out, ways);
+            surface_bits_with(&s.surfaces.1, out, ways);
         }
         Curve::Spline(s) => {
             out.push(4);
-            s.every_bit(out);
+            (ways.spline)(s, out);
         }
     }
 }
