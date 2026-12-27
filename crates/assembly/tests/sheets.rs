@@ -16,7 +16,7 @@ fn set_up() -> (Project, TabId, u32, u32, BodyId, BodyId) {
     let doc = p.studio_mut(studio).unwrap();
     let block = BodyId { feature: doc.with(solid_block()), index: 0 };
     let sketch = doc.with(Op::sketch(Placement::xy(0.0), vec![Region::new(Shape::rect(0.0, 0.0, 10.0, 10.0))]));
-    let panel = BodyId { feature: doc.with(Op::Fill { sketch }), index: 0 };
+    let panel = BodyId { feature: doc.with(Op::Fill { sketch, regions: Vec::new() }), index: 0 };
     let tab = p.add_assembly("Assembly 1");
     let a = p.assembly_mut(tab).unwrap();
     let (i, j) = (a.add_instance(Source::Part { studio, body: block }, "Block".into(), Frame::WORLD), a.add_instance(Source::Part { studio, body: panel }, "Panel".into(), Frame::translation(v3(0.0, 0.0, 50.0))));
@@ -70,7 +70,7 @@ fn a_sheet_goes_out_in_an_assembly_and_comes_back_as_tabs() {
     let studio = only.tabs[0].id;
     let doc = only.studio_mut(studio).unwrap();
     let sketch = doc.with(Op::sketch(Placement::xy(0.0), vec![Region::new(Shape::rect(0.0, 0.0, 10.0, 10.0))]));
-    let panel = BodyId { feature: doc.with(Op::Fill { sketch }), index: 0 };
+    let panel = BodyId { feature: doc.with(Op::Fill { sketch, regions: Vec::new() }), index: 0 };
     let t = only.add_assembly("Panels");
     let a = only.assembly_mut(t).unwrap();
     a.add_instance(Source::Part { studio, body: panel }, "Panel <1>".into(), Frame::translation(v3(0.0, 0.0, 3.0)));

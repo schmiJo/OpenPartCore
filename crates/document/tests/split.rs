@@ -174,7 +174,7 @@ fn a_part_cuts_others_into_inside_and_outside() {
     // A flat sheet right across it, half way up, splits it too: the half above, the way the sheet faces, keeps the name.
     let mut doc = block();
     let s = doc.with(Op::sketch(Placement::xy(2.0), vec![Region::new(Shape::rect(-1.0, -1.0, 20.0, 20.0))]));
-    doc.with(Op::Fill { sketch: s });
+    doc.with(Op::Fill { sketch: s, regions: Vec::new() });
     let split = feature(&mut doc, r#"{"type": "split", "tool": "f4"}"#);
     doc.set_scope(split, vec![BodyId::parse("f2").unwrap()]).unwrap();
     let o = ok(&mut doc);
@@ -190,7 +190,7 @@ fn a_part_cuts_others_into_inside_and_outside() {
 fn a_sheet_splits_too() {
     let mut doc = Document::new();
     let s = doc.with(Op::sketch(Placement::xy(0.0), vec![Region::new(Shape::rect(0.0, 0.0, 10.0, 6.0))]));
-    doc.with(Op::Fill { sketch: s });
+    doc.with(Op::Fill { sketch: s, regions: Vec::new() });
     feature(&mut doc, r#"{"type": "split", "plane": {"point": [4, 0, 0], "normal": [1, 0, 0]}}"#);
     let o = ok(&mut doc);
     near(size_of(&o, "f2"), 36.0, "in front");

@@ -23,6 +23,7 @@ fn spring(doc: &mut Document) -> FeatureId {
         turns: "turns".into(),
         left_handed: false,
         mode: Mode::Add,
+        regions: Vec::new(),
     })
 }
 

@@ -89,7 +89,7 @@ fn a_trim_by_a_plane_follows_it() {
     let mut doc = Document::new();
     doc.set_parameter("h", 3.0).unwrap();
     let s = doc.with(Op::sketch(Placement::on_plane(PlaneRef::Front), vec![Region::new(Shape::rect(0.0, 0.0, 10.0, 10.0))]));
-    doc.with(Op::Fill { sketch: s });
+    doc.with(Op::Fill { sketch: s, regions: Vec::new() });
     feature(&mut doc, r#"{"type": "plane", "plane_type": "offset", "plane": "top", "distance": "h"}"#);
     let t = feature(&mut doc, r#"{"type": "trim", "plane": 3, "keep": "outside"}"#);
     for h in [3.0, 7.5] {

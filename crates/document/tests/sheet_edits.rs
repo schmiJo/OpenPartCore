@@ -36,7 +36,7 @@ fn id(f: FeatureId) -> BodyId {
 /// A flat sheet 10 by 6 on a level, as wide as the parameter `w` says if there's one.
 fn plate(doc: &mut Document, z: f64, width: impl Into<Expr>) -> FeatureId {
     let s = doc.with(Op::sketch(Placement::xy(z), vec![Region::new(Shape::rect(0.0, 0.0, width, 6.0))]));
-    doc.with(Op::Fill { sketch: s })
+    doc.with(Op::Fill { sketch: s, regions: Vec::new() })
 }
 
 /// An open L, 10 along x and then 7 up y, 5 high.
@@ -181,7 +181,7 @@ fn booleans_with_sheets() {
     let mut doc = Document::new();
     let a = plate(&mut doc, 0.0, 10.0);
     let s = doc.with(Op::sketch(Placement::xy(0.0), vec![Region::new(Shape::rect(7.0, 2.0, 8.0, 9.0))]));
-    let b = doc.with(Op::Fill { sketch: s });
+    let b = doc.with(Op::Fill { sketch: s, regions: Vec::new() });
     let op = |operation, keep_tools| Op::BooleanBodies { operation, tools: vec![id(b)], keep_tools };
     let f = doc.with(op(BodyBoolean::Union, false));
     doc.set_scope(f, vec![id(a)]).unwrap();
