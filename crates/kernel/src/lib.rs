@@ -10,6 +10,7 @@
 
 pub mod blend;
 pub mod boolean;
+pub mod breaking;
 pub mod build;
 pub mod clock;
 pub mod curve;

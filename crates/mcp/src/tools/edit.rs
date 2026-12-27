@@ -8,6 +8,7 @@
 //! suppressed, failed or behind a failure, the rebuilds in between show, and only then `document_edit` does them.
 
 use super::*;
+use coreshape::breaking::BrokenOff;
 use coreshape_document::faults::{faults_are_in, faults_behind, forget_faults};
 use coreshape_document::SketchFault;
 
@@ -20,6 +21,11 @@ pub(super) const TOOLS: &[(&str, &str, &str, &str)] = &[(
 
 /// The tools that change the document, which are the steps `document_edit` takes.
 const CHANGES: &[&str] = &["parameter_set", "parameter_remove", "feature_add", "feature_edit", "feature_rename", "feature_suppress", "feature_delete", "feature_move", "app_set", "bend_edit"];
+
+/// Whether a tool is one of those that change the document, or several of them at once.
+pub(super) fn changes_the_document(name: &str) -> bool {
+    name == "document_edit" || CHANGES.contains(&name)
+}
 
 /// Fields holding words of the user's own, or a file's, where a "$" is only that.
 const FREE_TEXT: &[&str] = &["text", "name", "app", "font"];
@@ -106,6 +112,7 @@ impl Session {
             Err(why) => return Some(Err(why)).filter(|_| CHANGES.contains(&name)),
         };
         Some(self.change(name, args)?.and_then(|done| {
+            self.changed = true;
             let mut out: Vec<Value> = done.said.map(text).into_iter().collect();
             match done.then {
                 Then::Rebuild => out.extend(self.rebuilt(None, mass)?),
@@ -241,7 +248,8 @@ impl Session {
         // Everything is worked out in the document's place and only its results are kept, so that a refusal has nothing to undo:
         // the document as it was still has all that was built for it.
         let before = self.doc.clone();
-        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.make_all(steps, keep_failed, &before)));
+        let mut edits: Vec<Edit> = Vec::with_capacity(steps.len());
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.make_all(steps, keep_failed, &before, &mut edits)));
         let refused = match ran {
             Ok(Ok((outcome, added))) => {
                 self.outcome = Some(outcome);
@@ -250,6 +258,17 @@ impl Session {
                 return Ok(vec![text(Value::Obj(items).to_pretty())]);
             }
             Ok(Err(refused)) => refused,
+            // There's no telling whether a feature would have failed, so all of it is kept only where that wouldn't matter. It
+            // can have been in the middle of making the changes again, so they're made once more. What was built is kept anyway.
+            Err(cause) if cause.is::<BrokenOff>() => {
+                let built = std::mem::replace(&mut self.doc, before.clone());
+                self.changed = keep_failed && edits.iter().all(|edit| self.again(edit).is_ok());
+                if !self.changed {
+                    self.doc = before;
+                }
+                self.doc.keep_results_of(built, self.changed);
+                std::panic::resume_unwind(cause);
+            }
             Err(cause) => {
                 self.doc = before;
                 std::panic::resume_unwind(cause);
@@ -263,10 +282,9 @@ impl Session {
 
     /// Makes the changes and rebuilds, leaving the document changed whether or not that's refused. Gives the outcome, and the
     /// features added.
-    fn make_all(&mut self, steps: &[Value], keep_failed: bool, before: &Document) -> Result<(Outcome, Vec<Value>), Refused> {
+    fn make_all(&mut self, steps: &[Value], keep_failed: bool, before: &Document, edits: &mut Vec<Edit>) -> Result<(Outcome, Vec<Value>), Refused> {
         let mut labels: Vec<(String, FeatureId)> = Vec::new();
         let mut added = Vec::new();
-        let mut edits: Vec<Edit> = Vec::with_capacity(steps.len());
         // Those that something built could depend on.
         let mut telling: Vec<usize> = Vec::new();
         for (k, step) in steps.iter().enumerate() {
@@ -294,7 +312,7 @@ impl Session {
         }
         let mut outcome = self.doc.rebuild(None);
         if !keep_failed {
-            if let Some(refused) = self.newly_failed(&outcome, before, &edits, &telling) {
+            if let Some(refused) = self.newly_failed(&outcome, before, edits, &telling) {
                 return Err(refused);
             }
         }

@@ -432,6 +432,10 @@ pub struct Session {
     earlier_limit: usize,
     /// See `set_measuring`.
     measuring: Measuring,
+    /// See `set_break_off`.
+    break_off: Option<coreshape::breaking::Flag>,
+    /// Whether the call that's running has changed the document already.
+    changed: bool,
 }
 
 /// Saved imports and steps, for one document to take in place of building.
@@ -469,15 +473,25 @@ impl Facts {
     /// The volume and area of the body these are of, worked out the first time. It's always measured the same way, as facts
     /// that depend on the way are let go of when that changes.
     fn props(&self, body: &Body, way: Measuring) -> coreshape::MassProps {
-        *self.props.get_or_init(|| measured(way, || mass_properties(body)))
+        *self.props.get_or_init(|| coreshape::breaking::allowed(|| measured(way, || mass_properties(body))))
     }
+}
+
+/// Tools that can be broken off while they build or measure: those that change a Part Studio, whose change is all made by
+/// then, and those that only read one.
+fn can_be_broken_off(name: &str) -> bool {
+    const READING: &[&str] = &[
+        "document_open", "rebuild", "features_list", "bodies_list", "mass_properties", "faces_list", "edges_list", "vertices_list", "find", "chamfer_sides", "planes_list", "holes_list",
+        "gears_list", "flat_pattern", "sketch_solve", "sketch_drag", "sketch_regions", "sketch_arrangement",
+    ];
+    READING.contains(&name) || edit::changes_the_document(name)
 }
 
 impl Session {
     pub fn new(root: PathBuf) -> Session {
         let project = Project::new();
         let studio = project.tabs[0].id;
-        Session { doc: Document::new(), outcome: None, root, project, studio, active: studio, meshes: Vec::new(), facts: Default::default(), bounds: Default::default(), offers: Vec::new(), build: None, step_offers: Vec::new(), earlier_limit: EARLIER_LIMIT, measuring: Measuring::Quick }
+        Session { doc: Document::new(), outcome: None, root, project, studio, active: studio, meshes: Vec::new(), facts: Default::default(), bounds: Default::default(), offers: Vec::new(), build: None, step_offers: Vec::new(), earlier_limit: EARLIER_LIMIT, measuring: Measuring::Quick, break_off: None, changed: false }
     }
 
     /// A built import as bytes, for `offer_saved_import` when the document is opened again. It's of the Part Studio being
@@ -626,15 +640,52 @@ impl Session {
         self.doc.rebuild(upto)
     }
 
+    /// Sets a flag by which a call can be broken off, or none. Any thread can set it to true while a tool runs, and the call
+    /// then stops within about a tenth of a second, as soon as it's building or measuring. It answers with an error whose
+    /// `structuredContent` is `{"broken_off": true, "changed": ...}`, which no other error has.
+    ///
+    /// `changed` says whether the change the tool makes is in the document. It is, for all that change it, with only its
+    /// building left open. `document_edit` is all or nothing, so there it's only with `keep_failed`. Everything built by then
+    /// is kept, no feature counts as failed, and whatever is called next builds what's missing first, tools that only read
+    /// too, so none of them gives an old shape.
+    ///
+    /// A change that's refused without building is refused whatever the flag says. Nothing here clears the flag: do that
+    /// before the next call. Tools that change assemblies or drawings aren't broken off, and nothing is in a program built
+    /// with `panic = "abort"`.
+    pub fn set_break_off(&mut self, flag: Option<coreshape::breaking::Flag>) {
+        self.break_off = flag;
+    }
+
+    /// `outcome`, but it can be broken off too.
+    pub fn outcome_or_broken_off(&mut self) -> Result<&Outcome, coreshape::breaking::BrokenOff> {
+        if self.outcome.is_none() {
+            let flag = self.break_off.clone();
+            self.outcome = Some(coreshape::breaking::watched(flag.as_ref(), || self.doc.rebuild(None))?);
+        }
+        Ok(self.outcome())
+    }
+
     /// Calls a tool. Whatever happens, the server carries on: a refusal or even a kernel bug comes
     /// back as a failed result, not a dead connection.
     pub fn call_safely(&mut self, name: &str, args: &Value) -> Value {
         coreshape_document::faults::forget_faults();
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.call(name, args)));
+        self.changed = false;
+        let flag = self.break_off.clone().filter(|_| can_be_broken_off(name));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| coreshape::breaking::watched(flag.as_ref(), || self.call(name, args))));
         let mut faults = Vec::new();
         let (content, failed) = match result {
-            Ok(Ok(content)) => (content, false),
-            Ok(Err(why)) => {
+            Ok(Err(coreshape::breaking::BrokenOff)) => {
+                // What was built before isn't what the document is now.
+                self.outcome = None;
+                let what = if self.changed { "broken off: the change is made, and what it changes is built with the next call" } else { "broken off: nothing is changed" };
+                return Value::obj(vec![
+                    ("content", Value::Arr(vec![text(what)])),
+                    ("isError", Value::Bool(true)),
+                    ("structuredContent", Value::obj(vec![("broken_off", Value::Bool(true)), ("changed", Value::Bool(self.changed))])),
+                ]);
+            }
+            Ok(Ok(Ok(content))) => (content, false),
+            Ok(Ok(Err(why))) => {
                 faults = coreshape_document::faults::faults_behind(&why);
                 (vec![text(why)], true)
             }
@@ -683,6 +734,7 @@ impl Session {
                 };
                 drop(contents);
                 self.replace_project(project, offers);
+                self.changed = true;
                 self.rebuilt(None, mass)
             }
             "document_save" => {
@@ -1013,16 +1065,19 @@ impl Session {
         };
         let (big, small): (Vec<Todo>, Vec<Todo>) = todo.into_iter().partition(|(b, _)| heavy(b));
         let n = big.len() + small.len();
-        let mut done = 0;
-        let mut made: Vec<(Arc<Body>, Arc<Facts>)> = Vec::with_capacity(n);
-        for b in big {
-            let facts = look(&b);
-            made.push((b.0, facts));
-            done += 1;
-            coreshape::progress::report("measuring", done, n);
-        }
-        let rest = coreshape::par::map(&small, look, |k| coreshape::progress::report("measuring", done + k, n));
-        made.extend(small.into_iter().map(|b| b.0).zip(rest));
+        let made = coreshape::breaking::allowed(|| {
+            let mut done = 0;
+            let mut made: Vec<(Arc<Body>, Arc<Facts>)> = Vec::with_capacity(n);
+            for b in big {
+                let facts = look(&b);
+                made.push((b.0, facts));
+                done += 1;
+                coreshape::progress::report("measuring", done, n);
+            }
+            let rest = coreshape::par::map(&small, look, |k| coreshape::progress::report("measuring", done + k, n));
+            made.extend(small.into_iter().map(|b| b.0).zip(rest));
+            made
+        });
         let mut known = self.facts.borrow_mut();
         for (body, facts) in made {
             known.insert(Arc::as_ptr(&body) as usize, (body, facts));

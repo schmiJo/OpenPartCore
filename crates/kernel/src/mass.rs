@@ -343,6 +343,7 @@ fn face_integrals(body: &Body, face: &Face, reference: Vec3) -> (f64, f64) {
 }
 
 fn face_integrals_with(body: &Body, face: &Face, reference: Vec3, along_edges: &[(f64, f64)]) -> (f64, f64) {
+    crate::breaking::look();
     let sign = if face.flipped { -1.0 } else { 1.0 };
     let surface = &face.surface;
     let chart = &face.chart;

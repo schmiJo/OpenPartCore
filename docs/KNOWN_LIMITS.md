@@ -1032,6 +1032,10 @@ are no faster than before. 400 holes: 0.44 s at once, 7.9 s one by one, and 19.7
   measuring the part, if the document was opened with offers, but 91 s if it was built: one state's results alone come to more than the
   200 MB for earlier ones. With `set_earlier_limit(600000000)` it took 4 s then too, and the memory came to the same 1,180 MB, as
   a rebuild holds both states for a while anyway.
+- **Breaking off, measured** on 2026-12-27: on a part of 148 features the answer came 0.5 ms after the flag was set in the middle case
+  and 22 ms at worst, and on a STEP file of 114 MB within 0.2 s. Looking at the flag costs nothing that could be measured.
+- **After a break, the text of a sketch that isn't built** can differ in one place: projected entities of a sketch behind a failure, or a
+  suppressed one, are saved where the last rebuild that got to them put them, and a broken off one may not have got there.
 - **Saved answers, measured** on 2026-12-27 on a part of 148 features, natively on one thread: with its steps from bytes, the first edit
   of an early feature takes about half the time if the answers are offered too, 8 s in place of 17 s for one of them, and 12 to 15 s
   in place of 24 to 27 s for those near the very start. In the last third of the features it makes no difference. The bytes are 5.6 MB,

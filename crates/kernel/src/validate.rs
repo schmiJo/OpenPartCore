@@ -67,6 +67,7 @@ pub fn validate(body: &Body) -> Result<Report, Vec<String>> {
 
 fn check_loops(body: &Body, errors: &mut Vec<String>) {
     for (i, e) in body.edges.iter().enumerate() {
+        crate::breaking::look();
         if e.v0 == e.v1 {
             errors.push(format!("edge {i} is a closed loop"));
         }
@@ -75,6 +76,7 @@ fn check_loops(body: &Body, errors: &mut Vec<String>) {
         }
     }
     for (f, face) in body.faces.iter().enumerate() {
+        crate::breaking::look();
         if face.loops.is_empty() {
             errors.push(format!("face {f} has no boundary"));
         }
@@ -312,6 +314,7 @@ fn check_geometry(body: &Body, errors: &mut Vec<String>) {
     // A body read from a file with gaps in it is held to the gaps it came with.
     let allowed = GEOM_TOL.max(1.5 * body.tolerance);
     for (i, e) in body.edges.iter().enumerate() {
+        crate::breaking::look();
         if !body.vertices[e.v0].is_finite() || !body.vertices[e.v1].is_finite() {
             errors.push(format!("edge {i} has a non-finite vertex"));
             continue;

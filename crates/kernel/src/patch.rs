@@ -1883,6 +1883,7 @@ impl Patch {
     }
 
     fn search(&self, p: Vec3) -> PatchFoot {
+        crate::breaking::look();
         let mut best = (f64::INFINITY, 0.0, 0.0);
         let mut budget = SEARCH_BUDGET;
         // What a search that ran out of budget can still prove.

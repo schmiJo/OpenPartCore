@@ -3241,7 +3241,7 @@ fn finished(steps: Vec<Step>, held: &[Held], failed: Option<usize>, planes: Vec<
             Some((list, body)) if list.len() == many.len() && list.iter().zip(many).all(|(a, h)| Arc::ptr_eq(a, &h.body)) => Some(body.clone()),
             _ => {
                 let list: Vec<&Body> = many.iter().map(|h| h.body.as_ref()).collect();
-                let body = Arc::new(Body::side_by_side(&list));
+                let body = Arc::new(coreshape::breaking::allowed(|| Body::side_by_side(&list)));
                 *whole = Some((many.iter().map(|h| h.body.clone()).collect(), body.clone()));
                 Some(body)
             }
@@ -4134,6 +4134,9 @@ impl Document {
     /// Rebuilds through the feature at index `upto` (all of them when `None`), reusing every
     /// step whose inputs did not change. A failed feature keeps the last good body available
     /// and blocks the features after it.
+    ///
+    /// Inside `coreshape::breaking::watched` it can be broken off, and then gives nothing. Everything that was finished by
+    /// then is kept for the next rebuild, nothing half done is, and no feature counts as failed for it.
     pub fn rebuild(&mut self, upto: Option<usize>) -> Outcome {
         // What's built never depends on how it's measured afterwards.
         coreshape::measured(coreshape::Measuring::AsBefore, || self.rebuild_steps(upto))
@@ -4394,7 +4397,8 @@ impl Document {
             coreshape::progress::feature(Some(feature.id.0));
             coreshape::progress::report("rebuild", i, last);
             let start = saved_steps::now();
-            let ran = self.run(&feature, &env, &scope, &held, &listed);
+            // Only here can it be broken off, where nothing has been changed for this feature yet.
+            let ran = coreshape::breaking::allowed(|| self.run(&feature, &env, &scope, &held, &listed));
             coreshape::progress::feature(None);
             match ran {
                 Ok(mut result) => {

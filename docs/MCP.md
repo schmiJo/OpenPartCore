@@ -232,6 +232,30 @@ There's one store for everything a run has had open, and nothing in it says whic
 geometry of all of them: keep them in a cache of the app's own, and not in a file that's passed on.
 [KNOWN_LIMITS.md](KNOWN_LIMITS.md#documents) says how much time they save.
 
+## Breaking off a call that's no longer wanted
+
+A change to a free-form part can take seconds to build, and by then it may have been changed again. `Session::set_break_off(Some(flag))`
+takes an `Arc<AtomicBool>` that any thread can set to true while a tool runs. The call then stops, mostly within a few milliseconds,
+and answers with an error whose `structuredContent` is `{"broken_off": true, "changed": true}`, which no other error has.
+
+- **The change stays.** `changed` says whether it's in the document. It is for `feature_add`, `feature_edit`, `parameter_set` and the
+  other single changes, and for `document_open`, with only their building left open. `document_edit` is all or nothing, and without its
+  building there's no telling whether a feature would have failed, so nothing is changed there, unless it has `keep_failed`.
+- **What's finished stays** for the next call: steps, their earlier results and the saved answers. Nothing half done is kept, and no
+  feature counts as failed.
+- **Nothing old is shown.** Whatever is called next builds what's missing first, tools that only read too, and can be broken off
+  itself. In Rust, `outcome_or_broken_off` is `outcome` that can be.
+- **Refusals.** What can be refused without building is refused whatever the flag says. A change that turns out not to build shows as a
+  failed feature in the next rebuild.
+- **The flag is the caller's to clear**, before the next call. If it's set just as a call ends, that call answers as usual, and the
+  next is broken off unless it's cleared.
+- Tools that change assemblies or drawings, or export or draw, aren't broken off.
+- **It takes a program whose panics unwind**, which is what Rust does unless a profile says `panic = "abort"`. With that, as in
+  WebAssembly, the flag isn't looked at and every call runs to its end.
+
+A program that uses the kernel or a `Document` by itself has the same in `coreshape::breaking`: `watched(Some(&flag), || doc.rebuild(None))`
+gives `Err(BrokenOff)` if it was broken off.
+
 ## Two ways of measuring
 
 A part with moved free-form faces, such as a hollowed loft, takes long to measure. `Session::set_measuring(way)` says how its

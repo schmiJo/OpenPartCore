@@ -603,6 +603,7 @@ impl Spline {
     /// infinite. Returns its parameter and distance. Every local minimum is examined, so this is the
     /// true closest point, not merely a nearby one.
     pub fn closest(&self, p: Vec3, t0: f64, t1: f64) -> (f64, f64) {
+        crate::breaking::look();
         let (u0, u1) = self.domain();
         let mut best = (f64::NAN, f64::INFINITY);
         let consider = |t: f64, best: &mut (f64, f64)| {

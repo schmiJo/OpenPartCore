@@ -14,6 +14,7 @@ pub fn map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync, mut told: 
     if threads <= 1 {
         let mut out = Vec::with_capacity(items.len());
         for (i, item) in items.iter().enumerate() {
+            crate::breaking::look();
             out.push(f(item));
             told(i + 1);
         }
@@ -139,9 +140,11 @@ fn run<T: Sync, R: Send>(items: &[T], f: &(impl Fn(&T) -> R + Sync), told: &mut 
     let results: Mutex<Vec<Option<R>>> = Mutex::new((0..items.len()).map(|_| None).collect());
     // How things are measured is the calling thread's to say.
     let way = crate::measuring::now();
-    let work = || {
+    let flag = crate::breaking::passed_on();
+    let shared = || {
         crate::measuring::measured(way, || loop {
             INSIDE.with(|x| x.set(true));
+            crate::breaking::look();
             let i = next.fetch_add(1, Ordering::Relaxed);
             if i >= items.len() {
                 break;
@@ -151,6 +154,7 @@ fn run<T: Sync, R: Send>(items: &[T], f: &(impl Fn(&T) -> R + Sync), told: &mut 
             done.fetch_add(1, Ordering::Relaxed);
         })
     };
+    let work = || crate::breaking::helping(flag.clone(), shared);
     // Put back as it was when done, even by a panic, and the helpers given back.
     struct Back(bool, usize);
     impl Drop for Back {
@@ -164,6 +168,7 @@ fn run<T: Sync, R: Send>(items: &[T], f: &(impl Fn(&T) -> R + Sync), told: &mut 
         let helpers: Vec<_> = (1..threads).map(|_| scope.spawn(work)).collect();
         // This thread works too, telling how far it's all got after each of its own.
         loop {
+            crate::breaking::look();
             let i = next.fetch_add(1, Ordering::Relaxed);
             if i >= items.len() {
                 break;

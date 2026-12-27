@@ -458,12 +458,14 @@ fn run_from(a: &Body, b: &Body, plan: Plan, apart: bool) -> Result<Body> {
     let near_b = index[1].bounds.inflated(4.0 * TOL);
     let mut pairs: Vec<(usize, usize)> = Vec::new();
     for fa in 0..a.faces.len() {
+        crate::breaking::look();
         // Each face's quick box first, so a face far from the other body is never bounded closely.
         if apart || !index[0].face_box_overlaps(fa, &near_b) {
             continue;
         }
         let ba = index[0].face_box(fa).inflated(4.0 * TOL);
         for fb in 0..b.faces.len() {
+            crate::breaking::look();
             if !index[1].face_box_overlaps(fb, &ba) {
                 continue;
             }
@@ -475,6 +477,7 @@ fn run_from(a: &Body, b: &Body, plan: Plan, apart: bool) -> Result<Body> {
     let meet = |&(fa, fb): &(usize, usize)| surfaces_meet(a, b, &index, fa, fb);
     let mut met = crate::par::ahead(&pairs, slow >= 2, meet);
     for (i, pair) in pairs.iter().enumerate() {
+        crate::breaking::look();
         let met = met.take(i, || meet(pair))?;
         intersect_faces(a, b, &index, pair.0, pair.1, met, &mut arr, &boundaries, &mut extras)?;
     }
@@ -486,6 +489,7 @@ fn run_from(a: &Body, b: &Body, plan: Plan, apart: bool) -> Result<Body> {
             continue;
         }
         for f in 0..bodies[s].faces.len() {
+            crate::breaking::look();
             let face = &bodies[s].faces[f];
             let boundary = &boundaries[s][f];
             let on_boundary: HashSet<usize> = boundary.iter().flatten().map(|c| c.edge).collect();

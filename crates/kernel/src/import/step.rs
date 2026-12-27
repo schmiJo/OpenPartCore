@@ -219,10 +219,32 @@ fn decoded(raw: &[u8]) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn parse(text: &str) -> Result<BTreeMap<usize, Instance>> {
+/// A file's instances. Letting go of those of a file of a hundred megabytes takes a quarter of a second, which another
+/// thread does, so that nobody waits for it.
+#[derive(Default)]
+struct Items(BTreeMap<usize, Instance>);
+
+impl std::ops::Deref for Items {
+    type Target = BTreeMap<usize, Instance>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for Items {
+    fn drop(&mut self) {
+        // With only a few it's not worth a thread. If there's none to be had, they go here.
+        if self.0.len() > 20_000 {
+            let all = std::mem::take(&mut self.0);
+            let _ = std::thread::Builder::new().spawn(move || drop(all));
+        }
+    }
+}
+
+fn parse(text: &str) -> Result<Items> {
     let data = text.find("DATA;").ok_or_else(|| bad("it has no DATA section"))?;
     let mut scan = Scan { text: text.as_bytes(), at: data + 5 };
-    let mut out = BTreeMap::new();
+    let mut out = Items::default();
     loop {
         match scan.peek() {
             Some(b'#') => {
@@ -245,7 +267,8 @@ fn parse(text: &str) -> Result<BTreeMap<usize, Instance>> {
                     parts.push((long_name(name), scan.arguments(0)?));
                 }
                 scan.eat(b';')?;
-                out.insert(id, parts);
+                out.0.insert(id, parts);
+                crate::breaking::look();
                 crate::progress::report("parsing", scan.at, scan.text.len());
             }
             Some(_) => {
@@ -290,7 +313,7 @@ fn long_name(name: String) -> String {
 }
 
 struct File {
-    items: BTreeMap<usize, Instance>,
+    items: Items,
     /// Millimetres per file length unit.
     length: f64,
     /// Radians per file angle unit.
@@ -1781,6 +1804,7 @@ impl Reader<'_> {
             return Err(bad(format!("#{id} should be a closed shell, not a {}", f.name(id))));
         };
         for item in list {
+            crate::breaking::look();
             let mut face_id = File::id(Some(item))?;
             // A face used the other way round. The shell's orientation gets settled as a whole, below.
             let mut turned_over = false;
@@ -2228,6 +2252,7 @@ fn settle(b: &mut Builder, faces: &[RawFace]) -> Result<()> {
     }
     let limit = (lo.dist(hi) * 1e-3).clamp(1e-3, 0.25);
     for (&v, list) in &around {
+        crate::breaking::look();
         let surfaces: Vec<Surface> = list.iter().map(|&f| faces[f].surface.clone()).collect();
         let start = b.vertices[v];
         let mut moved = nearest_to_all(&surfaces, start, limit);
@@ -2249,6 +2274,7 @@ fn settle(b: &mut Builder, faces: &[RawFace]) -> Result<()> {
         b.vertices[v] = moved;
     }
     for e in 0..b.edges.len() {
+        crate::breaking::look();
         let (a, c) = (b.vertices[b.edges[e].v0], b.vertices[b.edges[e].v1]);
         let list = beside.get(&e).cloned().unwrap_or_default();
         match b.edges[e].curve.clone() {
@@ -2312,6 +2338,7 @@ fn settle(b: &mut Builder, faces: &[RawFace]) -> Result<()> {
     // What's left: every edge against its vertices and its faces.
     let mut gap = 0.0f64;
     for (&e, list) in &beside {
+        crate::breaking::look();
         let edge = &b.edges[e];
         gap = gap.max(edge.curve.eval(edge.t0).dist(b.vertices[edge.v0])).max(edge.curve.eval(edge.t1).dist(b.vertices[edge.v1]));
         for k in 0..=8 {
@@ -2379,6 +2406,7 @@ fn orient_shell(b: &Builder, faces: &mut [RawFace]) {
     let mut turned: Vec<Option<bool>> = vec![None; loops.len()];
     let mut face_areas: Vec<Option<Option<Vec<f64>>>> = vec![None; faces.len()];
     for start in 0..loops.len() {
+        crate::breaking::look();
         if turned[start].is_some() {
             continue;
         }
@@ -2404,6 +2432,7 @@ fn orient_shell(b: &Builder, faces: &mut [RawFace]) {
         // the other way. They vote by area, so a tiny face with an awkward shape can't decide for a big one.
         let mut votes = 0.0f64;
         for &i in &component {
+            crate::breaking::look();
             let (f, l) = loops[i];
             let face = &faces[f];
             // Each loop's area in the face's chart, worked out once for the face, as a face with many holes has as many loops.
@@ -2506,6 +2535,7 @@ fn built_shell(file: &File, feature: u32, outer: usize, voids: &[(usize, bool)],
         let walls: Vec<Option<(Family, [f64; 2])>> = faces
             .iter()
             .map(|f| {
+                crate::breaking::look();
                 let around = walls_for(&b, f, Family::AroundAxis).map(|w| (Family::AroundAxis, w));
                 let tube = walls_for(&b, f, Family::AroundTube).map(|w| (Family::AroundTube, w));
                 match (around, tube) {
@@ -2538,6 +2568,7 @@ fn built_shell(file: &File, feature: u32, outer: usize, voids: &[(usize, bool)],
         b.cut(&mut faces, &cuts);
         let mut next = Vec::with_capacity(faces.len());
         for (face, wall) in faces.iter().zip(&walls) {
+            crate::breaking::look();
             match wall {
                 Some((family, w)) => next.extend(split_face(&mut b, face, *family, *w)?),
                 None => next.push(face.clone()),
@@ -2554,6 +2585,7 @@ fn built_shell(file: &File, feature: u32, outer: usize, voids: &[(usize, bool)],
     // shares its cuts, so this is rare, but no edge here can end where it starts.
     let mut cuts: BTreeMap<usize, Vec<(f64, Option<usize>)>> = BTreeMap::new();
     for e in 0..b.edges.len() {
+        crate::breaking::look();
         if b.edges[e].v0 == b.edges[e].v1 && faces.iter().flat_map(|f| f.loops.iter().flatten()).any(|c| c.edge == e) {
             cuts.entry(e).or_default().push(((b.edges[e].t0 + b.edges[e].t1) / 2.0, None));
         }
@@ -2563,6 +2595,7 @@ fn built_shell(file: &File, feature: u32, outer: usize, voids: &[(usize, bool)],
 
     // A face's outer loop comes first here, and a file can list a hole first. It's the largest one in the face's chart.
     for face in &mut faces {
+        crate::breaking::look();
         if face.loops.len() < 2 {
             continue;
         }
@@ -2671,6 +2704,7 @@ impl Placements {
         // The representations of each product definition, and which way round each assembly usage goes.
         let mut reps_of: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         for instance in file.items.values() {
+            crate::breaking::look();
             for (name, args) in instance {
                 if name == "SHAPE_DEFINITION_REPRESENTATION" {
                     let (Ok(shape), Ok(rep)) = (File::id(args.first()), File::id(args.get(1))) else { continue };
@@ -2688,6 +2722,7 @@ impl Placements {
         // A representation given as the shape of a plain property, or of a feature on the part, is no copy of the part or
         // anything added to it. It's validation properties, or a feature tree's history of how a hole was made.
         for instance in file.items.values() {
+            crate::breaking::look();
             for (name, args) in instance {
                 if name == "SHAPE_DEFINITION_REPRESENTATION" {
                     if let (Ok(shape), Ok(rep)) = (File::id(args.first()), File::id(args.get(1))) {
@@ -2701,6 +2736,7 @@ impl Placements {
         }
         let mut usage: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
         for instance in file.items.values() {
+            crate::breaking::look();
             for (name, args) in instance {
                 if name == "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION" {
                     let (Ok(rel), Ok(shape)) = (File::id(args.first()), File::id(args.get(1))) else { continue };
@@ -2715,7 +2751,7 @@ impl Placements {
         }
         // What each representation lists, for checking below which of them holds what. A complex instance can be one.
         let mut lists: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-        for (&id, instance) in &file.items {
+        for (&id, instance) in file.items.iter() {
             for (name, args) in instance {
                 if name.ends_with("REPRESENTATION") {
                     if let Ok(list) = File::list(args.get(1)) {
@@ -2724,7 +2760,7 @@ impl Placements {
                 }
             }
         }
-        for (&id, instance) in &file.items {
+        for (&id, instance) in file.items.iter() {
             for (name, args) in instance {
                 // Only representations of shape: a draughting model maps the same things to show them in some colour.
                 let of_shape = name == "REPRESENTATION" || name.ends_with("SHAPE_REPRESENTATION") && name != "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION";
@@ -3080,6 +3116,7 @@ impl StepRead {
     /// all the uses. A part left out leaves gaps in the numbering, so the others keep their names when it's put right.
     pub fn placed(&self, feature: u32) -> Vec<(usize, Body)> {
         self.uses().into_iter().map(|(k, part, at)| {
+            crate::breaking::look();
             let mut body = part.transformed(&at);
             if k > 0 {
                 body.mark_copy(feature, k as u32);
@@ -3285,6 +3322,7 @@ fn content_key_and_size(file: &File, roots: &[usize]) -> (u64, usize) {
         }
     }
     while let Some(id) = queue.pop_front() {
+        crate::breaking::look();
         let Some(instance) = file.items.get(&id) else {
             h.write_u8(0);
             continue;
@@ -3425,7 +3463,8 @@ fn loose_contents(text: &str) -> Result<(File, BTreeMap<usize, SolidShells>, BTr
     // The solids, in file order.
     let mut solids: BTreeMap<usize, SolidShells> = BTreeMap::new();
     let mut surfaces: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for (&id, instance) in &file.items {
+    for (&id, instance) in file.items.iter() {
+        crate::breaking::look();
         for (name, args) in instance {
             match name.as_str() {
                 "SHELL_BASED_SURFACE_MODEL" => {

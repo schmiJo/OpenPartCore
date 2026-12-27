@@ -404,6 +404,7 @@ impl Body {
     pub fn side_by_side(parts: &[&Body]) -> Body {
         let mut out = Body::default();
         for part in parts {
+            crate::breaking::look();
             let (vertices, edges, faces) = (out.vertices.len(), out.edges.len(), out.faces.len());
             out.vertices.extend_from_slice(&part.vertices);
             out.edges.extend(part.edges.iter().map(|e| Edge { curve: e.curve.clone(), t0: e.t0, t1: e.t1, v0: e.v0 + vertices, v1: e.v1 + vertices }));
@@ -684,6 +685,7 @@ impl Body {
 
     /// Rigidly transforms the body.
     pub fn transformed(&self, t: &Frame) -> Body {
+        crate::breaking::look();
         let mut out = self.clone();
         for p in &mut out.vertices {
             *p = t.to_world(*p);

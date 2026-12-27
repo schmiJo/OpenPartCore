@@ -120,6 +120,28 @@ impl Document {
         self.earlier.retain(|_| keep.next() == Some(true));
     }
 
+    /// Takes what `other`, this document in another state, has built: as this one's present results if they're `newer`, and
+    /// otherwise put away with the earlier ones. For when a rebuild of the other was broken off. A rebuild checks each
+    /// result's key, so one that doesn't fit is never used.
+    pub fn keep_results_of(&mut self, other: Document, newer: bool) {
+        self.turn = self.turn.max(other.turn);
+        let there: HashSet<FeatureId> = self.features.iter().map(|f| f.id).collect();
+        let present = |doc: &Document, id: FeatureId, key: u64| doc.cache.get(&id).is_some_and(|c| c.key == key);
+        for e in other.earlier.into_iter().filter(|e| there.contains(&e.feature)) {
+            if !present(self, e.feature, e.built.key) {
+                self.put_away(e.feature, e.built);
+            }
+        }
+        for (id, built) in other.cache.into_iter().filter(|(id, _)| there.contains(id)) {
+            if newer {
+                self.take_up(id, built);
+            } else if !present(self, id, built.key) && worth_keeping(&built) {
+                self.put_away(id, built);
+            }
+        }
+        self.keep_within(self.earlier_limit());
+    }
+
     /// Takes over what another document had put away, and what it had that isn't for this one as it is now.
     pub(crate) fn take_over(&mut self, earlier: Vec<Earlier>, rest: Vec<(FeatureId, Cached)>, turn: u64) {
         self.turn = turn;
