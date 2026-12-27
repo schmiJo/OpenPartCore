@@ -90,7 +90,7 @@ fn every_kind_of_step_comes_back_the_same_or_says_why_not() {
     assert_eq!(Vec::from_iter(&refused), [&"constrained_sketch", &"import_step", &"import_step_parts", &"sketch"]);
     // A new kind has to be added to these, and to `every_kind.json`.
     let kinds = [
-        "bend", "boolean", "chamfer", "convert", "copy_faces", "delete_bodies", "delete_face", "draft", "extend", "extrude", "fill", "fillet", "fillet_radii", "flange", "gear", "helix", "hem", "hole",
+        "bend", "boolean", "chamfer", "convert", "copy_faces", "delete_bodies", "delete_face", "draft", "extend", "extrude", "fill", "fillet", "fillet_radii", "flange", "full_round", "gear", "helix", "hem", "hole",
         "join", "loft", "mirror", "mutual_trim", "offset", "pattern", "plane", "revolve", "rib", "rip", "sew", "sheet_metal", "shell", "solid", "split", "sweep", "tab", "thicken", "transform", "trim",
     ];
     assert_eq!(Vec::from_iter(saved_kinds), kinds);

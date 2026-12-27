@@ -807,7 +807,7 @@ impl Document {
         };
         let (tries, takes) = match op {
             Op::Fillet { .. } | Op::FilletWidth { .. } | Op::FilletPart { .. } | Op::FilletShaped { .. } | Op::FilletRadii { .. } | Op::Chamfer { .. } | Op::ChamferTwo { .. } => (solids_first(), Takes::Blends),
-            Op::DeleteFace { .. } | Op::RemoveFaces { .. } | Op::Draft { .. } => (solids_first(), Takes::Any),
+            Op::DeleteFace { .. } | Op::RemoveFaces { .. } | Op::FullRound { .. } | Op::Draft { .. } => (solids_first(), Takes::Any),
             Op::ExtendSheet { .. } => (vec![only(&|h| h.body.sheet)], Takes::Boundary),
             Op::Flange { .. } | Op::Hem { .. } | Op::Join { .. } if feature.scope.is_empty() => (vec![only(&|h| self.sheet_of(&h.body, env).is_ok())], Takes::Any),
             Op::Flange { .. } | Op::Hem { .. } | Op::Join { .. } | Op::Shell { .. } | Op::Thicken { .. } | Op::CopyFaces { .. } | Op::Convert { .. } => (vec![scoped], Takes::Any),

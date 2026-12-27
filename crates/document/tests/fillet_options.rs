@@ -104,3 +104,26 @@ fn two_radii_and_conics() {
         assert!(why.contains(said), "{why}");
     }
 }
+
+#[test]
+fn a_full_round() {
+    let text = |round: &str| {
+        format!(
+            r#"{{"format":"coreshape-document","version":1,"parameters":[{{"name":"w","value":"10"}}],"next_id":4,"features":[
+            {{"id":1,"name":"Rib","type":"solid","shape":"box","dx":40,"dy":"w","dz":20,"mode":"new_body"}},
+            {{"id":3,"name":"Round","type":"full_round",{round}}}]}}"#
+        )
+    };
+    let read = |round: &str| Document::from_json(&parse(&text(round)).unwrap());
+    let mut doc = read(r#""side1":["f1:side.0"],"middle":["f1:end"],"side2":["f1:side.2"]"#).unwrap();
+    let want = |w: f64| 40.0 * w * 20.0 - 2.0 * (w / 2.0) * (w / 2.0) * (1.0 - PI / 4.0) * 40.0;
+    near(built(&mut doc), want(10.0));
+    let mut again = Document::from_json(&doc.to_json()).unwrap();
+    assert_eq!(again.to_json().to_text(), doc.to_json().to_text());
+    // The radius follows the rib's width.
+    again.set_parameter("w", "6").unwrap();
+    near(built(&mut again), want(6.0));
+    assert!(read(r#""side1":["f1:side.0"],"middle":["f1:end"]"#).err().unwrap().to_string().contains("side2"));
+    let out = read(r#""side1":[],"middle":["f1:end"],"side2":["f1:side.2"]"#).unwrap().rebuild(None);
+    assert!(format!("{:?}", out.steps.last().unwrap().state).contains("side1"));
+}

@@ -1045,6 +1045,8 @@ pub enum Op {
     /// A fillet whose section isn't one circle's arc. With a `second` radius each side of an edge has its own, the first along
     /// the face a chamfer's first distance would be, `flip` and `flipped` turning that round as there. With `rho` it's a conic.
     FilletShaped { edges: EdgeSelect, radius: Expr, second: Option<Expr>, flip: bool, flipped: Option<EdgeSelect>, rho: Option<Expr>, propagate: bool },
+    /// A round in place of the `middle` faces, tangent to them and to the faces on either side.
+    FullRound { side1: Vec<FaceKey>, middle: Vec<FaceKey>, side2: Vec<FaceKey> },
     /// A fillet with more than one radius: on different edges, which can meet at a corner, or varying along a chain.
     FilletRadii { sets: Vec<RadiusSet> },
     Chamfer { edges: EdgeSelect, distance: Expr, propagate: bool },
@@ -1526,6 +1528,7 @@ impl Op {
             Op::Rib { .. } => "rib",
             Op::Fillet { .. } | Op::FilletWidth { .. } | Op::FilletPart { .. } | Op::FilletShaped { .. } => "fillet",
             Op::FilletRadii { .. } => "fillet_radii",
+            Op::FullRound { .. } => "full_round",
             Op::Chamfer { .. } | Op::ChamferTwo { .. } => "chamfer",
             Op::Sweep { .. } => "sweep",
             Op::Helix { .. } => "helix",
@@ -1628,7 +1631,7 @@ impl Op {
     /// Whether this works on the faces or edges it picks, which are on sheets as well as solids. If any of them are on a solid,
     /// those on sheets are left out unless the feature names the sheet.
     fn picks_faces_or_edges(&self) -> bool {
-        matches!(self.plain(), Op::DeleteFace { .. } | Op::RemoveFaces { .. } | Op::Fillet { .. } | Op::FilletWidth { .. } | Op::FilletPart { .. } | Op::FilletShaped { .. } | Op::FilletRadii { .. } | Op::Chamfer { .. } | Op::ChamferTwo { .. } | Op::Draft { .. })
+        matches!(self.plain(), Op::DeleteFace { .. } | Op::RemoveFaces { .. } | Op::Fillet { .. } | Op::FilletWidth { .. } | Op::FilletPart { .. } | Op::FilletShaped { .. } | Op::FilletRadii { .. } | Op::FullRound { .. } | Op::Chamfer { .. } | Op::ChamferTwo { .. } | Op::Draft { .. })
     }
 
     /// Whether this uses a sketch's open curves: to make a surface from, or as a sweep's path.
@@ -1668,6 +1671,7 @@ impl Op {
             Op::Split { .. } => "Split",
             Op::Rib { .. } => "Rib",
             Op::Fillet { .. } | Op::FilletWidth { .. } | Op::FilletPart { .. } | Op::FilletShaped { .. } | Op::FilletRadii { .. } => "Fillet",
+            Op::FullRound { .. } => "Full round",
             Op::Chamfer { .. } | Op::ChamferTwo { .. } => "Chamfer",
             Op::Sweep { .. } => "Sweep",
             Op::Helix { .. } => "Helix",
@@ -1751,6 +1755,7 @@ impl Op {
             Op::Trim { tool: TrimTool::Sketch(sketch), .. } => out.push(*sketch),
             Op::Split { tool: SplitTool::Body(body), .. } => out.push(body.feature),
             Op::Split { tool: SplitTool::Face(key), .. } => key.references(&mut out),
+            Op::FullRound { side1, middle, side2 } => side1.iter().chain(middle).chain(side2).for_each(|key| key.references(&mut out)),
             Op::DeleteFace { faces } | Op::RemoveFaces { faces } | Op::Thicken { faces, .. } | Op::CopyFaces { faces } => {
                 for key in faces {
                     key.references(&mut out);
@@ -1906,7 +1911,7 @@ impl Op {
                     }
                 }
             }
-            Op::DeleteFace { .. } | Op::RemoveFaces { .. } => {}
+            Op::DeleteFace { .. } | Op::RemoveFaces { .. } | Op::FullRound { .. } => {}
             Op::Helix { pitch, turns, .. } => out.extend([pitch, turns]),
             Op::Thicken { thickness, .. } => out.push(thickness),
             Op::Sweep { path, thin, .. } => {
@@ -4968,6 +4973,29 @@ impl Document {
                 }
                 applied(tools, *mode)
             }
+            Op::FullRound { side1, middle, side2 } => {
+                let everything = whole().ok_or_else(|| Error::InvalidInput("a full round needs a body to work on".into()))?;
+                let mut lists = Vec::with_capacity(3);
+                for (faces, key) in [(side1, "side1"), (middle, "middle"), (side2, "side2")] {
+                    if faces.is_empty() {
+                        return Err(Error::InvalidInput(format!("a full round's \"{key}\" has no faces")));
+                    }
+                    lists.push(listed_faces(&everything, faces)?);
+                }
+                let scope = &reached(feature, scope, all, &lists.concat(), |b| b.faces.len());
+                let on: Vec<Vec<(usize, Vec<usize>)>> = lists.iter().map(|l| by_body(all, scope, l, |b| b.faces.len())).collect();
+                if on[1].is_empty() {
+                    return Err(Error::InvalidInput("this full round's middle face isn't on a body it works on".into()));
+                }
+                // The same names can be on several bodies, as after a pattern, and each is done.
+                let mut out = Changes::default();
+                for (at, middle) in &on[1] {
+                    let of = |k: usize| on[k].iter().find(|x| x.0 == *at).map_or(&[][..], |x| &x.1);
+                    let (id, body) = &scope[*at];
+                    out.settle(*id, coreshape::full_round(body, of(0), middle, of(2), tag).map_err(|e| on_body(e, *id, scope.len() > 1))?, tag);
+                }
+                Ok(out.done(None))
+            }
             Op::DeleteFace { faces } => {
                 let everything = whole().ok_or_else(|| Error::InvalidInput("deleting faces needs a body to work on".into()))?;
                 let picked = listed_faces(&everything, faces)?;
@@ -7677,6 +7705,7 @@ pub fn op_value(op: &Op) -> Value {
             items.extend(regions_item(regions, *sketch));
             Value::obj(items)
         }
+        Op::FullRound { side1, middle, side2 } => Value::obj(vec![("type", Value::str("full_round")), ("side1", key_list_value(side1)), ("middle", key_list_value(middle)), ("side2", key_list_value(side2))]),
         Op::DeleteFace { faces } => Value::obj(vec![("type", Value::str("delete_face")), ("faces", key_list_value(faces))]),
         Op::RemoveFaces { faces } => Value::obj(vec![("type", Value::str("delete_face")), ("faces", key_list_value(faces)), ("leave_open", Value::Bool(true))]),
         Op::Thicken { faces, thickness, mode } => Value::obj(vec![
@@ -8578,6 +8607,13 @@ fn read_plain_op(v: &Value, extra: &[&str], asked: bool) -> Result<Op> {
                 _ => Ok(Op::Fillet { edges, radius: expr_field(v, "radius", "a fillet")?, propagate }),
             }
         }
+        "full_round" => {
+            with(&["type", "side1", "middle", "side2"])?;
+            for key in ["side1", "middle", "side2"] {
+                field(v, key, "a full round")?;
+            }
+            Ok(Op::FullRound { side1: read_key_list(v, "side1")?, middle: read_key_list(v, "middle")?, side2: read_key_list(v, "side2")? })
+        }
         "fillet_radii" => {
             with(&["type", "sets"])?;
             let list = field(v, "sets", "a fillet with several radii")?.as_array().ok_or_else(|| Error::InvalidInput("\"sets\" must be a list of edges and their radii".into()))?;
@@ -8623,7 +8659,7 @@ fn read_plain_op(v: &Value, extra: &[&str], asked: bool) -> Result<Op> {
         }
         "plane" => planes::read_plane(v, &with),
         other => Err(Error::InvalidInput(format!(
-            "unknown feature type \"{other}\"; expected sketch, constrained_sketch, plane, extrude, revolve, sweep, solid, pattern, mirror, transform, delete_bodies, boolean, fillet, chamfer, offset, shell or draft"
+            "unknown feature type \"{other}\"; expected sketch, constrained_sketch, plane, extrude, revolve, sweep, solid, pattern, mirror, transform, delete_bodies, boolean, fillet, full_round, chamfer, offset, shell or draft"
         ))),
     }
 }

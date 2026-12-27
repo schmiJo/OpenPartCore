@@ -391,6 +391,27 @@ pub(crate) fn ball_touching(body: &Body, faces: [usize; 3], from: Vec3, r: f64, 
     None
 }
 
+/// The center and radius of the ball that touches all three faces, on the side `side` says, with its center in the plane
+/// through `from` square to `along`. It starts from a ball of about this radius, touching the second face near `from`.
+pub(crate) fn ball_between(body: &Body, faces: [usize; 3], from: Vec3, along: Vec3, about: f64, side: f64) -> Option<(Vec3, f64)> {
+    let n = |f: usize, c: Vec3| out_normal(&body.faces[f], c);
+    let (mut c, mut r) = (from + n(faces[1], from) * (side * about), about);
+    for _ in 0..60 {
+        let off = |k: usize| out_sdf(&body.faces[faces[k]], c) - side * r;
+        let f = [-off(0), -off(1), -off(2), -(c - from).dot(along)];
+        if f.iter().all(|x| x.abs() < 1e-12 * about.max(1.0)) {
+            return (r > 0.0).then_some((c, r));
+        }
+        let (dc, dr) = solve4(&[(n(faces[0], c), -side), (n(faces[1], c), -side), (n(faces[2], c), -side), (along, 0.0)], &f)?;
+        c += dc;
+        r += dr;
+        if !c.is_finite() || c.dist(from) > 100.0 * about || !(r.abs() < 100.0 * about) {
+            return None;
+        }
+    }
+    None
+}
+
 /// How an open end of a chain finishes.
 enum Finish {
     /// Cut by the face across its end.
