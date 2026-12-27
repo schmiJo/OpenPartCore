@@ -33,7 +33,7 @@
 //! Where this can't work it refuses by name: a vertex passed where an edge that isn't blended is sharp, or turns sharp a
 //! little way along, other corners, and ends that would take reshaping the neighbouring faces in ways not listed here.
 
-use crate::blend::{Firsts, Kind};
+use crate::blend::{Bulge, Firsts, Kind};
 use crate::boolean::classify::{BodyLoc, FaceLoc, Index};
 use crate::boolean::ssi::sampled_from_points;
 use crate::build::SLOT_SEG_BASE;
@@ -647,6 +647,7 @@ impl<'a> Solver<'a> {
             Kind::Fillet(r) => self.fillet_station(p, n, r, near),
             Kind::Chamfer(d) => self.chamfer_station(p, n, d, d),
             Kind::Bevel(left, right) => self.chamfer_station(p, n, left, right),
+            Kind::Shaped(left, right, bulge) => self.shaped_station(p, n, left, right, bulge, near),
         }
     }
 
@@ -664,6 +665,29 @@ impl<'a> Solver<'a> {
         let across = ((pa + pb) * 0.5 - c).normalized();
         let peak = c + across * (r / w);
         Some(Station { section: vec![Hom::of(pa, 1.0), Hom::of(peak, w), Hom::of(pb, 1.0)], mid: c + across * r, center: c })
+    }
+
+    /// A section tangent to both sides that isn't one circle's arc. It touches each where a ball of that side's radius does.
+    fn shaped_station(&self, p: Vec3, n: Vec3, left: f64, right: f64, bulge: Bulge, near: Option<Vec3>) -> Option<Station> {
+        let one = self.fillet_station(p, n, left, near)?;
+        let other = if left == right { one.clone() } else { self.fillet_station(p, n, right, near)? };
+        let (pa, pb, center) = (one.section[0].point(), other.section[2].point(), one.center);
+        let (na, nb) = (out_normal(self.holding(&self.lefts, pa), pa), out_normal(self.holding(&self.rights, pb), pb));
+        // Where the two tangents in this plane meet.
+        let peak = pa + solve3(na, nb, n, 0.0, nb.dot(pb - pa), n.dot(pb - pa))?;
+        let (ta, tb) = ((peak - pa).normalized(), (pb - peak).normalized());
+        // Each has to go from its face's point on toward the edge, and turn less than half round there.
+        let toward = |a: Vec3| (peak - a).dot(p - a) > 0.0;
+        let half = 0.5 * ta.cross(tb).norm().atan2(ta.dot(tb));
+        if !toward(pa) || !toward(pb) || !(1e-3..=87f64.to_radians()).contains(&half) {
+            return None;
+        }
+        let w = match bulge {
+            Bulge::Round => half.cos(),
+            Bulge::Conic(rho) => rho / (1.0 - rho),
+        };
+        let mid = (pa + pb + peak * (2.0 * w)) / (2.0 + 2.0 * w);
+        Some(Station { section: vec![Hom::of(pa, 1.0), Hom::of(peak, w), Hom::of(pb, 1.0)], mid, center })
     }
 
     /// The centre of a ball of radius `r` touching both sides, in the plane through `p` with normal `n`.
@@ -1242,6 +1266,8 @@ fn too_big(kind: Kind) -> String {
         Kind::Fillet(r) => format!("a fillet of radius {r} doesn't fit on this edge"),
         Kind::Chamfer(d) => format!("a chamfer of {d} doesn't fit on this edge"),
         Kind::Bevel(a, b) => format!("a chamfer of {a} by {b} doesn't fit on this edge"),
+        Kind::Shaped(a, b, _) if a == b => format!("a conic fillet of radius {a} doesn't fit on this edge"),
+        Kind::Shaped(a, b, _) => format!("a fillet of radii {a} and {b} doesn't fit on this edge"),
     }
 }
 
@@ -2066,14 +2092,14 @@ fn blend_chains(body: &Body, edges: &[usize], kind: Kind, firsts: &Firsts, varyi
     }
     let mut chains = chains_of(body, edges, &uses, &at_vertex)?;
     // With two distances, the first is on the left.
-    if let Kind::Bevel(..) = kind {
+    if kind.has_first_side() {
         for chain in &mut chains {
             let first = |e: &Element| firsts.get(&e.edge).copied();
             if chain.elements.iter().any(|e| first(e) != Some(e.left)) {
                 *chain = chain.turned_round();
             }
             if chain.elements.iter().any(|e| first(e) != Some(e.left)) {
-                return Err(Error::Internal("a chamfer's first side isn't the same one all along its chain".into()).at(chain.middle(body)));
+                return Err(Error::Internal("a blend's first side isn't the same one all along its chain".into()).at(chain.middle(body)));
             }
         }
     }
@@ -2488,8 +2514,10 @@ fn corners_of(body: &Body, chains: &[Chain], kind: Kind, laws: Option<&Laws>, at
                 if side_of(body, &chains[a.0])? != side_of(body, &chains[b.0])? {
                     return refuse("where a convex one meets a concave one");
                 }
-                if matches!(kind, Kind::Bevel(..)) && (ea.left == shared) != (eb.left == shared) {
-                    return refuse("as chamfers with different distances on the face they share");
+                match kind {
+                    Kind::Bevel(..) if (ea.left == shared) != (eb.left == shared) => return refuse("as chamfers with different distances on the face they share"),
+                    Kind::Shaped(a, b, _) if a != b && (ea.left == shared) != (eb.left == shared) => return refuse("as fillets with different radii on the face they share"),
+                    _ => {}
                 }
                 mitres.push(Mitre {
                     vertex: v,
@@ -2535,8 +2563,10 @@ fn corners_of(body: &Body, chains: &[Chain], kind: Kind, laws: Option<&Laws>, at
             }
         }
         let Kind::Fillet(largest) = kind else {
-            if let Kind::Bevel(..) = kind {
-                return refuse(&format!("where {} chamfers with two distances end", here.len()));
+            match kind {
+                Kind::Bevel(..) => return refuse(&format!("where {} chamfers with two distances end", here.len())),
+                Kind::Shaped(..) => return refuse(&format!("where {} fillets with two radii, or conic ones, end", here.len())),
+                _ => {}
             }
             if whole {
                 balls.push(filled(&vec![kind.size(); here.len()])?);
@@ -3667,7 +3697,7 @@ fn fit_chain(
                     let v = if s == 0.0 { e.start } else { e.end };
                     let p = body.vertices[v];
                     let section = match kind_at(i, s) {
-                        Kind::Fillet(_) => vec![Hom::of(p, 1.0); 3],
+                        Kind::Fillet(_) | Kind::Shaped(..) => vec![Hom::of(p, 1.0); 3],
                         Kind::Chamfer(_) | Kind::Bevel(..) => vec![Hom::of(p, 1.0); 2],
                     };
                     let reach = kind_at(i, s).size();

@@ -69,3 +69,38 @@ fn part_of_an_edge() {
         assert!(why.contains(said), "{why}");
     }
 }
+
+/// Fitted surfaces, so not to the last digit.
+fn close(got: f64, want: f64) {
+    assert!((got - want).abs() < 2e-4, "{got} for {want}");
+}
+
+#[test]
+fn two_radii_and_conics() {
+    let edge = r#""edges":{"between":["f1:end","f1:side.0"]}"#;
+    let reaches = |doc: &mut Document, y: f64, z: f64| doc.rebuild(None).bodies[0].body.vertices.iter().any(|v| v.y.abs() < 1e-5 && (v.z - z).abs() < 1e-5) && doc.rebuild(None).bodies[0].body.vertices.iter().any(|v| (v.y - y).abs() < 1e-5 && (v.z - 20.0).abs() < 1e-5);
+    // The radius is along the cap, whose name comes first, and radius2 down the side, unless it's turned round.
+    for (extra, along, down) in [("", 6.0, 3.0), (r#","flip":true"#, 3.0, 6.0), (r#","flipped":{"between":["f1:end","f1:side.0"]}"#, 3.0, 6.0), (r#","flip":true,"flipped":{"between":["f1:end","f1:side.0"]}"#, 6.0, 3.0)] {
+        let mut doc = read(&format!(r#"{edge},"radius":6,"radius2":"w"{extra}"#)).unwrap();
+        close(built(&mut doc), 24000.0 - 18.0 * (1.0 - PI / 4.0) * 40.0);
+        assert!(reaches(&mut doc, along, 20.0 - down), "{extra}");
+        let mut again = Document::from_json(&doc.to_json()).unwrap();
+        assert_eq!(again.to_json().to_text(), doc.to_json().to_text());
+        again.set_parameter("w", "4").unwrap();
+        close(built(&mut again), 24000.0 - 24.0 * (1.0 - PI / 4.0) * 40.0);
+    }
+    // A parabola leaves a third of the triangle between its ends and the corner outside it.
+    let mut doc = read(&format!(r#"{edge},"radius":"w","rho":0.5"#)).unwrap();
+    close(built(&mut doc), 24000.0 - 4.5 / 3.0 * 40.0);
+    assert_eq!(Document::from_json(&doc.to_json()).unwrap().to_json().to_text(), doc.to_json().to_text());
+    close(built(&mut read(&format!(r#"{edge},"radius":6,"radius2":3,"rho":0.5"#)).unwrap()), 24000.0 - 9.0 / 3.0 * 40.0);
+    for (fillet, said) in [
+        (r#""edges":"all","radius":3,"flip":true"#, "radius2"),
+        (r#""edges":"all","radius":3,"rho":0.5,"flipped":"all""#, "radius2"),
+        (r#""edges":"all","width":3,"rho":0.5"#, "width"),
+        (r#""edges":"all","radius":3,"radius2":2,"part":{"from":0,"to":0.5}"#, "part"),
+    ] {
+        let why = read(fillet).err().unwrap().to_string();
+        assert!(why.contains(said), "{why}");
+    }
+}

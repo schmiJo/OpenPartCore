@@ -1042,6 +1042,9 @@ pub enum Op {
     /// A fillet on part of each smooth chain of edges, between two places along it, measured from the end nearest `start`, or
     /// without one, from the end with the lowest x, then y, then z. It stops square there.
     FilletPart { edges: EdgeSelect, radius: Expr, from: PartPlace, to: PartPlace, start: Option<Point3> },
+    /// A fillet whose section isn't one circle's arc. With a `second` radius each side of an edge has its own, the first along
+    /// the face a chamfer's first distance would be, `flip` and `flipped` turning that round as there. With `rho` it's a conic.
+    FilletShaped { edges: EdgeSelect, radius: Expr, second: Option<Expr>, flip: bool, flipped: Option<EdgeSelect>, rho: Option<Expr>, propagate: bool },
     /// A fillet with more than one radius: on different edges, which can meet at a corner, or varying along a chain.
     FilletRadii { sets: Vec<RadiusSet> },
     Chamfer { edges: EdgeSelect, distance: Expr, propagate: bool },
@@ -1521,7 +1524,7 @@ impl Op {
             Op::Trim { .. } => "trim",
             Op::Split { .. } => "split",
             Op::Rib { .. } => "rib",
-            Op::Fillet { .. } | Op::FilletWidth { .. } | Op::FilletPart { .. } => "fillet",
+            Op::Fillet { .. } | Op::FilletWidth { .. } | Op::FilletPart { .. } | Op::FilletShaped { .. } => "fillet",
             Op::FilletRadii { .. } => "fillet_radii",
             Op::Chamfer { .. } | Op::ChamferTwo { .. } => "chamfer",
             Op::Sweep { .. } => "sweep",
@@ -1625,7 +1628,7 @@ impl Op {
     /// Whether this works on the faces or edges it picks, which are on sheets as well as solids. If any of them are on a solid,
     /// those on sheets are left out unless the feature names the sheet.
     fn picks_faces_or_edges(&self) -> bool {
-        matches!(self.plain(), Op::DeleteFace { .. } | Op::RemoveFaces { .. } | Op::Fillet { .. } | Op::FilletWidth { .. } | Op::FilletPart { .. } | Op::FilletRadii { .. } | Op::Chamfer { .. } | Op::ChamferTwo { .. } | Op::Draft { .. })
+        matches!(self.plain(), Op::DeleteFace { .. } | Op::RemoveFaces { .. } | Op::Fillet { .. } | Op::FilletWidth { .. } | Op::FilletPart { .. } | Op::FilletShaped { .. } | Op::FilletRadii { .. } | Op::Chamfer { .. } | Op::ChamferTwo { .. } | Op::Draft { .. })
     }
 
     /// Whether this uses a sketch's open curves: to make a surface from, or as a sweep's path.
@@ -1664,7 +1667,7 @@ impl Op {
             Op::Trim { .. } => "Trim",
             Op::Split { .. } => "Split",
             Op::Rib { .. } => "Rib",
-            Op::Fillet { .. } | Op::FilletWidth { .. } | Op::FilletPart { .. } | Op::FilletRadii { .. } => "Fillet",
+            Op::Fillet { .. } | Op::FilletWidth { .. } | Op::FilletPart { .. } | Op::FilletShaped { .. } | Op::FilletRadii { .. } => "Fillet",
             Op::Chamfer { .. } | Op::ChamferTwo { .. } => "Chamfer",
             Op::Sweep { .. } => "Sweep",
             Op::Helix { .. } => "Helix",
@@ -1754,7 +1757,7 @@ impl Op {
                 }
             }
             Op::Fillet { edges, .. } | Op::FilletWidth { edges, .. } | Op::FilletPart { edges, .. } | Op::Chamfer { edges, .. } | Op::Flange { edges, .. } | Op::Hem { edges, .. } | Op::Join { edges, .. } => edges.references(&mut out),
-            Op::ChamferTwo { edges, flipped, .. } => {
+            Op::ChamferTwo { edges, flipped, .. } | Op::FilletShaped { edges, flipped, .. } => {
                 edges.references(&mut out);
                 flipped.iter().for_each(|f| f.references(&mut out));
             }
@@ -1987,6 +1990,12 @@ impl Op {
             Op::Chamfer { edges, distance, .. } => {
                 edges.collect_exprs(&mut out);
                 out.push(distance);
+            }
+            Op::FilletShaped { edges, radius, second, flipped, rho, .. } => {
+                edges.collect_exprs(&mut out);
+                out.push(radius);
+                out.extend(second.iter().chain(rho));
+                flipped.iter().for_each(|f| f.collect_exprs(&mut out));
             }
             Op::ChamferTwo { edges, distance, second, flipped, .. } => {
                 edges.collect_exprs(&mut out);
@@ -5294,16 +5303,15 @@ impl Document {
                 }
                 Ok(out.done(None))
             }
-            Op::ChamferTwo { edges, distance, second, flip, flipped, propagate } => {
-                let everything = whole().ok_or_else(|| Error::InvalidInput("a chamfer needs a body to work on".into()))?;
+            Op::ChamferTwo { edges, flipped, propagate, .. } | Op::FilletShaped { edges, flipped, propagate, .. } => {
+                let what = if let Op::ChamferTwo { .. } = feature.op.plain() { "chamfer" } else { "fillet" };
+                let everything = whole().ok_or_else(|| Error::InvalidInput(format!("a {what} needs a body to work on")))?;
                 let picked = self.picked_edges(edges, feature, &everything, all, env)?;
                 let scope = &reached(feature, scope, all, &picked, |b| b.edges.len());
                 let options = BlendOptions { propagate: *propagate };
-                let (first, second) = (num(distance, env)?, num(second, env)?);
-                let (first, second) = if *flip { (second, first) } else { (first, second) };
                 let lists = by_body(all, scope, &picked, |b| b.edges.len());
                 if lists.is_empty() {
-                    return Err(Error::InvalidInput("this chamfer's edges aren't on a body it works on".into()));
+                    return Err(Error::InvalidInput(format!("this {what}'s edges aren't on a body it works on")));
                 }
                 let turned = match flipped {
                     Some(edges) => self.picked_edges(edges, feature, &everything, all, env)?,
@@ -5311,14 +5319,28 @@ impl Document {
                 };
                 let mut turned = by_body(all, scope, &turned, |b| b.edges.len());
                 if let Some((at, _)) = turned.iter().find(|t| !lists.iter().any(|l| l.0 == t.0)) {
-                    return Err(Error::InvalidInput(format!("\"flipped\" picks edges on {}, where this chamfer has none", scope[*at].0.text())));
+                    return Err(Error::InvalidInput(format!("\"flipped\" picks edges on {}, where this {what} has none", scope[*at].0.text())));
                 }
+                let (one, other, flip, rho) = match feature.op.plain() {
+                    Op::ChamferTwo { distance, second, flip, .. } => (num(distance, env)?, num(second, env)?, *flip, None),
+                    Op::FilletShaped { radius, second, flip, rho, .. } => {
+                        let r = num(radius, env)?;
+                        (r, second.as_ref().map_or(Ok(r), |x| num(x, env))?, *flip, rho.as_ref().map(|x| num(x, env)).transpose()?)
+                    }
+                    _ => return Err(Error::Internal("a blend with two sides that isn't one".into())),
+                };
+                let (first, second) = if flip { (other, one) } else { (one, other) };
+                let work = |body: &Body, list: &[usize], turned: Vec<usize>| match (what, body.sheet) {
+                    ("chamfer", false) => chamfer_two(body, list, &TwoDistances { first, second, turned }, options, tag),
+                    ("chamfer", true) => coreshape::chamfer_sheet_two(body, list, &TwoDistances { first, second, turned }, options, tag),
+                    (_, false) => coreshape::fillet_shaped(body, list, &coreshape::FilletShape { first, second, turned, rho }, options, tag),
+                    (_, true) => coreshape::fillet_sheet_shaped(body, list, &coreshape::FilletShape { first, second, turned, rho }, options, tag),
+                };
                 let mut out = Changes::default();
                 for (at, list) in lists {
                     let turned = turned.iter_mut().find(|t| t.0 == at).map(|t| std::mem::take(&mut t.1)).unwrap_or_default();
-                    let work = if scope[at].1.sheet { coreshape::chamfer_sheet_two } else { chamfer_two };
-                    let list = blendable(&scope[at].1, list, "a chamfer")?;
-                    out.settle(scope[at].0, work(&scope[at].1, &list, &TwoDistances { first, second, turned }, options, tag).map_err(|e| on_body(on_edge(e, &scope[at].1, &list), scope[at].0, scope.len() > 1))?, tag);
+                    let list = blendable(&scope[at].1, list, &format!("a {what}"))?;
+                    out.settle(scope[at].0, work(&scope[at].1, &list, turned).map_err(|e| on_body(on_edge(e, &scope[at].1, &list), scope[at].0, scope.len() > 1))?, tag);
                 }
                 Ok(out.done(None))
             }
@@ -7711,6 +7733,15 @@ pub fn op_value(op: &Op) -> Value {
                 ),
             ),
         ]),
+        Op::FilletShaped { edges, radius, second, flip, flipped, rho, propagate } => {
+            let mut items = vec![("type", Value::str("fillet")), ("edges", edge_select_value(edges)), ("radius", expr_value(radius))];
+            items.extend(second.iter().map(|x| ("radius2", expr_value(x))));
+            items.extend(flip.then_some(("flip", Value::Bool(true))));
+            items.extend(flipped.iter().map(|f| ("flipped", edge_select_value(f))));
+            items.extend(rho.iter().map(|x| ("rho", expr_value(x))));
+            items.push(("propagate", Value::Bool(*propagate)));
+            Value::obj(items)
+        }
         Op::FilletPart { edges, radius, from, to, start } => {
             let mut part = vec![("from", from.value()), ("to", to.value())];
             part.extend(start.iter().map(|p| ("start", point3_value(p))));
@@ -8511,12 +8542,23 @@ fn read_plain_op(v: &Value, extra: &[&str], asked: bool) -> Result<Op> {
             })
         }
         "fillet" => {
-            with(&["type", "edges", "radius", "width", "part", "propagate"])?;
+            with(&["type", "edges", "radius", "radius2", "flip", "flipped", "rho", "width", "part", "propagate"])?;
             let edges = read_edge_select(field(v, "edges", "a fillet")?)?;
             let propagate = match v.get("propagate") {
                 None => true,
                 Some(p) => p.as_bool().ok_or_else(|| Error::InvalidInput("\"propagate\" must be true or false".into()))?,
             };
+            let shaped = ["radius2", "rho"].into_iter().find(|k| v.get(k).is_some());
+            if let (None, Some(key)) = (v.get("radius2"), ["flip", "flipped"].into_iter().find(|k| v.get(k).is_some())) {
+                return Err(Error::InvalidInput(format!("\"{key}\" says which way round a fillet's two radii go, and this one has no \"radius2\"")));
+            }
+            if let (Some(key), Some(other)) = (shaped, ["width", "part"].into_iter().find(|k| v.get(k).is_some())) {
+                return Err(Error::InvalidInput(format!("a fillet can't have \"{key}\" together with \"{other}\" yet")));
+            }
+            if shaped.is_some() {
+                let maybe = |key: &str| v.get(key).map(|_| expr_field(v, key, "a fillet")).transpose();
+                return Ok(Op::FilletShaped { edges, radius: expr_field(v, "radius", "a fillet")?, second: maybe("radius2")?, flip: read_flip(v)?, flipped: v.get("flipped").map(read_edge_select).transpose()?, rho: maybe("rho")?, propagate });
+            }
             if let Some(part) = v.get("part") {
                 if v.get("width").is_some() {
                     return Err(Error::InvalidInput("a fillet on part of its edges takes a \"radius\", and not a \"width\" yet".into()));

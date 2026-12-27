@@ -64,6 +64,7 @@ progress happens on the `next` branch in `.worktrees/next`, so the main working 
 
 | Commit | Change | What to do |
 |---|---|---|
+| Fillets with two radii, and conic ones | Nothing breaking in the format. A `fillet` can have `radius2`, with `flip` and `flipped`, and `rho`. Documents without them load, save and build as before. In Rust, `Op` has a new variant `FilletShaped`, and the kernel `fillet_shaped`, `fillet_sheet_shaped` and `FilletShape` | Match on `Op::FilletShaped` where every variant is matched |
 | Fillets on part of an edge | Nothing breaking in the format. A `fillet` can have `part`. Documents without it load, save and build as before. In Rust, `Op` has a new variant `FilletPart`, and the kernel `fillet_part`, `Part` and `Place` | Match on `Op::FilletPart` where every variant is matched |
 | Fillets by their width | Nothing breaking in the format. A `fillet` can have `width` in place of `radius`. Documents with a radius load, save and build as before. In Rust, `Op` has a new variant `FilletWidth`, and the kernel `fillet_width` and `fillet_sheet_width` | Match on `Op::FilletWidth` where every variant is matched |
 | Chamfers with two distances | Nothing breaking in the format. A `chamfer` can have `distance2`, and with it `flip` and `flipped`. Documents without them load, save and build as before. MCP gained `chamfer_sides`. In Rust, `Op` has a new variant `ChamferTwo`, and the kernel `chamfer_two`, `chamfer_sheet_two` and `first_faces` | Match on `Op::ChamferTwo` where every variant is matched |

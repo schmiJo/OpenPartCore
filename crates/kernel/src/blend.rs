@@ -30,6 +30,17 @@ pub(crate) enum Kind {
     Chamfer(f64),
     /// A chamfer with two distances: on the first side of each edge, which `Firsts` has, and on the second.
     Bevel(f64, f64),
+    /// A fillet with a radius for either side, as with `Bevel`, and how far its section bulges toward the edge: see `Bulge`.
+    Shaped(f64, f64, Bulge),
+}
+
+/// How a shaped fillet's section goes between where it touches the two faces, always tangent to both.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Bulge {
+    /// The circle's arc where the two radii are the same, and between flat faces that arc drawn out to one side otherwise.
+    Round,
+    /// By rho: how far of the way the arc's middle is from the line between its ends to where its tangents meet.
+    Conic(f64),
 }
 
 /// For each edge of a body, the face a chamfer's first distance is on, for the edges that are asked about.
@@ -40,7 +51,7 @@ impl Kind {
     pub(crate) fn size(self) -> f64 {
         match self {
             Kind::Fillet(r) | Kind::Chamfer(r) => r,
-            Kind::Bevel(a, b) => a.max(b),
+            Kind::Bevel(a, b) | Kind::Shaped(a, b, _) => a.max(b),
         }
     }
 
@@ -53,18 +64,31 @@ impl Kind {
                 let k = size / a.max(b);
                 Kind::Bevel(a * k, b * k)
             }
+            Kind::Shaped(a, b, bulge) => {
+                let k = size / a.max(b);
+                Kind::Shaped(a * k, b * k, bulge)
+            }
         }
     }
 
     pub(crate) fn name(self) -> &'static str {
         match self {
-            Kind::Fillet(_) => "fillet",
+            Kind::Fillet(_) | Kind::Shaped(..) => "fillet",
             Kind::Chamfer(_) | Kind::Bevel(..) => "chamfer",
         }
     }
 
+    /// Whether its two sides differ, so that it matters which of an edge's faces is the first.
+    pub(crate) fn has_first_side(&self) -> bool {
+        match self {
+            Kind::Bevel(..) => true,
+            Kind::Shaped(a, b, _) => a != b,
+            Kind::Fillet(_) | Kind::Chamfer(_) => false,
+        }
+    }
+
     pub(crate) fn is_fillet(self) -> bool {
-        matches!(self, Kind::Fillet(_))
+        matches!(self, Kind::Fillet(_) | Kind::Shaped(..))
     }
 }
 
@@ -806,6 +830,11 @@ pub struct TwoDistances {
 /// both are the same, it's the side that runs further up from the edge, along z, then y, then x. None of that depends on the
 /// order of the edges or on how much of a chain is picked. A chain with any of the `turned` edges in it goes the other way.
 pub fn first_faces(body: &Body, edges: &[usize], turned: &[usize]) -> Result<Vec<(usize, usize)>> {
+    first_sides(body, edges, turned, "chamfer", "distances")
+}
+
+/// The same for a blend of this name, with two of these.
+pub(crate) fn first_sides(body: &Body, edges: &[usize], turned: &[usize], name: &str, two: &str) -> Result<Vec<(usize, usize)>> {
     let uses = body.edge_uses();
     let straight = SLIGHT_KINK.to_radians().cos();
     let mut out = Firsts::default();
@@ -828,7 +857,7 @@ pub fn first_faces(body: &Body, edges: &[usize], turned: &[usize]) -> Result<Vec
         let mut sides: Vec<(usize, [usize; 2])> = Vec::with_capacity(way.len());
         for &(e, along) in &way {
             let [p, q] = uses[e].as_slice() else {
-                return Err(Error::InvalidInput("a chamfer goes on an edge between two faces".into()).at(body.edges[e].eval_mid()));
+                return Err(Error::InvalidInput(format!("a {name} goes on an edge between two faces")).at(body.edges[e].eval_mid()));
             };
             // A loop that runs along the edge has its face on the left.
             sides.push((e, if p.3 != along { [p.0, q.0] } else { [q.0, p.0] }));
@@ -861,7 +890,7 @@ pub fn first_faces(body: &Body, edges: &[usize], turned: &[usize]) -> Result<Vec
                 let size = up.norm().max(1e-300);
                 match [up.z, up.y, up.x].into_iter().find(|d| d.abs() > 1e-6 * size) {
                     Some(d) => d > 0.0,
-                    None => return Err(Error::InvalidInput("a chamfer with two distances can't tell this edge's two sides apart, by the names of its faces or by where they run".into()).at(body.edges[start].eval_mid())),
+                    None => return Err(Error::InvalidInput(format!("a {name} with two {two} can't tell this edge's two sides apart, by the names of its faces or by where they run")).at(body.edges[start].eval_mid())),
                 }
             }
         };
@@ -872,7 +901,7 @@ pub fn first_faces(body: &Body, edges: &[usize], turned: &[usize]) -> Result<Vec
     }
     if turns_used < turned.len() {
         let stray = turned.iter().copied().find(|t| !out.contains_key(t));
-        let why = Error::InvalidInput("an edge picked to go the other way round isn't one this chamfer is on".into());
+        let why = Error::InvalidInput(format!("an edge picked to go the other way round isn't one this {name} is on"));
         return Err(match stray {
             Some(e) if e < body.edges.len() => why.at(body.edges[e].eval_mid()),
             _ => why,
@@ -897,7 +926,7 @@ pub fn chamfer_two(body: &Body, edges: &[usize], by: &TwoDistances, options: Ble
     }
     let kind = Kind::Bevel(by.first, by.second);
     let made = |selected: &[usize], asked: &[usize]| -> Result<Body> {
-        opposites_apart(body, selected)?;
+        opposites_apart(body, selected, "a chamfer with two distances")?;
         match stopping_there(body, selected, kind, &firsts, options, feature) {
             Some(done) => Ok(done),
             None => exact_then_fitted(body, selected, asked, kind, &firsts, feature),
@@ -912,15 +941,57 @@ pub fn chamfer_two(body: &Body, edges: &[usize], by: &TwoDistances, options: Ble
     made(&selected, edges)
 }
 
-/// Refuses a convex edge and a concave one that meet at a vertex, for two distances.
-fn opposites_apart(body: &Body, selected: &[usize]) -> Result<()> {
+/// A fillet whose section isn't one circle's arc: with a radius for either side, or a conic's, or both.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FilletShape {
+    /// The radius on the first side of each edge, as `first_faces` says which that is, and on the other. On either side the
+    /// fillet touches the face where a plain one of that radius would.
+    pub first: f64,
+    pub second: f64,
+    /// Edges whose chains go the other way round.
+    pub turned: Vec<usize>,
+    /// The section as a conic: how far of the way its middle is from the line between its two ends to where its tangents
+    /// meet, between 0 and 1. Half is a parabola, less an ellipse and more a hyperbola.
+    pub rho: Option<f64>,
+}
+
+/// Rounds edges with a section other than one circle's arc. These are fitted surfaces on every edge.
+pub fn fillet_shaped(body: &Body, edges: &[usize], shape: &FilletShape, options: BlendOptions, feature: u32) -> Result<Body> {
+    body.needs_solid("a fillet")?;
+    for r in [shape.first, shape.second] {
+        if !(r.is_finite() && r >= MIN_FEATURE) {
+            return Err(Error::InvalidInput(format!("fillet radius {r} is too small")));
+        }
+    }
+    if let Some(rho) = shape.rho.filter(|rho| !(0.05..=0.95).contains(rho)) {
+        return Err(Error::InvalidInput(format!("a fillet's rho has to be from 0.05, nearly flat, to 0.95, nearly sharp, and this is {rho}")));
+    }
+    if shape.first == shape.second && shape.rho.is_none() {
+        return fillet_with(body, edges, shape.first, options, feature);
+    }
+    let one = shape.first == shape.second;
+    let firsts: Firsts = if one { Firsts::default() } else { first_sides(body, edges, &shape.turned, "fillet", "radii")?.into_iter().collect() };
+    if edges.is_empty() {
+        return Ok(body.clone());
+    }
+    let selected = propagate_tangents(body, edges)?;
+    if let (false, Some(e)) = (options.propagate, selected.iter().find(|e| !edges.contains(e))) {
+        return Err(Error::Unsupported("a fillet with two radii, or a conic one, only goes along whole smooth chains of edges, so it has to follow tangent neighbours".into()).at(body.edges[*e].eval_mid()));
+    }
+    let kind = Kind::Shaped(shape.first, shape.second, shape.rho.map_or(Bulge::Round, Bulge::Conic));
+    opposites_apart(body, &selected, "a fillet with two radii, or a conic one,")?;
+    crate::rolling::blend(body, edges, kind, &firsts, feature).or_else(|why| crate::rolling::blend_round_slight_corners(body, edges, kind, &firsts, feature).map_err(|_| why))
+}
+
+/// Refuses a convex edge and a concave one that meet at a vertex, for what this is.
+fn opposites_apart(body: &Body, selected: &[usize], what: &str) -> Result<()> {
     let uses = body.edge_uses();
     let mut at: HashMap<usize, bool> = HashMap::default();
     for &e in selected {
         let Some(convex) = edge_is_convex(body, &uses, e) else { continue };
         for v in [body.edges[e].v0, body.edges[e].v1] {
             if *at.entry(v).or_insert(convex) != convex {
-                return Err(Error::Unsupported("a chamfer with two distances where an edge that sticks out meets one that goes in, at one corner, isn't available yet. Chamfer them one after the other".into()).at(body.vertices[v]));
+                return Err(Error::Unsupported(format!("{what} where an edge that sticks out meets one that goes in, at one corner, isn't available yet. Do them one after the other")).at(body.vertices[v]));
             }
         }
     }
@@ -1236,6 +1307,7 @@ fn profile_of(corner: &Corner, kind: Kind, circular: bool, far: [Option<Vec2>; 2
             let mid = c + (((t1 - c) + (t2 - c)).normalized()) * r;
             Ok((Profile::new(path.close()), vec![p, t1, t2, mid]))
         }
+        Kind::Shaped(..) => Err(Error::Internal("a shaped fillet on the exact route".into())),
         Kind::Chamfer(_) | Kind::Bevel(..) => {
             let walk = |side: &Side| -> Vec2 {
                 let d = side.cut;
@@ -1889,7 +1961,7 @@ fn blend_runs(body: &Body, runs: Vec<Run>, kind: Kind, firsts: &Firsts, feature:
         let mut corner = corner_of(body, run, &section, size)?;
         for side in &mut corner.sides {
             side.cut = match kind {
-                Kind::Fillet(_) => 0.0,
+                Kind::Fillet(_) | Kind::Shaped(..) => 0.0,
                 Kind::Chamfer(d) => d,
                 Kind::Bevel(first, second) => match firsts.get(&run.members[0]) {
                     Some(f) if *f == side.face => first,

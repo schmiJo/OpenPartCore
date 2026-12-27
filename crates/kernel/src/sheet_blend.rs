@@ -6,7 +6,7 @@
 //! boundary it ends on the wall that stands there: a flat one, where the two edges of the boundary that meet at the fold lie in
 //! one plane, so a panel cut off square stays cut off square.
 
-use crate::blend::{chamfer_two, chamfer_with, first_faces, fillet_with, BlendOptions, TwoDistances};
+use crate::blend::{chamfer_two, chamfer_with, first_faces, first_sides, fillet_shaped, fillet_with, BlendOptions, FilletShape, TwoDistances};
 use crate::boolean::ssi;
 use crate::error::{Error, Result};
 use crate::math::*;
@@ -174,11 +174,22 @@ pub fn chamfer_sheet(sheet: &Body, edges: &[usize], distance: f64, options: Blen
 pub fn chamfer_sheet_two(sheet: &Body, edges: &[usize], by: &TwoDistances, options: BlendOptions, feature: u32) -> Result<Body> {
     // Whether every edge that's to go the other way round is one of these, as each lot below only knows of its own.
     first_faces(sheet, edges, &by.turned)?;
-    blended(sheet, edges, "a chamfer", &|solid, list| {
-        let known: Vec<usize> = first_faces(solid, list, &[])?.into_iter().map(|x| x.0).collect();
-        let turned = along(sheet, &by.turned, solid).into_iter().filter(|e| known.contains(e)).collect();
-        chamfer_two(solid, list, &TwoDistances { turned, ..by.clone() }, options, feature)
-    })
+    blended(sheet, edges, "a chamfer", &|solid, list| chamfer_two(solid, list, &TwoDistances { turned: turned_on(sheet, &by.turned, solid, list)?, ..by.clone() }, options, feature))
+}
+
+/// Of a sheet's edges that go the other way round, those on the chains these edges of the solid are in.
+fn turned_on(sheet: &Body, turned: &[usize], solid: &Body, list: &[usize]) -> Result<Vec<usize>> {
+    let known: Vec<usize> = first_faces(solid, list, &[])?.into_iter().map(|x| x.0).collect();
+    Ok(along(sheet, turned, solid).into_iter().filter(|e| known.contains(e)).collect())
+}
+
+/// Rounds edges between a sheet's faces with a section other than one circle's arc.
+pub fn fillet_sheet_shaped(sheet: &Body, edges: &[usize], shape: &FilletShape, options: BlendOptions, feature: u32) -> Result<Body> {
+    if shape.first == shape.second {
+        return blended(sheet, edges, "a fillet", &|solid, list| fillet_shaped(solid, list, &FilletShape { turned: Vec::new(), ..shape.clone() }, options, feature));
+    }
+    first_sides(sheet, edges, &shape.turned, "fillet", "radii")?;
+    blended(sheet, edges, "a fillet", &|solid, list| fillet_shaped(solid, list, &FilletShape { turned: turned_on(sheet, &shape.turned, solid, list)?, ..shape.clone() }, options, feature))
 }
 
 /// Rounds edges between a sheet's faces with radii that differ from edge to edge, or vary along them.

@@ -62,7 +62,7 @@ mod turned;
 pub mod tweak;
 pub mod validate;
 
-pub use blend::{chamfer, chamfer_two, chamfer_with, fillet, fillet_part, fillet_with, first_faces, BlendOptions, Part, Place, TwoDistances};
+pub use blend::{chamfer, chamfer_two, chamfer_with, fillet, fillet_part, fillet_shaped, fillet_with, first_faces, BlendOptions, FilletShape, Part, Place, TwoDistances};
 pub use boolean::{mutual_trim, overlap_of_sheets, subtract_sheet, unite_sheets};
 pub use boolean::{intersect, split_by_sheet, split_sheet_by_sheet, subtract, trim_sheet, trim_sheet_by_plane, union, BoolOp, Keep};
 pub use build::{box_solid, cone_frustum, cylinder, extrude, revolve, sphere, torus};
@@ -84,7 +84,7 @@ pub use surface::{Chart, Surface};
 pub use tess::{reach_points, tessellate, Mesh, TessParams};
 pub use sweep_path::{sweep_path, SweepOptions};
 pub use sheet::{extrude_open, fill, revolve_open, sew, sheet_from_faces, sides_of, turned_over};
-pub use sheet_blend::{chamfer_sheet, chamfer_sheet_two, draft_sheet, fillet_sheet, fillet_sheet_radii, fillet_sheet_width};
+pub use sheet_blend::{chamfer_sheet, chamfer_sheet_two, draft_sheet, fillet_sheet, fillet_sheet_shaped, fillet_sheet_radii, fillet_sheet_width};
 pub use sheet_delete::{delete_sheet_faces, remove_faces};
 pub use sheet_extend::{extend_sheet, extend_sheet_to, split_sheet_extending};
 pub use sheet_offset::offset_sheet;

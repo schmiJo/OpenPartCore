@@ -59,7 +59,7 @@ pub(super) fn gap_at(body: &Body, v: usize, here: &[(Element, f64, f64)], kind: 
             let (a, b) = (out_normal(&body.faces[e.left], point), out_normal(&body.faces[e.right], point));
             let turn = a.cross(b).dot(leaving(body, e.edge, v)) * if e.start == v { 1.0 } else { -1.0 };
             match kind {
-                Kind::Fillet(_) => (e.edge, size * (a.cross(b).norm().atan2(a.dot(b)) / 2.0).tan(), turn.signum() / size),
+                Kind::Fillet(_) | Kind::Shaped(..) => (e.edge, size * (a.cross(b).norm().atan2(a.dot(b)) / 2.0).tan(), turn.signum() / size),
                 Kind::Chamfer(_) | Kind::Bevel(..) => (e.edge, *size, 0.0),
             }
         })
