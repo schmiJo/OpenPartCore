@@ -2412,7 +2412,7 @@ fn placed_sketch(doc: &Document, sketch: &coreshape_sketch::Sketch, frame: &Fram
                     several => joined_pieces(body, several)
                         .ok_or_else(|| fail(format!("that picks {} edges, where a projection takes one, or the pieces of one line, circle or ellipse that meet end to end", edges.len())))?,
                 };
-                project_edge(body, &one, frame).map_err(|why| fail(why.to_string()))?
+                project_edge(body, body.rough_size(), &one, frame).map_err(|why| fail(why.to_string()))?
             }
         };
         out.place_projected(e.id, geometry).map_err(Error::InvalidInput)?;
@@ -2471,7 +2471,8 @@ fn long_part(edge: &coreshape::Edge, i: usize) -> f64 {
 
 /// An edge seen along a plane's normal, in the plane's coordinates: a line, arc, circle, ellipse, elliptical arc or
 /// spline, or a point if it's seen end on, or a line if a curve is seen edge on.
-fn project_edge(body: &Body, edge: &coreshape::Edge, frame: &Frame) -> Result<coreshape_sketch::Geometry> {
+// `size` is the part's `rough_size`, which takes longer to work out than the rest of this.
+fn project_edge(body: &Body, size: f64, edge: &coreshape::Edge, frame: &Frame) -> Result<coreshape_sketch::Geometry> {
     use coreshape_sketch::Geometry as G;
     let flat = |p: Vec3| {
         let q = frame.to_local(p);
@@ -2479,7 +2480,7 @@ fn project_edge(body: &Body, edge: &coreshape::Edge, frame: &Frame) -> Result<co
     };
     let flat_dir = |d: Vec3| v2(d.dot(frame.x), d.dot(frame.y));
     let (a, b) = (body.vertices[edge.v0], body.vertices[edge.v1]);
-    let tiny = 1e-9 * body.rough_size();
+    let tiny = 1e-9 * size;
     let gap = |p: [f64; 2], q: [f64; 2]| (p[0] - q[0]).hypot(p[1] - q[1]);
     // The ends are where the vertices are, so that they meet projected vertices exactly.
     let (start, end) = (flat(a), flat(b));

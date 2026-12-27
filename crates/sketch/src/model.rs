@@ -208,8 +208,8 @@ pub struct Projection {
 /// What a constraint requires. Dimensions hold expressions, which may name parameters.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Rule {
-    /// Two points in one place, or a point on a line, circle or arc (`b` is the whole edge).
-    /// A line counts as infinite here and an arc as its full circle.
+    /// Two points in one place, or a point on a line, circle, arc, ellipse or spline (`b` is the whole edge).
+    /// A line counts as infinite here and an arc as its full circle, and a spline only between its ends.
     Coincident { a: Ref, b: Ref },
     /// A line (`b` absent), or the two points `a` and `b`, level with each other.
     Horizontal { a: Ref, b: Option<Ref> },

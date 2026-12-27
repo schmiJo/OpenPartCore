@@ -1354,7 +1354,8 @@ before the sketch, so whatever holds to it follows the part when the part change
 - **It's fixed.** It takes no freedom, nothing in the sketch moves it, and `sketch_drag` refuses to drag it. A constraint between
   two of them that doesn't already hold can't be met, and says so.
 - **Constraints use it like anything else,** with its parts: `"10"`, `"10.start"`, `"10.end"`, `"10.center"`. So a point
-  coincident with a corner or on an edge, tangent to a rim, and dimensions to a part all work.
+  coincident with a corner or on an edge, tangent to a rim, and dimensions to a part all work. A point can be on an edge that
+  comes in as a spline too. A tangency with one works only at its ends, and a distance to the whole of one is refused.
 - **It's construction unless `"construction": false`.** Then it's one of the sketch's curves and can bound regions, as Onshape's
   Use does, and a face swept from it is named for it: `f5:side.10`.
 - **`geometry`** is where it last was, which a saved file keeps, so it reads sensibly on its own. One without it has no place
@@ -1370,7 +1371,7 @@ part in solving. Solving writes the measured value into it, and a file may leave
 
 | Constraint `type` | Fields | Meaning |
 |---|---|---|
-| `coincident` | `a`, `b` | Two points together, or a point on a line, circle or arc (`b` is the whole edge). A line counts as infinite and an arc as its full circle. |
+| `coincident` | `a`, `b` | Two points together, or a point on a line, circle, arc, ellipse or spline (`b` is the whole edge). A line counts as infinite, and an arc as its full circle. A spline, whether drawn or [projected](#projected-geometry), counts only between its ends, and doesn't take its own control points. |
 | `horizontal`, `vertical` | `a`, optional `b` | A line, or two points level or upright with each other |
 | `parallel`, `perpendicular` | `a`, `b` | Two lines |
 | `tangent` | `a`, `b` | A line and a curve, or two curves. If they share an end through a coincident constraint, they are tangent there. |

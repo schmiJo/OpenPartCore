@@ -34,6 +34,14 @@ pub struct DragReport {
     pub iterations: usize,
 }
 
+/// Which splines a grabbed point is put on the nearest place of.
+#[derive(Clone, Copy, PartialEq)]
+enum On {
+    /// Those that can't move. One that can may come to the pointer itself, with the point on it.
+    Fixed,
+    Any,
+}
+
 enum Target {
     /// Variable to a fixed value.
     Value(f64),
@@ -67,6 +75,9 @@ const HARD_DAMPING: f64 = 1e-12;
 const POLISH: f64 = 1e-12;
 const OFF: f64 = 1e12;
 const MOST_STEPS: usize = 24;
+/// A point on a spline leaves the place it slid to for another only if that brings the pointer this much nearer, so that it
+/// doesn't go to and fro between two that are about as near. By the square of the distance.
+const WORTH_A_JUMP: f64 = 0.64;
 
 impl DragSession {
     pub fn begin(sketch: &Sketch, grab: Grab) -> Result<DragSession, SketchError> {
@@ -266,6 +277,13 @@ impl DragSession {
 
     /// Moves toward the pointer. The sketch stays valid however this goes.
     pub fn move_to(&mut self, to: P2) -> DragReport {
+        let mut steps = self.try_nearest(to, WORTH_A_JUMP, On::Fixed);
+        steps += self.settle(to);
+        self.finish(steps)
+    }
+
+    /// Steps toward the pointer until that gets no nearer, and gives how many steps it took.
+    fn settle(&mut self, to: P2) -> usize {
         let n = self.compiled.vars.len();
         let m = self.compiled.hard.len();
         let s = self.soft_vars.len();
@@ -325,6 +343,11 @@ impl DragSession {
                 break;
             }
         }
+        steps
+    }
+
+    /// Ends a move, and says how it went.
+    fn finish(&mut self, steps: usize) -> DragReport {
         // One last pull onto the constraints. It moves things by less than the tolerance, and leaves
         // what's fixed exactly where it was, to rounding.
         self.trial.copy_from_slice(&self.x);
@@ -336,6 +359,99 @@ impl DragSession {
             worst = worst.max((self.x[v as usize] - self.goals[k]).abs());
         }
         DragReport { distance: worst, reached: worst <= 1e-6 * self.sys.size.max(1.0), iterations: steps }
+    }
+
+    /// The grabbed point's variables and those of every point joined to it, by which coordinate each is.
+    fn grabbed_together(&self) -> [Vec<u32>; 2] {
+        let mut out = [vec![self.soft_vars[0]], vec![self.soft_vars[1]]];
+        for held in &mut out {
+            let mut i = 0;
+            while i < held.len() {
+                for &r in &self.compiled.hard {
+                    let row = &self.sys.rows[r];
+                    if !matches!(row.eq, Eq::Linear { coef: [1.0, -1.0, ..], value: 0.0 }) || row.count != 2 {
+                        continue;
+                    }
+                    let (a, b) = (row.vars[0], row.vars[1]);
+                    let other = if a == held[i] { b } else if b == held[i] { a } else { continue };
+                    if !self.sys.frozen[other as usize] && !held.contains(&other) {
+                        held.push(other);
+                    }
+                }
+                i += 1;
+            }
+        }
+        out
+    }
+
+    /// Pulls `trial` back onto the constraints with the grabbed point held at `at` as firmly as they allow, so that what's
+    /// joined to it comes along. False if it can't get there quickly.
+    fn bring_along(&mut self, at: P2) -> bool {
+        let (n, m) = (self.compiled.vars.len(), self.compiled.hard.len());
+        for _ in 0..20 {
+            self.compiled.eval(&self.sys, &self.trial);
+            if self.compiled.f.iter().fold(0.0f64, |a, v| a.max(v.abs())) <= self.tol {
+                return true;
+            }
+            self.compiled.factor(HARD_DAMPING, SOFTNESS);
+            let mut rhs = std::mem::take(&mut self.compiled.rhs);
+            rhs[..n].fill(0.0);
+            for r in 0..m {
+                rhs[n + r] = -self.compiled.f[r];
+            }
+            for k in 0..2 {
+                rhs[n + m + k] = at[k] - self.trial[self.soft_vars[k] as usize];
+            }
+            self.compiled.ldl.solve(&mut rhs);
+            let alpha = step_limit(&self.compiled, &self.trial, &rhs[..n]);
+            for (col, &v) in self.compiled.vars.iter().enumerate() {
+                self.trial[v as usize] += alpha * rhs[col];
+            }
+            self.compiled.rhs = rhs;
+        }
+        false
+    }
+
+    /// If the grabbed point is on a spline, puts it where that spline is nearest the pointer, if the constraints let it be
+    /// there. Following the pointer by steps can stop at a place that's only the nearest of those round it, and is slow where
+    /// the pointer is far off for how sharply the curve bends. To a place that isn't just further along, it goes only if what's
+    /// left to the pointer is less than `than` of what it was. Gives the steps it took.
+    fn try_nearest(&mut self, to: P2, than: f64, on: On) -> usize {
+        if !matches!(self.grab, Grab::Point(_)) || self.sys.on_splines.is_empty() {
+            return 0;
+        }
+        let together = self.grabbed_together();
+        let x_now = std::mem::take(&mut self.x);
+        self.update_goals(&x_now, to);
+        self.x = x_now;
+        let mut steps = 0;
+        for i in 0..self.compiled.hard.len() {
+            let row = self.compiled.hard[i];
+            let Some(near) = self.sys.nearest_on_spline(row, &self.x, to) else { continue };
+            let p: P2 = std::array::from_fn(|k| self.x[self.soft_vars[k] as usize]);
+            let left = (0..2).fold(0.0f64, |a, k| a.max((p[k] - to[k]).abs()));
+            let moves = (0..2).fold(0.0f64, |a, k| a.max((p[k] - near.at[k]).abs()));
+            if !together[0].contains(&near.point[0]) || near.moves && on == On::Fixed || left.min(moves) <= 1e-9 * self.sys.size {
+                continue;
+            }
+            let than = if near.further_along { 1.0 } else { than };
+            let (before, phi) = (self.x.clone(), self.merit(&self.x));
+            self.trial.copy_from_slice(&self.x);
+            for k in 0..2 {
+                for &v in &together[k] {
+                    self.trial[v as usize] = near.at[k];
+                }
+            }
+            steps += 1;
+            if self.bring_along(near.at) && !has_collapsed(&self.sys, &self.compiled.vars, &self.trial) {
+                self.x.copy_from_slice(&self.trial);
+                if self.merit(&self.x) < phi * than {
+                    continue;
+                }
+            }
+            self.x = before;
+        }
+        steps
     }
 }
 
@@ -355,6 +471,12 @@ impl Sketch {
         for i in 1..=stages {
             let f = i as f64 / stages as f64;
             report = session.move_to([from[0] + (to[0] - from[0]) * f, from[1] + (to[1] - from[1]) * f]);
+        }
+        if !report.reached && !session.sys.on_splines.is_empty() {
+            // Nobody is watching it on its way here, so it goes to the nearest place there is, however little nearer.
+            let steps = session.try_nearest(to, 1.0, On::Any);
+            let last = session.move_to(to);
+            report = DragReport { iterations: report.iterations + steps + last.iterations, ..last };
         }
         Ok((session.sketch(), report))
     }

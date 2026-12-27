@@ -19,6 +19,19 @@ fn random_sketches_get_no_wrong_answers() {
 }
 
 #[test]
+fn random_points_on_splines_are_all_solved_and_get_no_wrong_answers() {
+    let mut wrong = Vec::new();
+    for seed in 0..150 {
+        let case = generate(Category::OnSplines, seed);
+        let out = check_case(&case);
+        for w in out.wrong.into_iter().chain(out.refusals).chain(check_drags_on_splines(&case)) {
+            wrong.push(format!("{seed}: {w}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+#[test]
 fn cases_replay_exactly() {
     for category in ALL_CATEGORIES {
         let (a, b) = (generate(category, 5), generate(category, 5));

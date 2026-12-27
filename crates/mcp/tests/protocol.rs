@@ -1870,3 +1870,63 @@ fn a_drawing_is_made_changed_and_written_through_the_tools() {
     let why = c.refused("tab_delete", r#"{"tab":1}"#);
     assert!(why.contains("drawing"), "{why}");
 }
+
+#[test]
+fn a_point_slides_along_an_edge_that_comes_in_as_a_spline() {
+    // A shaft of radius 10 with a slanted hole of radius d out of its front. Half of the hole's rim, seen from the front, is a
+    // spline: at x it's on the shaft and d from the hole's axis.
+    let root = folder("on_spline");
+    let mut c = Client::start(&root);
+    c.ok("parameter_set", r#"{"name":"d","value":4}"#);
+    c.ok("feature_add", r#"{"feature":{"type":"solid","shape":"cylinder","radius":10,"height":40,"mode":"new_body"}}"#);
+    let (s, k) = 25f64.to_radians().sin_cos();
+    c.ok("feature_add", &format!(r#"{{"feature":{{"type":"solid","shape":"cylinder","radius":"d","height":20,"at":{{"origin":[0,0,15],"z":[0,{},{s}],"x":[1,0,0]}},"mode":"remove"}}}}"#, -k));
+    let rim_at = |x: f64, d: f64| 15.0 + ((d * d - x * x).sqrt() + (100.0 - x * x).sqrt() * s) / k;
+    let edge = r#"{"edge":{"both":[{"between":["f1:side.0","f2:side.0"]},{"in_box":[[-20,-20,18.7],[20,20,60]]}]}}"#;
+    let sketch = |more: &str| {
+        format!(
+            r#"{{"format":"coreshape-sketch","version":1,"entities":[{{"id":1,"type":"projected","from":{edge}}},{{"id":2,"type":"circle","center":[2,30],"radius":0.5}}],
+            "constraints":[{{"id":1,"type":"coincident","a":"2.center","b":"1"}},{{"id":2,"type":"radius","of":"2","value":0.5}}{more}],"next_entity":3,"next_constraint":4}}"#
+        )
+        .replace('\n', " ")
+    };
+    let plane = r#"{"origin":[0,-10,0],"z":[0,-1,0],"x":[1,0,0]}"#;
+    let context = format!(r#"{{"plane":{plane},"position":2}}"#);
+    let entity = |answer: &Value, i: usize| answer.get("sketch").unwrap().get("entities").unwrap().as_array().unwrap()[i].clone();
+    let solved = parsed(&c.ok("sketch_solve", &format!(r#"{{"sketch":{},"context":{context}}}"#, sketch(""))));
+    assert_eq!(entity(&solved, 0).get("geometry").unwrap().get("type").and_then(Value::as_str), Some("spline"), "{}", solved.to_text());
+    let at = numbers(entity(&solved, 1).get("center").unwrap());
+    assert!((at[1] - rim_at(at[0], 4.0)).abs() < 1e-6, "{at:?}");
+    // Dragged to a place on it, to one above it, and past both ends, where it stops: they're where the rim is as wide as the hole.
+    let mut drag = |to: [f64; 2]| {
+        let moved = parsed(&c.ok("sketch_drag", &format!(r#"{{"sketch":{},"context":{context},"grab":"2.center","to":[{},{}]}}"#, sketch(""), to[0], to[1])));
+        assert_eq!(entity(&moved, 0).to_text(), entity(&solved, 0).to_text(), "the edge stays");
+        numbers(entity(&moved, 1).get("center").unwrap())
+    };
+    for to in [[-1.0, rim_at(-1.0, 4.0)], [3.0, rim_at(3.0, 4.0)]] {
+        let at = drag(to);
+        assert!((at[0] - to[0]).abs() < 1e-6 && (at[1] - to[1]).abs() < 1e-6, "{at:?} {to:?}");
+    }
+    let at = drag([0.0, 400.0]);
+    assert!(at[0].abs() < 1e-4 && (at[1] - rim_at(0.0, 4.0)).abs() < 1e-6, "{at:?}");
+    for x in [-4.0, 4.0] {
+        let at = drag([x * 30.0, 10.0]);
+        assert!((at[0] - x).abs() < 1e-6 && (at[1] - rim_at(x, 4.0)).abs() < 1e-6, "{at:?}");
+    }
+    // As features: a wider hole takes the point along, and the old width puts everything back as it was.
+    let held = sketch(r#",{"id":3,"type":"horizontal_distance","a":"origin","b":"2.center","value":1.5}"#);
+    c.ok("feature_add", &format!(r#"{{"feature":{{"type":"constrained_sketch","plane":{plane},"sketch":{held}}}}}"#));
+    c.ok("feature_add", r#"{"feature":{"type":"extrude","sketch":3,"length":5,"mode":"new_body"}}"#);
+    let mut pin = |d: f64| {
+        c.ok("parameter_set", &format!(r#"{{"name":"d","value":{d}}}"#));
+        let faces = parsed(&c.ok("faces_list", r#"{"body":"f4"}"#));
+        let side = faces.as_array().unwrap().iter().find(|f| f.get("surface").and_then(Value::as_str) == Some("cylinder")).unwrap().clone();
+        let axis = numbers(side.get("axis").unwrap().get("point").unwrap());
+        assert!((axis[0] - 1.5).abs() < 1e-6 && (axis[2] - rim_at(1.5, d)).abs() < 1e-5, "{d}: {axis:?}, not {}", rim_at(1.5, d));
+        (faces.to_text(), c.ok("document_show", "{}"))
+    };
+    let before = pin(4.0);
+    let wider = pin(5.5);
+    assert_ne!(before, wider);
+    assert_eq!(pin(4.0), before);
+}

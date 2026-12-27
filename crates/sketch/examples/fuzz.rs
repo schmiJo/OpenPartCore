@@ -13,7 +13,7 @@ fn main() {
     let (mut total_refused, mut total_wrong, mut total_cases) = (0, 0, 0);
     // ONLY_CATEGORY=name runs just that one.
     let only = std::env::var("ONLY_CATEGORY").ok();
-    for category in ALL_CATEGORIES {
+    for category in ALL_CATEGORIES.into_iter().chain([Category::OnSplines]) {
         if only.as_deref().is_some_and(|o| o != category.name()) {
             continue;
         }
@@ -24,7 +24,14 @@ fn main() {
                     let mut results = Vec::new();
                     let mut seed = first + w;
                     while seed < first + cases {
-                        let out = std::panic::catch_unwind(|| check_case(&generate(category, seed)))
+                        let out = std::panic::catch_unwind(|| {
+                            let case = generate(category, seed);
+                            let mut out = check_case(&case);
+                            if category == Category::OnSplines {
+                                out.wrong.extend(check_drags_on_splines(&case));
+                            }
+                            out
+                        })
                             .unwrap_or_else(|_| Outcome { refusals: Vec::new(), wrong: vec!["PANIC".to_string()] });
                         if !out.refusals.is_empty() || !out.wrong.is_empty() {
                             results.push((seed, out));

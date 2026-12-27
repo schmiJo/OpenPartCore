@@ -34,6 +34,7 @@ pub mod workloads;
 
 mod dual;
 mod ldl;
+mod nearest;
 mod system;
 
 pub use data::*;

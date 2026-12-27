@@ -72,7 +72,7 @@ fn each_mistake_has_its_reason() {
         (with(r#""type": "parallel", "a": "1", "b": "3""#), "c25 [3] not_a_line"),
         (with(r#""type": "radius", "of": "2", "value": 3"#), "c25 [2] not_a_circle"),
         (with(r#""type": "minor_radius", "of": "3", "value": 3"#), "c25 [3] not_an_ellipse"),
-        (with(r#""type": "coincident", "a": "4", "b": "5""#), "c25 [5] not_supported"),
+        (with(r#""type": "coincident", "a": "5.p1", "b": "5""#), "c25 [5] not_supported"),
         (with(r#""type": "equal", "a": "1", "b": "3""#), "c25 [1, 3] not_alike"),
         (with(r#""type": "tangent", "a": "1", "b": "2""#), "c25 [1, 2] two_lines"),
         (with(r#""type": "normal", "a": "1", "b": "5""#), "c25 [5] not_supported"),
