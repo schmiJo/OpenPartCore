@@ -1390,6 +1390,93 @@ fn replace_in_loop(face: &mut Face, gone: &[usize], pieces: &[Coedge]) -> Result
     Err(Error::Internal("a blended edge isn't in the face beside it".into()))
 }
 
+/// How far round a closed chain places along it are measured from: the point on it nearest `start`, or its lowest by x, then
+/// y, then z, the way the chain runs.
+fn round_from(body: &Body, chain: &Chain, lengths: &[f64], start: Option<Vec3>) -> f64 {
+    let samples = 64;
+    let mut origin = (f64::INFINITY, 0.0);
+    let mut lowest: Option<(Vec3, f64)> = None;
+    let mut before = 0.0;
+    for (e, l) in chain.elements.iter().zip(lengths) {
+        for k in 0..samples {
+            let s = k as f64 / samples as f64;
+            let p = e.point(body, s);
+            let pos = before + s * l;
+            if let Some(want) = start {
+                if p.dist(want) < origin.0 {
+                    origin = (p.dist(want), pos);
+                }
+            } else if lowest.is_none_or(|(q, _)| [p.x, p.y, p.z] < [q.x, q.y, q.z]) {
+                lowest = Some((p, pos));
+            }
+        }
+        before += l;
+    }
+    lowest.map_or(origin.1, |(_, pos)| pos)
+}
+
+/// Whether places along an open chain are measured from its far end: that's the one nearest `start`, or without one, the one
+/// with the lowest x, then y, then z.
+fn measured_backwards(body: &Body, chain: &Chain, start: Option<Vec3>) -> bool {
+    let els = &chain.elements;
+    let (a, z) = (els[0].point(body, 0.0), els[els.len() - 1].point(body, 1.0));
+    match start {
+        Some(p) => z.dist(p) < a.dist(p),
+        None => {
+            let key = |q: Vec3| [q.x, q.y, q.z];
+            let (ka, kz) = (key(a), key(z));
+            let first = ka.iter().zip(&kz).find(|(x, y)| (**x - **y).abs() > 1e-9);
+            first.is_some_and(|(x, y)| y < x)
+        }
+    }
+}
+
+/// The stretches of the chains these edges are in that lie between two places along each, given the chain's length: each edge
+/// with where along it, as its own fractions, the stretch goes from and to, in order along the chain.
+pub(crate) fn stretches(body: &Body, edges: &[usize], start: Option<Vec3>, between: &dyn Fn(f64) -> Result<(f64, f64)>) -> Result<Vec<(usize, f64, f64)>> {
+    let uses = body.edge_uses();
+    let mut at_vertex: Vec<Vec<usize>> = vec![Vec::new(); body.vertices.len()];
+    for (i, e) in body.edges.iter().enumerate() {
+        at_vertex[e.v0].push(i);
+        at_vertex[e.v1].push(i);
+    }
+    let mut out = Vec::new();
+    for chain in chains_of(body, edges, &uses, &at_vertex)? {
+        let mut lengths = chain_lengths(body, &chain);
+        for (l, e) in lengths.iter_mut().zip(&chain.elements) {
+            let edge = &body.edges[e.edge];
+            if let Curve::Circle { radius, .. } = &edge.curve {
+                *l = radius * (edge.t1 - edge.t0);
+            }
+        }
+        let total: f64 = lengths.iter().sum();
+        let (from, to) = between(total).map_err(|e| e.at(chain.middle(body)))?;
+        // As lengths along the chain the way it runs: one piece, or two where it goes over a closed one's own start.
+        let pieces: Vec<(f64, f64)> = if chain.closed {
+            let a = (round_from(body, &chain, &lengths, start) + from).rem_euclid(total);
+            let b = a + (to - from);
+            if b > total { vec![(a, total), (0.0, b - total)] } else { vec![(a, b)] }
+        } else if measured_backwards(body, &chain, start) {
+            vec![(total - to, total - from)]
+        } else {
+            vec![(from, to)]
+        };
+        for (a, b) in pieces {
+            let mut before = 0.0;
+            for (e, l) in chain.elements.iter().zip(&lengths) {
+                let (x, y) = (((a - before) / l).max(0.0), ((b - before) / l).min(1.0));
+                before += l;
+                // Less than a place can be told to is nothing, and next to an end is the end.
+                let (x, y) = (if x * l < TOL { 0.0 } else { x }, if (1.0 - y) * l < TOL { 1.0 } else { y });
+                if (y - x) * l > TOL {
+                    out.push(if e.forward { (e.edge, x, y) } else { (e.edge, 1.0 - y, 1.0 - x) });
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// How a fillet's radius goes along a chain of edges, where it isn't the same all along.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Varying {
@@ -1701,26 +1788,8 @@ impl Law {
         }
         match varying {
             Varying::Along { stations, start } if chain.closed => {
-                // Round a closed chain, from the point on it nearest `start`, or its lowest by x, then y, then z, the way the
-                // chain runs, and on round from the last station back to the first, so there's no break.
-                let samples = 64;
-                let mut origin = (f64::INFINITY, 0.0);
-                let mut lowest: Option<(Vec3, f64)> = None;
-                for (i, l) in lengths.iter().enumerate() {
-                    for k in 0..samples {
-                        let s = k as f64 / samples as f64;
-                        let p = els[i].point(body, s);
-                        let pos = before[i] + s * l;
-                        if let Some(want) = start {
-                            if p.dist(*want) < origin.0 {
-                                origin = (p.dist(*want), pos);
-                            }
-                        } else if lowest.is_none_or(|(q, _)| [p.x, p.y, p.z] < [q.x, q.y, q.z]) {
-                            lowest = Some((p, pos));
-                        }
-                    }
-                }
-                let origin = lowest.map_or(origin.1, |(_, pos)| pos);
+                // Round a closed chain it goes on round from the last station back to the first, so there's no break.
+                let origin = round_from(body, chain, lengths, *start);
                 let (first, last) = (stations[0], stations[stations.len() - 1]);
                 if first.0 <= 1e-12 && last.0 >= 1.0 - 1e-12 && (first.1 - last.1).abs() > 1e-9 * first.1.max(last.1) {
                     return Err(Error::InvalidInput(format!(
@@ -1765,17 +1834,7 @@ impl Law {
                 Ok(Law { spans, kinks })
             }
             Varying::Along { stations, start } => {
-                // Which end is 0.
-                let (a, z) = (els[0].point(body, 0.0), els[els.len() - 1].point(body, 1.0));
-                let flip = match start {
-                    Some(p) => z.dist(*p) < a.dist(*p),
-                    None => {
-                        let key = |q: Vec3| [q.x, q.y, q.z];
-                        let (ka, kz) = (key(a), key(z));
-                        let first = ka.iter().zip(&kz).find(|(x, y)| (**x - **y).abs() > 1e-9);
-                        first.is_some_and(|(x, y)| y < x)
-                    }
-                };
+                let flip = measured_backwards(body, chain, *start);
                 let at_chain = |x: f64| -> f64 {
                     let x = x.clamp(0.0, 1.0);
                     let x = if flip { 1.0 - x } else { x };

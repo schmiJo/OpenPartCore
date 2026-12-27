@@ -653,6 +653,55 @@ fn resolve_regions(regions: &[Region], env: &Env) -> Result<Vec<Profile>> {
 
 // ----- Edge selection -----
 
+/// A place along a chain of edges.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PartPlace {
+    /// As a share of its length, from 0 to 1.
+    Share(Expr),
+    /// In mm from the end it's measured from.
+    FromStart(Expr),
+    /// In mm back from the other end.
+    FromEnd(Expr),
+}
+
+impl PartPlace {
+    fn expr(&self) -> &Expr {
+        match self {
+            PartPlace::Share(x) | PartPlace::FromStart(x) | PartPlace::FromEnd(x) => x,
+        }
+    }
+
+    fn at(&self, env: &Env) -> Result<coreshape::Place> {
+        let x = num(self.expr(), env)?;
+        Ok(match self {
+            PartPlace::Share(_) => coreshape::Place::Share(x),
+            PartPlace::FromStart(_) => coreshape::Place::FromStart(x),
+            PartPlace::FromEnd(_) => coreshape::Place::FromEnd(x),
+        })
+    }
+
+    fn value(&self) -> Value {
+        match self {
+            PartPlace::Share(x) => expr_value(x),
+            PartPlace::FromStart(x) => Value::obj(vec![("from_start", expr_value(x))]),
+            PartPlace::FromEnd(x) => Value::obj(vec![("from_end", expr_value(x))]),
+        }
+    }
+
+    fn read(v: &Value, key: &str) -> Result<PartPlace> {
+        let place = field(v, key, "a fillet's \"part\"")?;
+        let wrong = || Error::InvalidInput(format!("a fillet's part has \"{key}\" as a share of the length from 0 to 1, or in mm as {{\"from_start\": 5}} or {{\"from_end\": 5}}"));
+        let Value::Obj(items) = place else { return expr_field(v, key, "a fillet's \"part\"").map(PartPlace::Share) };
+        let [(word, _)] = items.as_slice() else { return Err(wrong()) };
+        let x = |word: &str| expr_field(place, word, "a place along an edge");
+        match word.as_str() {
+            "from_start" => x("from_start").map(PartPlace::FromStart),
+            "from_end" => x("from_end").map(PartPlace::FromEnd),
+            _ => Err(wrong()),
+        }
+    }
+}
+
 /// Which edges a blend applies to, in terms that survive a rebuild.
 #[derive(Clone, Debug, PartialEq)]
 pub enum EdgeSelect {
@@ -990,6 +1039,9 @@ pub enum Op {
     Fillet { edges: EdgeSelect, radius: Expr, propagate: bool },
     /// A fillet by how wide its round is from rim to rim, straight across, in place of its radius.
     FilletWidth { edges: EdgeSelect, width: Expr, propagate: bool },
+    /// A fillet on part of each smooth chain of edges, between two places along it, measured from the end nearest `start`, or
+    /// without one, from the end with the lowest x, then y, then z. It stops square there.
+    FilletPart { edges: EdgeSelect, radius: Expr, from: PartPlace, to: PartPlace, start: Option<Point3> },
     /// A fillet with more than one radius: on different edges, which can meet at a corner, or varying along a chain.
     FilletRadii { sets: Vec<RadiusSet> },
     Chamfer { edges: EdgeSelect, distance: Expr, propagate: bool },
@@ -1469,7 +1521,7 @@ impl Op {
             Op::Trim { .. } => "trim",
             Op::Split { .. } => "split",
             Op::Rib { .. } => "rib",
-            Op::Fillet { .. } | Op::FilletWidth { .. } => "fillet",
+            Op::Fillet { .. } | Op::FilletWidth { .. } | Op::FilletPart { .. } => "fillet",
             Op::FilletRadii { .. } => "fillet_radii",
             Op::Chamfer { .. } | Op::ChamferTwo { .. } => "chamfer",
             Op::Sweep { .. } => "sweep",
@@ -1573,7 +1625,7 @@ impl Op {
     /// Whether this works on the faces or edges it picks, which are on sheets as well as solids. If any of them are on a solid,
     /// those on sheets are left out unless the feature names the sheet.
     fn picks_faces_or_edges(&self) -> bool {
-        matches!(self.plain(), Op::DeleteFace { .. } | Op::RemoveFaces { .. } | Op::Fillet { .. } | Op::FilletWidth { .. } | Op::FilletRadii { .. } | Op::Chamfer { .. } | Op::ChamferTwo { .. } | Op::Draft { .. })
+        matches!(self.plain(), Op::DeleteFace { .. } | Op::RemoveFaces { .. } | Op::Fillet { .. } | Op::FilletWidth { .. } | Op::FilletPart { .. } | Op::FilletRadii { .. } | Op::Chamfer { .. } | Op::ChamferTwo { .. } | Op::Draft { .. })
     }
 
     /// Whether this uses a sketch's open curves: to make a surface from, or as a sweep's path.
@@ -1612,7 +1664,7 @@ impl Op {
             Op::Trim { .. } => "Trim",
             Op::Split { .. } => "Split",
             Op::Rib { .. } => "Rib",
-            Op::Fillet { .. } | Op::FilletWidth { .. } | Op::FilletRadii { .. } => "Fillet",
+            Op::Fillet { .. } | Op::FilletWidth { .. } | Op::FilletPart { .. } | Op::FilletRadii { .. } => "Fillet",
             Op::Chamfer { .. } | Op::ChamferTwo { .. } => "Chamfer",
             Op::Sweep { .. } => "Sweep",
             Op::Helix { .. } => "Helix",
@@ -1701,7 +1753,7 @@ impl Op {
                     key.references(&mut out);
                 }
             }
-            Op::Fillet { edges, .. } | Op::FilletWidth { edges, .. } | Op::Chamfer { edges, .. } | Op::Flange { edges, .. } | Op::Hem { edges, .. } | Op::Join { edges, .. } => edges.references(&mut out),
+            Op::Fillet { edges, .. } | Op::FilletWidth { edges, .. } | Op::FilletPart { edges, .. } | Op::Chamfer { edges, .. } | Op::Flange { edges, .. } | Op::Hem { edges, .. } | Op::Join { edges, .. } => edges.references(&mut out),
             Op::ChamferTwo { edges, flipped, .. } => {
                 edges.references(&mut out);
                 flipped.iter().for_each(|f| f.references(&mut out));
@@ -1922,6 +1974,11 @@ impl Op {
                         }
                     }
                 }
+            }
+            Op::FilletPart { edges, radius, from, to, start } => {
+                edges.collect_exprs(&mut out);
+                out.extend([radius, from.expr(), to.expr()]);
+                start.iter().for_each(|p| out.extend(p.iter()));
             }
             Op::FilletWidth { edges, width, .. } => {
                 edges.collect_exprs(&mut out);
@@ -5159,6 +5216,25 @@ impl Document {
                 }
                 Ok(out.done(None))
             }
+            Op::FilletPart { edges, radius, from, to, start } => {
+                let everything = whole().ok_or_else(|| Error::InvalidInput("a fillet needs a body to work on".into()))?;
+                let picked = self.picked_edges(edges, feature, &everything, all, env)?;
+                let scope = &reached(feature, scope, all, &picked, |b| b.edges.len());
+                let part = coreshape::Part { from: from.at(env)?, to: to.at(env)?, start: start.as_ref().map(at_point).transpose()? };
+                let r = num(radius, env)?;
+                let lists = by_body(all, scope, &picked, |b| b.edges.len());
+                if lists.is_empty() {
+                    return Err(Error::InvalidInput("this fillet's edges aren't on a body it works on".into()));
+                }
+                let mut out = Changes::default();
+                for (at, list) in lists {
+                    if scope[at].1.sheet {
+                        return Err(Error::Unsupported("a fillet on part of an edge isn't available on a sheet yet".into()));
+                    }
+                    out.settle(scope[at].0, coreshape::fillet_part(&scope[at].1, &list, r, &part, tag).map_err(|e| on_body(on_edge(e, &scope[at].1, &list), scope[at].0, scope.len() > 1))?, tag);
+                }
+                Ok(out.done(None))
+            }
             Op::FilletRadii { sets } => {
                 let everything = whole().ok_or_else(|| Error::InvalidInput("a fillet needs a body to work on".into()))?;
                 // Each body's edges from each set, with the set's radius.
@@ -7635,6 +7711,11 @@ pub fn op_value(op: &Op) -> Value {
                 ),
             ),
         ]),
+        Op::FilletPart { edges, radius, from, to, start } => {
+            let mut part = vec![("from", from.value()), ("to", to.value())];
+            part.extend(start.iter().map(|p| ("start", point3_value(p))));
+            Value::obj(vec![("type", Value::str("fillet")), ("edges", edge_select_value(edges)), ("radius", expr_value(radius)), ("part", Value::obj(part))])
+        }
         Op::FilletWidth { edges, width, propagate } => Value::obj(vec![
             ("type", Value::str("fillet")),
             ("edges", edge_select_value(edges)),
@@ -8430,12 +8511,25 @@ fn read_plain_op(v: &Value, extra: &[&str], asked: bool) -> Result<Op> {
             })
         }
         "fillet" => {
-            with(&["type", "edges", "radius", "width", "propagate"])?;
+            with(&["type", "edges", "radius", "width", "part", "propagate"])?;
             let edges = read_edge_select(field(v, "edges", "a fillet")?)?;
             let propagate = match v.get("propagate") {
                 None => true,
                 Some(p) => p.as_bool().ok_or_else(|| Error::InvalidInput("\"propagate\" must be true or false".into()))?,
             };
+            if let Some(part) = v.get("part") {
+                if v.get("width").is_some() {
+                    return Err(Error::InvalidInput("a fillet on part of its edges takes a \"radius\", and not a \"width\" yet".into()));
+                }
+                if !propagate {
+                    return Err(Error::InvalidInput("a fillet's \"part\" is measured along whole smooth chains of edges, so it can't have \"propagate\": false".into()));
+                }
+                let Value::Obj(items) = part else { return Err(Error::InvalidInput("a fillet's \"part\" is {\"from\": 0.2, \"to\": 0.8}".into())) };
+                if let Some((key, _)) = items.iter().find(|(k, _)| !["from", "to", "start"].contains(&k.as_str())) {
+                    return Err(Error::InvalidInput(format!("unknown field \"{key}\" in a fillet's \"part\"; expected from, to, start")));
+                }
+                return Ok(Op::FilletPart { edges, radius: expr_field(v, "radius", "a fillet")?, from: PartPlace::read(part, "from")?, to: PartPlace::read(part, "to")?, start: part.get("start").map(read_point3).transpose()? });
+            }
             match (v.get("radius"), v.get("width")) {
                 (Some(_), Some(_)) => Err(Error::InvalidInput("a fillet takes a \"radius\" or a \"width\", not both".into())),
                 (None, Some(_)) => Ok(Op::FilletWidth { edges, width: expr_field(v, "width", "a fillet")?, propagate }),

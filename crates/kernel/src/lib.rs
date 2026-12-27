@@ -62,7 +62,7 @@ mod turned;
 pub mod tweak;
 pub mod validate;
 
-pub use blend::{chamfer, chamfer_two, chamfer_with, fillet, fillet_with, first_faces, BlendOptions, TwoDistances};
+pub use blend::{chamfer, chamfer_two, chamfer_with, fillet, fillet_part, fillet_with, first_faces, BlendOptions, Part, Place, TwoDistances};
 pub use boolean::{mutual_trim, overlap_of_sheets, subtract_sheet, unite_sheets};
 pub use boolean::{intersect, split_by_sheet, split_sheet_by_sheet, subtract, trim_sheet, trim_sheet_by_plane, union, BoolOp, Keep};
 pub use build::{box_solid, cone_frustum, cylinder, extrude, revolve, sphere, torus};

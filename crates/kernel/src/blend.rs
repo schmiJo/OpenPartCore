@@ -90,6 +90,9 @@ struct Side {
     cut: f64,
 }
 
+/// The end of a run that stops part of the way along its edge, where there's no vertex.
+const NO_VERTEX: usize = usize::MAX;
+
 /// One logical edge: body edges on the same curve, end to end.
 #[derive(Clone, Debug)]
 struct Run {
@@ -296,6 +299,75 @@ fn in_order(mut tags: Vec<FaceTag>) -> Vec<FaceTag> {
 /// The names of the faces an edge is between.
 fn sides(body: &Body, uses: &[(usize, usize, usize, bool)]) -> Vec<FaceTag> {
     in_order(uses.iter().map(|u| body.faces[u.0].tag).collect())
+}
+
+/// Which part of each smooth chain of edges a blend is on, between two places along it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Part {
+    pub from: Place,
+    pub to: Place,
+    /// The chain's end nearest this is the one it's measured from. Without one that's the end with the lowest x, then y, then
+    /// z. Round a closed chain it's from the point nearest this, or the lowest, the way the chain runs.
+    pub start: Option<Vec3>,
+}
+
+/// A place along a chain of edges.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Place {
+    /// As a share of its length, from 0 at the end it's measured from to 1 at the other.
+    Share(f64),
+    /// This far from the end it's measured from.
+    FromStart(f64),
+    /// This far back from the other end.
+    FromEnd(f64),
+}
+
+impl Part {
+    fn between(&self, total: f64) -> Result<(f64, f64)> {
+        let at = |p: Place| match p {
+            Place::Share(s) => s * total,
+            Place::FromStart(d) => d,
+            Place::FromEnd(d) => total - d,
+        };
+        let (a, b) = (at(self.from), at(self.to));
+        if !(a.is_finite() && b.is_finite() && a >= -TOL && b <= total + TOL) {
+            return Err(Error::InvalidInput(format!("part of an edge from {a:.4} to {b:.4} along it, which goes past its ends: it's {total:.4} long")));
+        }
+        if b - a < MIN_FEATURE {
+            return Err(Error::InvalidInput(format!("part of an edge from {a:.4} to {b:.4} along it, where there's nothing between the two")));
+        }
+        Ok((a.max(0.0), b.min(total)))
+    }
+}
+
+/// Rounds part of each smooth chain these edges are in. It stops square where the part ends, and at an end of the chain as a
+/// fillet of all of it does.
+pub fn fillet_part(body: &Body, edges: &[usize], radius: f64, part: &Part, feature: u32) -> Result<Body> {
+    body.needs_solid("a fillet")?;
+    if !(radius.is_finite() && radius >= MIN_FEATURE) {
+        return Err(Error::InvalidInput(format!("fillet radius {radius} is too small")));
+    }
+    let stretches = crate::rolling::stretches(body, edges, part.start, &|total| part.between(total))?;
+    let all = propagate_tangents(body, edges)?;
+    if all.iter().all(|e| stretches.iter().any(|s| s.0 == *e && s.1 == 0.0 && s.2 == 1.0)) {
+        return fillet(body, edges, radius, feature);
+    }
+    let uses = body.edge_uses();
+    let mut runs = Vec::with_capacity(stretches.len());
+    for (e, from, to) in stretches {
+        let edge = &body.edges[e];
+        if !matches!(edge.curve, Curve::Line { .. } | Curve::Circle { .. }) {
+            return Err(Error::Unsupported("a fillet on part of an edge that's neither straight nor round isn't available yet".into()).at(edge.eval_mid()));
+        }
+        let at = |s: f64| edge.t0 + (edge.t1 - edge.t0) * s;
+        let faces = [uses[e][0].0, uses[e][1].0];
+        let (v0, v1) = (if from == 0.0 { edge.v0 } else { NO_VERTEX }, if to == 1.0 { edge.v1 } else { NO_VERTEX });
+        runs.push(Run { curve: edge.curve.clone(), t0: at(from), t1: at(to), v0, v1, closed: false, faces, members: vec![e] });
+    }
+    blend_along(body, runs, Kind::Fillet(radius), &Firsts::default(), feature, false).map_err(|why| match why {
+        Error::Unsupported(s) => Error::Unsupported(format!("a fillet on part of an edge needs an exact surface there: {s}")),
+        other => other,
+    })
 }
 
 fn fillet_alone(body: &Body, edges: &[usize], radius: f64, options: BlendOptions, feature: u32) -> Result<Body> {
@@ -1474,6 +1546,9 @@ fn end_condition(
     station: f64,
     square_on_curves: bool,
 ) -> Result<End> {
+    if v == NO_VERTEX {
+        return Ok(End::Flush);
+    }
     let reach_section = points.iter().flat_map(|a| points.iter().map(move |b| a.dist(*b))).fold(0.0, f64::max);
     let margin = (reach_section * 0.05).max(1e-3);
 
@@ -1776,8 +1851,12 @@ fn mark_source(tool: &mut Body, body: &Body, faces: &[usize]) {
 
 /// `square_on_curves` stops a tool square at an end on a curved wall, where otherwise that's left to the fitted route.
 fn blend(body: &Body, edges: &[usize], kind: Kind, firsts: &Firsts, feature: u32, square_on_curves: bool) -> Result<Body> {
+    blend_along(body, build_runs(body, edges)?, kind, firsts, feature, square_on_curves)
+}
+
+fn blend_along(body: &Body, runs: Vec<Run>, kind: Kind, firsts: &Firsts, feature: u32, square_on_curves: bool) -> Result<Body> {
     let working = Cell::new(None);
-    blend_runs(body, edges, kind, firsts, feature, square_on_curves, &working).map_err(|why| match working.get() {
+    blend_runs(body, runs, kind, firsts, feature, square_on_curves, &working).map_err(|why| match working.get() {
         Some(p) => why.at(p),
         None => why,
     })
@@ -1785,13 +1864,12 @@ fn blend(body: &Body, edges: &[usize], kind: Kind, firsts: &Firsts, feature: u32
 
 /// `working` is a point on the edge being worked on, or the corner, while it's one of them alone, for a refusal to say
 /// where it is.
-fn blend_runs(body: &Body, edges: &[usize], kind: Kind, firsts: &Firsts, feature: u32, square_on_curves: bool, working: &Cell<Option<Vec3>>) -> Result<Body> {
-    if edges.is_empty() {
+fn blend_runs(body: &Body, runs: Vec<Run>, kind: Kind, firsts: &Firsts, feature: u32, square_on_curves: bool, working: &Cell<Option<Vec3>>) -> Result<Body> {
+    if runs.is_empty() {
         return Ok(body.clone());
     }
     let index = Index::new(body);
     let size = index.bounds.diagonal();
-    let runs = build_runs(body, edges)?;
 
     let mut cuts = Vec::new();
     let mut adds = Vec::new();
@@ -1872,7 +1950,7 @@ fn blend_runs(body: &Body, edges: &[usize], kind: Kind, firsts: &Firsts, feature
         // Whether that's further from the run's ends than the ball reaches: nearer, the fitted route leaves it to the end's
         // cut too, which comes to the same as keeping it to the face.
         let mut rolls = false;
-        let away = |st: f64| run.closed || { let p = section.lift(corner.p, st); p.dist(body.vertices[run.v0]) > 2.0 * size && p.dist(body.vertices[run.v1]) > 2.0 * size };
+        let away = |st: f64| run.closed || { let p = section.lift(corner.p, st); [run.v0, run.v1].iter().all(|v| body.vertices.get(*v).is_none_or(|v| p.dist(*v) > 2.0 * size)) };
         for s in 0..2 {
             if far[s].is_some() {
                 continue;
@@ -2066,7 +2144,7 @@ fn blend_runs(body: &Body, edges: &[usize], kind: Kind, firsts: &Firsts, feature
         // An edge with a ball corner at each end needs the first ball's plane before the second's along it, or the two
         // corners' blocks overlap.
         for run in &runs {
-            if let (Curve::Line { origin, dir }, Some(a), Some(b)) = (&run.curve, centres[run.v0], centres[run.v1]) {
+            if let (Curve::Line { origin, dir }, Some(a), Some(b)) = (&run.curve, centres.get(run.v0).copied().flatten(), centres.get(run.v1).copied().flatten()) {
                 working.set(Some(middle(run)));
                 if (a - *origin).dot(*dir) >= (b - *origin).dot(*dir) {
                     return Err(Error::Unsupported("ball corners at both ends of an edge too short for them go by the fitted route".into()));
