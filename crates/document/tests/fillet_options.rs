@@ -127,3 +127,30 @@ fn a_full_round() {
     let out = read(r#""side1":[],"middle":["f1:end"],"side2":["f1:side.2"]"#).unwrap().rebuild(None);
     assert!(format!("{:?}", out.steps.last().unwrap().state).contains("side1"));
 }
+
+#[test]
+fn an_edge_it_runs_into() {
+    let with = |more: &str| {
+        let text = format!(
+            r#"{{"format":"coreshape-document","version":1,"parameters":[{{"name":"r","value":"6"}}],"next_id":4,"features":[
+            {{"id":1,"name":"Plate","type":"solid","shape":"box","dx":40,"dy":30,"dz":4,"mode":"new_body"}},
+            {{"id":3,"name":"Fillet","type":"fillet","edges":{{"between":["f1:end","f1:side.0"]}},"radius":"r"{more}}}]}}"#
+        );
+        Document::from_json(&parse(&text).unwrap())
+    };
+    let volume = |more: &str| built(&mut with(more).unwrap());
+    let (plain, kept, moved) = (volume(""), volume(r#","overflow":"keep""#), volume(r#","overflow":"move""#));
+    assert_eq!(plain, kept);
+    // The section it takes: of a corner square 6 wide, what's outside the quarter circle, less what's under the plate.
+    let under = |u: f64| (u * (36.0 - u * u).sqrt() + 36.0 * (u / 6.0).asin()) / 2.0;
+    near(moved, 4800.0 - 40.0 * (24.0 - (under(6.0) - under(2.0))));
+    let mut doc = with(r#","overflow":"move""#).unwrap();
+    let text = doc.to_json().to_text();
+    assert!(text.contains(r#""overflow""#));
+    assert_eq!(Document::from_json(&parse(&text).unwrap()).unwrap().to_json().to_text(), text);
+    // It follows its radius, down to where nothing's in the way.
+    doc.set_parameter("r", "3").unwrap();
+    near(built(&mut doc), 4800.0 - 40.0 * 9.0 * (1.0 - PI / 4.0));
+    assert!(with(r#","overflow":"both""#).err().unwrap().to_string().contains("keep"));
+    assert!(with(r#","overflow":"keep","rho":0.5"#).err().unwrap().to_string().contains("together"));
+}
