@@ -82,6 +82,11 @@ impl Document {
         let feature = self.feature(id).ok_or_else(|| Error::InvalidInput(format!("there's no feature f{}", id.0)))?;
         let gone = |name: String| Error::InvalidInput(format!("the face this part is laid flat from, {name}, has been cut away"));
         let slot = match (feature.op.plain(), self.made_as_chain(feature, env)?) {
+            // Of those a query finds, the first there is.
+            (Op::Convert { .. }, _) if feature.op.asked_faces().is_some() => {
+                let on = |f: &Face| f.tag == (coreshape::topo::FaceTag { feature: id.0, slot: SLOT_START_CAP }) && matches!(f.surface, Surface::Plane(_)) && f.origin.copies.is_empty();
+                return body.faces.iter().position(on).ok_or_else(|| gone(format!("f{}:start", id.0)));
+            }
             (Op::Convert { faces, .. }, _) => {
                 let on = |f: &Face, key: &FaceKey| f.tag == (coreshape::topo::FaceTag { feature: id.0, slot: SLOT_START_CAP }) && f.origin.between == [key.face.tag()] && f.origin.copies.is_empty();
                 return faces.iter().find_map(|key| body.faces.iter().position(|f| on(f, key))).ok_or_else(|| gone(format!("f{}:start", id.0)));
@@ -191,7 +196,7 @@ impl Document {
             with.bends.remove(at);
         }
         with.bends.sort_by_key(|b| b.bend);
-        let op = feature.op.plain().clone();
+        let op = feature.op.without_choices().clone();
         self.edit(id, if with.is_empty() { op } else { Op::SheetWith { op: Box::new(op), with } })
     }
 
@@ -251,7 +256,7 @@ impl Document {
             _ => return Err(Error::Internal("a fold of a feature that makes none".into())),
         };
         let everything = whole_of(all).ok_or_else(|| Error::InvalidInput(format!("a {what} needs a sheet metal part to go on")))?;
-        let picked = select_edges(edges, &everything, env)?;
+        let picked = self.picked_edges(edges, feature, &everything, all, env)?;
         if picked.is_empty() {
             return Err(Error::InvalidInput(format!("a {what} needs an edge to go on, and none is picked")));
         }
