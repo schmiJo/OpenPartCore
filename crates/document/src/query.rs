@@ -525,6 +525,7 @@ impl Op {
                 SweepPath::Edges(edges) => vec![edges],
                 _ => Vec::new(),
             },
+            Op::ChamferTwo { edges, flipped, .. } => std::iter::once(edges).chain(flipped).collect(),
             Op::Convert { bend_edges, .. } => bend_edges.iter().collect(),
             Op::FilletRadii { sets } => sets.iter().map(|s| &s.edges).collect(),
             _ => Vec::new(),

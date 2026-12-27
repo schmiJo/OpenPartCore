@@ -6,7 +6,7 @@
 //! boundary it ends on the wall that stands there: a flat one, where the two edges of the boundary that meet at the fold lie in
 //! one plane, so a panel cut off square stays cut off square.
 
-use crate::blend::{chamfer_with, fillet_with, BlendOptions};
+use crate::blend::{chamfer_two, chamfer_with, first_faces, fillet_with, BlendOptions, TwoDistances};
 use crate::boolean::ssi;
 use crate::error::{Error, Result};
 use crate::math::*;
@@ -163,6 +163,17 @@ pub fn fillet_sheet(sheet: &Body, edges: &[usize], radius: f64, options: BlendOp
 /// Cuts edges between a sheet's faces off flat, `distance` back along each face.
 pub fn chamfer_sheet(sheet: &Body, edges: &[usize], distance: f64, options: BlendOptions, feature: u32) -> Result<Body> {
     blended(sheet, edges, "a chamfer", &|solid, list| chamfer_with(solid, list, distance, options, feature))
+}
+
+/// The same with a distance of its own along the face on either side.
+pub fn chamfer_sheet_two(sheet: &Body, edges: &[usize], by: &TwoDistances, options: BlendOptions, feature: u32) -> Result<Body> {
+    // Whether every edge that's to go the other way round is one of these, as each lot below only knows of its own.
+    first_faces(sheet, edges, &by.turned)?;
+    blended(sheet, edges, "a chamfer", &|solid, list| {
+        let known: Vec<usize> = first_faces(solid, list, &[])?.into_iter().map(|x| x.0).collect();
+        let turned = along(sheet, &by.turned, solid).into_iter().filter(|e| known.contains(e)).collect();
+        chamfer_two(solid, list, &TwoDistances { turned, ..by.clone() }, options, feature)
+    })
 }
 
 /// Rounds edges between a sheet's faces with radii that differ from edge to edge, or vary along them.

@@ -37,7 +37,7 @@ pub(crate) fn blend_running_out(body: &Body, selected: &[usize], kind: Kind, fea
         Err(e) => return Some(Err(e)),
     };
     let picked: Vec<usize> = spans.iter().filter(|x| x.1.iter().any(|p| p.1 > 0.0)).map(|x| x.0).collect();
-    Some(blend_with(&split, &picked, kind, Some(&Varying::Spans(spans)), feature))
+    Some(blend_with(&split, &picked, kind, &Firsts::default(), Some(&Varying::Spans(spans)), feature))
 }
 
 /// The same for fillets whose radii vary, given for every edge there is to blend. Nothing runs out where nothing has to.

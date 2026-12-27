@@ -725,6 +725,18 @@ pub struct Match {
     pub at: Vec3,
 }
 
+/// An edge of a chamfer with two distances, whole, and the key and the name of the face each distance is along.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChamferSides {
+    /// The edge's selection as `edges_list` gives it.
+    pub pick: Value,
+    pub name: String,
+    pub body: BodyId,
+    pub at: Vec3,
+    /// The face `distance` is along, and the one `distance2` is along.
+    pub faces: [(FaceKey, String); 2],
+}
+
 impl Document {
     /// The hole features that make holes of this size.
     fn holes_sized(&self, size: &HoleSize, env: &Env) -> Result<Vec<u32>> {
@@ -794,7 +806,7 @@ impl Document {
             false => vec![scoped.clone()],
         };
         let (tries, takes) = match op {
-            Op::Fillet { .. } | Op::FilletRadii { .. } | Op::Chamfer { .. } => (solids_first(), Takes::Blends),
+            Op::Fillet { .. } | Op::FilletRadii { .. } | Op::Chamfer { .. } | Op::ChamferTwo { .. } => (solids_first(), Takes::Blends),
             Op::DeleteFace { .. } | Op::RemoveFaces { .. } | Op::Draft { .. } => (solids_first(), Takes::Any),
             Op::ExtendSheet { .. } => (vec![only(&|h| h.body.sheet)], Takes::Boundary),
             Op::Flange { .. } | Op::Hem { .. } | Op::Join { .. } if feature.scope.is_empty() => (vec![only(&|h| self.sheet_of(&h.body, env).is_ok())], Takes::Any),
@@ -875,6 +887,35 @@ impl Document {
         let picks = edge_picks(&whole, &face_keys(&whole));
         let one = |e: usize| Match { index: e, pick: edge_select_value(&picks[e]), name: edge_name(&whole, e, finder.uses()), body: all[finder.part_of_edge(e)].id, at: whole.edge_midpoint(e) };
         Ok(each.into_iter().map(one).collect())
+    }
+
+    /// Which face each distance of a chamfer goes along, for every edge it would be on, in the model as feature `before` finds
+    /// it, or in the whole of it. Distances don't come into it, so it also says so for a chamfer that isn't there yet.
+    pub fn chamfer_sides(&mut self, edges: &EdgeSelect, flip: bool, flipped: Option<&EdgeSelect>, propagate: bool, before: Option<FeatureId>) -> Result<Vec<ChamferSides>> {
+        let (env, all) = self.trying(before)?;
+        let whole = whole_of(&all).ok_or_else(|| Error::InvalidInput("a chamfer needs a body to work on".into()))?;
+        // A chamfer there now sees the bodies it acts on, and one that isn't there yet all of them.
+        let (id, scope) = before.and_then(|id| self.feature(id)).map_or((FeatureId(0), Vec::new()), |f| (f.id, f.scope.clone()));
+        let op = Op::ChamferTwo { edges: edges.clone(), distance: 1.0.into(), second: 1.0.into(), flip, flipped: flipped.cloned(), propagate };
+        let as_chamfer = Feature { id, name: String::new(), suppressed: false, scope, app: None, op };
+        let uses = whole.edge_uses();
+        let picks_of = |select: &EdgeSelect| -> Result<Vec<usize>> { Ok(self.picked_edges(select, &as_chamfer, &whole, &all, &env)?.into_iter().filter(|e| uses[*e].len() == 2).collect()) };
+        let picked = picks_of(edges)?;
+        let turned = flipped.map(picks_of).transpose()?.unwrap_or_default();
+        let firsts = coreshape::first_faces(&whole, &picked, &turned)?;
+        let finder = self.finder(&whole, &all, &env, None);
+        let mut set = vec![false; whole.edges.len()];
+        firsts.iter().filter(|(e, _)| propagate || picked.contains(e)).for_each(|(e, _)| set[*e] = true);
+        let keys = face_keys(&whole);
+        let picks = edge_picks(&whole, &keys);
+        let one = |e: usize| -> ChamferSides {
+            let first = firsts.iter().find(|x| x.0 == e).map_or(uses[e][0].0, |x| x.1);
+            let second = if uses[e][0].0 == first { uses[e][1].0 } else { uses[e][0].0 };
+            let of = |f: usize| (keys[f].clone(), FaceRef::from_tag(whole.faces[f].tag).name());
+            let faces = if flip { [of(second), of(first)] } else { [of(first), of(second)] };
+            ChamferSides { pick: edge_select_value(&picks[e]), name: edge_name(&whole, e, &uses), body: all[finder.part_of_edge(e)].id, at: whole.edge_midpoint(e), faces }
+        };
+        Ok(finder.each_edge(&set).into_iter().map(one).collect())
     }
 
     /// The faces a query finds, as `find_edges` does edges.

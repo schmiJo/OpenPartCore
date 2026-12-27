@@ -26,6 +26,14 @@ type R<T> = Result<T, String>;
 
 /// A project from a file that gives texts as `{"bytes": n, "sha256": "..."}`, each put back from `blobs` and checked to be
 /// the one named. A file's text in a feature keeps the SHA-256 it's checked by, for showing the document without it later.
+/// The feature whose view of the model is asked for, if there's one.
+fn before_of(args: &Value) -> R<Option<FeatureId>> {
+    match args.get("before") {
+        None => Ok(None),
+        Some(n) => Ok(Some(n.as_f64().filter(|n| n.fract() == 0.0 && *n >= 1.0 && *n < 4e9).map(|n| FeatureId(n as u32)).ok_or("\"before\" must be a feature id: the query is looked up in the model as that feature finds it")?)),
+    }
+}
+
 fn with_blobs(contents: &str, blobs: &[(String, Value)]) -> R<Project> {
     fn fill<'b>(v: &mut Value, blobs: &'b [(String, Value)], used: &mut Vec<(&'b str, &'b str)>) -> R<()> {
         match v {
@@ -105,6 +113,7 @@ const TOOLS: &[(&str, &str, &str, &str)] = &[
     ("faces_list", "The solid's faces with their stable names, surface type, area, center and outward normal, and the axis of a round one, a cylinder's with the direction holes on it count degrees from, zero. One name can cover several faces, such as a pattern's copies. The area is exact for the surfaces plane, cylinder, cone, sphere and torus, and approximate, up to about 1% off, for any other. Each face's key is its own, and an edge selection takes a key wherever it takes a face name.", r#"{"body": {"type": "string", "description": "One body, like f3 or f3.2. bodies_list gives the names. Leave it out for all of them."}}"#, "[]"),
     ("edges_list", "The solid's edges with their stable names, curve type, length and ends, a selection for each, ready to use in a fillet or chamfer, and each end named as an extrude's up_to_vertex takes it.", r#"{"body": {"type": "string", "description": "One body, like f3 or f3.2. bodies_list gives the names. Leave it out for all of them."}}"#, "[]"),
     ("find", "Looks up edges or faces by what they are, to try out a query before a feature keeps it. A feature takes {\"query\": Q, \"count\": [least, most]} wherever it takes an edge selection, and {\"faces\": F, \"count\": ...} in place of its list of faces, and looks it up again at every rebuild. Examples: {\"edges\": {\"both\": [{\"on\": {\"hole\": \"M3\"}}, {\"on\": {\"face\": \"f6:end\"}}]}} for the rims M3 holes have on one face, {\"faces\": {\"most\": [0, 0, 1], \"of\": {\"facing\": [0, 0, 1]}}} for the topmost face that faces up. most goes by an edge's lowest point along the direction, so {\"most\": [0, 0, 1], \"of\": \"all\"} gives the edges that lie at the top, and an upright edge that only reaches the top isn't among them; for faces it goes by the center in faces_list. largest and smallest go by the area in faces_list. A round rim or face listed in two halves counts as one. Every word is in format_guide, under Queries. Gives a list, [] if nothing fits: each edge's select or face's key, its name, body, and midpoint or center.", r#"{"edges": {"description": "A query for edges."}, "faces": {"description": "A query for faces, in place of edges."}, "count": {"type": "array", "items": {"type": "integer"}, "description": "The fewest and the most it may find, as in [4, 4]. Another number is an error that says what was found."}, "before": {"type": "integer", "description": "A feature's id: looks at the model as that feature finds it. Leave it out for the model as it is now."}}"#, "[]"),
+    ("chamfer_sides", "Which face each of a chamfer's two distances is along, edge by edge, for a chamfer there is or one still being set up. Takes edges, flip, flipped and propagate as the chamfer does, and no distances. Gives a list of every edge it would be on, with what carries on from the picks: its select, name, body and midpoint, and distance and distance2, each with the key and name of the face it's measured along.", r#"{"edges": {"description": "An edge selection, as in a chamfer."}, "flip": {"type": "boolean"}, "flipped": {"description": "An edge selection: those that go the other way round from the rest."}, "propagate": {"type": "boolean", "description": "Follow tangent neighbours, as it does if left out."}, "before": {"type": "integer", "description": "A feature's id: looks at the model as that feature finds it, as for a chamfer that's there. Leave it out for the model as it is now."}}"#, r#"["edges"]"#),
     ("export", "Exports the solid. STEP and the native format can come back as text; STL needs a path. Paths are under the server's root folder.", r##"{"body": {"type": "string", "description": "One body, like f3 or f3.2. bodies_list gives the names. Leave it out for all of them."}, "format": {"type": "string", "enum": ["step", "stl", "coreshape"]}, "part_colors": {"type": "object", "description": "A color for each part named, {\"f20\": \"#c04020\"}, by its body's name, or with an assembly selected its instance's name. For step."}, "path": {"type": "string"}}"##, r#"["format"]"#),
     ("render", "Draws the solid and returns a PNG. Views: iso, front, back, left, right, top, bottom or four (top, iso, front and right together), or an azimuth and elevation in degrees.", r##"{"explode": {"type": "object", "description": "With an assembly selected: an exploded view, {\"id\": n, \"amount\": 0 to 1}."}, "body": {"type": "string", "description": "One body, like f3 or f3.2. bodies_list gives the names. Leave it out for all of them."}, "view": {"type": "string"}, "azimuth": {"type": "number"}, "elevation": {"type": "number"}, "width": {"type": "integer"}, "height": {"type": "integer"}, "labels": {"type": "boolean", "description": "Write each visible face's name on it."}, "colors": {"type": "string", "enum": ["plain", "faces", "bodies"], "description": "faces gives each face its own tint, and bodies each part, as it is anyway when there are several."}, "part_colors": {"type": "object", "description": "A color for each part named, {\"f20\": \"#c04020\"}, by its body's name, or with an assembly selected its instance's name. The others keep their tints. Not together with colors."}, "highlight_faces": {"type": "array", "items": {"type": "string"}, "description": "Face names to pick out."}, "highlight_edges": {"description": "An edge selection to pick out, as in a fillet."}, "path": {"type": "string", "description": "Also save the PNG here, under the server's root folder."}}"##, "[]"),
     ("sketch_solve", "Solves a sketch without changing the document. Gives the solved sketch, remaining freedom, what's still free and what's redundant, or the constraints that can't all hold. With a context, projected entities are put where the parts put them first.", r#"{"sketch": {"type": "object", "description": "A sketch in the format in format_guide."}, "parameters": {"type": "object", "description": "Values for names used in its dimensions, besides the open document's parameters, or in place of those with the same name."}, "context": {"type": "object", "description": "Where the sketch is, for projected entities: {\"plane\": placement, \"position\": n}, n being where the sketch is or will go in the history. Their geometry is worked out from the parts the features before n make. plane defaults to XY and position to the end."}}"#, r#"["sketch"]"#),
@@ -680,6 +689,7 @@ impl Session {
                 Ok(vec![text(edges_value(&scope.body, &scope.of_edge)?.to_pretty())])
             }
             "find" => self.find(args),
+            "chamfer_sides" => self.chamfer_sides(args),
             "planes_list" => {
                 let upto = position_arg(args, "upto")?;
                 let o = self.doc.rebuild(upto);
@@ -842,10 +852,7 @@ impl Session {
     /// What a query finds, for trying one out before a feature keeps it.
     fn find(&mut self, args: &Value) -> R<Vec<Value>> {
         let e = |x: coreshape::Error| x.to_string();
-        let before = match args.get("before") {
-            None => None,
-            Some(n) => Some(n.as_f64().filter(|n| n.fract() == 0.0 && *n >= 1.0 && *n < 4e9).map(|n| FeatureId(n as u32)).ok_or("\"before\" must be a feature id: the query is looked up in the model as that feature finds it")?),
-        };
+        let before = before_of(args)?;
         let with_count = |word: &str, query: &Value| {
             let mut items = vec![(word, query.clone())];
             items.extend(args.get("count").map(|c| ("count", c.clone())));
@@ -861,6 +868,20 @@ impl Session {
         };
         let place = if word == "key" { "center" } else { "midpoint" };
         let list = found.map_err(e)?.into_iter().map(|m| Value::obj(vec![(word, m.pick), ("name", Value::str(m.name)), ("body", Value::str(m.body.text())), (place, vec3(m.at))]));
+        Ok(vec![text(Value::Arr(list.collect()).to_pretty())])
+    }
+
+    fn chamfer_sides(&mut self, args: &Value) -> R<Vec<Value>> {
+        let e = |x: coreshape::Error| x.to_string();
+        let yes = |key: &str, or: bool| args.get(key).map_or(Ok(or), |v| v.as_bool().ok_or(format!("\"{key}\" must be true or false")));
+        let edges = read_edge_select(args.get("edges").ok_or("chamfer_sides takes \"edges\", an edge selection")?).map_err(e)?;
+        let flipped = args.get("flipped").map(read_edge_select).transpose().map_err(e)?;
+        let found = self.doc.chamfer_sides(&edges, yes("flip", false)?, flipped.as_ref(), yes("propagate", true)?, before_of(args)?).map_err(e)?;
+        let list = found.into_iter().map(|s| {
+            let face = |k: usize| Value::obj(vec![("key", Value::str(s.faces[k].0.text())), ("name", Value::str(&s.faces[k].1))]);
+            let (first, second) = (face(0), face(1));
+            Value::obj(vec![("select", s.pick), ("name", Value::str(s.name)), ("body", Value::str(s.body.text())), ("midpoint", vec3(s.at)), ("distance", first), ("distance2", second)])
+        });
         Ok(vec![text(Value::Arr(list.collect()).to_pretty())])
     }
 

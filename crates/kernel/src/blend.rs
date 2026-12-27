@@ -17,6 +17,7 @@ use crate::multi::boolean_many_with;
 use crate::build::{box_solid, extrude, revolve, sphere};
 use crate::curve::Curve;
 use crate::error::{Error, Result};
+use crate::hash::HashMap;
 use crate::math::*;
 use crate::profile::{PathBuilder, Profile, Wire};
 use crate::surface::Surface;
@@ -27,13 +28,19 @@ use std::cell::Cell;
 pub(crate) enum Kind {
     Fillet(f64),
     Chamfer(f64),
+    /// A chamfer with two distances: on the first side of each edge, which `Firsts` has, and on the second.
+    Bevel(f64, f64),
 }
 
+/// For each edge of a body, the face a chamfer's first distance is on, for the edges that are asked about.
+pub(crate) type Firsts = HashMap<usize, usize>;
+
 impl Kind {
-    /// The radius, or the chamfer's distance.
+    /// The radius, or the chamfer's distance, the larger of two.
     pub(crate) fn size(self) -> f64 {
         match self {
             Kind::Fillet(r) | Kind::Chamfer(r) => r,
+            Kind::Bevel(a, b) => a.max(b),
         }
     }
 
@@ -42,6 +49,17 @@ impl Kind {
         match self {
             Kind::Fillet(_) => Kind::Fillet(size),
             Kind::Chamfer(_) => Kind::Chamfer(size),
+            Kind::Bevel(a, b) => {
+                let k = size / a.max(b);
+                Kind::Bevel(a * k, b * k)
+            }
+        }
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Kind::Fillet(_) => "fillet",
+            Kind::Chamfer(_) | Kind::Bevel(..) => "chamfer",
         }
     }
 
@@ -68,6 +86,8 @@ struct Side {
     /// Outward normal of the face at the corner.
     normal: Vec2,
     face: usize,
+    /// How far a chamfer goes along it.
+    cut: f64,
 }
 
 /// One logical edge: body edges on the same curve, end to end.
@@ -307,19 +327,19 @@ fn fillet_alone(body: &Body, edges: &[usize], radius: f64, options: BlendOptions
         let chain = propagate_tangents(&done, &left)?;
         return fillet_route(&done, &chain, &left, radius, feature);
     }
-    if let Some(done) = stopping_there(body, &selected, Kind::Fillet(radius), options, feature) {
+    if let Some(done) = stopping_there(body, &selected, Kind::Fillet(radius), &Firsts::default(), options, feature) {
         return Ok(done);
     }
     fillet_route(body, &selected, edges, radius, feature)
 }
 
 /// A blend that isn't to follow on, where the fitted route would go round a slight kink at its end: it stops square there.
-fn stopping_there(body: &Body, selected: &[usize], kind: Kind, options: BlendOptions, feature: u32) -> Option<Body> {
+fn stopping_there(body: &Body, selected: &[usize], kind: Kind, firsts: &Firsts, options: BlendOptions, feature: u32) -> Option<Body> {
     if options.propagate {
         return None;
     }
-    match blend(body, selected, kind, feature, false) {
-        Err(why) if ends_in_line(&why) => blend(body, selected, kind, feature, true).ok(),
+    match blend(body, selected, kind, firsts, feature, false) {
+        Err(why) if ends_in_line(&why) => blend(body, selected, kind, firsts, feature, true).ok(),
         _ => None,
     }
 }
@@ -398,44 +418,45 @@ fn mixed_corners(body: &Body, selected: &[usize], radius: f64, feature: u32) -> 
 /// The exact route's Booleans can also fail on a tangency between their tools, which the fitted route never meets, so a
 /// failure like that gets the fitted route's try too, keeping the exact route's reason if that fails as well.
 pub(crate) fn fillet_route(body: &Body, selected: &[usize], asked: &[usize], radius: f64, feature: u32) -> Result<Body> {
-    exact_then_fitted(body, selected, asked, Kind::Fillet(radius), feature)
+    exact_then_fitted(body, selected, asked, Kind::Fillet(radius), &Firsts::default(), feature)
 }
 
 /// The exact route, and the fitted one where that can't. An end on a curved wall goes to the fitted route, which cuts the
 /// blend by the wall; where that can't either, the exact route stops square there, as it always did.
-fn exact_then_fitted(body: &Body, selected: &[usize], asked: &[usize], kind: Kind, feature: u32) -> Result<Body> {
+fn exact_then_fitted(body: &Body, selected: &[usize], asked: &[usize], kind: Kind, firsts: &Firsts, feature: u32) -> Result<Body> {
     let mut in_line = false;
-    let why = match blend(body, selected, kind, feature, false) {
+    let why = match blend(body, selected, kind, firsts, feature, false) {
         Ok(done) => return Ok(done),
         // Neither of the two ways after this one has an end for that. What does comes last, below.
         Err(why @ Error::Unsupported(_)) if ends_in_line(&why) => {
             in_line = true;
             why
         }
-        Err(Error::Unsupported(_)) => match crate::rolling::blend(body, asked, kind, feature) {
+        Err(Error::Unsupported(_)) => match crate::rolling::blend(body, asked, kind, firsts, feature) {
             Ok(done) => return Ok(done),
-            Err(why) => match blend(body, selected, kind, feature, true) {
+            Err(why) => match blend(body, selected, kind, firsts, feature, true) {
                 Ok(done) => return Ok(done),
                 Err(_) => why,
             },
         },
-        Err(why @ (Error::NearDegenerate(_) | Error::Internal(_))) => match crate::rolling::blend(body, asked, kind, feature) {
+        Err(why @ (Error::NearDegenerate(_) | Error::Internal(_))) => match crate::rolling::blend(body, asked, kind, firsts, feature) {
             Ok(done) => return Ok(done),
             Err(_) => why,
         },
         Err(why) => why,
     };
     // At a corner of four or more edges with some left sharp, where they can't just end, they run out along those.
-    match crate::rolling::blend_running_out(body, selected, kind, feature) {
+    // Two distances don't, as they'd have to come to nothing together.
+    match (!matches!(kind, Kind::Bevel(..))).then(|| crate::rolling::blend_running_out(body, selected, kind, feature)).flatten() {
         Some(Ok(done)) => return Ok(done),
         _ => {}
     }
     // Round a slight kink, and where that can't be, stopping square at it.
-    if let Ok(done) = crate::rolling::blend_round_slight_corners(body, asked, kind, feature) {
+    if let Ok(done) = crate::rolling::blend_round_slight_corners(body, asked, kind, firsts, feature) {
         return Ok(done);
     }
     if in_line {
-        return blend(body, selected, kind, feature, true).map_err(|_| why);
+        return blend(body, selected, kind, firsts, feature, true).map_err(|_| why);
     }
     Err(why)
 }
@@ -608,6 +629,20 @@ fn over_slight_kinks(body: &Body, edges: &[usize], options: BlendOptions) -> Opt
 
 /// Adds every edge that carries on from the selection, where the cosine of the turn is over `straight`.
 fn follow(body: &Body, selected: &[usize], straight: f64) -> Result<Vec<usize>> {
+    let mut out = Vec::new();
+    for &e in selected {
+        if e >= body.edges.len() {
+            return Err(Error::InvalidInput(format!("there is no edge {e}")));
+        }
+    }
+    out.extend_from_slice(selected);
+    walk_on(body, selected, straight, |_, g, _| out.push(g));
+    Ok(out)
+}
+
+/// Goes on from the selected edges to every edge that carries on from one, where the cosine of the turn is over `straight`,
+/// each once. `found` gets the edge it came from, the one it came to and the vertex between them.
+fn walk_on(body: &Body, selected: &[usize], straight: f64, mut found: impl FnMut(usize, usize, usize)) {
     let uses = body.edge_uses();
     let mut at_vertex: Vec<Vec<usize>> = vec![Vec::new(); body.vertices.len()];
     for (i, e) in body.edges.iter().enumerate() {
@@ -635,15 +670,11 @@ fn follow(body: &Body, selected: &[usize], straight: f64) -> Result<Vec<usize>> 
     let mut seen = vec![false; body.edges.len()];
     let mut stack = Vec::new();
     for &e in selected {
-        if e >= body.edges.len() {
-            return Err(Error::InvalidInput(format!("there is no edge {e}")));
-        }
         if !seen[e] {
             seen[e] = true;
             stack.push(e);
         }
     }
-    let mut out = selected.to_vec();
     while let Some(e) = stack.pop() {
         let edge = &body.edges[e];
         for v in [edge.v0, edge.v1] {
@@ -653,13 +684,12 @@ fn follow(body: &Body, selected: &[usize], straight: f64) -> Result<Vec<usize>> 
                 // of one height meet at a corner, a convex edge has a concave one straight on from it.
                 if !seen[g] && leaving(g, v).dot(out_dir) > straight && is_corner(g) && edge_is_convex(body, &uses, g) == edge_is_convex(body, &uses, e) {
                     seen[g] = true;
-                    out.push(g);
+                    found(e, g, v);
                     stack.push(g);
                 }
             }
         }
     }
-    Ok(out)
 }
 
 /// Bevels the given edges, cutting back by a distance along each face, following them around
@@ -683,10 +713,146 @@ pub fn chamfer_with(body: &Body, edges: &[usize], distance: f64, options: BlendO
     if let Some(done) = opposite_corners(body, &selected, Kind::Chamfer(distance), feature) {
         return done;
     }
-    if let Some(done) = stopping_there(body, &selected, Kind::Chamfer(distance), options, feature) {
+    if let Some(done) = stopping_there(body, &selected, Kind::Chamfer(distance), &Firsts::default(), options, feature) {
         return Ok(done);
     }
-    exact_then_fitted(body, &selected, edges, Kind::Chamfer(distance), feature)
+    exact_then_fitted(body, &selected, edges, Kind::Chamfer(distance), &Firsts::default(), feature)
+}
+
+/// How a chamfer with two distances goes: `first` along the first side of each edge and `second` along the other. Which side
+/// is first is as `first_faces` says, and the chains any of the `turned` edges are in go the other way round.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TwoDistances {
+    pub first: f64,
+    pub second: f64,
+    pub turned: Vec<usize>,
+}
+
+/// For each of the edges and what carries on from it, the face on its first side, sorted by edge. It's the face whose name
+/// comes first: made by the earlier feature, and among one feature's by its slot, with an extrusion's caps before its sides.
+/// All along a chain it's the same side: the one with the lowest name on it that the other side hasn't. Where the names on
+/// both are the same, it's the side that runs further up from the edge, along z, then y, then x. None of that depends on the
+/// order of the edges or on how much of a chain is picked. A chain with any of the `turned` edges in it goes the other way.
+pub fn first_faces(body: &Body, edges: &[usize], turned: &[usize]) -> Result<Vec<(usize, usize)>> {
+    let uses = body.edge_uses();
+    let straight = SLIGHT_KINK.to_radians().cos();
+    let mut out = Firsts::default();
+    let mut turns_used = 0;
+    for &start in edges {
+        if start >= body.edges.len() {
+            return Err(Error::InvalidInput(format!("there is no edge {start}")));
+        }
+        if out.contains_key(&start) {
+            continue;
+        }
+        // Each edge of the chain, with whether it runs along it.
+        let mut way: Vec<(usize, bool)> = vec![(start, true)];
+        walk_on(body, &[start], straight, |e, g, v| {
+            let along = way.iter().find(|x| x.0 == e).is_none_or(|x| x.1);
+            let ends_there = body.edges[e].v1 == v;
+            way.push((g, if (body.edges[g].v0 == v) == ends_there { along } else { !along }));
+        });
+        way.sort_unstable();
+        let mut sides: Vec<(usize, [usize; 2])> = Vec::with_capacity(way.len());
+        for &(e, along) in &way {
+            let [p, q] = uses[e].as_slice() else {
+                return Err(Error::InvalidInput("a chamfer goes on an edge between two faces".into()).at(body.edges[e].eval_mid()));
+            };
+            // A loop that runs along the edge has its face on the left.
+            sides.push((e, if p.3 != along { [p.0, q.0] } else { [q.0, p.0] }));
+        }
+        let tags = |s: usize| -> Vec<FaceTag> {
+            let mut list: Vec<FaceTag> = sides.iter().map(|x| body.faces[x.1[s]].tag).collect();
+            list.sort_unstable();
+            list.dedup();
+            list
+        };
+        let (left, right) = (tags(0), tags(1));
+        let only = |a: &[FaceTag], b: &[FaceTag]| a.iter().find(|t| !b.contains(t)).copied();
+        let left_first = match (only(&left, &right), only(&right, &left)) {
+            (Some(a), Some(b)) => a < b,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => {
+                let mut up = Vec3::ZERO;
+                for &(e, [l, r]) in &sides {
+                    let edge = &body.edges[e];
+                    let p = edge.eval_mid();
+                    let run = edge.curve.derivative((edge.t0 + edge.t1) / 2.0).normalized();
+                    // Square to the edge along a face, on its own side of it.
+                    let into = |f: usize| {
+                        let back = uses[e].iter().find(|u| u.0 == f).is_some_and(|u| u.3);
+                        body.faces[f].outward_normal(p).cross(if back { -run } else { run })
+                    };
+                    up += (into(l) - into(r)) * edge.curve.eval(edge.t0).dist(edge.curve.eval(edge.t1)).max(edge.curve.eval(edge.t0).dist(p));
+                }
+                let size = up.norm().max(1e-300);
+                match [up.z, up.y, up.x].into_iter().find(|d| d.abs() > 1e-6 * size) {
+                    Some(d) => d > 0.0,
+                    None => return Err(Error::InvalidInput("a chamfer with two distances can't tell this edge's two sides apart, by the names of its faces or by where they run".into()).at(body.edges[start].eval_mid())),
+                }
+            }
+        };
+        let here = turned.iter().filter(|t| sides.iter().any(|s| s.0 == **t)).count();
+        turns_used += here;
+        let s = usize::from(left_first == (here > 0));
+        out.extend(sides.iter().map(|x| (x.0, x.1[s])));
+    }
+    if turns_used < turned.len() {
+        let stray = turned.iter().copied().find(|t| !out.contains_key(t));
+        let why = Error::InvalidInput("an edge picked to go the other way round isn't one this chamfer is on".into());
+        return Err(match stray {
+            Some(e) if e < body.edges.len() => why.at(body.edges[e].eval_mid()),
+            _ => why,
+        });
+    }
+    let mut list: Vec<(usize, usize)> = out.into_iter().collect();
+    list.sort_unstable();
+    Ok(list)
+}
+
+/// Bevels edges with a distance of its own along the face on either side.
+pub fn chamfer_two(body: &Body, edges: &[usize], by: &TwoDistances, options: BlendOptions, feature: u32) -> Result<Body> {
+    body.needs_solid("a chamfer")?;
+    for d in [by.first, by.second] {
+        if !(d.is_finite() && d >= MIN_FEATURE) {
+            return Err(Error::InvalidInput(format!("chamfer distance {d} is too small")));
+        }
+    }
+    let firsts: Firsts = first_faces(body, edges, &by.turned)?.into_iter().collect();
+    if by.first == by.second {
+        return chamfer_with(body, edges, by.first, options, feature);
+    }
+    let kind = Kind::Bevel(by.first, by.second);
+    let made = |selected: &[usize], asked: &[usize]| -> Result<Body> {
+        opposites_apart(body, selected)?;
+        match stopping_there(body, selected, kind, &firsts, options, feature) {
+            Some(done) => Ok(done),
+            None => exact_then_fitted(body, selected, asked, kind, &firsts, feature),
+        }
+    };
+    if let Some(all) = over_slight_kinks(body, edges, options) {
+        if let Ok(done) = made(&propagate_tangents(body, &all)?, &all) {
+            return Ok(done);
+        }
+    }
+    let selected = if options.propagate { propagate_tangents(body, edges)? } else { edges.to_vec() };
+    made(&selected, edges)
+}
+
+/// Refuses a convex edge and a concave one that meet at a vertex, for two distances.
+fn opposites_apart(body: &Body, selected: &[usize]) -> Result<()> {
+    let uses = body.edge_uses();
+    let mut at: HashMap<usize, bool> = HashMap::default();
+    for &e in selected {
+        let Some(convex) = edge_is_convex(body, &uses, e) else { continue };
+        for v in [body.edges[e].v0, body.edges[e].v1] {
+            if *at.entry(v).or_insert(convex) != convex {
+                return Err(Error::Unsupported("a chamfer with two distances where an edge that sticks out meets one that goes in, at one corner, isn't available yet. Chamfer them one after the other".into()).at(body.vertices[v]));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Corners of four or more edges where convex blends meet concave ones, which have their own surface. If every edge there is
@@ -695,7 +861,7 @@ fn opposite_corners(body: &Body, selected: &[usize], kind: Kind, feature: u32) -
     if !crate::rolling::opposites_meet(body, selected) {
         return None;
     }
-    Some(crate::rolling::blend_running_out(body, selected, kind, feature).unwrap_or_else(|| crate::rolling::blend(body, selected, kind, feature)))
+    Some(crate::rolling::blend_running_out(body, selected, kind, feature).unwrap_or_else(|| crate::rolling::blend(body, selected, kind, &Firsts::default(), feature)))
 }
 
 fn same_curve(a: &Curve, b: &Curve) -> bool {
@@ -945,6 +1111,7 @@ fn corner_of(body: &Body, run: &Run, section: &Section, size: f64) -> Result<Cor
             into: section.project_dir(into3).normalized(),
             normal: section.project_dir(n3).normalized(),
             face: f,
+            cut: 0.0,
         });
     }
     let sides = [sides[0], sides[1]];
@@ -997,8 +1164,9 @@ fn profile_of(corner: &Corner, kind: Kind, circular: bool, far: [Option<Vec2>; 2
             let mid = c + (((t1 - c) + (t2 - c)).normalized()) * r;
             Ok((Profile::new(path.close()), vec![p, t1, t2, mid]))
         }
-        Kind::Chamfer(d) => {
+        Kind::Chamfer(_) | Kind::Bevel(..) => {
             let walk = |side: &Side| -> Vec2 {
+                let d = side.cut;
                 match side.trace {
                     Trace::Line => p + side.into * d,
                     Trace::Arc { centre, radius } => {
@@ -1607,9 +1775,9 @@ fn mark_source(tool: &mut Body, body: &Body, faces: &[usize]) {
 }
 
 /// `square_on_curves` stops a tool square at an end on a curved wall, where otherwise that's left to the fitted route.
-fn blend(body: &Body, edges: &[usize], kind: Kind, feature: u32, square_on_curves: bool) -> Result<Body> {
+fn blend(body: &Body, edges: &[usize], kind: Kind, firsts: &Firsts, feature: u32, square_on_curves: bool) -> Result<Body> {
     let working = Cell::new(None);
-    blend_runs(body, edges, kind, feature, square_on_curves, &working).map_err(|why| match working.get() {
+    blend_runs(body, edges, kind, firsts, feature, square_on_curves, &working).map_err(|why| match working.get() {
         Some(p) => why.at(p),
         None => why,
     })
@@ -1617,7 +1785,7 @@ fn blend(body: &Body, edges: &[usize], kind: Kind, feature: u32, square_on_curve
 
 /// `working` is a point on the edge being worked on, or the corner, while it's one of them alone, for a refusal to say
 /// where it is.
-fn blend_runs(body: &Body, edges: &[usize], kind: Kind, feature: u32, square_on_curves: bool, working: &Cell<Option<Vec3>>) -> Result<Body> {
+fn blend_runs(body: &Body, edges: &[usize], kind: Kind, firsts: &Firsts, feature: u32, square_on_curves: bool, working: &Cell<Option<Vec3>>) -> Result<Body> {
     if edges.is_empty() {
         return Ok(body.clone());
     }
@@ -1635,15 +1803,23 @@ fn blend_runs(body: &Body, edges: &[usize], kind: Kind, feature: u32, square_on_
     // For each run, at each of its stations, whether the ball has its faces to stand on there, so that the edge certainly
     // has to go. Where it runs off a face it may not, near the ends.
     let mut certain: Vec<Vec<bool>> = Vec::new();
-    let name = match kind {
-        Kind::Fillet(_) => "fillet",
-        Kind::Chamfer(_) => "chamfer",
-    };
+    let name = kind.name();
     let middle = |run: &Run| run.curve.eval((run.t0 + run.t1) / 2.0);
     for (i, run) in runs.iter().enumerate() {
         working.set(Some(middle(run)));
         let section = section_of(run, size)?;
         let mut corner = corner_of(body, run, &section, size)?;
+        for side in &mut corner.sides {
+            side.cut = match kind {
+                Kind::Fillet(_) => 0.0,
+                Kind::Chamfer(d) => d,
+                Kind::Bevel(first, second) => match firsts.get(&run.members[0]) {
+                    Some(f) if *f == side.face => first,
+                    Some(_) => second,
+                    None => return Err(Error::Internal("a chamfer's edge without a first side".into())),
+                },
+            };
+        }
         let (mut profile, mut points) = profile_of(&corner, kind, section.circular, [None, None])?;
         let stations = stations_of(run, &section);
         let along = [faces_along(body, run, &corner.sides[0], size), faces_along(body, run, &corner.sides[1], size)];
@@ -1661,6 +1837,10 @@ fn blend_runs(body: &Body, edges: &[usize], kind: Kind, feature: u32, square_on_
             return Err(Error::InvalidInput(format!("a {name} of this size doesn't fit: both of the faces beside this edge are too short for it")));
         }
         let through_edge = far != [None, None];
+        if let (true, Kind::Bevel(..)) = (through_edge, kind) {
+            let s = usize::from(far[1].is_some());
+            return Err(Error::InvalidInput(format!("a chamfer goes {} along a {} beside this edge that isn't that wide. With two distances both are kept, so it doesn't fit", corner.sides[s].cut, body.faces[corner.sides[s].face].surface.name())));
+        }
         if through_edge {
             (profile, points) = profile_of(&corner, kind, section.circular, far)?;
         }

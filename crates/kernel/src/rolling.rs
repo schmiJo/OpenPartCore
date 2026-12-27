@@ -33,7 +33,7 @@
 //! Where this can't work it refuses by name: a vertex passed where an edge that isn't blended is sharp, or turns sharp a
 //! little way along, other corners, and ends that would take reshaping the neighbouring faces in ways not listed here.
 
-use crate::blend::Kind;
+use crate::blend::{Firsts, Kind};
 use crate::boolean::classify::{BodyLoc, FaceLoc, Index};
 use crate::boolean::ssi::sampled_from_points;
 use crate::build::SLOT_SEG_BASE;
@@ -133,6 +133,12 @@ impl Chain {
     /// A point on it, to say where something is by: halfway along its middle edge.
     fn middle(&self, body: &Body) -> Vec3 {
         self.elements[self.elements.len() / 2].point(body, 0.5)
+    }
+
+    /// The same chain walked the other way.
+    fn turned_round(&self) -> Chain {
+        let elements = self.elements.iter().rev().map(|e| Element { edge: e.edge, forward: !e.forward, left: e.right, right: e.left, start: e.end, end: e.start }).collect();
+        Chain { elements, closed: self.closed }
     }
 
     /// The nearest point on its edges.
@@ -639,7 +645,8 @@ impl<'a> Solver<'a> {
     fn station_as(&self, kind: Kind, p: Vec3, n: Vec3, near: Option<Vec3>) -> Option<Station> {
         match kind {
             Kind::Fillet(r) => self.fillet_station(p, n, r, near),
-            Kind::Chamfer(d) => self.chamfer_station(p, n, d),
+            Kind::Chamfer(d) => self.chamfer_station(p, n, d, d),
+            Kind::Bevel(left, right) => self.chamfer_station(p, n, left, right),
         }
     }
 
@@ -757,9 +764,9 @@ impl<'a> Solver<'a> {
         Some((Station { section: vec![Hom::of(pa, 1.0), Hom::of(c + across * (r / w), w), Hom::of(pb, 1.0)], mid: c + across * r, center: c }, t))
     }
 
-    fn chamfer_station(&self, p: Vec3, n: Vec3, d: f64) -> Option<Station> {
+    fn chamfer_station(&self, p: Vec3, n: Vec3, left: f64, right: f64) -> Option<Station> {
         // At this distance from the edge in this plane, going into each face.
-        let reach = |list: &[usize], into: Vec3| -> Option<Vec3> {
+        let reach = |list: &[usize], into: Vec3, d: f64| -> Option<Vec3> {
             let mut q = p + into * d;
             for _ in 0..24 {
                 let face = self.holding(list, q);
@@ -773,8 +780,8 @@ impl<'a> Solver<'a> {
         };
         let (na, nb) = (out_normal(self.holding(&self.lefts, p), p), out_normal(self.holding(&self.rights, p), p));
         // Left of travel seen from outside, and right of it.
-        let pa = reach(&self.lefts, na.cross(n).normalized())?;
-        let pb = reach(&self.rights, n.cross(nb).normalized())?;
+        let pa = reach(&self.lefts, na.cross(n).normalized(), left)?;
+        let pb = reach(&self.rights, n.cross(nb).normalized(), right)?;
         let mid = (pa + pb) * 0.5;
         Some(Station { section: vec![Hom::of(pa, 1.0), Hom::of(pb, 1.0)], mid, center: mid })
     }
@@ -1234,6 +1241,7 @@ fn too_big(kind: Kind) -> String {
     match kind {
         Kind::Fillet(r) => format!("a fillet of radius {r} doesn't fit on this edge"),
         Kind::Chamfer(d) => format!("a chamfer of {d} doesn't fit on this edge"),
+        Kind::Bevel(a, b) => format!("a chamfer of {a} by {b} doesn't fit on this edge"),
     }
 }
 
@@ -1800,23 +1808,23 @@ pub(crate) fn blend_varying(body: &Body, edges: &[usize], varying: &Varying, fea
         Varying::ByEdge(list) => list.iter().map(|x| x.1).fold(0.0, f64::max),
         Varying::Spans(list) => list.iter().flat_map(|x| x.1.iter().map(|p| p.1)).fold(0.0, f64::max),
     };
-    blend_with(body, edges, Kind::Fillet(largest), Some(varying), feature)
+    blend_with(body, edges, Kind::Fillet(largest), &Firsts::default(), Some(varying), feature)
 }
 
 /// Blends edges by working on the faces directly: see the notes at the top of this module.
-pub(crate) fn blend(body: &Body, edges: &[usize], kind: Kind, feature: u32) -> Result<Body> {
-    blend_with(body, edges, kind, None, feature)
+pub(crate) fn blend(body: &Body, edges: &[usize], kind: Kind, firsts: &Firsts, feature: u32) -> Result<Body> {
+    blend_with(body, edges, kind, firsts, None, feature)
 }
 
 /// The same, also where two chains meet at a corner that hardly bends, inwards, as where a line leaves a circle it nearly
 /// touches. That's for where nothing else worked: this route goes on round such a corner to the next edge, where stopping
 /// square at it, as the exact one does, is what a part may have been built with.
-pub(crate) fn blend_round_slight_corners(body: &Body, edges: &[usize], kind: Kind, feature: u32) -> Result<Body> {
-    blend_chains(body, edges, kind, None, feature, true)
+pub(crate) fn blend_round_slight_corners(body: &Body, edges: &[usize], kind: Kind, firsts: &Firsts, feature: u32) -> Result<Body> {
+    blend_chains(body, edges, kind, firsts, None, feature, true)
 }
 
-fn blend_with(body: &Body, edges: &[usize], kind: Kind, varying: Option<&Varying>, feature: u32) -> Result<Body> {
-    blend_chains(body, edges, kind, varying, feature, false).map_err(|why| {
+fn blend_with(body: &Body, edges: &[usize], kind: Kind, firsts: &Firsts, varying: Option<&Varying>, feature: u32) -> Result<Body> {
+    blend_chains(body, edges, kind, firsts, varying, feature, false).map_err(|why| {
         // With one edge there's no doubt which it's about, whatever it was that failed.
         match edges {
             [only] if *only < body.edges.len() => why.at(body.edges[*only].eval_mid()),
@@ -1825,7 +1833,7 @@ fn blend_with(body: &Body, edges: &[usize], kind: Kind, varying: Option<&Varying
     })
 }
 
-fn blend_chains(body: &Body, edges: &[usize], kind: Kind, varying: Option<&Varying>, feature: u32, slight: bool) -> Result<Body> {
+fn blend_chains(body: &Body, edges: &[usize], kind: Kind, firsts: &Firsts, varying: Option<&Varying>, feature: u32, slight: bool) -> Result<Body> {
     let uses = body.edge_uses();
     let mut at_vertex: Vec<Vec<usize>> = vec![Vec::new(); body.vertices.len()];
     for (i, e) in body.edges.iter().enumerate() {
@@ -1833,6 +1841,18 @@ fn blend_chains(body: &Body, edges: &[usize], kind: Kind, varying: Option<&Varyi
         at_vertex[e.v1].push(i);
     }
     let mut chains = chains_of(body, edges, &uses, &at_vertex)?;
+    // With two distances, the first is on the left.
+    if let Kind::Bevel(..) = kind {
+        for chain in &mut chains {
+            let first = |e: &Element| firsts.get(&e.edge).copied();
+            if chain.elements.iter().any(|e| first(e) != Some(e.left)) {
+                *chain = chain.turned_round();
+            }
+            if chain.elements.iter().any(|e| first(e) != Some(e.left)) {
+                return Err(Error::Internal("a chamfer's first side isn't the same one all along its chain".into()).at(chain.middle(body)));
+            }
+        }
+    }
     let laws = varying.map(|v| laws_of(body, &chains, v)).transpose()?;
     // Where a radius comes to nothing and stays there, as where a blend fades out into an edge left sharp, the chain ends.
     if let Some(laws) = &laws {
@@ -1971,10 +1991,7 @@ fn blend_chains(body: &Body, edges: &[usize], kind: Kind, varying: Option<&Varyi
             along.push((p, turn > 0.0, false));
         }
     }
-    let name = match kind {
-        Kind::Fillet(_) => "fillet",
-        Kind::Chamfer(_) => "chamfer",
-    };
+    let name = kind.name();
     crate::blend::check_blend(original, &out, &along, name)?;
     Ok(out)
 }
@@ -2247,6 +2264,9 @@ fn corners_of(body: &Body, chains: &[Chain], kind: Kind, laws: Option<&Laws>, at
                 if side_of(body, &chains[a.0])? != side_of(body, &chains[b.0])? {
                     return refuse("where a convex one meets a concave one");
                 }
+                if matches!(kind, Kind::Bevel(..)) && (ea.left == shared) != (eb.left == shared) {
+                    return refuse("as chamfers with different distances on the face they share");
+                }
                 mitres.push(Mitre {
                     vertex: v,
                     slight: false,
@@ -2291,6 +2311,9 @@ fn corners_of(body: &Body, chains: &[Chain], kind: Kind, laws: Option<&Laws>, at
             }
         }
         let Kind::Fillet(largest) = kind else {
+            if let Kind::Bevel(..) = kind {
+                return refuse(&format!("where {} chamfers with two distances end", here.len()));
+            }
             if whole {
                 balls.push(filled(&vec![kind.size(); here.len()])?);
                 continue;
@@ -2577,9 +2600,7 @@ fn meet_three(body: &Body, chains: &[Chain], fitted: &[Fitted], p: &mut Pyramid,
         let Some(step) = solve3(surface(0).normal(x), surface(1).normal(x), surface(2).normal(x), f[0], f[1], f[2]) else { break };
         x -= step;
     }
-    if !found || x.dist(corner) > 16.0 * match kind {
-        Kind::Fillet(r) | Kind::Chamfer(r) => r,
-    } {
+    if !found || x.dist(corner) > 16.0 * kind.size() {
         return Err(refuse("don't meet at one point near it"));
     }
     p.apex = x;
@@ -2946,12 +2967,12 @@ struct Placed {
 
 /// Fillets edges by this route even where an exact one exists, which is how the exact ones can check it.
 pub fn fillet_fitted(body: &Body, edges: &[usize], radius: f64, feature: u32) -> Result<Body> {
-    blend(body, edges, Kind::Fillet(radius), feature)
+    blend(body, edges, Kind::Fillet(radius), &Firsts::default(), feature)
 }
 
 /// Chamfers edges by this route even where an exact one exists.
 pub fn chamfer_fitted(body: &Body, edges: &[usize], distance: f64, feature: u32) -> Result<Body> {
-    blend(body, edges, Kind::Chamfer(distance), feature)
+    blend(body, edges, Kind::Chamfer(distance), &Firsts::default(), feature)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2968,9 +2989,7 @@ fn fit_chain(
     pyramids: &[Pyramid],
 ) -> Result<Fitted> {
     let els = &chain.elements;
-    let size = match kind {
-        Kind::Fillet(r) | Kind::Chamfer(r) => r,
-    };
+    let size = kind.size();
     // Convex or concave, the same all the way along.
     let side = side_of(body, chain)?;
 
@@ -3038,9 +3057,7 @@ fn fit_chain(
     let in_chain = |g: usize| els.iter().any(|e| e.edge == g);
     let joints: Vec<usize> = if chain.closed { (0..els.len()).collect() } else { (1..els.len()).collect() };
     let crease = || Error::Unsupported("a blended edge passing a vertex where a sharp edge meets it, which it can't be split at, needs a corner blend this kernel doesn't have".into());
-    let reach = match kind {
-        Kind::Fillet(r) | Kind::Chamfer(r) => r,
-    };
+    let reach = kind.size();
     for &j in &joints {
         let v = els[j].start;
         for &g in &at_vertex[v] {
@@ -3395,9 +3412,7 @@ fn fit_chain(
             };
             for &s in &fractions[usize::from(i > 0)..] {
                 if let Some((which, edge)) = riding_of(s) {
-                    let r = match kind_at(i, s) {
-                        Kind::Fillet(r) | Kind::Chamfer(r) => r,
-                    };
+                    let r = kind_at(i, s).size();
                     let from = near.ok_or_else(|| Error::Internal("a ride with no station before it".into()))?;
                     let (p, n, _) = plane_at(i, s);
                     let (st, t) = solver.riding_station(p, n, r, which, &body.edges[edge], from).ok_or_else(|| Error::InvalidInput(format!("{}: it can't ride on the edge of the face it runs off", too_big(kind_at(i, s)))).at(place(s)))?;
@@ -3429,11 +3444,9 @@ fn fit_chain(
                     let p = body.vertices[v];
                     let section = match kind_at(i, s) {
                         Kind::Fillet(_) => vec![Hom::of(p, 1.0); 3],
-                        Kind::Chamfer(_) => vec![Hom::of(p, 1.0); 2],
+                        Kind::Chamfer(_) | Kind::Bevel(..) => vec![Hom::of(p, 1.0); 2],
                     };
-                    let reach = match kind_at(i, s) {
-                        Kind::Fillet(r) | Kind::Chamfer(r) => r,
-                    };
+                    let reach = kind_at(i, s).size();
                     let center = p + out_normal(&body.faces[e.left], p) * (side * reach);
                     stations.push(Station { section, mid: p, center });
                     near = Some(center);

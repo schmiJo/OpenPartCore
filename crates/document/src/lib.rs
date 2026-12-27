@@ -13,7 +13,7 @@
 //! the key covers everything a result depends on, this one rule is correct for dimension
 //! changes, edits, suppression and reordering alike.
 
-use coreshape::blend::{chamfer_with, fillet_with, BlendOptions};
+use coreshape::blend::{chamfer_two, chamfer_with, fillet_with, BlendOptions, TwoDistances};
 use coreshape::boolean::{intersect, split_by_sheet, subtract, trim_sheet, trim_sheet_by_plane, union, BoolOp, Keep};
 use coreshape::multi::{boolean_many, merged_tools, sweep, PathStep};
 use coreshape::sweep_path::{path_of_steps, sweep_path, SweepOptions};
@@ -991,6 +991,10 @@ pub enum Op {
     /// A fillet with more than one radius: on different edges, which can meet at a corner, or varying along a chain.
     FilletRadii { sets: Vec<RadiusSet> },
     Chamfer { edges: EdgeSelect, distance: Expr, propagate: bool },
+    /// A chamfer with a distance of its own along the face on either side. `distance` is along the first side of each edge, as
+    /// `coreshape::first_faces` says which that is, `flip` swaps the two everywhere, and the edges `flipped` picks, with what
+    /// carries on from them, go the other way round from the rest.
+    ChamferTwo { edges: EdgeSelect, distance: Expr, second: Expr, flip: bool, flipped: Option<EdgeSelect>, propagate: bool },
     /// A solid through sections in order, each a sketch holding one outline or one region of a sketch, with free-form sides.
     /// Straight between two sections, and a smooth cubic through three or more. Sides are named from the first section.
     /// With `thin` it lofts walls through the sections' outlines or open curves, each as thick as it says in its own
@@ -1465,7 +1469,7 @@ impl Op {
             Op::Rib { .. } => "rib",
             Op::Fillet { .. } => "fillet",
             Op::FilletRadii { .. } => "fillet_radii",
-            Op::Chamfer { .. } => "chamfer",
+            Op::Chamfer { .. } | Op::ChamferTwo { .. } => "chamfer",
             Op::Sweep { .. } => "sweep",
             Op::Helix { .. } => "helix",
             Op::DeleteFace { .. } | Op::RemoveFaces { .. } => "delete_face",
@@ -1567,7 +1571,7 @@ impl Op {
     /// Whether this works on the faces or edges it picks, which are on sheets as well as solids. If any of them are on a solid,
     /// those on sheets are left out unless the feature names the sheet.
     fn picks_faces_or_edges(&self) -> bool {
-        matches!(self.plain(), Op::DeleteFace { .. } | Op::RemoveFaces { .. } | Op::Fillet { .. } | Op::FilletRadii { .. } | Op::Chamfer { .. } | Op::Draft { .. })
+        matches!(self.plain(), Op::DeleteFace { .. } | Op::RemoveFaces { .. } | Op::Fillet { .. } | Op::FilletRadii { .. } | Op::Chamfer { .. } | Op::ChamferTwo { .. } | Op::Draft { .. })
     }
 
     /// Whether this uses a sketch's open curves: to make a surface from, or as a sweep's path.
@@ -1607,7 +1611,7 @@ impl Op {
             Op::Split { .. } => "Split",
             Op::Rib { .. } => "Rib",
             Op::Fillet { .. } | Op::FilletRadii { .. } => "Fillet",
-            Op::Chamfer { .. } => "Chamfer",
+            Op::Chamfer { .. } | Op::ChamferTwo { .. } => "Chamfer",
             Op::Sweep { .. } => "Sweep",
             Op::Helix { .. } => "Helix",
             Op::DeleteFace { .. } | Op::RemoveFaces { .. } => "Delete face",
@@ -1696,6 +1700,10 @@ impl Op {
                 }
             }
             Op::Fillet { edges, .. } | Op::Chamfer { edges, .. } | Op::Flange { edges, .. } | Op::Hem { edges, .. } | Op::Join { edges, .. } => edges.references(&mut out),
+            Op::ChamferTwo { edges, flipped, .. } => {
+                edges.references(&mut out);
+                flipped.iter().for_each(|f| f.references(&mut out));
+            }
             Op::Convert { faces, bend_edges, .. } => {
                 for key in faces {
                     key.references(&mut out);
@@ -1916,6 +1924,11 @@ impl Op {
             Op::Chamfer { edges, distance, .. } => {
                 edges.collect_exprs(&mut out);
                 out.push(distance);
+            }
+            Op::ChamferTwo { edges, distance, second, flipped, .. } => {
+                edges.collect_exprs(&mut out);
+                out.extend([distance, second]);
+                flipped.iter().for_each(|f| f.collect_exprs(&mut out));
             }
             Op::Plane { .. } => {}
         }
@@ -5182,6 +5195,34 @@ impl Document {
                 }
                 Ok(out.done(None))
             }
+            Op::ChamferTwo { edges, distance, second, flip, flipped, propagate } => {
+                let everything = whole().ok_or_else(|| Error::InvalidInput("a chamfer needs a body to work on".into()))?;
+                let picked = self.picked_edges(edges, feature, &everything, all, env)?;
+                let scope = &reached(feature, scope, all, &picked, |b| b.edges.len());
+                let options = BlendOptions { propagate: *propagate };
+                let (first, second) = (num(distance, env)?, num(second, env)?);
+                let (first, second) = if *flip { (second, first) } else { (first, second) };
+                let lists = by_body(all, scope, &picked, |b| b.edges.len());
+                if lists.is_empty() {
+                    return Err(Error::InvalidInput("this chamfer's edges aren't on a body it works on".into()));
+                }
+                let turned = match flipped {
+                    Some(edges) => self.picked_edges(edges, feature, &everything, all, env)?,
+                    None => Vec::new(),
+                };
+                let mut turned = by_body(all, scope, &turned, |b| b.edges.len());
+                if let Some((at, _)) = turned.iter().find(|t| !lists.iter().any(|l| l.0 == t.0)) {
+                    return Err(Error::InvalidInput(format!("\"flipped\" picks edges on {}, where this chamfer has none", scope[*at].0.text())));
+                }
+                let mut out = Changes::default();
+                for (at, list) in lists {
+                    let turned = turned.iter_mut().find(|t| t.0 == at).map(|t| std::mem::take(&mut t.1)).unwrap_or_default();
+                    let work = if scope[at].1.sheet { coreshape::chamfer_sheet_two } else { chamfer_two };
+                    let list = blendable(&scope[at].1, list, "a chamfer")?;
+                    out.settle(scope[at].0, work(&scope[at].1, &list, &TwoDistances { first, second, turned }, options, tag).map_err(|e| on_body(on_edge(e, &scope[at].1, &list), scope[at].0, scope.len() > 1))?, tag);
+                }
+                Ok(out.done(None))
+            }
             Op::Transform { motion, copy } => {
                 if scope.is_empty() {
                     return Err(Error::InvalidInput("there is no body to move".into()));
@@ -7577,6 +7618,13 @@ pub fn op_value(op: &Op) -> Value {
             ("distance", expr_value(distance)),
             ("propagate", Value::Bool(*propagate)),
         ]),
+        Op::ChamferTwo { edges, distance, second, flip, flipped, propagate } => {
+            let mut items = vec![("type", Value::str("chamfer")), ("edges", edge_select_value(edges)), ("distance", expr_value(distance)), ("distance2", expr_value(second))];
+            items.extend(flip.then_some(("flip", Value::Bool(true))));
+            items.extend(flipped.iter().map(|f| ("flipped", edge_select_value(f))));
+            items.push(("propagate", Value::Bool(*propagate)));
+            Value::obj(items)
+        }
         Op::Plane { def, flip } => planes::plane_value(def, *flip),
     }
 }
@@ -8391,15 +8439,20 @@ fn read_plain_op(v: &Value, extra: &[&str], asked: bool) -> Result<Op> {
             Ok(Op::FilletRadii { sets })
         }
         "chamfer" => {
-            with(&["type", "edges", "distance", "propagate"])?;
-            Ok(Op::Chamfer {
-                edges: read_edge_select(field(v, "edges", "a chamfer")?)?,
-                distance: expr_field(v, "distance", "a chamfer")?,
-                propagate: match v.get("propagate") {
-                    None => true,
-                    Some(p) => p.as_bool().ok_or_else(|| Error::InvalidInput("\"propagate\" must be true or false".into()))?,
-                },
-            })
+            with(&["type", "edges", "distance", "distance2", "flip", "flipped", "propagate"])?;
+            let edges = read_edge_select(field(v, "edges", "a chamfer")?)?;
+            let distance = expr_field(v, "distance", "a chamfer")?;
+            let propagate = match v.get("propagate") {
+                None => true,
+                Some(p) => p.as_bool().ok_or_else(|| Error::InvalidInput("\"propagate\" must be true or false".into()))?,
+            };
+            if v.get("distance2").is_none() {
+                if let Some(key) = ["flip", "flipped"].into_iter().find(|k| v.get(k).is_some()) {
+                    return Err(Error::InvalidInput(format!("\"{key}\" says which way round a chamfer's two distances go, and this one has no \"distance2\"")));
+                }
+                return Ok(Op::Chamfer { edges, distance, propagate });
+            }
+            Ok(Op::ChamferTwo { edges, distance, second: expr_field(v, "distance2", "a chamfer")?, flip: read_flip(v)?, flipped: v.get("flipped").map(read_edge_select).transpose()?, propagate })
         }
         "plane" => planes::read_plane(v, &with),
         other => Err(Error::InvalidInput(format!(

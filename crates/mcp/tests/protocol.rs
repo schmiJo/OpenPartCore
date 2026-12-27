@@ -802,6 +802,25 @@ fn a_face_cut_after_its_sketch_closes_regions_through_the_tools() {
 }
 
 #[test]
+fn a_chamfer_with_two_distances_through_the_tools() {
+    let mut c = Client::start(&folder("chamfer_two"));
+    c.ok("feature_add", r#"{"feature":{"type":"solid","shape":"box","dx":40,"dy":30,"dz":20,"mode":"new_body"}}"#);
+    let edge = r#""edges":{"between":["f1:end","f1:side.0"]}"#;
+    let sides = parsed(&c.ok("chamfer_sides", &format!("{{{edge}}}")));
+    let one = &sides.as_array().unwrap()[0];
+    let face = |v: &Value, key: &str| v.get(key).unwrap().get("name").unwrap().as_str().unwrap().to_string();
+    assert_eq!((face(one, "distance"), face(one, "distance2")), ("f1:end".to_string(), "f1:side.0".to_string()));
+    c.ok("feature_add", &format!(r#"{{"feature":{{"type":"chamfer",{edge},"distance":5,"distance2":3,"flip":true}}}}"#));
+    let bodies = parsed(&c.ok("bodies_list", "{}"));
+    let volume = bodies.as_array().unwrap()[0].get("volume").and_then(Value::as_f64).unwrap();
+    assert!((volume - 23700.0).abs() < 1e-6, "{volume}");
+    // For the one that's there, as it finds the model.
+    let sides = parsed(&c.ok("chamfer_sides", &format!(r#"{{{edge},"flip":true,"before":2}}"#)));
+    assert_eq!(face(&sides.as_array().unwrap()[0], "distance"), "f1:side.0");
+    assert!(c.refused("chamfer_sides", "{}").contains("edges"));
+}
+
+#[test]
 fn a_faces_edges_close_regions_through_the_tools() {
     let mut c = Client::start(&folder("imprint"));
     c.ok("feature_add", r#"{"feature":{"type":"solid","shape":"box","dx":40,"dy":30,"dz":5,"mode":"new_body"}}"#);

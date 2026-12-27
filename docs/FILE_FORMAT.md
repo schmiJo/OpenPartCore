@@ -94,7 +94,7 @@ Common fields: `id`, `name`, `suppressed` (default false), `bodies` (default all
 | `pattern` | `of` (feature ids, which can be other patterns and mirrors; leave out for the whole body), and `direction`, `count`, `spacing`, or `center` (default origin), `axis` (default +z), `count`, `degrees` (default 360). `count` includes the original. `direction` is `[x, y, z]` or any [line](#planes), whose direction it takes, and `axis` is `[x, y, z]` through `center`, or a line, which gives the center too, so there's no `center` with one: `{"axis": {"axis_of": "f4:side.0"}, "count": 6}` goes round a boss. A circular pattern turns right-handed about the axis's direction |
 | `mirror` | `of` (as above), and `plane`, any [plane](#planes), or `point` (default origin) and `normal`. Copies of features act on the bodies that the feature they're of acts on, for a pattern too, unless this one has `bodies` of its own |
 | `fillet` | `edges`, `radius`, `propagate` (default true: follow tangent neighbours) |
-| `chamfer` | `edges`, `distance`, `propagate` (default true: follow tangent neighbours) |
+| `chamfer` | `edges`, `distance`, `propagate` (default true: follow tangent neighbours). With `distance2` it goes back a distance of its own along the face on either side, and can have `flip` and `flipped`: see [Two distances](#chamfers-with-two-distances) |
 | `fillet_radii` | `sets`: a list of `{"edges": ..., "radius": r}`, or `{"edges": ..., "along": [{"at": 0, "radius": 2}, {"at": 1, "radius": 5}], "start": [x, y, z]}` for a radius going in straight lines between places along the chain of edges, from 0 to 1, measured from the end nearest `start`, or without one from the end with the lowest x, then y, then z. Round a closed chain, such as a whole rim, it's measured from the point nearest `start`, or the lowest, the way the chain runs, and goes on from the last place back to the first. Different radii can meet at a corner: see [KNOWN_LIMITS.md](KNOWN_LIMITS.md#fillets-and-chamfers) |
 | `import_step` | `text`: a whole STEP file, kept in the document, and `mode`. Its faces are named by their place in the file: `f3:side.0` is the first. A wide face cut into pieces on the way in keeps one name for them all. An assembly's parts are placed where it puts them. With `mode` `new_body`, which is what an assembly wants, each solid is a part of its own. With `add`, those that touch are merged by Boolean, which can fail where they meet, and says to use `new_body`. Each solid is built on its own, and one that can't come in is left out: the feature still builds, with a note for each saying which it is and why, `left out solid 75 of 711, "Zahnrad Servo" (#61327): ...`, by its place among the file's solids, its part's name, and its entity number. Only a file with nothing that can come in fails the feature. A solid whose faces meet at a single point, which this kernel can't have as one corner, is given a corner for each side, in the same place, with a note `repaired solid ...`. Each body is named after its part, and a solid that's in the file more than once, entity for entity, is built once. |
 | `import_step_parts` | `text`: a whole STEP file, kept in the document. Each distinct solid in it comes in once as a new body, in its own coordinates, for an assembly to use, however many times the file uses it. Its faces are named as for `import_step`, and one that can't come in is left out with a note in the same way |
@@ -170,6 +170,27 @@ Faces are named from the profile, as a sweep's always were: `f6:side.N`, and `f6
 **Copies keep names.** A face in a pattern's or mirror's copy has the name of the face it came from, so `f2:end` covers
 the original and every copy, and a fillet between two named faces applies to them all. To pick one, use a [face key](#face-keys).
 A pattern of features applies each one's solids as it did, adding or removing.
+
+
+### Chamfers with two distances
+
+```json
+{"id": 5, "type": "chamfer", "edges": {"on_face": "f1:end"}, "distance": 5, "distance2": 3, "flip": true, "flipped": {"between": ["f1:end", "f1:side.2"]}}
+```
+
+**Which face `distance` is along.** The one whose name comes first: made by the earlier feature, and within one feature the
+start cap, then the end cap, then the sides in order. `distance2` is along the other. So round the rim of `f1:end`,
+`distance` is along that face and `distance2` down the walls. Edges that carry on smoothly from each other always go the same
+way, by the lowest name on either side of the whole chain that isn't on both, whichever of them are picked and in whatever
+order. Only where the names on both sides are the same does it go by shape: `distance` is then along the side that runs further
+up from the edge, by z, then y, then x, and a changed dimension can swap the two.
+
+**Turning it round.** `flip` swaps the two distances everywhere. `flipped`, an edge selection, picks edges that go the other
+way round from the rest, each with all of its smooth chain. An edge there that the chamfer isn't on is refused. Neither can be
+there without `distance2`. The `chamfer_sides` tool says which face each distance is along, edge by edge.
+
+**Refused:** a distance longer than its face is wide, where a chamfer with one distance goes through the face's far edge, and
+what [KNOWN_LIMITS.md](KNOWN_LIMITS.md#fillets-and-chamfers) lists.
 
 ## Planes
 
