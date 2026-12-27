@@ -128,88 +128,166 @@ pub fn fillet(body: &Body, edges: &[usize], radius: f64, feature: u32) -> Result
     fillet_with(body, edges, radius, BlendOptions { propagate: true }, feature)
 }
 
-/// Rounds edges to a radius, with control over tangent propagation. Where that can't be done because an edge runs into rounds
-/// of the same radius made before, they're all made at once, which is what they'd be if they had been picked together.
+/// Rounds edges to a radius, with control over tangent propagation. Where an edge meets one that was rounded to the same radius
+/// before, they're all made at once, which is what they'd be if they had been picked together: at a square corner always, and
+/// at others where it can't be done on its own.
 pub fn fillet_with(body: &Body, edges: &[usize], radius: f64, options: BlendOptions, feature: u32) -> Result<Body> {
-    fillet_alone(body, edges, radius, options, feature).or_else(|why| joined_to_earlier(body, edges, radius, options, feature).ok_or(why))
+    let earlier = Earlier::at(body, edges, radius);
+    let joined = || earlier.as_ref().and_then(|e| e.joined(body, radius, options, feature));
+    if earlier.as_ref().is_some_and(Earlier::meets_squarely) {
+        if let Some(done) = joined() {
+            return Ok(done);
+        }
+    }
+    fillet_alone(body, edges, radius, options, feature).or_else(|why| joined().ok_or(why))
 }
 
-/// Takes the rounds of this radius that the picked edges end at off again, and rounds their edges and these together. `None`
-/// where there are none, or where putting them back doesn't give the body as it is, so that it isn't known what they were.
-fn joined_to_earlier(body: &Body, edges: &[usize], radius: f64, options: BlendOptions, feature: u32) -> Option<Body> {
-    if edges.is_empty() || edges.iter().any(|&e| e >= body.edges.len()) {
-        return None;
-    }
-    let is_round = |f: usize| {
-        let face = &body.faces[f];
-        face.origin.between.len() >= 2 && crate::tweak::blend_radius(&face.surface).is_some_and(|r| (r - radius).abs() < 1e-9)
-    };
-    let ends: Vec<usize> = edges.iter().flat_map(|&e| [body.edges[e].v0, body.edges[e].v1]).collect();
-    let at_an_end = |f: usize| body.faces[f].loops.iter().flatten().any(|c| ends.contains(&body.start_vertex(*c)));
-    let mut rounds: Vec<usize> = (0..body.faces.len()).filter(|&f| is_round(f) && at_an_end(f)).collect();
-    // And those they join up with, as at the corners of a rim.
-    let uses = body.edge_uses();
-    let mut k = 0;
-    while k < rounds.len() {
-        for c in body.faces[rounds[k]].loops.iter().flatten() {
-            for u in &uses[c.edge] {
-                if !rounds.contains(&u.0) && is_round(u.0) {
-                    rounds.push(u.0);
-                }
-            }
-        }
-        k += 1;
-    }
-    if rounds.is_empty() {
-        return None;
-    }
-    let bare = crate::delete::delete_faces(body, &rounds).ok()?;
-    let bare_uses = bare.edge_uses();
-    let sorted = |mut tags: Vec<FaceTag>| {
-        tags.sort_unstable();
-        tags
-    };
-    let sides = |b: &Body, list: &[(usize, usize, usize, bool)]| sorted(list.iter().map(|u| b.faces[u.0].tag).collect());
-    let lay_between: Vec<(Vec<FaceTag>, FaceTag)> = rounds.iter().map(|&f| (sorted(body.faces[f].origin.between.clone()), body.faces[f].tag)).collect();
-    let earlier: Vec<usize> = (0..bare.edges.len()).filter(|&g| { let own = sides(&bare, &bare_uses[g]); lay_between.iter().any(|(b, _)| *b == own) }).collect();
-    let volume = |b: &Body| crate::mass::mass_properties(b).volume;
-    let as_it_is = |again: &Body| again.faces.len() == body.faces.len() && (volume(again) - volume(body)).abs() <= 1e-9 * volume(body).abs().max(1.0);
-    if earlier.is_empty() || ![false, true].iter().any(|&propagate| fillet_alone(&bare, &earlier, radius, BlendOptions { propagate }, feature).is_ok_and(|again| as_it_is(&again))) {
-        return None;
-    }
-    // The picked edges, which are longer without the rounds they ended at.
-    let mut all = earlier.clone();
-    for &e in edges {
-        let (old, own) = (&body.edges[e], sides(body, &uses[e]));
-        let on = |a: &Edge, b: &Edge| b.curve.closest(a.eval_mid(), b.t0, b.t1).1 < 1e-7;
-        let now: Vec<usize> = (0..bare.edges.len()).filter(|&g| sides(&bare, &bare_uses[g]) == own && (on(old, &bare.edges[g]) || on(&bare.edges[g], old))).collect();
-        if now.is_empty() {
+/// Rounds of one radius that picked edges end at, taken off again.
+struct Earlier {
+    /// The body without them.
+    bare: Body,
+    /// The edges they were on, there.
+    edges: Vec<usize>,
+    /// The picked edges, which are longer without the rounds they ended at.
+    picked: Vec<usize>,
+    /// The round faces themselves, as they were.
+    rounds: Vec<usize>,
+}
+
+impl Earlier {
+    /// `None` where the picked edges end at no such rounds, or it can't be told what they'd be without them.
+    fn at(body: &Body, edges: &[usize], radius: f64) -> Option<Earlier> {
+        if edges.iter().any(|&e| e >= body.edges.len()) {
             return None;
         }
-        all.extend(now);
+        let is_round = |f: usize| {
+            let face = &body.faces[f];
+            // A fitted one, as over a slight kink, doesn't say what its radius is: putting it back tells.
+            face.origin.between.len() >= 2 && (matches!(face.surface, Surface::Free { .. }) || crate::tweak::blend_radius(&face.surface).is_some_and(|r| (r - radius).abs() < 1e-9))
+        };
+        let ends: Vec<usize> = edges.iter().flat_map(|&e| [body.edges[e].v0, body.edges[e].v1]).collect();
+        let at_an_end = |f: usize| body.faces[f].loops.iter().flatten().any(|c| ends.contains(&body.start_vertex(*c)));
+        let mut rounds: Vec<usize> = (0..body.faces.len()).filter(|&f| is_round(f) && at_an_end(f)).collect();
+        if rounds.is_empty() {
+            return None;
+        }
+        // And those they join up with, as at the corners of a rim, and what else the same fillet made there, such as the step
+        // where one stops part of the way along a smooth outline.
+        let uses = body.edge_uses();
+        let mut k = 0;
+        while k < rounds.len() {
+            for c in body.faces[rounds[k]].loops.iter().flatten() {
+                for u in &uses[c.edge] {
+                    if !rounds.contains(&u.0) && (is_round(u.0) || body.faces[u.0].tag.feature == body.faces[rounds[k]].tag.feature) {
+                        rounds.push(u.0);
+                    }
+                }
+            }
+            k += 1;
+        }
+        let bare = crate::delete::delete_faces(body, &rounds).ok()?;
+        let bare_uses = bare.edge_uses();
+        rounds.retain(|&f| is_round(f));
+        let lay_between: Vec<Vec<FaceTag>> = rounds.iter().map(|&f| in_order(body.faces[f].origin.between.clone())).collect();
+        let earlier: Vec<usize> = (0..bare.edges.len())
+            .filter(|&g| {
+                let own = sides(&bare, &bare_uses[g]);
+                lay_between.contains(&own)
+            })
+            .collect();
+        let mut picked = Vec::new();
+        for &e in edges {
+            let (old, own) = (&body.edges[e], sides(body, &uses[e]));
+            let on = |a: &Edge, b: &Edge| b.curve.closest(a.eval_mid(), b.t0, b.t1).1 < 1e-7;
+            let now: Vec<usize> = (0..bare.edges.len()).filter(|&g| sides(&bare, &bare_uses[g]) == own && (on(old, &bare.edges[g]) || on(&bare.edges[g], old))).collect();
+            if now.is_empty() {
+                return None;
+            }
+            picked.extend(now.into_iter().filter(|g| !earlier.contains(g)));
+        }
+        picked.sort_unstable();
+        picked.dedup();
+        (!earlier.is_empty() && !picked.is_empty()).then_some(Earlier { bare, edges: earlier, picked, rounds })
     }
-    all.sort_unstable();
-    all.dedup();
-    if all.len() == earlier.len() {
-        return None;
+
+    /// Whether a picked edge meets an earlier one at a corner of three edges, each square to the others.
+    fn meets_squarely(&self) -> bool {
+        let body = &self.bare;
+        let leaving = |e: usize, v: usize| -> Vec3 {
+            let edge = &body.edges[e];
+            edge.curve.derivative(if edge.v0 == v { edge.t0 } else { edge.t1 }).normalized()
+        };
+        (0..body.vertices.len()).any(|v| {
+            let here: Vec<usize> = (0..body.edges.len()).filter(|&e| body.edges[e].v0 == v || body.edges[e].v1 == v).collect();
+            let [a, b, c] = here[..] else { return false };
+            here.iter().any(|e| self.edges.contains(e))
+                && here.iter().any(|e| self.picked.contains(e))
+                && [(a, b), (b, c), (c, a)].iter().all(|&(x, y)| leaving(x, v).dot(leaving(y, v)).abs() < 1e-6)
+        })
     }
-    let mut done = fillet_alone(&bare, &all, radius, options, feature).ok()?;
-    // The earlier ones keep their names.
-    for f in &mut done.faces {
-        if f.tag.feature == feature {
-            let own = sorted(f.origin.between.clone());
-            if let Some((_, tag)) = lay_between.iter().find(|(b, _)| *b == own) {
-                f.tag = *tag;
+
+    /// All of them rounded together. `None` where that doesn't work, or where putting the earlier ones back alone doesn't give
+    /// the body as it is, so that it isn't known what they were.
+    fn joined(&self, body: &Body, radius: f64, options: BlendOptions, feature: u32) -> Option<Body> {
+        let bare = &self.bare;
+        let volume = |b: &Body| crate::mass::mass_properties(b).volume;
+        let as_it_is = |again: &Body| again.faces.len() == body.faces.len() && (volume(again) - volume(body)).abs() <= 1e-9 * volume(body).abs().max(1.0);
+        if ![false, true].iter().any(|&propagate| fillet_alone(bare, &self.edges, radius, BlendOptions { propagate }, feature).is_ok_and(|again| as_it_is(&again))) {
+            return None;
+        }
+        // As far as a blend that follows on goes from these edges.
+        let reach = |edges: &[usize]| over_slight_kinks(bare, edges, BlendOptions { propagate: true }).or_else(|| propagate_tangents(bare, edges).ok());
+        let both = |picked: Vec<usize>| {
+            let mut all = [self.edges.clone(), picked].concat();
+            all.sort_unstable();
+            all.dedup();
+            all
+        };
+        let mut done = if options.propagate && reach(&self.edges)?.len() > self.edges.len() {
+            // Earlier ones that stopped where they could have followed on still do.
+            let stop = |all: Vec<usize>| fillet_alone(bare, &all, radius, BlendOptions { propagate: false }, feature).ok();
+            stop(both(reach(&self.picked)?)).or_else(|| stop(both(propagate_tangents(bare, &self.picked).ok()?)))?
+        } else {
+            fillet_alone(bare, &both(self.picked.clone()), radius, options, feature).ok()?
+        };
+        // The earlier ones keep their names: what's on the same surface in the same place is the same round.
+        let size = body.aabb().diagonal();
+        let was: Vec<(usize, Aabb)> = self.rounds.iter().map(|&f| (f, body.face_aabb(f))).collect();
+        for g in 0..done.faces.len() {
+            if done.faces[g].tag.feature != feature {
+                continue;
+            }
+            let here = done.face_aabb(g);
+            let same = was.iter().find(|(f, there)| crate::boolean::ssi::coincident(&body.faces[*f].surface, &done.faces[g].surface, size).is_some() && here.overlaps(there));
+            if let Some(&(f, _)) = same {
+                done.faces[g].tag = body.faces[f].tag;
+                done.faces[g].origin = body.faces[f].origin.clone();
             }
         }
+        Some(done)
     }
-    Some(done)
+}
+
+fn in_order(mut tags: Vec<FaceTag>) -> Vec<FaceTag> {
+    tags.sort_unstable();
+    tags
+}
+
+/// The names of the faces an edge is between.
+fn sides(body: &Body, uses: &[(usize, usize, usize, bool)]) -> Vec<FaceTag> {
+    in_order(uses.iter().map(|u| body.faces[u.0].tag).collect())
 }
 
 fn fillet_alone(body: &Body, edges: &[usize], radius: f64, options: BlendOptions, feature: u32) -> Result<Body> {
     body.needs_solid("a fillet")?;
     if !(radius.is_finite() && radius >= MIN_FEATURE) {
         return Err(Error::InvalidInput(format!("fillet radius {radius} is too small")));
+    }
+    // Over a slight kink whichever side of it was picked. Where that can't be, it goes as far as it's smooth.
+    if let Some(all) = over_slight_kinks(body, edges, options) {
+        if let Ok(done) = fillet_alone(body, &all, radius, options, feature) {
+            return Ok(done);
+        }
     }
     let selected = if options.propagate { propagate_tangents(body, edges)? } else { edges.to_vec() };
     if let Some(done) = opposite_corners(body, &selected, Kind::Fillet(radius), feature) {
@@ -512,6 +590,23 @@ pub(crate) fn same_edges_in(old: &Body, edges: &[usize], new: &Body) -> Vec<usiz
 /// Adds every edge reachable from the selection through tangent continuation. An edge
 /// that is itself smooth, or that can't be blended, ends the chain.
 pub(crate) fn propagate_tangents(body: &Body, selected: &[usize]) -> Result<Vec<usize>> {
+    follow(body, selected, 1.0 - 1e-9)
+}
+
+/// The most an outline can turn at a kink that a blend still goes round when it's to follow on, in degrees.
+const SLIGHT_KINK: f64 = 0.8;
+
+/// The edges a blend goes on to over slight kinks as well, or `None` if there are no more of them that way.
+fn over_slight_kinks(body: &Body, edges: &[usize], options: BlendOptions) -> Option<Vec<usize>> {
+    if !options.propagate {
+        return None;
+    }
+    let all = follow(body, edges, SLIGHT_KINK.to_radians().cos()).ok()?;
+    (all.len() > propagate_tangents(body, edges).ok()?.len()).then_some(all)
+}
+
+/// Adds every edge that carries on from the selection, where the cosine of the turn is over `straight`.
+fn follow(body: &Body, selected: &[usize], straight: f64) -> Result<Vec<usize>> {
     let uses = body.edge_uses();
     let mut at_vertex: Vec<Vec<usize>> = vec![Vec::new(); body.vertices.len()];
     for (i, e) in body.edges.iter().enumerate() {
@@ -555,7 +650,7 @@ pub(crate) fn propagate_tangents(body: &Body, selected: &[usize]) -> Result<Vec<
             for &g in &at_vertex[v] {
                 // Continuing means leaving the vertex in the direction we arrived, and being convex if that was: where steps
                 // of one height meet at a corner, a convex edge has a concave one straight on from it.
-                if !seen[g] && leaving(g, v).dot(out_dir) > 1.0 - 1e-9 && is_corner(g) && edge_is_convex(body, &uses, g) == edge_is_convex(body, &uses, e) {
+                if !seen[g] && leaving(g, v).dot(out_dir) > straight && is_corner(g) && edge_is_convex(body, &uses, g) == edge_is_convex(body, &uses, e) {
                     seen[g] = true;
                     out.push(g);
                     stack.push(g);
@@ -577,6 +672,11 @@ pub fn chamfer_with(body: &Body, edges: &[usize], distance: f64, options: BlendO
     body.needs_solid("a chamfer")?;
     if !(distance.is_finite() && distance >= MIN_FEATURE) {
         return Err(Error::InvalidInput(format!("chamfer distance {distance} is too small")));
+    }
+    if let Some(all) = over_slight_kinks(body, edges, options) {
+        if let Ok(done) = chamfer_with(body, &all, distance, options, feature) {
+            return Ok(done);
+        }
     }
     let selected = if options.propagate { propagate_tangents(body, edges)? } else { edges.to_vec() };
     if let Some(done) = opposite_corners(body, &selected, Kind::Chamfer(distance), feature) {

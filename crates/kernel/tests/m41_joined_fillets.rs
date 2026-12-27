@@ -54,7 +54,7 @@ fn a_second_fillet_that_doesnt_fit_beside_the_first_joins_it() {
     }
 }
 
-/// No corner of this outline is square: on those a second fillet fits, and runs on over the first's round.
+/// No corner of this outline is square.
 #[test]
 fn a_rim_rounded_edge_by_edge_is_the_rim_rounded_at_once() {
     let part = extrude(&Profile::new(Wire::polygon(&[v2(0.0, 0.0), v2(30.0, 0.0), v2(35.0, 20.0), v2(5.0, 20.0)])), &Frame::WORLD, 20.0, 1).unwrap();
@@ -71,13 +71,14 @@ fn a_rim_rounded_edge_by_edge_is_the_rim_rounded_at_once() {
     }
 }
 
-/// Where the second fits on its own, nothing changes: on a square corner it runs on over the first's round.
+/// At a square corner the second fits on its own, running on over the first's round. It joins it there too: see
+/// `m42_square_corners.rs`.
 #[test]
-fn a_second_fillet_that_fits_is_as_it_was() {
+fn a_second_fillet_at_a_square_corner_joins_as_well() {
     let part = prism(0.0);
     let one = fillet(&part, &[edge_near(&part, v3(15.0, 0.0, 20.0))], 3.0, 5).unwrap();
     let two = fillet(&one, &[edge_near(&one, v3(30.0, 10.0, 20.0))], 3.0, 6).unwrap();
-    assert!((volume(&two) - 11869.320759).abs() < 1e-6, "{}", volume(&two));
+    assert!((volume(&two) - 11906.017673).abs() < 1e-6, "{}", volume(&two));
 }
 
 /// A round of another radius isn't taken along, and one that isn't as a fillet leaves it stays as it is.

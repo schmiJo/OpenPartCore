@@ -14,9 +14,9 @@ fn close(a: f64, b: f64, rel: f64, what: &str) {
     );
 }
 
-/// First radius, second radius, and OpenCASCADE's volume.
-const OCCT_CHAINS: &[(f64, f64, f64)] =
-    &[(4.0, 2.0, 23821.810554709475), (5.0, 3.0, 23695.005194770096), (3.0, 3.0, 23830.69242805789)];
+/// First radius, second radius, and OpenCASCADE's volume. With equal radii the second runs on there too, to 23830.692 for 3
+/// and 3, and here it joins the first instead.
+const OCCT_CHAINS: &[(f64, f64, f64)] = &[(4.0, 2.0, 23821.810554709475), (5.0, 3.0, 23695.005194770096)];
 
 fn mesh_ok(b: &Body, what: &str) {
     let m = tessellate(b, &TessParams::for_size(b.aabb().diagonal())).unwrap_or_else(|e| panic!("{what}: {e}"));
@@ -387,6 +387,17 @@ fn propagation_follows_a_tangent_chain_like_occt() {
         mesh_ok(&g, "propagated fillet");
         validate(&g).unwrap();
     }
+}
+
+/// Of the first one's radius, the second makes the corner that both would in one fillet: their sections, less what a mitre has
+/// twice.
+#[test]
+fn a_second_fillet_of_one_radius_meets_the_first_in_a_mitre() {
+    let (f, second) = chain_setup(3.0);
+    let g = fillet(&f, &second, 3.0, 3).unwrap();
+    close(vol(&g), 24000.0 - corner_area(3.0) * 70.0 + 27.0 * (5.0 / 3.0 - std::f64::consts::FRAC_PI_2), 1e-10, "3 then 3");
+    mesh_ok(&g, "joined fillets");
+    validate(&g).unwrap();
 }
 
 /// With propagation off, the fillet stops flush and leaves the step it used to.
