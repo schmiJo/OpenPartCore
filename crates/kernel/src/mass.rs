@@ -741,7 +741,8 @@ pub fn mass_properties(body: &Body) -> MassProps {
     let numeric = is_numeric(body);
     // Each face's integrals on their own, and with a numeric face, at a coarser rule too, for how far off they can be.
     let faces: Vec<usize> = (0..body.faces.len()).collect();
-    let each = integrals_of(body, reference, &faces, numeric);
+    let rules = [gauss_24(), gauss_12()];
+    let each = integrals_of(body, reference, &faces, if numeric { &rules } else { &rules[..1] });
     for (v, a, _) in &each {
         out.volume += v;
         out.area += a;
@@ -761,8 +762,9 @@ fn is_numeric(body: &Body) -> bool {
         || body.edges.iter().any(|e| matches!(e.curve, Curve::Sampled(_)))
 }
 
-/// The integrals of these faces, in their order: flux, area, and with `coarsely` the flux at the coarser rule, or nothing.
-fn integrals_of(body: &Body, reference: Vec3, faces: &[usize], coarsely: bool) -> Vec<(f64, f64, f64)> {
+/// The integrals of these faces, in their order: flux and area at the first rule, and the flux at the second, or nothing if
+/// there's just the one.
+fn integrals_of(body: &Body, reference: Vec3, faces: &[usize], rules: &[&'static [(f64, f64)]]) -> Vec<(f64, f64, f64)> {
     // Faces taken numerically can take a while, so with a few of them, or many faces, they're shared among the cores.
     // They come back in the faces' order, so that adding them up gives the same to the last bit.
     let roughly = ROUGHLY.with(|r| r.get());
@@ -778,13 +780,12 @@ fn integrals_of(body: &Body, reference: Vec3, faces: &[usize], coarsely: bool) -
     } else {
         Vec::new()
     };
-    let rules: &[&'static [(f64, f64)]] = if coarsely { &[gauss_24(), gauss_12()] } else { &[gauss_24()] };
     let nodes: Vec<(usize, Vec<TracedNodes>)> = crate::par::map(&traced, |&i| (i, rules.iter().map(|rule| traced_nodes_of(&body.edges[i], rule)).collect()), |_| {});
     let key_of = |edge: usize, rule: &[(f64, f64)]| (body as *const Body as usize, edge, rule.len());
     let face = |f: &usize| {
         ROUGHLY.with(|r| r.set(roughly));
         if let Some((first, _)) = nodes.first() {
-            let known = TRACED.with(|t| t.borrow().contains_key(&key_of(*first, gauss_24())));
+            let known = TRACED.with(|t| t.borrow().contains_key(&key_of(*first, rules[0])));
             if !known {
                 TRACED.with(|t| {
                     let mut t = t.borrow_mut();
@@ -796,8 +797,8 @@ fn integrals_of(body: &Body, reference: Vec3, faces: &[usize], coarsely: bool) -
                 });
             }
         }
-        let (v, a) = face_integrals(body, &body.faces[*f], reference);
-        let coarse = if coarsely { face_integrals_with(body, &body.faces[*f], reference, gauss_12()).0 } else { 0.0 };
+        let (v, a) = face_integrals_with(body, &body.faces[*f], reference, rules[0]);
+        let coarse = rules.get(1).map_or(0.0, |rule| face_integrals_with(body, &body.faces[*f], reference, rule).0);
         (v, a, coarse)
     };
     if shared {
@@ -830,10 +831,39 @@ pub fn volume_changed(before: &Body, after: &Body, share: f64) -> bool {
         .collect();
     let gone: Vec<usize> = (0..kept.len()).filter(|&f| !kept[f]).collect();
     let bounds = before.aabb();
+    // A volume that can't have been missed needs no exact one. First with traced edges taken roughly, which is right to about a
+    // thousandth of what the faces' parts add up to regardless of sign, and then at the coarser of the two rules that say how
+    // far off a volume can be. The exact ones take most of the time there is to save, on traced edges and free-form faces.
+    let far = 1e-5 * bounds.diagonal().powi(3).max(1.0);
+    let clear = |share: f64| {
+        let (mut sum, mut parts) = (0.0, 0.0);
+        for (body, faces, sign) in [(after, &new, 1.0), (before, &gone, -1.0)] {
+            for (v, ..) in integrals_of(body, bounds.center(), faces, &[gauss_12()]) {
+                sum += sign * v;
+                parts += v.abs();
+            }
+        }
+        sum.abs() > far && sum.abs() > share * parts
+    };
+    if is_numeric(before) || is_numeric(after) {
+        let roughly = {
+            let _roughly = Roughly::start();
+            clear(CLEARLY)
+        };
+        let surely = roughly || {
+            forget_traced_nodes();
+            let surely = clear(CLEARLY / 100.0);
+            forget_traced_nodes();
+            surely
+        };
+        if surely {
+            return true;
+        }
+    }
     // All from one point, so that what's in both adds the same to both.
     let of = |body: &Body, faces: &[usize]| -> f64 {
         forget_traced_nodes();
-        let out = integrals_of(body, bounds.center(), faces, false).iter().map(|x| x.0).sum();
+        let out = integrals_of(body, bounds.center(), faces, &[gauss_24()]).iter().map(|x| x.0).sum();
         forget_traced_nodes();
         out
     };
@@ -922,7 +952,7 @@ pub fn per_face(body: &Body, reference: Vec3) -> Vec<(f64, f64)> {
 /// cylinders, cones, spheres and tori. A free-form face can take as long as the rest of the body.
 pub fn face_areas(body: &Body, faces: &[usize]) -> Vec<f64> {
     forget_traced_nodes();
-    let out = integrals_of(body, body.aabb().center(), faces, false).into_iter().map(|e| e.1).collect();
+    let out = integrals_of(body, body.aabb().center(), faces, &[gauss_24()]).into_iter().map(|e| e.1).collect();
     forget_traced_nodes();
     out
 }
@@ -965,6 +995,20 @@ pub fn shell_volume(body: &Body, shell: usize) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A body turned about its own axis has all its faces somewhere else, and still the same volume but for rounding. One with
+    /// a little cut off has another.
+    #[test]
+    fn a_rough_look_never_takes_rounding_for_a_change() {
+        let up = crate::build::cylinder(&Frame::WORLD, 10.0, 40.0, 1).unwrap();
+        let across = crate::build::cylinder(&Frame::new(v3(0.0, -30.0, 0.0), Vec3::Y, Vec3::X), 14.0, 60.0, 2).unwrap();
+        let tee = crate::boolean::union(&up, &across).unwrap();
+        assert!(is_numeric(&tee));
+        let turned = tee.transformed(&Frame::new(Vec3::ZERO, Vec3::Z, Vec3::Y));
+        assert!(!volume_changed(&tee, &turned, 1e-9));
+        let tip = crate::build::cylinder(&Frame::new(v3(0.0, 0.0, 39.9), Vec3::Z, Vec3::X), 20.0, 5.0, 3).unwrap();
+        assert!(volume_changed(&tee, &crate::boolean::subtract(&tee, &tip).unwrap(), 1e-9));
+    }
 
     /// A blend's edges are splines of hundreds of pieces. Taken by how far they turn, a few do, and the volume is still close.
     #[test]

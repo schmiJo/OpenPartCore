@@ -282,6 +282,13 @@ pub(crate) fn box_distance(p: Vec3, lo: Vec3, hi: Vec3) -> f64 {
 }
 
 impl Spline {
+    /// The part of `every_bit` that the rest is worked out from.
+    pub(crate) fn what_makes_it(&self, out: &mut Vec<u64>) {
+        out.extend([self.degree as u64, self.knots.len() as u64, self.points.len() as u64]);
+        out.extend(self.knots.iter().chain(&self.weights).map(|x| x.to_bits()));
+        out.extend(self.points.iter().flat_map(|p| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]));
+    }
+
     /// All of it as bits, with what was worked out from the control data. For `saved`'s comparisons.
     pub(crate) fn every_bit(&self, out: &mut Vec<u64>) {
         let Spline { degree, knots, points, weights, spans, speed_bound, min_radius } = self;

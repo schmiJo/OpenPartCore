@@ -435,7 +435,7 @@ fn solid_from_closed(mut body: Body) -> Result<Body> {
     body.sheet = false;
     validate(&body).map_err(|why| Error::NearDegenerate(format!("the sewn sheets close, but don't make a valid solid: {}", why.join("; "))))?;
     for s in 0..body.shells.len() {
-        if crate::mass::shell_volume(&body, s) < 0.0 {
+        if crate::mass::shell_facing(&body, s) < 0.0 {
             let list = body.shells[s].clone();
             flip_faces(&mut body, &list);
         }

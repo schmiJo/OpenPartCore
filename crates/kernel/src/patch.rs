@@ -586,6 +586,10 @@ struct Leaf {
     lo: Vec3,
     hi: Vec3,
     center: Vec3,
+    /// The middle as `consider` works it out, which can differ from `center` in the last digit.
+    middle: Vec3,
+    /// How far the surface can move from the middle to anywhere on the piece.
+    moves: f64,
     /// A box along the surface here, which fits a slanted piece far better than one along the axes: its
     /// axes, and the range of the control points along each, measured from the center.
     axes: [Vec3; 3],
@@ -799,7 +803,9 @@ impl BezierCell {
             }
         }
         let lean = [Lean::new(q.p, &g.cs.a, &g.vs.a), Lean::new(q.p, &g.ct.a, &g.vt.a)];
-        Leaf { s: g.s, t: g.t, lo, hi, center: q.p, axes, range, lean, tables: OnceLock::new() }
+        let middle = self.point((g.s.0 + g.s.1) / 2.0, (g.t.0 + g.t.1) / 2.0);
+        let moves = self.speed.0 * (g.s.1 - g.s.0) / 2.0 + self.speed.1 * (g.t.1 - g.t.0) / 2.0;
+        Leaf { s: g.s, t: g.t, lo, hi, center: q.p, middle, moves, axes, range, lean, tables: OnceLock::new() }
     }
 
     fn local(&self, s: f64, t: f64) -> Local {
@@ -963,8 +969,13 @@ pub struct PatchFoot {
 thread_local! {
     /// The last answer, since one point usually gets its distance and then its normal.
     static LAST: ThreadCell<Option<(u64, [u64; 3], PatchFoot)>> = const { ThreadCell::new(None) };
+    /// The last answer for each of a patch's sides.
+    static BESIDE: [ThreadCell<Option<OnSide>>; 4] = const { [const { ThreadCell::new(None) }; 4] };
     static FEET: RefCell<Feet> = const { RefCell::new(Feet { places: Vec::new(), put: 0 }) };
 }
+
+/// A patch and a point, and the parameter and distance of the nearest point on one of the patch's sides.
+type OnSide = ((u64, [u64; 3]), (f64, f64));
 
 /// What searches have found, each in the one place its patch and point come to, where it stays until another takes it. A
 /// search goes by nothing but the patch and the point, so an old answer is the same as a new one, to the last bit. Building
@@ -1038,6 +1049,8 @@ pub struct Patch {
     /// The normal at each of `poles`, when something needs it exactly, as a moved surface does: a moved pole has to land
     /// on one point, and the normal from a little way in is only nearly that.
     pole_normals: Vec<(Vec3, Vec3)>,
+    /// What `boolean::again` calls it, once that has met it.
+    pub(crate) number: std::sync::OnceLock<u64>,
 }
 
 impl std::fmt::Debug for Patch {
@@ -1111,8 +1124,6 @@ pub(crate) fn cut_lines(degree: usize, knots: &[f64], (a, b): (f64, f64), lines:
 }
 
 impl Patch {
-    /// All of it as bits, with what was worked out from the control points, but not its id, which is a new one each time, nor
-    /// the leaves of its cells, which are worked out when first wanted. For `saved`'s comparisons.
     /// About how many bytes it takes in memory, with what's been worked out so far. The leaves are most of it.
     pub(crate) fn memory(&self) -> usize {
         let cell = |c: &BezierCell| size_of::<BezierCell>() + c.h.len() * size_of::<Hom>();
@@ -1120,8 +1131,19 @@ impl Patch {
         size_of::<Patch>() + self.points.len() * 32 + self.cells.iter().map(cell).sum::<usize>() + sides
     }
 
+    /// The part of `every_bit` that the rest follows from: what `new` was given, and what `moved_by` changed.
+    pub(crate) fn what_makes_it(&self, out: &mut Vec<u64>) {
+        let put = |out: &mut Vec<u64>, p: &Vec3| out.extend([p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]);
+        out.extend([self.degree.0, self.degree.1, self.count.0, self.count.1, self.knots.0.len(), self.moved_poles.len(), self.pole_normals.len()].map(|n| n as u64));
+        out.extend([&self.knots.0, &self.knots.1, &self.weights].into_iter().flatten().map(|x| x.to_bits()));
+        self.points.iter().chain(&self.moved_poles).chain(self.pole_normals.iter().flat_map(|(p, n)| [p, n])).chain([&self.lo, &self.hi]).for_each(|p| put(out, p));
+        out.extend([self.scale.0, self.scale.1, self.min_radius, self.offset].map(|x| x.to_bits()));
+    }
+
+    /// All of it as bits, with what was worked out from the control points, but not its id, which is a new one each time, nor
+    /// the leaves of its cells, which are worked out when first wanted. For `saved`'s comparisons.
     pub(crate) fn every_bit(&self, out: &mut Vec<u64>) {
-        let Patch { id: _, degree, knots, count, points, weights, cells, breaks, sides, poles, scale, lo, hi, min_radius, offset, moved_poles, pole_normals } = self;
+        let Patch { id: _, number: _, degree, knots, count, points, weights, cells, breaks, sides, poles, scale, lo, hi, min_radius, offset, moved_poles, pole_normals } = self;
         let put = |out: &mut Vec<u64>, p: &Vec3| out.extend([p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]);
         out.extend([degree.0, degree.1, count.0, count.1, knots.0.len(), knots.1.len(), points.len(), cells.len(), breaks.0.len(), breaks.1.len(), poles.len()].map(|n| n as u64));
         out.extend([&knots.0, &knots.1, weights, &breaks.0, &breaks.1].into_iter().flatten().map(|x| x.to_bits()));
@@ -1296,6 +1318,7 @@ impl Patch {
             hi,
             min_radius,
             offset: 0.0,
+            number: std::sync::OnceLock::new(),
         })
     }
 
@@ -1763,6 +1786,7 @@ impl Patch {
     /// as round a center of curvature, since there `search` can run out of its budget and settle for less than the distance.
     pub(crate) fn reach(&self, p: Vec3, reach: f64, near: (f64, f64)) -> (Reach, (f64, f64)) {
         const FEW: usize = 8;
+        const MANY: usize = 64;
         if self.offset != 0.0 || !(reach > TOL) {
             return (Reach::Unclear, near);
         }
@@ -1799,14 +1823,15 @@ impl Patch {
         if !(nearest > beyond) {
             return (Reach::Unclear, (u, v));
         }
-        let mut open = 0;
+        let mut open: Vec<(&BezierCell, Arc<Vec<Leaf>>, usize)> = Vec::new();
         let mut near_side = [false; 4];
         for cell in &self.cells {
             if box_distance(p, cell.lo, cell.hi) > nearest {
                 continue;
             }
             let nothing = cell.clearly_no_root(p);
-            for leaf in cell.leaves().iter() {
+            let leaves = cell.leaves();
+            for (i, leaf) in leaves.iter().enumerate() {
                 if !leaf.could_be_within(p, nearest * (1.0 + 1e-9)) {
                     continue;
                 }
@@ -1817,25 +1842,44 @@ impl Patch {
                 near_side[1] |= leaf.s.1 == 1.0 && cell.u.1 == u1;
                 near_side[2] |= leaf.t.1 == 1.0 && cell.v.1 == v1;
                 near_side[3] |= leaf.s.0 == 0.0 && cell.u.0 == u0;
-                if !nothing && !leaf.lean.iter().any(|l| l.one_sign(p)) {
-                    open += 1;
-                    if open > FEW {
+                // A search leaves these alone too, once it has found something as near.
+                if !nothing && leaf.middle.dist(p) - leaf.moves < nearest * (1.0 + 1e-9) && !leaf.lean.iter().any(|l| l.one_sign(p)) {
+                    open.push((cell, leaves.clone(), i));
+                    if open.len() > MANY {
                         return (Reach::Unclear, (u, v));
                     }
                 }
             }
         }
+        // Many of them often have nothing to search in after all, which takes a closer look to tell.
+        if open.len() > FEW && open.iter().filter(|(cell, leaves, i)| !cell.tables(&leaves[*i]).iter().any(|t| t.one_sign(p))).nth(FEW).is_some() {
+            return (Reach::Unclear, (u, v));
+        }
         // With a side as near as that, the foot may be on it, and then it's the height that counts, which could be anything.
         for (k, entry) in self.sides.iter().enumerate() {
             let Some((side, lo, hi)) = entry else { continue };
             if near_side[k] && box_distance(p, *lo, *hi) <= nearest * (1.0 + 1e-9) {
-                let (a, b) = side.domain();
-                if !(side.closest(p, a, b).1 > nearest * (1.0 + 1e-9)) {
+                if !(self.on_side(k, side, p).1 > nearest * (1.0 + 1e-9)) {
                     return (Reach::Unclear, (u, v));
                 }
             }
         }
         (Reach::Beyond, (u, v))
+    }
+
+    /// The nearest point of side `k`, `side`, to a point: its parameter and how far it is. The last one found for each side is
+    /// kept, as `reach` often finds it just before a search wants the same.
+    fn on_side(&self, k: usize, side: &Spline, p: Vec3) -> (f64, f64) {
+        let asked = (self.id, [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]);
+        BESIDE.with(|last| match last[k].get() {
+            Some((had, found)) if had == asked => found,
+            _ => {
+                let (a, b) = side.domain();
+                let found = side.closest(p, a, b);
+                last[k].set(Some((asked, found)));
+                found
+            }
+        })
     }
 
     fn search(&self, p: Vec3) -> PatchFoot {
@@ -1942,8 +1986,7 @@ impl Patch {
         for (k, entry) in self.sides.iter().enumerate() {
             let Some((side, lo, hi)) = entry else { continue };
             if near_side[k] && box_distance(p, *lo, *hi) < best.0 {
-                let (a, b) = side.domain();
-                let (t, d) = side.closest(p, a, b);
+                let (t, d) = self.on_side(k, side, p);
                 // A stationary point right on the boundary is the same point, and better conditioned.
                 if d < best.0 * (1.0 - 1e-12) - 1e-15 {
                     let (u, v) = match k {
@@ -1970,6 +2013,10 @@ impl Patch {
 
     #[allow(clippy::too_many_arguments)]
     fn search_leaf(&self, cell: &BezierCell, leaf: &Leaf, p: Vec3, known: Option<(f64, f64)>, waiting: &mut Waiting, best: &mut (f64, f64, f64), budget: &mut usize, proven: &mut f64) {
+        // Too far off for its first box to be looked into. Its polynomials would only say the same, and they take far longer.
+        if leaf.middle.dist(p) - leaf.moves >= best.0 {
+            return;
+        }
         let [along_s, along_t] = cell.tables(leaf);
         if along_s.one_sign(p) || along_t.one_sign(p) {
             return;

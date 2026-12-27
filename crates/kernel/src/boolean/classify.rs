@@ -310,6 +310,11 @@ impl<'a> Index<'a> {
     /// one bounding box says very little, and each distance on it costs a search.
     pub(crate) fn edge_meets_face(&self, f: usize, curve: &Curve, t0: f64, t1: f64, tol: f64) -> Contact {
         let surface = &self.body.faces[f].surface;
+        super::again::contact(curve, (t0, t1), surface, tol, self.on_patch[f], || self.find_contacts(f, curve, t0, t1, tol))
+    }
+
+    fn find_contacts(&self, f: usize, curve: &Curve, t0: f64, t1: f64, tol: f64) -> Contact {
+        let surface = &self.body.faces[f].surface;
         if let (Surface::Free { frame, patch }, true, false) = (surface, self.on_patch[f], matches!(curve, Curve::Sampled(_))) {
             let spans = patch.curve_spans(&|t| frame.to_local(curve.eval(t)), t0, t1, curve.speed_bound(), tol + TOL * 4.0);
             let mut found = Vec::new();
