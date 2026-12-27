@@ -64,6 +64,7 @@ progress happens on the `next` branch in `.worktrees/next`, so the main working 
 
 | Commit | Change | What to do |
 |---|---|---|
+| Volumes and areas can wait | Nothing breaking. MCP's `rebuild`, `feature_edit` and `document_open` take `"mass": false`, which leaves volumes and areas out of the answer and doesn't work them out, and `mass_properties` gives them afterwards. Without it every answer is as before. See [MCP.md](MCP.md#leaving-out-volumes-and-areas) | Nothing. An app that shows the part first can leave them out and ask afterwards |
 | Fillets with two radii, and conic ones | Nothing breaking in the format. A `fillet` can have `radius2`, with `flip` and `flipped`, and `rho`. Documents without them load, save and build as before. In Rust, `Op` has a new variant `FilletShaped`, and the kernel `fillet_shaped`, `fillet_sheet_shaped` and `FilletShape` | Match on `Op::FilletShaped` where every variant is matched |
 | Fillets on part of an edge | Nothing breaking in the format. A `fillet` can have `part`. Documents without it load, save and build as before. In Rust, `Op` has a new variant `FilletPart`, and the kernel `fillet_part`, `Part` and `Place` | Match on `Op::FilletPart` where every variant is matched |
 | Fillets by their width | Nothing breaking in the format. A `fillet` can have `width` in place of `radius`. Documents with a radius load, save and build as before. In Rust, `Op` has a new variant `FilletWidth`, and the kernel `fillet_width` and `fillet_sheet_width` | Match on `Op::FilletWidth` where every variant is matched |

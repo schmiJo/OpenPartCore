@@ -100,10 +100,15 @@ impl Session {
         if name == "document_edit" {
             return Some(self.document_edit(args));
         }
+        // Looked at first, as nothing is to be changed if it's wrong. Only those that take it get this far with it.
+        let mass = match mass_arg(args) {
+            Ok(mass) => mass,
+            Err(why) => return Some(Err(why)).filter(|_| CHANGES.contains(&name)),
+        };
         Some(self.change(name, args)?.and_then(|done| {
             let mut out: Vec<Value> = done.said.map(text).into_iter().collect();
             match done.then {
-                Then::Rebuild => out.extend(self.rebuilt(None)?),
+                Then::Rebuild => out.extend(self.rebuilt(None, mass)?),
                 Then::Forget => self.outcome = None,
                 Then::Nothing => {}
             }
@@ -239,7 +244,7 @@ impl Session {
         let refused = match ran {
             Ok(Ok((outcome, added))) => {
                 self.outcome = Some(outcome);
-                let Value::Obj(mut items) = self.summary() else { return Err("a rebuild gave no summary, which is a bug".into()) };
+                let Value::Obj(mut items) = self.summary(true) else { return Err("a rebuild gave no summary, which is a bug".into()) };
                 items.push(("added".into(), Value::Arr(added)));
                 return Ok(vec![text(Value::Obj(items).to_pretty())]);
             }
@@ -266,6 +271,9 @@ impl Session {
         for (k, step) in steps.iter().enumerate() {
             let (edit, label) = read_step(step, &labels).map_err(|why| Refused::at(k, why))?;
             forget_faults();
+            if edit.args.get("mass").is_some() {
+                return Err(Refused::at(k, "\"mass\" is for a tool called by itself: document_edit gives volumes and areas always".into()));
+            }
             let done = known_fields(&edit.tool, &edit.args).and_then(|()| self.change(&edit.tool, &edit.args).unwrap_or_else(|| Err(not_a_change(&edit.tool))));
             let done = done.map_err(|error| {
                 // A new feature's id isn't the id of what's wrong, and may be another's.

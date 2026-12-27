@@ -361,6 +361,82 @@ fn sketches_solve_drag_and_become_solids_through_the_tools() {
     assert!(c.ok("faces_list", "{}").contains("f2:side.3"));
 }
 
+/// With `"mass": false` the answer is the same but for volumes and areas, and `mass_properties` gives just those.
+#[test]
+fn volumes_can_be_left_out_and_asked_for_afterwards() {
+    let dir = folder("mass");
+    let mut c = Client::start(&dir);
+    let block = |size: f64, x: f64| format!(r#"{{"type":"solid","shape":"box","dx":{size},"dy":10,"dz":10,"at":{{"origin":[{x},0,0]}},"mode":"new_body"}}"#);
+    let less = |v: &Value, drop: &[&str]| match v {
+        Value::Obj(items) => Value::Obj(items.iter().filter(|(k, _)| !drop.contains(&k.as_str())).cloned().collect()),
+        other => other.clone(),
+    };
+    let left_out = ["volume", "area", "volume_note"];
+    // A summary without what's to be left out, and what that was.
+    let split = |full: &str| {
+        let full = json::parse(full).unwrap();
+        let solid = full.get("solid").unwrap().clone();
+        let bodies = full.get("bodies").and_then(Value::as_array).map(<[Value]>::to_vec);
+        let Value::Obj(items) = &full else { panic!() };
+        let rest = items.iter().map(|(k, v)| {
+            let v = match k.as_str() {
+                "solid" => less(v, &left_out),
+                "bodies" => Value::Arr(v.as_array().unwrap().iter().map(|b| less(b, &left_out)).collect()),
+                _ => v.clone(),
+            };
+            (k.clone(), v)
+        });
+        let rest = Value::Obj(rest.collect());
+        let Value::Obj(solid) = solid else { panic!() };
+        let mut mass: Vec<(String, Value)> = solid.into_iter().filter(|(k, _)| left_out.contains(&k.as_str())).collect();
+        if let Some(bodies) = bodies {
+            let each = bodies.iter().map(|b| Value::obj(["body", "volume", "area"].map(|k| (k, b.get(k).unwrap().clone())).to_vec()));
+            mass.push(("bodies".into(), Value::Arr(each.collect())));
+        }
+        (rest.to_pretty(), Value::Obj(mass).to_pretty())
+    };
+
+    c.ok("feature_add", &format!(r#"{{"feature":{}}}"#, block(10.0, 0.0)));
+    for two in [false, true] {
+        if two {
+            c.ok("feature_add", &format!(r#"{{"feature":{}}}"#, block(20.0, 50.0)));
+        }
+        let (rest, mass) = split(&c.ok("rebuild", "{}"));
+        assert_eq!(c.ok("rebuild", r#"{"mass":true}"#), c.ok("rebuild", "{}"));
+        assert_eq!(c.ok("rebuild", r#"{"mass":false}"#), rest);
+        assert_eq!(c.ok("mass_properties", "{}"), mass);
+        assert_eq!(mass.contains("bodies"), two);
+
+        // The same after an edit and after opening, where every feature is built anew.
+        let edit = |size: f64, more: &str| format!(r#"{{"id":1,"feature":{}{more}}}"#, block(size, 0.0));
+        let without = c.ok("feature_edit", &edit(12.0, r#","mass":false"#));
+        assert!(!without.contains("volume") && !without.contains("area") && without.contains("bounds_max"), "{without}");
+        let after = c.ok("mass_properties", "{}");
+        assert_eq!(after, split(&c.ok("rebuild", "{}")).1);
+        assert_ne!(after, mass);
+        c.ok("document_save", r#"{"path":"mass.coreshape"}"#);
+        c.ok("document_new", "{}");
+        let opened = c.ok("document_open", r#"{"path":"mass.coreshape","mass":false}"#);
+        assert_eq!(c.ok("mass_properties", "{}"), after);
+        c.ok("document_new", "{}");
+        assert_eq!(split(&c.ok("document_open", r#"{"path":"mass.coreshape"}"#)).0, opened);
+
+        // A wrong value changes nothing.
+        assert!(c.refused("feature_edit", &edit(30.0, r#","mass":"no""#)).contains("true or false"));
+        assert_eq!(c.ok("mass_properties", "{}"), after);
+        c.ok("feature_edit", &edit(10.0, ""));
+    }
+    // An earlier state's, which is what was last built.
+    c.ok("rebuild", r#"{"upto":0,"mass":false}"#);
+    let earlier = json::parse(&c.ok("mass_properties", "{}")).unwrap();
+    assert!((earlier.get("volume").and_then(Value::as_f64).unwrap() - 1000.0).abs() < 1e-6 && earlier.get("bodies").is_none());
+    // Several changes together always give them, and say so.
+    let step = format!(r#"{{"steps":[{{"tool":"feature_edit","args":{{"id":1,"feature":{},"mass":false}}}}]}}"#, block(11.0, 0.0));
+    assert!(c.refused("document_edit", &step).contains("document_edit gives volumes"));
+    c.ok("document_new", "{}");
+    assert!(c.refused("mass_properties", "{}").contains("no solid"));
+}
+
 #[test]
 fn several_bodies_can_be_made_chosen_listed_and_exported() {
     let dir = folder("bodies");
