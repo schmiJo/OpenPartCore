@@ -306,12 +306,12 @@ fn surface_bits(s: &Surface, out: &mut Vec<u64>) {
 }
 
 /// How splines and free-form surfaces are put among the bits of what they're in.
-pub(crate) struct Ways {
-    pub(crate) spline: fn(&Spline, &mut Vec<u64>),
-    pub(crate) patch: fn(&Patch, &mut Vec<u64>),
+pub(crate) struct Ways<'a> {
+    pub(crate) spline: &'a dyn Fn(&Spline, &mut Vec<u64>),
+    pub(crate) patch: &'a dyn Fn(&Patch, &mut Vec<u64>),
 }
 
-const EVERY_BIT: Ways = Ways { spline: Spline::every_bit, patch: Patch::every_bit };
+const EVERY_BIT: Ways = Ways { spline: &Spline::every_bit, patch: &Patch::every_bit };
 
 pub(crate) fn surface_bits_with(s: &Surface, out: &mut Vec<u64>, ways: &Ways) {
     out.extend(frame_bits(s.frame()));

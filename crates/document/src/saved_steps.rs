@@ -11,11 +11,12 @@
 use crate::gear::GearCallout;
 use crate::hole::{HoleCallout, HoleId, Listed, ThreadCallout};
 use crate::{sha256, BodyId, Cached, Document, Feature, FeatureId, FileText, Mode, Op};
+pub use coreshape::clock::set_clock;
+pub(crate) use coreshape::clock::{now, since};
 use coreshape::gear::{GearBody, GearShape, GearSizes};
 use coreshape::saved::{body_sum, SavedError};
 use coreshape::streams::{pack, unpack, Pool, Reader, Writer, TARGET};
 use coreshape::topo::{Body, CopyStep};
-use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
@@ -90,38 +91,6 @@ impl Parts<'_> {
 fn saved_key(strong: &[u8; 32], build: &[u8; 32]) -> [u8; 32] {
     let words = [STEP_VERSION, TARGET].map(u32::to_le_bytes);
     sha256::digest(&[MAGIC, &words[0][..], &words[1], build, strong].concat())
-}
-
-// ----- Time -----
-
-thread_local! {
-    static CLOCK: Cell<Option<fn() -> f64>> = const { Cell::new(None) };
-}
-
-/// Sets what tells the time on this thread, in milliseconds from any start, for how long steps take. It's only needed in a
-/// browser's WebAssembly, which has no clock of its own: there, without this, how long a step took is left out.
-pub fn set_clock(now_ms: fn() -> f64) {
-    CLOCK.with(|c| c.set(Some(now_ms)));
-}
-
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-fn own_clock() -> Option<f64> {
-    static START: OnceLock<std::time::Instant> = OnceLock::new();
-    Some(START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64() * 1e3)
-}
-
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-fn own_clock() -> Option<f64> {
-    None
-}
-
-pub(crate) fn now() -> Option<f64> {
-    CLOCK.with(|c| c.get()).map_or_else(own_clock, |f| Some(f()))
-}
-
-/// How long it's been, if both times are known and make sense.
-pub(crate) fn since(start: Option<f64>) -> Option<f64> {
-    Some(now()? - start?).filter(|ms| ms.is_finite() && *ms >= 0.0)
 }
 
 // ----- What an app sees -----

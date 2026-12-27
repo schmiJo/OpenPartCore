@@ -585,6 +585,27 @@ impl Session {
         self.doc.saved_step(feature, self.named_build()?)
     }
 
+    /// What Booleans found out about free-form surfaces, as bytes, for `offer_saved_answers` in another run of the same build:
+    /// it's what makes a later edit quicker than the first. At most `most` bytes, and what took the longest for its size goes
+    /// first. It's one store for everything that was open in this run, so it holds geometry of other documents too, and
+    /// belongs in a cache and not in a file that's passed on.
+    pub fn saved_answers(&self, most: usize) -> Result<Vec<u8>, SavedError> {
+        Ok(coreshape::boolean::again::take(self.named_build()?, most))
+    }
+
+    /// Takes in what `saved_answers` gave, before or after a document is opened, and says how many answers that was. Bytes
+    /// that are damaged, or from another build or kind of machine, are refused as a whole. An answer is only ever used where
+    /// exactly the same is asked, so whatever is built is the same with them and without.
+    pub fn offer_saved_answers(&mut self, bytes: &[u8]) -> Result<usize, SavedError> {
+        coreshape::boolean::again::offer(bytes, self.named_build()?)
+    }
+
+    /// How many answers this run has worked out so far. While it's what it was at the last `saved_answers`, another would
+    /// bring nothing new. Those that were offered don't count.
+    pub fn answers_added(&self) -> u64 {
+        coreshape::boolean::again::added()
+    }
+
     fn named_build(&self) -> Result<&str, SavedError> {
         self.build.as_deref().ok_or_else(|| SavedError::NotSaveable("no build has been named yet: see set_build".into()))
     }

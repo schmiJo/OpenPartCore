@@ -64,6 +64,7 @@ progress happens on the `next` branch in `.worktrees/next`, so the main working 
 
 | Commit | Change | What to do |
 |---|---|---|
+| Saved answers | Nothing breaking, and nothing in the file format. What Booleans keep about free-form surfaces can be taken as bytes and given to another run of the same build, so that the first edit after a restart is as quick as later ones: `Session` gained `saved_answers`, `offer_saved_answers` and `answers_added`. See [MCP.md](MCP.md#keeping-whats-built-between-sessions). The kernel gained `boolean::again` and `clock` | Nothing |
 | Full rounds | Nothing breaking in the format. A new feature, `full_round`. In Rust, `Op` has a new variant `FullRound`, and the kernel `full_round` | Match on `Op::FullRound` where every variant is matched |
 | Volumes and areas can wait | Nothing breaking. MCP's `rebuild`, `document_open` and every tool that changes the document take `"mass": false`, which leaves volumes and areas out of the answer and doesn't work them out, and `mass_properties` gives them afterwards. Without it every answer is as before. See [MCP.md](MCP.md#leaving-out-volumes-and-areas) | Nothing. An app that shows the part first can leave them out and ask afterwards |
 | Smooth fillet corners | Nothing breaking in the format. A `fillet` can have `smooth_corners`. Documents without it load, save and build as before. In Rust, `FilletShape` has a new field `smooth_corners`, and `Op::FilletCurved` holds it, too | Give `smooth_corners: false` where a `FilletShape` is made |

@@ -218,6 +218,20 @@ under it, and those whose key no Part Studio's `step_sources` has any more throw
 (`EARLIER_LIMIT`) until it's called, and 0 keeps none. What's over a lower limit is let go of at once. It holds for documents
 and Part Studios opened later too.
 
+**Answers.** Booleans keep where free-form surfaces meet, so a later edit is quicker than the first. Three calls keep that for the
+next run of the same build:
+
+- `saved_answers(most: usize) -> Result<Vec<u8>, SavedError>` gives it as bytes, no more than `most`. If not all of it fits, what
+  took the longest for its size goes first, by `set_clock`'s time in a browser.
+- `offer_saved_answers(bytes: &[u8]) -> Result<usize, SavedError>` takes them in, before or after `document_open`, and says how many
+  answers there were. Damaged bytes, and those of another build or kind of machine, are refused as a whole. An answer is only used
+  where exactly the same is asked, so what's built is the same with them and without.
+- `answers_added() -> u64` counts what this run has worked out. While it's what it was at the last `saved_answers`, there's nothing new.
+
+There's one store for everything a run has had open, and nothing in it says which document an answer is from. So the bytes hold
+geometry of all of them: keep them in a cache of the app's own, and not in a file that's passed on.
+[KNOWN_LIMITS.md](KNOWN_LIMITS.md#documents) says how much time they save.
+
 ## Two ways of measuring
 
 A part with moved free-form faces, such as a hollowed loft, takes long to measure. `Session::set_measuring(way)` says how its

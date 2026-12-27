@@ -17,7 +17,7 @@
 //! 6. Classify each region against the other body and keep what the operation asks.
 //! 7. Assemble shells, separate non-manifold contacts, simplify and validate.
 
-mod again;
+pub mod again;
 pub mod classify;
 mod near_touch;
 pub mod roots;

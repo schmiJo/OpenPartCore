@@ -11,6 +11,7 @@
 pub mod blend;
 pub mod boolean;
 pub mod build;
+pub mod clock;
 pub mod curve;
 pub mod delete;
 pub mod distance;

@@ -5,23 +5,36 @@
 //! the slowest part of all that, and it goes by nothing but the two surfaces and where it looks. So an old answer is the
 //! same as a new one, to the last bit, as long as everything it goes by is the same to the last bit. That's what is compared
 //! here, all of it and not just a hash of it.
+//!
+//! All of it can be taken as bytes, for the next run of the program to start with: see `take` and `offer`.
 
 use super::roots::Contact;
 use super::ssi::SsiCurve;
+use crate::clock;
 use crate::curve::{Curve, SampledCurve};
 use crate::hash::HashMap;
 use crate::math::*;
 use crate::patch::Patch;
-use crate::saved::{curve_bits_with, frame_bits, surface_bits_with, Ways};
+use crate::saved::{curve_bits_with, frame_bits, surface_bits_with, SavedError, Ways};
 use crate::spline::Spline;
+use crate::streams::{pack, unpack, Reader, Writer, TARGET};
 use crate::surface::{Chart, Surface};
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-/// How many bytes each of the three tables below may take. A browser gives a page 4 GB at most and never takes any back.
-const MOST: usize = if cfg!(target_pointer_width = "32") { 8 << 20 } else { 32 << 20 };
+/// How many bytes each of the three tables below may take: the patches and curves, the curves found, and the contacts. A
+/// browser gives a page 4 GB at most and never takes any back.
+const MOST: [usize; 3] = if cfg!(target_pointer_width = "32") { [12 << 20, 8 << 20, 4 << 20] } else { [48 << 20, 32 << 20, 16 << 20] };
 
 type Key = Box<[u64]>;
+
+/// An answer, with where in its key the numbers of patches and curves are, and how many milliseconds it took, if that's known.
+struct Answer<T> {
+    what: T,
+    inner: Vec<u32>,
+    ms: Option<f64>,
+}
 
 /// Answers by all that they go by. When those since the last clearing out take half of what there's room for, those from before
 /// it go, except for the ones that were asked for again since.
@@ -63,6 +76,12 @@ impl<V: Clone> Answers<V> {
     }
 }
 
+impl<T> Answers<Arc<Answer<T>>> {
+    fn all(&self) -> impl Iterator<Item = (&[u64], &Answer<T>)> {
+        self.recent.iter().chain(&self.before).map(|(k, v)| (&k[..], &*v.0))
+    }
+}
+
 /// A table that all threads share, made when it's first wanted.
 struct Shared<V>(Mutex<Option<Answers<V>>>);
 
@@ -76,9 +95,12 @@ impl<V: Clone> Shared<V> {
     }
 }
 
-static PATCHES: Shared<u64> = Shared::new();
-static TRACED: Shared<Arc<Traced>> = Shared::new();
-static CONTACTS: Shared<Contact> = Shared::new();
+/// The number of each patch and each long curve, by all that makes it.
+static PIECES: Shared<Arc<Answer<u64>>> = Shared::new();
+static TRACED: Shared<Arc<Answer<Traced>>> = Shared::new();
+static CONTACTS: Shared<Arc<Answer<Contact>>> = Shared::new();
+/// How many answers have been worked out and kept.
+static ADDED: AtomicU64 = AtomicU64::new(0);
 
 /// The curves that were found, without the two surfaces they run along, and what was asked about the faces on the way.
 struct Traced {
@@ -93,25 +115,82 @@ struct Found {
     range: (f64, f64),
 }
 
-/// A number that patches only share if they're the same to the last bit. Each rebuild makes its patches anew. One that was let
-/// go of is never given again.
-fn number(patch: &Patch) -> u64 {
+impl Traced {
+    fn bytes(&self) -> usize {
+        self.asked.len() * size_of::<(Vec3, bool)>() + self.curves.iter().map(|f| size_of::<Found>() + (f.points.len() + f.tangents.len()) * 24).sum::<usize>()
+    }
+}
+
+fn contact_bytes(c: &Contact) -> usize {
+    if let Contact::Roots(list) = c { list.len() * 8 } else { 0 }
+}
+
+/// A number that patches and curves only share if they're the same to the last bit. One that was let go of is never given again.
+fn number_of(words: Vec<u64>, inner: Vec<u32>) -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
-    *patch.number.get_or_init(|| {
-        let mut key = Vec::new();
-        patch.what_makes_it(&mut key);
-        PATCHES.with(|all| {
-            all.get(&key, MOST).unwrap_or_else(|| {
+    PIECES.with(|all| {
+        all.get(&words, MOST[0]).map_or_else(
+            || {
                 let n = NEXT.fetch_add(1, Ordering::Relaxed);
-                all.put(key.into(), n, 0, MOST);
+                let bytes = size_of::<Answer<u64>>() + inner.len() * 4;
+                all.put(words.into(), Arc::new(Answer { what: n, inner, ms: None }), bytes, MOST[0]);
                 n
-            })
-        })
+            },
+            |had| had.what,
+        )
     })
 }
 
-/// What everything else in a spline or a patch follows from is enough to compare.
-const WAYS: Ways = Ways { spline: Spline::what_makes_it, patch: |patch, out| out.push(number(patch)) };
+/// A patch's number. Each rebuild makes its patches anew, and each is only looked up once.
+fn number(patch: &Patch) -> u64 {
+    *patch.number.get_or_init(|| {
+        let mut words = Vec::new();
+        patch.what_makes_it(&mut words);
+        number_of(words, Vec::new())
+    })
+}
+
+/// A key being put together. What everything else in a spline or a patch follows from is enough to compare.
+struct Making {
+    words: Vec<u64>,
+    /// Where among them the numbers of patches and curves are.
+    inner: Vec<u32>,
+}
+
+/// Among a curve's bits, that what follows is its number. The kinds of curves are told apart by smaller ones.
+const NUMBERED: u64 = 9;
+
+impl Making {
+    fn new(words: Vec<u64>) -> Making {
+        Making { words, inner: Vec::new() }
+    }
+
+    fn with(&mut self, put: impl FnOnce(&mut Vec<u64>, &Ways)) {
+        let inner = RefCell::new(std::mem::take(&mut self.inner));
+        let patch = |patch: &Patch, out: &mut Vec<u64>| {
+            inner.borrow_mut().push(out.len() as u32);
+            out.push(number(patch));
+        };
+        put(&mut self.words, &Ways { spline: &Spline::what_makes_it, patch: &patch });
+        self.inner = inner.into_inner();
+    }
+
+    fn surface(&mut self, s: &Surface) {
+        self.with(|out, ways| surface_bits_with(s, out, ways));
+    }
+
+    /// A long curve goes by a number, as one edge is held against many faces, and its points would be in the key of each.
+    fn curve(&mut self, c: &Curve) {
+        if !matches!(c, Curve::Sampled(_) | Curve::Spline(_)) {
+            return self.with(|out, ways| curve_bits_with(c, out, ways));
+        }
+        let mut own = Making::new(Vec::new());
+        own.with(|out, ways| curve_bits_with(c, out, ways));
+        self.words.push(NUMBERED);
+        self.inner.push(self.words.len() as u32);
+        self.words.push(number_of(own.words, own.inner));
+    }
+}
 
 /// `ssi::contour`, or what it found before.
 ///
@@ -120,22 +199,23 @@ const WAYS: Ways = Ways { spline: Spline::what_makes_it, patch: |patch, out| out
 /// so they're also the ones it would ask about.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn contour(a: &Surface, chart: &Chart, lo: Vec2, hi: Vec2, b: &Surface, region: &Aabb, relevant: &dyn Fn(Vec3) -> bool) -> crate::error::Result<Vec<SsiCurve>> {
-    let mut key = vec![crate::measuring::now() as u64];
-    surface_bits_with(a, &mut key, &WAYS);
-    surface_bits_with(b, &mut key, &WAYS);
-    key.extend([chart.u0, chart.v0, lo.x, lo.y, hi.x, hi.y].map(f64::to_bits));
-    key.extend(frame_bits(&chart.frame));
-    key.extend([region.min, region.max].into_iter().flat_map(|p| [p.x, p.y, p.z]).map(f64::to_bits));
-    if let Some(before) = TRACED.with(|all| all.get(&key, MOST)) {
-        if before.asked.iter().all(|&(p, said)| relevant(p) == said) {
+    let mut key = Making::new(vec![crate::measuring::now() as u64]);
+    key.surface(a);
+    key.surface(b);
+    key.words.extend([chart.u0, chart.v0, lo.x, lo.y, hi.x, hi.y].map(f64::to_bits));
+    key.words.extend(frame_bits(&chart.frame));
+    key.words.extend([region.min, region.max].into_iter().flat_map(|p| [p.x, p.y, p.z]).map(f64::to_bits));
+    if let Some(before) = TRACED.with(|all| all.get(&key.words, MOST[1])) {
+        if before.what.asked.iter().all(|&(p, said)| relevant(p) == said) {
             let curve = |f: &Found| {
                 let along = SampledCurve::new(f.points.clone(), f.tangents.clone(), (a.clone(), b.clone()));
                 SsiCurve { curve: Curve::Sampled(Arc::new(along)), closed: f.closed, t0: f.range.0, t1: f.range.1 }
             };
-            return Ok(before.curves.iter().map(curve).collect());
+            return Ok(before.what.curves.iter().map(curve).collect());
         }
     }
-    let asked = std::cell::RefCell::new(Vec::new());
+    let start = clock::now();
+    let asked = RefCell::new(Vec::new());
     let curves = super::ssi::contour(a, chart, lo, hi, b, region, &|p| {
         let said = relevant(p);
         asked.borrow_mut().push((p, said));
@@ -146,9 +226,10 @@ pub(super) fn contour(a: &Surface, chart: &Chart, lo: Vec2, hi: Vec2, b: &Surfac
         _ => None,
     };
     if let Some(found) = curves.iter().map(found).collect::<Option<Vec<Found>>>() {
-        let asked = asked.into_inner();
-        let bytes = asked.len() * size_of::<(Vec3, bool)>() + found.iter().map(|f| size_of::<Found>() + (f.points.len() + f.tangents.len()) * 24).sum::<usize>();
-        TRACED.with(|all| all.put(key.into(), Arc::new(Traced { asked, curves: found }), bytes, MOST));
+        let what = Traced { asked: asked.into_inner(), curves: found };
+        let bytes = what.bytes();
+        keep(&TRACED, key.words, Answer { what, inner: key.inner, ms: clock::since(start) }, bytes, MOST[1]);
+        ADDED.fetch_add(1, Ordering::Relaxed);
     }
     Ok(curves)
 }
@@ -159,16 +240,281 @@ pub(super) fn contact(curve: &Curve, (t0, t1): (f64, f64), surface: &Surface, to
     if !matches!(surface, Surface::Free { .. }) {
         return find();
     }
-    let mut key = vec![crate::measuring::now() as u64, how as u64, t0.to_bits(), t1.to_bits(), tol.to_bits()];
-    surface_bits_with(surface, &mut key, &WAYS);
-    curve_bits_with(curve, &mut key, &WAYS);
-    if let Some(before) = CONTACTS.with(|all| all.get(&key, MOST)) {
-        return before;
+    let mut key = Making::new(vec![crate::measuring::now() as u64, how as u64, t0.to_bits(), t1.to_bits(), tol.to_bits()]);
+    key.surface(surface);
+    key.curve(curve);
+    if let Some(before) = CONTACTS.with(|all| all.get(&key.words, MOST[2])) {
+        return before.what.clone();
     }
+    let start = clock::now();
     let found = find();
-    let bytes = if let Contact::Roots(list) = &found { list.len() * 8 } else { 0 };
-    CONTACTS.with(|all| all.put(key.into(), found.clone(), bytes, MOST));
+    let bytes = contact_bytes(&found);
+    keep(&CONTACTS, key.words, Answer { what: found.clone(), inner: key.inner, ms: clock::since(start) }, bytes, MOST[2]);
+    ADDED.fetch_add(1, Ordering::Relaxed);
     found
+}
+
+fn keep<T>(table: &Shared<Arc<Answer<T>>>, words: Vec<u64>, answer: Answer<T>, bytes: usize, most: usize) {
+    let bytes = bytes + size_of::<Answer<T>>() + answer.inner.len() * 4;
+    table.with(|all| all.put(words.into(), Arc::new(answer), bytes, most));
+}
+
+// ----- As bytes -----
+
+const MAGIC: &[u8; 8] = b"csAGAIN\n";
+/// Raised when the layout of the bytes changes. How answers are worked out is covered by the build's name.
+const VERSION: u32 = 1;
+const OWN: usize = 16;
+
+/// How many answers this run of the program has worked out and kept so far, whatever document they were for. As long as it's
+/// the number it was at the last `take`, another would bring nothing new.
+pub fn added() -> u64 {
+    ADDED.load(Ordering::Relaxed)
+}
+
+/// An answer that could be written: how long it took, about how many bytes it takes without its pieces, and its key.
+struct Candidate<'a> {
+    ms: f64,
+    bytes: usize,
+    key: &'a [u64],
+    inner: &'a [u32],
+    what: What<'a>,
+}
+
+enum What<'a> {
+    Traced(&'a Traced),
+    Contact(&'a Contact),
+}
+
+/// No more than this many bytes for a whole number that's a count or a place in a list.
+const WHOLE: usize = 5;
+
+fn key_size(key: &[u64], inner: &[u32]) -> usize {
+    key.len() * 8 + (2 + inner.len() * 2) * WHOLE
+}
+
+fn put_key(w: &mut Writer, key: &[u64], inner: &[u32], places: &HashMap<u64, usize>) {
+    w.int(inner.len());
+    for &at in inner {
+        w.int(at as usize);
+        w.int(places[&key[at as usize]]);
+    }
+    w.int(key.len());
+    let mut next = inner.iter().peekable();
+    for (at, word) in key.iter().enumerate() {
+        // The numbers are only good in this run.
+        if next.next_if(|n| **n as usize == at).is_none() {
+            w.float(f64::from_bits(*word));
+        }
+    }
+}
+
+/// What's kept as bytes, at most `most` of them, for `offer` to another run of the same `build`. If not all of it fits, what
+/// took the longest for its size goes first. It's of every document that was open in this run, as nothing here says which.
+pub fn take(build: &str, most: usize) -> Vec<u8> {
+    PIECES.with(|pieces| TRACED.with(|traced| CONTACTS.with(|contacts| written(build, most, pieces, traced, contacts))))
+}
+
+fn written(build: &str, most: usize, pieces: &Answers<Arc<Answer<u64>>>, traced: &Answers<Arc<Answer<Traced>>>, contacts: &Answers<Arc<Answer<Contact>>>) -> Vec<u8> {
+    let known: HashMap<u64, (&[u64], &[u32])> = pieces.all().map(|(key, a)| (a.what, (key, &a.inner[..]))).collect();
+    let mut all: Vec<Candidate> = Vec::new();
+    for (key, a) in traced.all() {
+        let floats = a.what.asked.len() * 3 + a.what.curves.iter().map(|c| (c.points.len() + c.tangents.len()) * 3 + 2).sum::<usize>();
+        let whole = 1 + a.what.asked.len() + 1 + a.what.curves.len() * 3;
+        // Without a clock, these are known to take far longer than contacts.
+        all.push(Candidate { ms: a.ms.unwrap_or(10.0), bytes: key_size(key, &a.inner) + 8 + floats * 8 + whole * WHOLE, key, inner: &a.inner, what: What::Traced(&a.what) });
+    }
+    for (key, a) in contacts.all() {
+        all.push(Candidate { ms: a.ms.unwrap_or(0.1), bytes: key_size(key, &a.inner) + 8 + 2 * WHOLE + contact_bytes(&a.what), key, inner: &a.inner, what: What::Contact(&a.what) });
+    }
+    // Ties go by the keys, so that the order is never up to the tables.
+    all.sort_by(|a, b| (b.ms / b.bytes as f64).total_cmp(&(a.ms / a.bytes as f64)).then_with(|| a.key.cmp(b.key)));
+
+    let mut sum = OWN + crate::streams::TAIL + (build.len() * 2 + 4) * WHOLE;
+    let mut used: std::collections::BTreeSet<u64> = Default::default();
+    let mut chosen = Vec::new();
+    for c in all {
+        // The pieces it needs that aren't in yet, and theirs. One that was let go of takes the answer with it.
+        let mut needed: Vec<u64> = c.inner.iter().map(|&at| c.key[at as usize]).collect();
+        let (mut bytes, mut at) = (c.bytes, 0);
+        let whole = loop {
+            let Some(&n) = needed.get(at) else { break true };
+            at += 1;
+            if used.contains(&n) || needed[..at - 1].contains(&n) {
+                continue;
+            }
+            let Some((key, inner)) = known.get(&n) else { break false };
+            bytes += key_size(key, inner);
+            needed.extend(inner.iter().map(|&i| key[i as usize]));
+        };
+        if whole && sum + bytes <= most {
+            sum += bytes;
+            used.extend(needed);
+            chosen.push(c);
+        }
+    }
+
+    let mut w = Writer::default();
+    w.text(build);
+    // A curve gets its number after the patches it runs on, unless those were let go of in between and numbered again, so
+    // they're put in an order in which each comes after what it's made of.
+    let mut places: HashMap<u64, usize> = HashMap::default();
+    let (first, then): (Vec<u64>, Vec<u64>) = used.iter().partition(|n| known[n].1.is_empty());
+    w.int(first.len() + then.len());
+    for n in first.into_iter().chain(then) {
+        let (key, inner) = known[&n];
+        put_key(&mut w, key, inner, &places);
+        places.insert(n, places.len());
+    }
+    w.int(chosen.len());
+    // The best come last, as what's offered last is let go of last.
+    for c in chosen.iter().rev() {
+        put_key(&mut w, c.key, c.inner, &places);
+        w.float(c.ms);
+        match c.what {
+            What::Traced(t) => {
+                w.int(0);
+                w.int(t.asked.len());
+                for (p, said) in &t.asked {
+                    w.vec3(*p);
+                    w.int(*said as usize);
+                }
+                w.int(t.curves.len());
+                for f in &t.curves {
+                    w.vecs(&f.points);
+                    w.vecs(&f.tangents);
+                    w.int(f.closed as usize);
+                    w.float(f.range.0);
+                    w.float(f.range.1);
+                }
+            }
+            What::Contact(Contact::Roots(list)) => {
+                w.int(1);
+                w.list(list);
+            }
+            What::Contact(Contact::OnSurface) => w.int(2),
+        }
+    }
+    let mut own = Vec::with_capacity(OWN);
+    own.extend_from_slice(MAGIC);
+    [VERSION, TARGET].iter().for_each(|x| own.extend_from_slice(&x.to_le_bytes()));
+    pack(&own, &w, &[])
+}
+
+/// One piece or answer as it was read, whose key still has places in the list of pieces where numbers go.
+struct ReadKey {
+    words: Vec<u64>,
+    inner: Vec<u32>,
+}
+
+enum ReadWhat {
+    Traced(Traced),
+    Contact(Contact),
+}
+
+/// What's in the bytes, of which nothing has been taken in yet.
+fn read(bytes: &[u8], build: &str) -> Result<Contents, SavedError> {
+    if !MAGIC.starts_with(&bytes[..bytes.len().min(MAGIC.len())]) {
+        return Err(SavedError::Damaged);
+    }
+    let word = |at: usize| bytes.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).ok_or(SavedError::CutOff);
+    let found = word(8)?;
+    if found != VERSION {
+        return Err(SavedError::Version { found, wanted: VERSION });
+    }
+    if word(12)? != TARGET {
+        return Err(SavedError::Target);
+    }
+    let (mut r, words) = unpack(bytes, OWN)?;
+    if r.text().ok_or(SavedError::Damaged)? != build {
+        return Err(SavedError::Build);
+    }
+    contents(&mut r).filter(|_| words.is_empty()).ok_or(SavedError::Damaged)
+}
+
+/// Takes in what `take` gave another run of the same `build`, before or after a document is opened, and says how many answers
+/// that was. Bytes that are damaged, or from another build or kind of machine, are refused, and then nothing of them is taken.
+pub fn offer(bytes: &[u8], build: &str) -> Result<usize, SavedError> {
+    let (pieces, answers) = read(bytes, build)?;
+
+    let mut numbers: Vec<u64> = Vec::with_capacity(pieces.len());
+    for mut p in pieces {
+        p.inner.iter().for_each(|&at| p.words[at as usize] = numbers[p.words[at as usize] as usize]);
+        numbers.push(number_of(p.words, p.inner));
+    }
+    let count = answers.len();
+    for (mut key, ms, what) in answers {
+        key.inner.iter().for_each(|&at| key.words[at as usize] = numbers[key.words[at as usize] as usize]);
+        match what {
+            ReadWhat::Traced(what) => {
+                let bytes = what.bytes();
+                keep(&TRACED, key.words, Answer { what, inner: key.inner, ms: Some(ms) }, bytes, MOST[1]);
+            }
+            ReadWhat::Contact(what) => {
+                let bytes = contact_bytes(&what);
+                keep(&CONTACTS, key.words, Answer { what, inner: key.inner, ms: Some(ms) }, bytes, MOST[2]);
+            }
+        }
+    }
+    Ok(count)
+}
+
+fn read_key(r: &mut Reader, pieces: usize) -> Option<ReadKey> {
+    let n = r.count()?;
+    let mut inner: Vec<(usize, usize)> = Vec::with_capacity(n);
+    for _ in 0..n {
+        let (at, piece) = (r.int()?, r.int()?);
+        if piece >= pieces || inner.last().is_some_and(|l| l.0 >= at) {
+            return None;
+        }
+        inner.push((at, piece));
+    }
+    let n = r.int()?;
+    let mut words = Vec::new();
+    let mut next = inner.iter().peekable();
+    for at in 0..n {
+        words.push(match next.next_if(|i| i.0 == at) {
+            Some(i) => i.1 as u64,
+            None => r.float()?.to_bits(),
+        });
+    }
+    next.next().is_none().then(|| ReadKey { words, inner: inner.iter().map(|i| i.0 as u32).collect() })
+}
+
+type Contents = (Vec<ReadKey>, Vec<(ReadKey, f64, ReadWhat)>);
+
+fn contents(r: &mut Reader) -> Option<Contents> {
+    let yes = |n: usize| (n < 2).then_some(n == 1);
+    let mut pieces = Vec::new();
+    for k in 0..r.count()? {
+        pieces.push(read_key(r, k)?);
+    }
+    let mut answers = Vec::new();
+    for _ in 0..r.count()? {
+        let key = read_key(r, pieces.len())?;
+        let ms = r.float()?;
+        let what = match r.int()? {
+            0 => {
+                let mut t = Traced { asked: Vec::new(), curves: Vec::new() };
+                for _ in 0..r.count()? {
+                    t.asked.push((r.vec3()?, yes(r.int()?)?));
+                }
+                for _ in 0..r.count()? {
+                    let (points, tangents) = (r.vecs()?, r.vecs()?);
+                    if points.len() != tangents.len() {
+                        return None;
+                    }
+                    t.curves.push(Found { points, tangents, closed: yes(r.int()?)?, range: (r.float()?, r.float()?) });
+                }
+                ReadWhat::Traced(t)
+            }
+            1 => ReadWhat::Contact(Contact::Roots(r.list()?)),
+            2 => ReadWhat::Contact(Contact::OnSurface),
+            _ => return None,
+        };
+        answers.push((key, ms, what));
+    }
+    r.at_end().then_some((pieces, answers))
 }
 
 #[cfg(test)]
@@ -263,7 +609,7 @@ mod tests {
         assert!(truly > 0);
         TRACED.with(|all| {
             let key = all.recent.iter().find(|(k, _)| k.contains(&(if let Surface::Free { patch, .. } = &a { number(patch) } else { 0 }))).unwrap().0.clone();
-            all.put(key, Arc::new(Traced { asked: vec![(Vec3::ZERO, true)], curves: Vec::new() }), 0, MOST);
+            all.put(key, Arc::new(Answer { what: Traced { asked: vec![(Vec3::ZERO, true)], curves: Vec::new() }, inner: Vec::new(), ms: None }), 0, MOST[1]);
         });
         assert_eq!(find(true), 0);
         assert_eq!(find(false), truly);
@@ -284,5 +630,68 @@ mod tests {
         // What's too big to keep isn't.
         all.put(Box::new([5000]), 1, most, most);
         assert_eq!(all.get(&[5000], most), None);
+    }
+
+    /// Bytes with a traced curve in them, and where that curve meets a surface, which goes by the curve and so by a patch.
+    fn some_bytes(up: f64, most: usize) -> Vec<u8> {
+        let (a, b) = (bump(up), slanted());
+        let chart = Chart::default();
+        let region = Aabb { min: v3(0.0, 0.0, -5.0), max: v3(30.0, 30.0, 10.0) };
+        let found = contour(&a, &chart, v2(-1.0, -1.0), v2(31.0, 31.0), &b, &region, &|_| true).unwrap();
+        for c in &found {
+            let other = bump(up + 0.5);
+            contact(&c.curve, (c.t0, c.t1), &other, TOL, false, || curve_surface_contact(&c.curve, c.t0, c.t1, &other, TOL));
+        }
+        take("a build", most)
+    }
+
+    #[test]
+    fn answers_as_bytes_are_all_there_and_bytes_that_are_not_right_are_refused() {
+        let bytes = some_bytes(4.0, usize::MAX);
+        let (pieces, answers) = read(&bytes, "a build").unwrap();
+        assert!(pieces.iter().any(|p| !p.inner.is_empty()), "a curve that runs along a patch");
+        assert!(answers.iter().any(|a| matches!(a.2, ReadWhat::Traced(_))) && answers.iter().any(|a| matches!(a.2, ReadWhat::Contact(_))));
+        assert_eq!(offer(&bytes, "a build"), Ok(answers.len()));
+        assert_eq!(offer(&bytes, "another"), Err(SavedError::Build));
+        for cut in (0..bytes.len()).step_by(bytes.len() / 200 + 1).chain([0, 7, 8, 15, 16, 40]) {
+            assert!(offer(&bytes[..cut], "a build").is_err(), "cut off at {cut}");
+        }
+        for at in (0..64).chain((64..bytes.len()).step_by(bytes.len() / 300 + 1)) {
+            let mut bad = bytes.clone();
+            bad[at] ^= 1 << (at % 8);
+            assert!(offer(&bad, "a build").is_err(), "damaged at {at}");
+        }
+    }
+
+    #[test]
+    fn a_limit_in_bytes_is_kept_to() {
+        let all = some_bytes(5.0, usize::MAX);
+        let count = |b: &[u8]| read(b, "a build").unwrap().1.len();
+        let mut last = 0;
+        for part in [8, 4, 2] {
+            let some = some_bytes(5.0, all.len() / part);
+            assert!(some.len() <= all.len() / part);
+            assert!(count(&some) >= last);
+            last = count(&some);
+        }
+        assert!(last > 0);
+        assert_eq!(count(&some_bytes(5.0, 0)), 0);
+    }
+
+    /// What goes first is what took longest for its size, and an answer whose patch was let go of is left out.
+    #[test]
+    fn the_answers_that_took_longest_go_first() {
+        let (mut pieces, mut contacts) = (Answers::new(), Answers::new());
+        let most = 1 << 20;
+        pieces.put(Box::new([77]), Arc::new(Answer { what: 5, inner: Vec::new(), ms: None }), 0, most);
+        for k in 0..100u64 {
+            let which = if k == 50 { 6 } else { 5 };
+            contacts.put(Box::new([k, which]), Arc::new(Answer { what: Contact::Roots(vec![k as f64]), inner: vec![1], ms: Some(k as f64) }), 8, most);
+        }
+        let kept = |most: usize| -> Vec<u64> { read(&written("b", most, &pieces, &Answers::new(), &contacts), "b").unwrap().1.iter().map(|a| a.0.words[0]).collect() };
+        assert_eq!(kept(usize::MAX), (0..100).filter(|k| *k != 50).collect::<Vec<u64>>());
+        let some = kept(1000);
+        assert!(some.len() > 5 && some.len() < 50);
+        assert_eq!(some, (100 - some.len() as u64..100).collect::<Vec<u64>>());
     }
 }
