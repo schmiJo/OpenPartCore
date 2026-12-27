@@ -508,11 +508,24 @@ impl<'a> Looker<'a> {
     /// The one edge a selection picks.
     fn one_edge(&self, query: &EdgeSelect, what: &str) -> Result<(&Arc<Body>, usize)> {
         let body = self.whole(what)?;
-        let picked = select_edges(query, body, self.env)?;
+        let picked = self.doc.placing_edges(query, body, self.all, self.env)?;
         match picked.as_slice() {
             [one] => Ok((body, *one)),
             many => Err(bad(format!("that edge selection picks {} edges, and {what} takes one", many.len()))),
         }
+    }
+
+    /// The one edge a selection picks, for what goes by its line or its axis alone. A query counts a round edge's two halves as
+    /// one, and either says the same.
+    fn one_line(&self, query: &EdgeSelect, what: &str) -> Result<(&Arc<Body>, usize)> {
+        if query.is_asking() {
+            let body = self.whole(what)?;
+            let picked = self.doc.placing_edges(query, body, self.all, self.env)?;
+            if joined_pieces(body, &picked).is_some() {
+                return Ok((body, picked[0]));
+            }
+        }
+        self.one_edge(query, what)
     }
 
     /// Where a placement puts things: where its numbers say, or following a face or a plane.
@@ -571,7 +584,7 @@ impl<'a> Looker<'a> {
         match r {
             LineRef::Given { point, direction } => Ok((self.at(point)?, self.direction(direction, "a line's direction")?)),
             LineRef::Edge(query) => {
-                let (body, e) = self.one_edge(query, "a line")?;
+                let (body, e) = self.one_line(query, "a line")?;
                 let edge = &body.edges[e];
                 let (a, b) = (body.vertices[edge.v0], body.vertices[edge.v1]);
                 if !matches!(edge.curve, Curve::Line { .. }) {
@@ -602,7 +615,7 @@ impl<'a> Looker<'a> {
                 surface.axis().ok_or_else(|| bad(format!("the face {} is {}, which has no axis", key.text(), surface_kind(surface))))
             }
             LineRef::AxisOfEdge(query) => {
-                let (body, e) = self.one_edge(query, "an axis")?;
+                let (body, e) = self.one_line(query, "an axis")?;
                 let edge = &body.edges[e];
                 match &edge.curve {
                     Curve::Circle { frame, .. } | Curve::Ellipse { frame, .. } => Ok((frame.origin, frame.z)),
@@ -929,6 +942,9 @@ pub fn read_line_ref(v: &Value) -> Result<LineRef> {
     if let Some(edge) = v.get("edge") {
         known_keys(v, &["edge"])?;
         return Ok(LineRef::Edge(read_edge_select(edge)?));
+    }
+    if v.get("query").is_some() {
+        return read_edge_select(v).map(LineRef::Edge);
     }
     read_edge_select(v).map(LineRef::Edge).map_err(|_| bad(LINE_FORMS.into()))
 }

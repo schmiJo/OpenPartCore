@@ -53,8 +53,11 @@ mod hole;
 mod hole_tables;
 mod imprint;
 mod keys;
+mod look_up;
+mod measure;
 mod picks;
 mod planes;
+mod query;
 pub mod sha256;
 #[doc(hidden)]
 pub mod trace;
@@ -91,6 +94,10 @@ pub use coreshape::gear::{GearBody, GearShape, GearSizes};
 pub use gear::{GearCallout, GearRim, GearSpec, Hand};
 pub use keys::{face_keys, find_faces, find_one, FaceKey};
 pub use picks::{edge_picks, vertex_picks};
+pub use look_up::{edge_length, Match, QueryFault};
+use look_up::{fault_of, forget_fault, Answers, Finder};
+pub use measure::{shown_areas, Facets};
+pub use query::{curve_word, edge_ask_value, edge_query_value, face_ask_value, face_query_value, read_edge_ask, read_edge_query, read_face_ask, read_face_query, surface_word, Ask, EdgeQuery, FaceQuery};
 
 /// The file format's name and the version this code writes.
 pub const FORMAT: &str = "coreshape-document";
@@ -673,10 +680,12 @@ pub enum EdgeSelect {
     Any(Vec<EdgeSelect>),
     /// Edges matching all of these.
     Both(Vec<EdgeSelect>),
+    /// Whatever a query finds, looked up at every rebuild. See `EdgeQuery`.
+    Query(Box<Ask<EdgeQuery>>),
 }
 
 impl EdgeSelect {
-    fn matches(&self, body: &Body, e: usize, uses: &[Vec<(usize, usize, usize, bool)>], env: &Env, keys: &Keys) -> Result<bool> {
+    fn matches(&self, body: &Body, e: usize, uses: &[Vec<(usize, usize, usize, bool)>], env: &Env, keys: &Keys, answers: &Answers) -> Result<bool> {
         let touches = |r: &FaceRef| uses[e].iter().any(|u| body.faces[u.0].tag == r.tag());
         let at = |p: &Point3| -> Result<Vec3> { Ok(v3(num(&p[0], env)?, num(&p[1], env)?, num(&p[2], env)?)) };
         Ok(match self {
@@ -736,7 +745,7 @@ impl EdgeSelect {
             EdgeSelect::Radius(r) => body.edge_is_arc_of_radius(e, num(r, env)?),
             EdgeSelect::Any(list) => {
                 for q in list {
-                    if q.matches(body, e, uses, env, keys)? {
+                    if q.matches(body, e, uses, env, keys, answers)? {
                         return Ok(true);
                     }
                 }
@@ -744,12 +753,13 @@ impl EdgeSelect {
             }
             EdgeSelect::Both(list) => {
                 for q in list {
-                    if !q.matches(body, e, uses, env, keys)? {
+                    if !q.matches(body, e, uses, env, keys, answers)? {
                         return Ok(false);
                     }
                 }
                 true
             }
+            EdgeSelect::Query(ask) => answers.has(ask, e)?,
         })
     }
 
@@ -776,6 +786,7 @@ impl EdgeSelect {
                     q.references(out);
                 }
             }
+            EdgeSelect::Query(ask) => ask.query.references(out),
             _ => {}
         }
     }
@@ -786,7 +797,7 @@ impl EdgeSelect {
         match self {
             EdgeSelect::Between(..) | EdgeSelect::OnFace(_) | EdgeSelect::OnFaceKey(_) | EdgeSelect::BetweenKeys(..) | EdgeSelect::Chain { .. } | EdgeSelect::Near { .. } => true,
             EdgeSelect::Both(list) => list.iter().any(EdgeSelect::is_pick),
-            EdgeSelect::All | EdgeSelect::InBox { .. } | EdgeSelect::Parallel(_) | EdgeSelect::Radius(_) | EdgeSelect::Any(_) => false,
+            EdgeSelect::All | EdgeSelect::InBox { .. } | EdgeSelect::Parallel(_) | EdgeSelect::Radius(_) | EdgeSelect::Any(_) | EdgeSelect::Query(_) => false,
         }
     }
 
@@ -821,6 +832,7 @@ impl EdgeSelect {
                     q.collect_exprs(out);
                 }
             }
+            EdgeSelect::Query(ask) => ask.query.collect_exprs(out),
             _ => {}
         }
     }
@@ -1130,6 +1142,10 @@ pub enum Op {
     /// how each corner is made, and a radius and a k-factor for each bend. In a file it's the plain feature with more
     /// fields. Without any, it's the plain feature.
     SheetWith { op: Box<Op>, with: SheetChoices },
+    /// One of the features that take a list of faces to work on, with a query in its place, looked up at every rebuild. The
+    /// list in `op` is empty. In a file it's the plain feature with `{"faces": F}` where the list goes. See
+    /// `Op::asking_faces`, which makes one.
+    WithFaces { op: Box<Op>, faces: Box<Ask<FaceQuery>> },
     /// Holes at points of a sketch or a plane, cut from the parts it acts on: see `HoleSpec` for what each is like, and
     /// `HoleEnd` for how deep. Each goes in against the sketch's normal, or along it with `opposite`, and starts where
     /// its axis first meets the parts, or at the sketch's plane with `from_sketch`. Its faces are named for its hole:
@@ -1413,10 +1429,10 @@ impl Op {
         Op::Chamfer { edges, distance: distance.into(), propagate: true }
     }
 
-    /// The feature itself, without the choices a sheet metal one may have beside it.
+    /// The feature itself, without the choices a sheet metal one may have beside it, or the query in place of its faces.
     pub fn plain(&self) -> &Op {
         match self {
-            Op::SheetWith { op, .. } => op.plain(),
+            Op::SheetWith { op, .. } | Op::WithFaces { op, .. } => op.plain(),
             other => other,
         }
     }
@@ -1431,7 +1447,7 @@ impl Op {
 
     pub fn kind(&self) -> &'static str {
         match self.plain() {
-            Op::SheetWith { .. } => unreachable!("its plain feature"),
+            Op::SheetWith { .. } | Op::WithFaces { .. } => unreachable!("its plain feature"),
             Op::Sketch { .. } => "sketch",
             Op::ConstrainedSketch { .. } => "constrained_sketch",
             Op::Extrude { .. } => "extrude",
@@ -1490,7 +1506,7 @@ impl Op {
     /// What this places things by: placements that follow a face or a plane, and the planes, points and lines it names.
     fn geo(&self) -> Vec<Geo<'_>> {
         let following = |p: &Placement| p.on_face.is_some() || p.on_plane.is_some();
-        match self {
+        match self.plain() {
             Op::Sketch { plane, .. } | Op::ConstrainedSketch { plane, .. } | Op::Solid { at: plane, .. } if following(plane) => vec![Geo::Place(plane)],
             Op::Transform { motion: Motion::Frames { from, to }, .. } => [from, to].into_iter().filter(|p| following(p)).map(Geo::Place).collect(),
             Op::Plane { def, flip } => vec![Geo::Def(def, *flip)],
@@ -1542,20 +1558,20 @@ impl Op {
 
     /// Whether a feature with no list of bodies acts on sheets as well as solids. The rest only ever reach solids unless told.
     fn takes_sheets(&self) -> bool {
-        matches!(self, Op::Transform { .. } | Op::Thicken { .. } | Op::CopyFaces { .. } | Op::Sew { .. } | Op::Trim { .. } | Op::Split { .. } | Op::ExtendSheet { .. } | Op::MutualTrim { .. })
+        matches!(self.plain(), Op::Transform { .. } | Op::Thicken { .. } | Op::CopyFaces { .. } | Op::Sew { .. } | Op::Trim { .. } | Op::Split { .. } | Op::ExtendSheet { .. } | Op::MutualTrim { .. })
             || self.picks_faces_or_edges()
     }
 
     /// Whether this works on the faces or edges it picks, which are on sheets as well as solids. If any of them are on a solid,
     /// those on sheets are left out unless the feature names the sheet.
     fn picks_faces_or_edges(&self) -> bool {
-        matches!(self, Op::DeleteFace { .. } | Op::RemoveFaces { .. } | Op::Fillet { .. } | Op::FilletRadii { .. } | Op::Chamfer { .. } | Op::Draft { .. })
+        matches!(self.plain(), Op::DeleteFace { .. } | Op::RemoveFaces { .. } | Op::Fillet { .. } | Op::FilletRadii { .. } | Op::Chamfer { .. } | Op::Draft { .. })
     }
 
     /// Whether this uses a sketch's open curves: to make a surface from, or as a sweep's path.
     fn uses_open_curves_of(&self, id: FeatureId) -> bool {
         self.surface_from() == Some(id)
-            || matches!(self, Op::Extrude { sketch: Some(sketch), regions, thin: Some(_), .. } | Op::Revolve { sketch, regions, thin: Some(_), .. } if *sketch == id && regions.is_empty())
+            || matches!(self.plain(), Op::Extrude { sketch: Some(sketch), regions, thin: Some(_), .. } | Op::Revolve { sketch, regions, thin: Some(_), .. } if *sketch == id && regions.is_empty())
             || matches!(self, Op::Sweep { sketch, regions, thin: Some(_), .. } if *sketch == id && regions.is_empty())
             || matches!(self, Op::Loft { sections, thin: Some(_), .. } if sections.iter().any(|s| s.sketch == id && s.region.is_none()))
             || matches!(self, Op::Loft { sections, mode: Mode::Surface, .. } if sections.iter().any(|s| s.sketch == id && s.region.is_none()))
@@ -1567,7 +1583,7 @@ impl Op {
 
     /// The sketch this makes a surface from, whose open curves it can use.
     fn surface_from(&self) -> Option<FeatureId> {
-        match self {
+        match self.plain() {
             Op::Extrude { sketch: Some(sketch), mode: Mode::Surface, .. } | Op::Revolve { sketch, mode: Mode::Surface, .. } => Some(*sketch),
             _ => None,
         }
@@ -1575,7 +1591,7 @@ impl Op {
 
     fn label(&self) -> &'static str {
         match self.plain() {
-            Op::SheetWith { .. } => unreachable!("its plain feature"),
+            Op::SheetWith { .. } | Op::WithFaces { .. } => unreachable!("its plain feature"),
             Op::Sketch { .. } | Op::ConstrainedSketch { .. } => "Sketch",
             Op::Extrude { .. } => "Extrude",
             Op::Revolve { .. } => "Revolve",
@@ -1623,6 +1639,9 @@ impl Op {
     pub fn references(&self) -> Vec<FeatureId> {
         let mut out = Vec::new();
         self.choices().references(&mut out);
+        if let Some(ask) = self.asked_faces() {
+            ask.query.references(&mut out);
+        }
         match self.plain() {
             Op::Extrude { sketch, regions, faces, end, .. } => {
                 out.extend(*sketch);
@@ -1870,6 +1889,11 @@ impl Op {
                 with.exprs(&mut out);
                 return out;
             }
+            Op::WithFaces { op, faces } => {
+                out.extend(op.exprs());
+                faces.query.collect_exprs(&mut out);
+                return out;
+            }
             Op::FilletRadii { sets } => {
                 for set in sets {
                     set.edges.collect_exprs(&mut out);
@@ -1965,6 +1989,8 @@ pub struct Step {
     pub notes: Vec<String>,
     /// If it failed over a sketch, its own or one it uses, what in that sketch is at fault.
     pub faults: Vec<SketchFault>,
+    /// What a query found, if the feature failed because that was nothing or not as many as it says.
+    pub query_fault: Option<Arc<QueryFault>>,
 }
 
 /// The outcome of a rebuild.
@@ -2271,7 +2297,7 @@ fn read_projection(from: &Value) -> Result<ProjectFrom> {
 }
 
 /// A sketch with each projected entity put where the parts now put it, seen along the sketch's normal from `frame`.
-fn placed_sketch(sketch: &coreshape_sketch::Sketch, frame: &Frame, all: &[Held], env: &Env) -> Result<coreshape_sketch::Sketch> {
+fn placed_sketch(doc: &Document, sketch: &coreshape_sketch::Sketch, frame: &Frame, all: &[Held], env: &Env) -> Result<coreshape_sketch::Sketch> {
     let mut out = sketch.clone();
     let mut everything: Option<Arc<Body>> = None;
     for e in sketch.projected() {
@@ -2288,7 +2314,7 @@ fn placed_sketch(sketch: &coreshape_sketch::Sketch, frame: &Frame, all: &[Held],
                     everything = whole_of(all);
                 }
                 let body = everything.as_ref().ok_or_else(|| fail("there's no part before the sketch".into()))?;
-                let edges = select_edges(&query, body, env).map_err(|why| fail(why.to_string()))?;
+                let edges = doc.placing_edges(&query, body, all, env).map_err(|why| fail(why.to_string()))?;
                 let one = match edges.as_slice() {
                     [one] => body.edges[*one].clone(),
                     several => joined_pieces(body, several)
@@ -3257,7 +3283,7 @@ pub struct Document {
     deleted: Vec<(FeatureId, Cached)>,
     /// Why features failed, each by its step's key and those of all the bodies there were, so that a failure that took long
     /// isn't worked out again until something it could depend on changes.
-    failures: HashMap<FeatureId, (u64, String, Vec<SketchFault>)>,
+    failures: HashMap<FeatureId, (u64, String, Vec<SketchFault>, Option<Arc<QueryFault>>)>,
     /// The bodies side by side, as the last rebuild left them.
     whole: Whole,
     /// Saved imports the next rebuild can take in place of reading a file.
@@ -3411,7 +3437,7 @@ impl Document {
     pub fn sketch_in_context(&mut self, sketch: &coreshape_sketch::Sketch, plane: &Placement, position: usize) -> Result<coreshape_sketch::Sketch> {
         let (env, held) = self.context_at(position)?;
         let frame = Looker::new(self, &env, &held).placement(plane)?;
-        placed_sketch(sketch, &frame, &held, &env)
+        placed_sketch(self, sketch, &frame, &held, &env)
     }
 
     /// What there is at a position in the history: the parameters, and the parts the features before it make.
@@ -3967,7 +3993,7 @@ impl Document {
             Err(e) => {
                 let why = e.to_string();
                 for f in &self.features {
-                    steps.push(Step { id: f.id, name: f.name.clone(), kind: f.op.kind(), state: StepState::Blocked, notes: Vec::new(), faults: Vec::new() });
+                    steps.push(Step { id: f.id, name: f.name.clone(), kind: f.op.kind(), state: StepState::Blocked, notes: Vec::new(), faults: Vec::new(), query_fault: None });
                 }
                 if let Some(first) = steps.first_mut() {
                     first.state = StepState::Failed(why);
@@ -3985,7 +4011,14 @@ impl Document {
         for i in 0..n {
             let feature = self.features[i].clone();
             let kind = feature.op.kind();
-            let step = |state: StepState| Step { id: feature.id, name: feature.name.clone(), kind, state, notes: Vec::new(), faults: Vec::new() };
+            forget_fault();
+            let step = |state: StepState| {
+                let query_fault = match &state {
+                    StepState::Failed(why) => fault_of(why),
+                    _ => None,
+                };
+                Step { id: feature.id, name: feature.name.clone(), kind, state, notes: Vec::new(), faults: Vec::new(), query_fault }
+            };
             if i >= last {
                 steps.push(step(StepState::RolledBack));
                 continue;
@@ -4017,6 +4050,10 @@ impl Document {
                 }
             };
             let own_hash = hash_text(7, &own);
+            // A query depends on which features made holes of a size, and the words of its refusal on a little more. The bodies'
+            // keys come from the holes' own and so change with them as well: this is so that a query needn't rely on that.
+            let (asked, said) = self.asked_about(&feature.op, &env);
+            own.push_str(&asked);
             // Following a face or a plane, or naming planes, points or lines, it depends on where they've got to, and nothing
             // else about what they're on.
             match self.resolved_refs(&feature.op, &env, &held) {
@@ -4030,7 +4067,7 @@ impl Document {
             // Geometry projected from parts depends on where those parts are now, and on nothing else about the bodies.
             if let Op::ConstrainedSketch { plane, sketch } = &feature.op {
                 if sketch.projected().next().is_some() {
-                    match Looker::new(self, &env, &held).placement(plane).and_then(|frame| placed_sketch(sketch, &frame, &held, &env)) {
+                    match Looker::new(self, &env, &held).placement(plane).and_then(|frame| placed_sketch(self, sketch, &frame, &held, &env)) {
                         Ok(placed) => {
                             for e in placed.projected() {
                                 own.push_str(&format!(" {:?}", e.geometry));
@@ -4082,12 +4119,12 @@ impl Document {
             // from their faces.
             let makes_its_own = |f: &FeatureId| self.feature(*f).is_some_and(|g| matches!(g.op.mode(), Some(Mode::NewBody | Mode::Surface)));
             // So does one made from faces or edges, which can be on any part.
-            let looks_around = matches!(&feature.op, Op::Extrude { end, faces, .. } if *end != ExtrudeEnd::Blind || !faces.is_empty())
+            let looks_around = matches!(feature.op.plain(), Op::Extrude { end, faces, .. } if *end != ExtrudeEnd::Blind || !faces.is_empty() || feature.op.asked_faces().is_some())
                 || matches!(&feature.op, Op::Sweep { path, .. } if path.looks_around())
                 || matches!(&feature.op, Op::Hole { end: HoleEnd::UpTo(_), .. } | Op::Hole { at: HoleAt::Cylinder { .. }, .. })
                 || matches!(&feature.op, Op::Split { tool: SplitTool::Face(_), .. })
                 || matches!(&feature.op, Op::ExtendSheet { .. });
-            let independent = match &feature.op {
+            let independent = match feature.op.plain() {
                 Op::Thicken { .. } => false,
                 _ if looks_around => false,
                 Op::Pattern { of, .. } | Op::Mirror { of, .. } => !of.is_empty() && of.iter().all(makes_its_own),
@@ -4179,10 +4216,11 @@ impl Document {
                 continue;
             }
             // What it says of why it failed can name any body, not only those that a result would depend on.
-            let failure_key = held.iter().fold(key, |sum, h| hash_text(sum ^ h.key.short, &h.id.text()));
-            if let Some((_, why, faults)) = self.failures.get(&feature.id).filter(|f| f.0 == failure_key) {
+            let failure_key = if said.is_empty() { key } else { hash_text(key, &said) };
+            let failure_key = held.iter().fold(failure_key, |sum, h| hash_text(sum ^ h.key.short, &h.id.text()));
+            if let Some((_, why, faults, query_fault)) = self.failures.get(&feature.id).filter(|f| f.0 == failure_key) {
                 failed = Some(i);
-                steps.push(Step { faults: faults.clone(), ..step(StepState::Failed(why.clone())) });
+                steps.push(Step { faults: faults.clone(), query_fault: query_fault.clone(), ..step(StepState::Failed(why.clone())) });
                 continue;
             }
             coreshape::progress::feature(Some(feature.id.0));
@@ -4236,7 +4274,7 @@ impl Document {
                     let failure = failure(e.to_string());
                     // An import can be offered what it needs by the next time.
                     if !matches!(feature.op.plain(), Op::ImportStep { .. } | Op::ImportStepParts { .. }) {
-                        self.failures.insert(feature.id, (failure_key, e.to_string(), failure.faults.clone()));
+                        self.failures.insert(feature.id, (failure_key, e.to_string(), failure.faults.clone(), failure.query_fault.clone()));
                     }
                     steps.push(failure);
                 }
@@ -4272,7 +4310,7 @@ impl Document {
         let sketched = |output: SketchOutput| RunResult { sketch: Some(output), ..RunResult::default() };
         let applied = |tools: Vec<Body>, mode: Mode| -> Result<RunResult> {
             if mode == Mode::Surface {
-                if matches!(feature.op, Op::Solid { .. } | Op::Thicken { .. } | Op::Gear { .. }) {
+                if matches!(feature.op.plain(), Op::Solid { .. } | Op::Thicken { .. } | Op::Gear { .. }) {
                     return Err(Error::InvalidInput(format!("the mode surface is for what sweeps a sketch, and a {} doesn't", feature.op.kind())));
                 }
                 return sheets(tools.iter().map(sides_of).collect::<Result<Vec<Body>>>()?);
@@ -4292,11 +4330,16 @@ impl Document {
             Ok(out.done(None))
         };
         let whole = || -> Option<Arc<Body>> { whole_of(all) };
+        // The faces a feature works on, by its list or its query.
+        let listed_faces = |everything: &Body, list: &[FaceKey]| match feature.op.asked_faces() {
+            Some(ask) => self.found_faces(ask, feature, everything, all, env),
+            None => keyed_faces(everything, list),
+        };
         let at_point = |p: &Point3| -> Result<Vec3> { Ok(v3(num(&p[0], env)?, num(&p[1], env)?, num(&p[2], env)?)) };
         let sketch_output = |id: &FeatureId| -> Result<SketchOutput> { self.sketch_output(*id) };
         let look = Looker::new(self, env, all);
         match feature.op.plain() {
-            Op::SheetWith { .. } => unreachable!("its plain feature"),
+            Op::SheetWith { .. } | Op::WithFaces { .. } => unreachable!("its plain feature"),
             Op::Sketch { plane, regions } => {
                 let list = resolve_regions(regions, env)?;
                 let open = resolve_open(regions, env)?;
@@ -4310,7 +4353,7 @@ impl Document {
                 let frame = look.placement(plane)?;
                 let placed;
                 let sketch = if sketch.projected().next().is_some() {
-                    placed = placed_sketch(sketch, &frame, all, env)?;
+                    placed = placed_sketch(self, sketch, &frame, all, env)?;
                     &placed
                 } else {
                     sketch
@@ -4358,7 +4401,7 @@ impl Document {
                 if sketches.is_empty() {
                     sketches.extend(*sketch);
                 }
-                if sketches.is_empty() && faces.is_empty() {
+                if sketches.is_empty() && faces.is_empty() && feature.op.asked_faces().is_none() {
                     return Err(Error::InvalidInput("an extrude needs a sketch, regions or faces".into()));
                 }
                 let surface = *mode == Mode::Surface;
@@ -4368,7 +4411,7 @@ impl Document {
                 if thin.is_some() && surface {
                     return Err(Error::InvalidInput("a thin extrude makes a wall with a thickness, and a surface has none".into()));
                 }
-                if thin.is_some() && !faces.is_empty() {
+                if thin.is_some() && (!faces.is_empty() || feature.op.asked_faces().is_some()) {
                     return Err(Error::InvalidInput("a thin wall follows a sketch's outlines and curves, and can't take a part's faces".into()));
                 }
                 let sides = thin.as_ref().map(|t| t.sides(env)).transpose()?;
@@ -4424,20 +4467,30 @@ impl Document {
                         }
                     }
                 }
-                if !faces.is_empty() {
+                if !faces.is_empty() || feature.op.asked_faces().is_some() {
                     if faces.len() > MAX_EXTRUDED_FACES {
                         return Err(Error::InvalidInput(format!("an extrude can take at most {MAX_EXTRUDED_FACES} faces")));
                     }
                     let everything = whole().ok_or_else(|| Error::InvalidInput("extruding faces needs a part to take them from".into()))?;
                     let uses = everything.edge_uses();
                     let mut taken = vec![false; everything.faces.len()];
-                    for (entry, key) in faces.iter().enumerate() {
-                        for f in keys::find_one(&everything, key)? {
+                    // A query is one entry, whatever it finds.
+                    let asked = feature.op.asked_faces();
+                    for (entry, key) in faces.iter().map(Some).chain(asked.map(|_| None)).enumerate() {
+                        let found = match (key, asked) {
+                            (Some(key), _) => keys::find_one(&everything, key)?,
+                            (None, Some(ask)) => self.found_faces(ask, feature, &everything, all, env)?,
+                            (None, None) => Vec::new(),
+                        };
+                        for f in found {
                             // A face two entries pick goes once, named for the first.
                             if std::mem::replace(&mut taken[f], true) {
                                 continue;
                             }
-                            let (frame, profile, coedges) = flat_face_profile(&everything, f).map_err(|e| Error::InvalidInput(format!("the face {} can't be extruded: {e}", key.text())))?;
+                            let (frame, profile, coedges) = flat_face_profile(&everything, f).map_err(|e| {
+                                let name = key.map_or_else(|| face_keys(&everything)[f].text(), FaceKey::text);
+                                Error::InvalidInput(format!("the face {name} can't be extruded: {e}"))
+                            })?;
                             let shifted = Frame { origin: frame.origin + frame.z * offset, ..frame };
                             for b in made_from(&profile, &shifted)? {
                                 let b = named_for_face(b, tag, entry as u32, everything.faces[f].tag, |id| {
@@ -4744,7 +4797,7 @@ impl Document {
                     }
                     SweepPath::Edges(query) => {
                         let body = everything()?;
-                        Some(select_edges(query, &body, env)?.into_iter().map(|e| PathPiece::of_edge(&body, e)).collect::<Result<_>>()?)
+                        Some(self.picked_edges(query, feature, &body, all, env)?.into_iter().map(|e| PathPiece::of_edge(&body, e)).collect::<Result<_>>()?)
                     }
                     SweepPath::Turning(_) => return Err(Error::InvalidInput("a sweep's profile can turn in one way, not two".into())),
                 };
@@ -4812,7 +4865,7 @@ impl Document {
             }
             Op::DeleteFace { faces } => {
                 let everything = whole().ok_or_else(|| Error::InvalidInput("deleting faces needs a body to work on".into()))?;
-                let picked = keyed_faces(&everything, faces)?;
+                let picked = listed_faces(&everything, faces)?;
                 let scope = &reached(feature, scope, all, &picked, |b| b.faces.len());
                 let mut out = Changes::default();
                 for (at, list) in by_body(all, scope, &picked, |b| b.faces.len()) {
@@ -4823,7 +4876,7 @@ impl Document {
             }
             Op::RemoveFaces { faces } => {
                 let everything = whole().ok_or_else(|| Error::InvalidInput("deleting faces needs a body to work on".into()))?;
-                let picked = keyed_faces(&everything, faces)?;
+                let picked = listed_faces(&everything, faces)?;
                 let scope = &reached(feature, scope, all, &picked, |b| b.faces.len());
                 let mut out = Changes::default();
                 for (at, list) in by_body(all, scope, &picked, |b| b.faces.len()) {
@@ -4833,7 +4886,7 @@ impl Document {
             }
             Op::ExtendSheet { edges, end } => {
                 let everything = whole().ok_or_else(|| Error::InvalidInput("extending needs a sheet to work on".into()))?;
-                let picked = select_edges(edges, &everything, env)?;
+                let picked = self.picked_edges(edges, feature, &everything, all, env)?;
                 let lists = by_body(all, scope, &picked, |b| b.edges.len());
                 let mut out = Changes::default();
                 for (at, list) in lists {
@@ -4902,7 +4955,7 @@ impl Document {
                 let everything = whole().ok_or_else(|| Error::InvalidInput("thickening needs a body to take faces from".into()))?;
                 let t = num(thickness, env)?;
                 let mut tools = Vec::new();
-                if faces.is_empty() && !feature.scope.is_empty() {
+                if faces.is_empty() && !feature.scope.is_empty() && feature.op.asked_faces().is_none() {
                     // The whole of each sheet it names.
                     for (_, body) in scope {
                         if !body.sheet {
@@ -4913,7 +4966,7 @@ impl Document {
                     }
                     return applied(tools, *mode);
                 }
-                let picked = keyed_faces(&everything, faces)?;
+                let picked = listed_faces(&everything, faces)?;
                 for (at, list) in by_body(all, scope, &picked, |b| b.faces.len()) {
                     tools.push(thicken(&scope[at].1, &list, t, tag)?);
                 }
@@ -4997,10 +5050,13 @@ impl Document {
             Op::Shell { open, thickness } => {
                 let t = num(thickness, env)?;
                 let everything = whole().ok_or_else(|| Error::InvalidInput("a shell needs a body to work on".into()))?;
-                if open.is_empty() {
+                if open.is_empty() && feature.op.asked_faces().is_none() {
                     return each("a shell", &|b| if b.sheet { Err(no_shell()) } else { shell(b, &[], t, tag) });
                 }
-                let picked = named_faces(&everything, open)?;
+                let picked = match feature.op.asked_faces() {
+                    Some(ask) => self.found_faces(ask, feature, &everything, all, env)?,
+                    None => named_faces(&everything, open)?,
+                };
                 only_on_sheets(all, &picked, |b| b.faces.len(), "a shell").map_err(|_| no_shell())?;
                 let mut out = Changes::default();
                 for (at, list) in by_body(all, scope, &picked, |b| b.faces.len()) {
@@ -5010,7 +5066,10 @@ impl Document {
             }
             Op::Draft { faces, neutral, degrees } => {
                 let everything = whole().ok_or_else(|| Error::InvalidInput("a draft needs a body to work on".into()))?;
-                let picked = named_faces(&everything, faces)?;
+                let picked = match feature.op.asked_faces() {
+                    Some(ask) => self.found_faces(ask, feature, &everything, all, env)?,
+                    None => named_faces(&everything, faces)?,
+                };
                 if picked.is_empty() {
                     return Err(Error::InvalidInput("a draft needs at least one face".into()));
                 }
@@ -5026,7 +5085,7 @@ impl Document {
             }
             Op::Fillet { edges, radius, propagate } => {
                 let everything = whole().ok_or_else(|| Error::InvalidInput("a fillet needs a body to work on".into()))?;
-                let picked = select_edges(edges, &everything, env)?;
+                let picked = self.picked_edges(edges, feature, &everything, all, env)?;
                 let scope = &reached(feature, scope, all, &picked, |b| b.edges.len());
                 let options = BlendOptions { propagate: *propagate };
                 let r = num(radius, env)?;
@@ -5048,7 +5107,7 @@ impl Document {
                 let everything = whole().ok_or_else(|| Error::InvalidInput("a fillet needs a body to work on".into()))?;
                 // Each body's edges from each set, with the set's radius.
                 let mut for_body: Vec<(usize, Vec<(Vec<usize>, coreshape::Radius)>)> = Vec::new();
-                let picks = sets.iter().map(|set| select_edges(&set.edges, &everything, env)).collect::<Result<Vec<_>>>()?;
+                let picks = sets.iter().map(|set| self.picked_edges(&set.edges, feature, &everything, all, env)).collect::<Result<Vec<_>>>()?;
                 let scope = &reached(feature, scope, all, &picks.concat(), |b| b.edges.len());
                 for (set, picked) in sets.iter().zip(picks) {
                     if picked.is_empty() {
@@ -5086,7 +5145,7 @@ impl Document {
             }
             Op::Chamfer { edges, distance, propagate } => {
                 let everything = whole().ok_or_else(|| Error::InvalidInput("a chamfer needs a body to work on".into()))?;
-                let picked = select_edges(edges, &everything, env)?;
+                let picked = self.picked_edges(edges, feature, &everything, all, env)?;
                 let scope = &reached(feature, scope, all, &picked, |b| b.edges.len());
                 let options = BlendOptions { propagate: *propagate };
                 let d = num(distance, env)?;
@@ -5195,7 +5254,7 @@ impl Document {
             }
             Op::CopyFaces { faces } => {
                 let everything = whole().ok_or_else(|| Error::InvalidInput("copying faces needs a body to take them from".into()))?;
-                let picked = keyed_faces(&everything, faces)?;
+                let picked = listed_faces(&everything, faces)?;
                 let mut made = Vec::new();
                 for (at, list) in by_body(all, scope, &picked, |b| b.faces.len()) {
                     let mut copy = sheet_from_faces(&scope[at].1, &list)?;
@@ -6126,7 +6185,34 @@ fn keyed_faces(body: &Body, keys: &[FaceKey]) -> Result<Vec<usize>> {
 }
 
 /// The edges of a body a selection picks out.
+///
+/// A query in it is looked up on this body alone. With only a body to go by, one that asks for a hole's size or a body's name is
+/// refused: `Document::select_edges_on` knows those.
 pub fn select_edges(query: &EdgeSelect, body: &Body, env: &Env) -> Result<Vec<usize>> {
+    if query.is_asking() {
+        return Finder::new(body, vec![(None, body)], None, env, None).select(query);
+    }
+    select_with(query, body, env, &Answers::default())
+}
+
+/// Refuses an edge picked by where two faces meet and what's at its ends, if by now that fits edges in several places.
+fn one_place(body: &Body, q: &EdgeSelect, found: &[usize], keys: &Keys) -> Result<()> {
+    let chains = keys.chains(body);
+    let mut which: Vec<usize> = found.iter().map(|&e| chains.of[e]).collect();
+    which.sort_unstable();
+    which.dedup();
+    if which.len() > 1 {
+        return Err(Error::InvalidInput(format!(
+            "{} was one edge, and it now fits {} edges, so which it meant can't be told: pick it again",
+            edge_select_value(q).to_text(),
+            which.len()
+        )));
+    }
+    Ok(())
+}
+
+/// The edges a selection picks, with what the queries in it found.
+fn select_with(query: &EdgeSelect, body: &Body, env: &Env, answers: &Answers) -> Result<Vec<usize>> {
     let uses = body.edge_uses();
     let keys = Keys::default();
     // A key made to pick one face that now fits several can't say which it meant.
@@ -6145,11 +6231,14 @@ pub fn select_edges(query: &EdgeSelect, body: &Body, env: &Env) -> Result<Vec<us
     for (i, q) in parts.iter().enumerate() {
         let mut found = Vec::new();
         for e in 0..body.edges.len() {
-            if q.matches(body, e, &uses, env, &keys)? {
+            if q.matches(body, e, &uses, env, &keys, answers)? {
                 found.push(e);
             }
         }
-        trace::record(body, trace::Kind::Edge, || edge_select_value(q).to_text(), &found);
+        // What a query finds is meant to change with the model, so it isn't a pick to follow.
+        if !q.is_asking() {
+            trace::record(body, trace::Kind::Edge, || edge_select_value(q).to_text(), &found);
+        }
         if found.is_empty() && parts.len() > 1 && q.is_pick() {
             return Err(Error::InvalidInput(format!(
                 "number {} of the {} edges picked no longer exists in the model, and leaving it out would change what this does without saying: pick it again, or take it off the list",
@@ -6159,17 +6248,7 @@ pub fn select_edges(query: &EdgeSelect, body: &Body, env: &Env) -> Result<Vec<us
         }
         // Two places where the same faces meet, told apart by where they end, are one place each.
         if let EdgeSelect::Chain { .. } = q {
-            let chains = keys.chains(body);
-            let mut which: Vec<usize> = found.iter().map(|&e| chains.of[e]).collect();
-            which.sort_unstable();
-            which.dedup();
-            if which.len() > 1 {
-                return Err(Error::InvalidInput(format!(
-                    "{} was one edge, and it now fits {} edges, so which it meant can't be told: pick it again",
-                    edge_select_value(q).to_text(),
-                    which.len()
-                )));
-            }
+            one_place(body, q, &found, &keys)?;
         }
         list.extend(found);
     }
@@ -6776,6 +6855,7 @@ pub fn edge_select_value(e: &EdgeSelect) -> Value {
         EdgeSelect::Radius(r) => Value::obj(vec![("radius", expr_value(r))]),
         EdgeSelect::Any(list) => Value::obj(vec![("any", Value::Arr(list.iter().map(edge_select_value).collect()))]),
         EdgeSelect::Both(list) => Value::obj(vec![("both", Value::Arr(list.iter().map(edge_select_value).collect()))]),
+        EdgeSelect::Query(ask) => edge_ask_value(ask),
     }
 }
 
@@ -6784,7 +6864,10 @@ pub fn read_edge_select(v: &Value) -> Result<EdgeSelect> {
     if v.as_str() == Some("all") {
         return Ok(EdgeSelect::All);
     }
-    let names = "\"all\", {\"between\": [a, b]}, {\"on_face\": a}, {\"near\": [x, y, z], \"tolerance\": d}, {\"in_box\": [min, max]}, {\"parallel\": [x, y, z]}, {\"radius\": r}, {\"any\": [...]} or {\"both\": [...]}";
+    let names = "\"all\", {\"between\": [a, b]}, {\"on_face\": a}, {\"near\": [x, y, z], \"tolerance\": d}, {\"in_box\": [min, max]}, {\"parallel\": [x, y, z]}, {\"radius\": r}, {\"any\": [...]}, {\"both\": [...]} or {\"query\": q, \"count\": [least, most]}";
+    if v.get("query").is_some() {
+        return Ok(EdgeSelect::Query(Box::new(read_edge_ask(v)?)));
+    }
     let list_of = |items: &Value| -> Result<Vec<EdgeSelect>> {
         items
             .as_array()
@@ -6927,6 +7010,18 @@ pub fn op_value(op: &Op) -> Value {
                 Value::Obj(items)
             }
             other => other,
+        },
+        Op::WithFaces { op, faces } => match (op_value(op), op.faces_field()) {
+            (Value::Obj(mut items), Some(field)) => {
+                let ask = face_ask_value(faces);
+                match items.iter_mut().find(|(k, _)| k == field) {
+                    Some((_, list)) => *list = ask,
+                    // After its type, where an extrude's list goes when it isn't empty.
+                    None => items.insert(1, (field.to_string(), ask)),
+                }
+                Value::Obj(items)
+            }
+            (other, _) => other,
         },
         Op::Sketch { plane, regions } => Value::obj(vec![
             ("type", Value::str("sketch")),
@@ -7543,17 +7638,34 @@ fn read_sketch_id(v: &Value) -> Result<FeatureId> {
 
 /// Reads a feature's operation from JSON. `extra` lists fields owned by the caller.
 pub fn read_op(v: &Value, extra: &[&str]) -> Result<Op> {
+    // A query stands where the list of faces goes, and is read apart from the rest.
+    if let Value::Obj(items) = v {
+        let field = match v.get("type").and_then(Value::as_str) {
+            Some("shell") => "open",
+            Some("draft" | "delete_face" | "thicken" | "copy_faces" | "extrude" | "convert") => "faces",
+            _ => "",
+        };
+        if let Some(ask) = v.get(field).filter(|a| matches!(a, Value::Obj(_))) {
+            let rest = Value::Obj(items.iter().filter(|(k, _)| k != field).cloned().collect());
+            return read_listed_op(&rest, extra, true)?.asking_faces(read_face_ask(ask)?);
+        }
+    }
+    read_listed_op(v, extra, false)
+}
+
+/// Reads a feature whose faces are a list, or are `asked` for by a query that's been taken out.
+fn read_listed_op(v: &Value, extra: &[&str], asked: bool) -> Result<Op> {
     // A sheet metal feature's choices are fields of its own, read apart from its plain ones.
     let choices = sheet_choices::fields_of(v.get("type").and_then(Value::as_str).unwrap_or(""));
     if !choices.is_empty() {
         let with = SheetChoices::read(v)?;
-        let op = read_plain_op(v, &[extra, choices].concat())?;
+        let op = read_plain_op(v, &[extra, choices].concat(), asked)?;
         return Ok(if with.is_empty() { op } else { Op::SheetWith { op: Box::new(op), with } });
     }
-    read_plain_op(v, extra)
+    read_plain_op(v, extra, asked)
 }
 
-fn read_plain_op(v: &Value, extra: &[&str]) -> Result<Op> {
+fn read_plain_op(v: &Value, extra: &[&str], asked: bool) -> Result<Op> {
     let with = |own: &[&str]| -> Result<()> {
         let mut all: Vec<&str> = own.to_vec();
         all.extend_from_slice(extra);
@@ -7599,7 +7711,7 @@ fn read_plain_op(v: &Value, extra: &[&str]) -> Result<Op> {
             let sketch = match (named, regions.first()) {
                 (Some(id), _) => Some(id),
                 (None, Some(first)) => Some(first.sketch),
-                (None, None) if !faces.is_empty() => None,
+                (None, None) if !faces.is_empty() || asked => None,
                 (None, None) => return Err(Error::InvalidInput("an extrude needs a \"sketch\", \"regions\" or \"faces\"".into())),
             };
             let end = read_extrude_end(v)?;

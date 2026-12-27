@@ -1054,6 +1054,15 @@ are no faster than before. 400 holes: 0.44 s at once, 7.9 s one by one, and 19.7
 - Coordinates beyond 10 km are refused, because tolerances stop meaning anything there.
 - A sketch can make at most 4000 regions, and a region can have at most 999 holes before names stop
   being unique. Constrained sketches name faces by entity, so they have no such limit.
+- **A query goes by lengths and areas of halves.** `length`, `longest`, `shortest`, `largest` and `smallest` go by what `edges_list` and `faces_list` show,
+  and those show a whole rim or a whole round face in two halves. So an M3 hole's rim, 10.68 round, is found by `{"length": 5.3407}`, and of a rim and a straight
+  edge that's longer than half of it, `longest` is the straight one.
+- **A query's `most` for faces goes by centers from facets.** For a face that isn't flat they're good to about a hundredth of its size, so round faces
+  equally high can miss being a tie by more than 0.0001 mm. Flat faces square to the direction are exact. Each part is measured by itself, and `faces_list` without `body` measures them all together,
+  where a round or free-form face's center and area can be slightly different.
+- **A query in a drawing or another tool that has only a body** can't ask for a `hole` by size or a `body` by name, and is refused saying so.
+- **A plane at a point of a curve** (`curve_point`) takes one edge as the kernel has it, so a query that finds a whole rim is refused there, as a pick of one is.
+- **A step whose query places it** (an axis, a plane or a projected edge) looks it up again at every rebuild, even if nothing has changed, as it does its other references.
 
 ## Numerics
 

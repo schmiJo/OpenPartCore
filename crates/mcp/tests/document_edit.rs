@@ -357,6 +357,26 @@ fn a_bad_sketch_says_what_is_wrong_as_data() {
 }
 
 #[test]
+fn queries_go_by_labels_and_say_what_they_found() {
+    let chamfer = |count: &str| {
+        vec![
+            v(r#"{"tool": "feature_add", "as": "box", "args": {"feature": {"type": "solid", "shape": "box", "dx": 9, "dy": 9, "dz": 9, "at": {"origin": [0, 100, 0]}, "mode": "new_body"}}}"#),
+            v(&format!(r#"{{"tool": "feature_add", "args": {{"feature": {{"type": "chamfer", "distance": 1, "edges": {{"query": {{"both": [{{"made_by": "$box"}}, {{"on": {{"face": "f$box:end"}}}}, {{"body": "f$box"}}]}}, "count": {count}}}}}}}}}"#)),
+        ]
+    };
+    let mut s = start();
+    let before = state(&mut s);
+    let e = edit(&mut s, chamfer("[5, 6]"), false).unwrap_err();
+    assert_eq!((e.get("step").unwrap().as_f64(), e.get("feature").unwrap().as_f64()), (Some(1.0), Some(8.0)), "{e:?}");
+    let fault = e.get("query_fault").unwrap();
+    assert_eq!((fault.get("found").unwrap().as_f64(), fault.get("expected").unwrap().to_text()), (Some(4.0), "[5,6]".to_string()));
+    assert_eq!(state(&mut s), before);
+    let done = edit(&mut s, chamfer("[4, 4]"), false).unwrap();
+    assert!(done.get("failed").is_none(), "{done:?}");
+    assert!(s.document().save_text().contains("\"made_by\": 7"));
+}
+
+#[test]
 fn bends_can_be_edited_in_a_series() {
     let chain = r#"{"feature": {"type": "constrained_sketch", "sketch": {"format": "coreshape-sketch", "version": 1, "entities": [
         {"id": 1, "type": "line", "start": [0, 0], "end": [30, 0]}, {"id": 2, "type": "line", "start": [30, 0], "end": [30, 20]}], "constraints": [{"id": 1, "type": "coincident", "a": "1.end", "b": "2.start"}]}}}"#;

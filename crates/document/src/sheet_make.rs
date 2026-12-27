@@ -605,12 +605,17 @@ impl Document {
                 picked.push((entry as u32, f));
             }
         }
+        if let Some(ask) = feature.op.asked_faces() {
+            picked.extend(self.found_faces(ask, feature, &everything, all, env)?.into_iter().map(|f| (0, f)));
+        }
         if picked.is_empty() {
             return Err(Error::InvalidInput("turning a part into sheet metal needs the faces to keep".into()));
         }
-        let edges = match bend_edges {
-            Some(e) => select_edges(e, &everything, env)?,
-            None => Vec::new(),
+        // A query for them looks on the part the faces are on, which is told below.
+        let asking = bend_edges.as_ref().filter(|e| e.is_asking());
+        let mut edges = match bend_edges {
+            Some(e) if asking.is_none() => select_edges(e, &everything, env)?,
+            _ => Vec::new(),
         };
         let list: Vec<usize> = picked.iter().map(|p| p.1).collect();
         let on = by_body(all, scope, &list, |b| b.faces.len());
@@ -618,6 +623,9 @@ impl Document {
             return Err(Error::InvalidInput("the faces to keep are on several parts, and one part is turned into sheet metal at a time".into()));
         };
         let (id, body) = &scope[*at];
+        if let Some(e) = asking {
+            edges = self.picked_edges_on(e, *id, &everything, all, env)?;
+        }
         // Its own places for its faces and edges.
         let before = all.iter().take_while(|h| h.id != *id);
         let (first_face, first_edge) = before.fold((0, 0), |(f, e), h| (f + h.body.faces.len(), e + h.body.edges.len()));
@@ -641,10 +649,10 @@ impl Document {
         let own = feature.op.choices();
         own.check_bends(1)?;
         let everything = whole_of(all).ok_or_else(|| Error::InvalidInput("a join needs sheet metal walls to join".into()))?;
-        let mut picked = select_edges(edges, &everything, env)?;
+        let mut picked = self.picked_edges(edges, feature, &everything, all, env)?;
         // In the order they're listed, if they're a list.
         if let EdgeSelect::Any(list) = edges {
-            let order: Vec<Vec<usize>> = list.iter().map(|e| select_edges(e, &everything, env)).collect::<Result<_>>()?;
+            let order: Vec<Vec<usize>> = list.iter().map(|e| self.picked_edges(e, feature, &everything, all, env)).collect::<Result<_>>()?;
             picked.sort_by_key(|e| order.iter().position(|l| l.contains(e)));
         }
         let [e0, e1] = picked.as_slice() else {

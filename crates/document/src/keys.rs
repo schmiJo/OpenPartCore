@@ -523,6 +523,11 @@ impl Keys {
         self.chains.get_or_init(|| Chains::of(body, self.pieces(body)))
     }
 
+    /// Each piece's faces: one face, or a round one's two halves.
+    pub(crate) fn pieces_of(&self, body: &Body) -> &[Vec<usize>] {
+        &self.pieces(body).faces
+    }
+
     /// Chains in order of where they are, in the coordinates of the surface of the first face `along` picks.
     pub(crate) fn order_chains(&self, body: &Body, along: &FaceKey, list: &[usize]) -> Vec<usize> {
         let Some(f) = (0..body.faces.len()).find(|&f| self.matches(body, f, along)) else { return list.to_vec() };

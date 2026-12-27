@@ -13,7 +13,7 @@ use coreshape_document::SketchFault;
 
 pub(super) const TOOLS: &[(&str, &str, &str, &str)] = &[(
     "document_edit",
-    "Makes several changes to the document in order, then rebuilds once: all of them or none. Each step is a tool that changes the document and its arguments, as for calling it: parameter_set, parameter_remove, feature_add, feature_edit, feature_rename, feature_suppress, feature_delete, feature_move, app_set or bend_edit. Steps are counted from 0. A feature_add step can have \"as\", a label, and later steps then name the feature by it: \"$box\" is its id, and \"f$box:end\" and \"f$box.2\" its face and body. If a step is refused, or a feature fails that was built before or is new, nothing is changed: a new feature that fails is refused here, where feature_add keeps it. One that wasn't built before, as it failed or came after one that did, may fail still, and the answer says why. The error is {\"step\": 3, \"feature\": 8, \"error\": \"...\"}, without \"step\" where it can't be told which one did it, and with \"faults\" for what's wrong in a sketch. On success it gives what one change gives, and \"added\", the id of each feature added and its step.",
+    "Makes several changes to the document in order, then rebuilds once: all of them or none. Each step is a tool that changes the document and its arguments, as for calling it: parameter_set, parameter_remove, feature_add, feature_edit, feature_rename, feature_suppress, feature_delete, feature_move, app_set or bend_edit. Steps are counted from 0. A feature_add step can have \"as\", a label, and later steps then name the feature by it: \"$box\" is its id, and \"f$box:end\" and \"f$box.2\" its face and body. If a step is refused, or a feature fails that was built before or is new, nothing is changed: a new feature that fails is refused here, where feature_add keeps it. One that wasn't built before, as it failed or came after one that did, may fail still, and the answer says why. The error is {\"step\": 3, \"feature\": 8, \"error\": \"...\"}, without \"step\" where it can't be told which one did it, with \"faults\" for what's wrong in a sketch and \"query_fault\" for what a query found. On success it gives what one change gives, and \"added\", the id of each feature added and its step.",
     r#"{"steps": {"type": "array", "minItems": 1, "items": {"type": "object", "properties": {"tool": {"type": "string"}, "args": {"type": "object"}, "as": {"type": "string", "description": "For feature_add: a label for the new feature, a letter and then letters, digits and _."}}, "required": ["tool"]}, "description": "Like [{\"tool\": \"parameter_set\", \"args\": {\"name\": \"w\", \"value\": 12}}, {\"tool\": \"feature_add\", \"args\": {\"feature\": {...}}, \"as\": \"box\"}, {\"tool\": \"feature_rename\", \"args\": {\"id\": \"$box\", \"name\": \"Base\"}}]."}, "keep_failed": {"type": "boolean", "description": "Keep the changes even if a feature fails that was built before or is new. A refused step still undoes them all."}}"#,
     r#"["steps"]"#,
 )];
@@ -52,11 +52,13 @@ struct Refused {
     feature: Option<FeatureId>,
     error: String,
     faults: Vec<SketchFault>,
+    /// What a query found, if that's why a feature fails.
+    query_fault: Option<Value>,
 }
 
 impl Refused {
     fn at(step: usize, error: String) -> Refused {
-        Refused { step: Some(step), feature: None, error, faults: Vec::new() }
+        Refused { step: Some(step), feature: None, error, faults: Vec::new(), query_fault: None }
     }
 
     fn to_json(&self) -> Value {
@@ -67,6 +69,7 @@ impl Refused {
         if !self.faults.is_empty() {
             items.push(("faults", faults_value(&self.faults)));
         }
+        items.extend(self.query_fault.clone().map(|q| ("query_fault", q)));
         Value::obj(items)
     }
 }
@@ -322,7 +325,7 @@ impl Session {
             return None;
         }
         let error = format!("f{} ({}): {why}", step.id.0, step.name);
-        Some(Refused { step: self.step_behind(step.id, why, before, edits, telling), feature: Some(step.id), error, faults: step.faults.clone() })
+        Some(Refused { step: self.step_behind(step.id, why, before, edits, telling), feature: Some(step.id), error, faults: step.faults.clone(), query_fault: step.query_fault.as_ref().map(|q| q.to_json()) })
     }
 
     /// The step from which on a feature fails like this: with only those before it made, it doesn't. `None` if that can't be

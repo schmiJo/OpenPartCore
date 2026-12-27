@@ -328,6 +328,44 @@ impl HoleSize {
     }
 }
 
+/// A size, for telling whether a hole has the one a query asks for.
+pub(crate) struct Named {
+    /// What the tables call it, whatever its thread: `M6`, `1/4 in`, `1/4-18 NPT`.
+    pub name: String,
+    /// Its thread at the usual pitch, and whether the size as it's written says so, as `1/4-28` does and `1/4` doesn't.
+    thread: String,
+    says_thread: bool,
+}
+
+impl Named {
+    /// Whether a hole of size `other` has this one. An inch size that says a thread asks for that one, and one that doesn't for
+    /// either.
+    pub(crate) fn covers(&self, other: &Named) -> bool {
+        self.name == other.name && (!self.says_thread || self.thread == other.thread)
+    }
+}
+
+impl HoleSize {
+    /// The size as the tables have it, or nothing for an empty one.
+    pub(crate) fn named(&self, env: &Env) -> Result<Option<Named>> {
+        let Some(found) = self.find(env)? else { return Ok(None) };
+        let base = found.name.trim_end_matches(" in").to_string();
+        let says_thread = match self {
+            HoleSize::Named(text) => {
+                let text = text.trim().to_ascii_uppercase();
+                !found.pipe && text != base && text != base.replace(' ', "-")
+            }
+            HoleSize::Metric(_) => false,
+        };
+        Ok(Some(Named { thread: found.thread(None)?.words, name: found.name, says_thread }))
+    }
+}
+
+/// Whether a face is a hole's bore: its wall at its own diameter, under any counterbore or countersink.
+pub(crate) fn is_bore(slot: u32) -> bool {
+    (SLOT_HOLE_BASE..gear::SLOT_GEAR_BASE).contains(&slot) && (slot - SLOT_HOLE_BASE) % HOLE_PARTS == HoleFace::Bore.part()
+}
+
 /// What a hole is like. A `size` such as "M6" fills in the dimensions not given, from the tables below; without one,
 /// `diameter` and a counterbore's or countersink's dimensions have to be given.
 #[derive(Clone, Debug, PartialEq)]

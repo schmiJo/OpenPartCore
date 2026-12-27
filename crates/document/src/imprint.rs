@@ -169,7 +169,7 @@ impl Document {
         let (env, held) = self.context_at(position)?;
         let look = Looker::new(self, &env, &held);
         let frame = look.placement(plane)?;
-        let placed = placed_sketch(sketch, &frame, &held, &env)?;
+        let placed = placed_sketch(self, sketch, &frame, &held, &env)?;
         let edges = face_edges(plane, &frame, &look, true)?;
         placed.arrangement_on(&edges.edges).map_err(|e| unsolved(e, None))
     }

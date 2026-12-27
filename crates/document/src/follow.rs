@@ -348,6 +348,10 @@ pub fn as_clicked(doc: &Document) -> Result<(Document, usize)> {
 
 fn clicked_edges(value: &mut Value, body: &Body, env: &Env, picks: &[EdgeSelect]) -> bool {
     let Ok(query) = read_edge_select(value) else { return false };
+    // Nobody clicks a question, and its answer isn't what it says.
+    if query.is_asking() {
+        return false;
+    }
     let Ok(found) = select_edges(&query, body, env) else { return false };
     let mut list: Vec<EdgeSelect> = Vec::new();
     for e in found {
