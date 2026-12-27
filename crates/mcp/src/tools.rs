@@ -103,6 +103,7 @@ const TOOLS: &[(&str, &str, &str, &str)] = &[
     ("app_set", "Keeps data for an app with a feature, or with the document if no id is given. It's stored as it is and changes nothing in the model, so it's for things like where a dimension's label sits.", r#"{"id": {"type": "integer"}, "app": {"description": "Anything. Leave it out to clear what's there."}}"#, "[]"),
     ("faces_list", "The solid's faces with their stable names, surface type, area, center and outward normal, and the axis of a round one, a cylinder's with the direction holes on it count degrees from, zero. One name can cover several faces, such as a pattern's copies. The area is exact for the surfaces plane, cylinder, cone, sphere and torus, and approximate, up to about 1% off, for any other. Each face's key is its own, and an edge selection takes a key wherever it takes a face name.", r#"{"body": {"type": "string", "description": "One body, like f3 or f3.2. bodies_list gives the names. Leave it out for all of them."}}"#, "[]"),
     ("edges_list", "The solid's edges with their stable names, curve type, length and ends, a selection for each, ready to use in a fillet or chamfer, and each end named as an extrude's up_to_vertex takes it.", r#"{"body": {"type": "string", "description": "One body, like f3 or f3.2. bodies_list gives the names. Leave it out for all of them."}}"#, "[]"),
+    ("find", "Looks up edges or faces by what they are, to try out a query before a feature keeps it. A feature takes {\"query\": Q, \"count\": [least, most]} wherever it takes an edge selection, and {\"faces\": F, \"count\": ...} in place of its list of faces, and looks it up again at every rebuild. Examples: {\"edges\": {\"both\": [{\"on\": {\"hole\": \"M3\"}}, {\"on\": {\"face\": \"f6:end\"}}]}} for the rims M3 holes have on one face, {\"faces\": {\"most\": [0, 0, 1], \"of\": {\"facing\": [0, 0, 1]}}} for the topmost face that faces up. most goes by an edge's lowest point along the direction, so {\"most\": [0, 0, 1], \"of\": \"all\"} gives the edges that lie at the top, and an upright edge that only reaches the top isn't among them; for faces it goes by the center in faces_list. largest and smallest go by the area in faces_list. A round rim or face listed in two halves counts as one. Every word is in format_guide, under Queries. Gives a list, [] if nothing fits: each edge's select or face's key, its name, body, and midpoint or center.", r#"{"edges": {"description": "A query for edges."}, "faces": {"description": "A query for faces, in place of edges."}, "count": {"type": "array", "items": {"type": "integer"}, "description": "The fewest and the most it may find, as in [4, 4]. Another number is an error that says what was found."}, "before": {"type": "integer", "description": "A feature's id: looks at the model as that feature finds it. Leave it out for the model as it is now."}}"#, "[]"),
     ("export", "Exports the solid. STEP and the native format can come back as text; STL needs a path. Paths are under the server's root folder.", r##"{"body": {"type": "string", "description": "One body, like f3 or f3.2. bodies_list gives the names. Leave it out for all of them."}, "format": {"type": "string", "enum": ["step", "stl", "coreshape"]}, "part_colors": {"type": "object", "description": "A color for each part named, {\"f20\": \"#c04020\"}, by its body's name, or with an assembly selected its instance's name. For step."}, "path": {"type": "string"}}"##, r#"["format"]"#),
     ("render", "Draws the solid and returns a PNG. Views: iso, front, back, left, right, top, bottom or four (top, iso, front and right together), or an azimuth and elevation in degrees.", r##"{"explode": {"type": "object", "description": "With an assembly selected: an exploded view, {\"id\": n, \"amount\": 0 to 1}."}, "body": {"type": "string", "description": "One body, like f3 or f3.2. bodies_list gives the names. Leave it out for all of them."}, "view": {"type": "string"}, "azimuth": {"type": "number"}, "elevation": {"type": "number"}, "width": {"type": "integer"}, "height": {"type": "integer"}, "labels": {"type": "boolean", "description": "Write each visible face's name on it."}, "colors": {"type": "string", "enum": ["plain", "faces", "bodies"], "description": "faces gives each face its own tint, and bodies each part, as it is anyway when there are several."}, "part_colors": {"type": "object", "description": "A color for each part named, {\"f20\": \"#c04020\"}, by its body's name, or with an assembly selected its instance's name. The others keep their tints. Not together with colors."}, "highlight_faces": {"type": "array", "items": {"type": "string"}, "description": "Face names to pick out."}, "highlight_edges": {"description": "An edge selection to pick out, as in a fillet."}, "path": {"type": "string", "description": "Also save the PNG here, under the server's root folder."}}"##, "[]"),
     ("sketch_solve", "Solves a sketch without changing the document. Gives the solved sketch, remaining freedom, what's still free and what's redundant, or the constraints that can't all hold. With a context, projected entities are put where the parts put them first.", r#"{"sketch": {"type": "object", "description": "A sketch in the format in format_guide."}, "parameters": {"type": "object", "description": "Values for names used in its dimensions, besides the open document's parameters, or in place of those with the same name."}, "context": {"type": "object", "description": "Where the sketch is, for projected entities: {\"plane\": placement, \"position\": n}, n being where the sketch is or will go in the history. Their geometry is worked out from the parts the features before n make. plane defaults to XY and position to the end."}}"#, r#"["sketch"]"#),
@@ -760,6 +761,7 @@ impl Session {
                 let scope = self.scope(args)?;
                 Ok(vec![text(edges_value(&scope.body, &scope.of_edge)?.to_pretty())])
             }
+            "find" => self.find(args),
             "planes_list" => {
                 let upto = position_arg(args, "upto")?;
                 let o = self.doc.rebuild(upto);
@@ -907,6 +909,31 @@ impl Session {
         }
         let called = o.bodies.iter().map(|b| (b.id.text(), b.id.text())).collect();
         Ok(Scope { body: whole, of_face, of_edge, called })
+    }
+
+    /// What a query finds, for trying one out before a feature keeps it.
+    fn find(&mut self, args: &Value) -> R<Vec<Value>> {
+        let e = |x: coreshape::Error| x.to_string();
+        let before = match args.get("before") {
+            None => None,
+            Some(n) => Some(n.as_f64().filter(|n| n.fract() == 0.0 && *n >= 1.0 && *n < 4e9).map(|n| FeatureId(n as u32)).ok_or("\"before\" must be a feature id: the query is looked up in the model as that feature finds it")?),
+        };
+        let with_count = |word: &str, query: &Value| {
+            let mut items = vec![(word, query.clone())];
+            items.extend(args.get("count").map(|c| ("count", c.clone())));
+            Value::obj(items)
+        };
+        let (word, found) = match (args.get("edges"), args.get("faces")) {
+            (Some(q), None) => {
+                let EdgeSelect::Query(ask) = read_edge_select(&with_count("query", q)).map_err(e)? else { return Err("that isn't a query".to_string()) };
+                ("select", self.doc.find_edges(&ask, before))
+            }
+            (None, Some(q)) => ("key", self.doc.find_faces(&read_face_ask(&with_count("faces", q)).map_err(e)?, before)),
+            _ => return Err("find takes \"edges\" or \"faces\", one of the two: a query as format_guide describes them".to_string()),
+        };
+        let place = if word == "key" { "center" } else { "midpoint" };
+        let list = found.map_err(e)?.into_iter().map(|m| Value::obj(vec![(word, m.pick), ("name", Value::str(m.name)), ("body", Value::str(m.body.text())), (place, vec3(m.at))]));
+        Ok(vec![text(Value::Arr(list.collect()).to_pretty())])
     }
 
     /// Where each plane is, and each sketch's plane, as a rebuild left them.
@@ -1084,6 +1111,9 @@ impl Session {
                     ];
                     if let StepState::Failed(why) = &s.state {
                         items.push(("error", Value::str(why)));
+                    }
+                    if let Some(fault) = &s.query_fault {
+                        items.push(("query_fault", fault.to_json()));
                     }
                     if !s.notes.is_empty() {
                         items.push(("notes", Value::Arr(s.notes.iter().map(Value::str).collect())));
@@ -1358,7 +1388,19 @@ impl Session {
         if let Some(selection) = args.get("highlight_edges") {
             let query = read_edge_select(selection).map_err(|x| x.to_string())?;
             let env = self.doc.environment().map_err(|x| x.to_string())?;
-            highlight_edges = select_edges(&query, &body, &env).map_err(|x| x.to_string())?;
+            let bodies: Vec<NamedBody> = match &self.outcome {
+                Some(o) if query.is_asking() && (args.get("body").is_some() || self.active_assembly().is_none()) => {
+                    let only = args.get("body").and_then(Value::as_str);
+                    o.bodies.iter().filter(|b| only.is_none_or(|name| b.id.text() == name)).cloned().collect()
+                }
+                _ => Vec::new(),
+            };
+            // Which body is which, and what made it, is for a query to ask of the document.
+            highlight_edges = match bodies.is_empty() {
+                true => select_edges(&query, &body, &env),
+                false => self.doc.select_edges_on(&query, &bodies),
+            }
+            .map_err(|x| x.to_string())?;
         }
         let labelled = args.get("labels").and_then(Value::as_bool).unwrap_or(false);
         // Separate bodies are hard to tell apart in one colour, so that's how they're shown unless asked otherwise.
@@ -1441,19 +1483,6 @@ impl Session {
     }
 }
 
-fn surface_name(s: &Surface) -> &'static str {
-    match s {
-        Surface::Plane(_) => "plane",
-        Surface::Cylinder { .. } => "cylinder",
-        Surface::Cone { .. } => "cone",
-        Surface::Sphere { .. } => "sphere",
-        Surface::Torus { .. } => "torus",
-        Surface::Extruded { .. } => "extrusion",
-        Surface::Revolved { .. } => "revolution",
-        Surface::Free { .. } => "free-form",
-    }
-}
-
 /// What a tool is looking at. The names of the bodies are empty when there's only one to speak of.
 struct Scope {
     body: Arc<Body>,
@@ -1503,55 +1532,21 @@ fn corners_value(body: &Body, of_edge: &[String]) -> Value {
 }
 
 fn faces_value(body: &Body, of_face: &[String]) -> R<Value> {
-    let mesh = tessellate(body, &TessParams::for_size(body.aabb().diagonal())).map_err(|x| x.to_string())?;
     let n = body.faces.len();
-    let mut area = vec![0.0; n];
-    let mut sum = vec![coreshape::Vec3::ZERO; n];
-    // How far from its axis each face is, over its area, and at most.
-    let (mut away, mut reach) = (vec![0.0; n], vec![0.0f64; n]);
-    let axes: Vec<_> = body.faces.iter().map(|f| f.surface.axis()).collect();
-    for (t, &f) in mesh.triangles.iter().zip(&mesh.face_of_triangle) {
-        let (a, b, c) = (mesh.positions[t[0] as usize], mesh.positions[t[1] as usize], mesh.positions[t[2] as usize]);
-        let w = (b - a).cross(c - a).norm() / 2.0;
-        area[f as usize] += w;
-        sum[f as usize] += (a + b + c) * (w / 3.0);
-        if let Some((o, z)) = axes[f as usize] {
-            for q in [a, b, c] {
-                let r = (q - o).cross(z).norm();
-                away[f as usize] += r * w / 3.0;
-                reach[f as usize] = reach[f as usize].max(r);
-            }
-        }
-    }
     // The facets give the middle of a face, and the area only of one that's slow to measure: they fall short of a round edge.
-    let plain: Vec<usize> = (0..n).filter(|&i| matches!(body.faces[i].surface, Surface::Plane(_) | Surface::Cylinder { .. } | Surface::Cone { .. } | Surface::Sphere { .. } | Surface::Torus { .. })).collect();
-    let mut shown = area.clone();
-    for (i, exact) in plain.iter().zip(coreshape::mass::face_areas(body, &plain)) {
-        shown[*i] = exact;
-    }
+    let facets = Facets::of(body).map_err(|x| x.to_string())?;
+    let all: Vec<usize> = (0..n).collect();
+    let shown = shown_areas(body, &all, || Ok(&facets)).map_err(|x| x.to_string())?;
     let mut out = Vec::with_capacity(n);
     let keys = face_keys(body);
     for (i, face) in body.faces.iter().enumerate() {
         let name = FaceRef::from_tag(face.tag).name();
-        let center = sum[i] * (1.0 / area[i].max(1e-300));
-        let on = match face.surface.axis().filter(|_| !matches!(face.surface, Surface::Cylinder { .. })) {
-            // The middle of a face round an axis is well inside it, and what's nearest there can be past the face's end. So it's
-            // the middle of how far out the face is and how far along, on the side the face is.
-            Some((o, z)) => {
-                let side = center - o - z * (center - o).dot(z);
-                if side.norm() > 1e-6 * reach[i] {
-                    face.surface.project(o + z * (center - o).dot(z) + side.normalized() * (away[i] / area[i].max(1e-300)))
-                } else {
-                    face.surface.project(center)
-                }
-            }
-            None => face.surface.project(center),
-        };
+        let on = facets.center[i];
         let normal = face.surface.normal(on) * if face.flipped { -1.0 } else { 1.0 };
         let mut items = vec![
             ("name", Value::str(name)),
             ("key", Value::str(keys[i].text())),
-            ("surface", Value::str(surface_name(&face.surface))),
+            ("surface", Value::str(surface_word(&face.surface))),
             ("area", brief(shown[i])),
             ("center", vec3(on)),
             ("normal", vec3(normal)),
@@ -1592,7 +1587,7 @@ fn edges_value(body: &Body, of_edge: &[String]) -> R<Value> {
     let picks = edge_picks(body, &keys);
     for (e, edge) in body.edges.iter().enumerate() {
         let midpoint = body.edge_midpoint(e);
-        let length = if matches!(edge.curve, coreshape::Curve::Line { .. }) { body.vertices[edge.v0].dist(body.vertices[edge.v1]) } else { edge.length() };
+        let length = edge_length(body, e);
         let select = edge_select_value(&picks[e]);
         let mut items = vec![
             ("name", Value::str(&names[e])),
@@ -1610,19 +1605,16 @@ fn edges_value(body: &Body, of_edge: &[String]) -> R<Value> {
         if uses[e].len() < 2 {
             items.push(("boundary", Value::Bool(true)));
         }
+        items.push(("curve", Value::str(curve_word(&edge.curve))));
         match &edge.curve {
             Curve::Line { dir, .. } => {
-                items.push(("curve", Value::str("line")));
                 items.push(("direction", vec3(*dir)));
             }
             Curve::Circle { frame, radius } => {
-                items.push(("curve", Value::str("circle")));
                 items.push(("radius", num(*radius)));
                 items.push(("center", vec3(frame.origin)));
             }
-            Curve::Ellipse { .. } => items.push(("curve", Value::str("ellipse"))),
-            Curve::Sampled(_) => items.push(("curve", Value::str("traced"))),
-            Curve::Spline(_) => items.push(("curve", Value::str("spline"))),
+            Curve::Ellipse { .. } | Curve::Sampled(_) | Curve::Spline(_) => {}
         }
         out.push(Value::obj(items));
     }
