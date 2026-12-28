@@ -62,21 +62,28 @@ struct Grid<T = f64> {
 
 impl<T: Midpoint> Grid<T> {
     /// Both halves in `s`, or in `t` if `along_t`.
-    fn halves(&self, along_t: bool) -> (Grid<T>, Grid<T>) {
+    fn halves(self, along_t: bool) -> (Grid<T>, Grid<T>) {
         let (r, c) = (self.r, self.c);
-        let (mut left, mut right) = (self.clone(), self.clone());
-        let (count, lines) = if along_t { (c, r) } else { (r, c) };
-        let mut work = self.a[..count].to_vec();
-        for line in 0..lines {
-            let at = |k: usize| if along_t { line * c + k } else { k * c + line };
-            for (k, w) in work.iter_mut().enumerate() {
-                *w = self.a[at(k)];
+        let mut left = self;
+        let mut right = left.clone();
+        // Each round gives one more of the first half's control points, and leaves one more of the second half's in place.
+        if along_t {
+            for (left, right) in left.a.chunks_exact_mut(c).zip(right.a.chunks_exact_mut(c)) {
+                for level in 0..c {
+                    left[level] = right[0];
+                    for i in 0..c - 1 - level {
+                        right[i] = right[i].midpoint(right[i + 1]);
+                    }
+                }
             }
-            for level in 0..count {
-                left.a[at(level)] = work[0];
-                right.a[at(count - 1 - level)] = work[count - 1 - level];
-                for i in 0..count - 1 - level {
-                    work[i] = work[i].midpoint(work[i + 1]);
+        } else {
+            for level in 0..r {
+                left.a[level * c..(level + 1) * c].copy_from_slice(&right.a[..c]);
+                for i in 0..r - 1 - level {
+                    let (a, b) = right.a[i * c..(i + 2) * c].split_at_mut(c);
+                    for (x, y) in a.iter_mut().zip(b) {
+                        *x = x.midpoint(*y);
+                    }
                 }
             }
         }
@@ -244,6 +251,22 @@ impl Table {
         self.constant.len()
     }
 
+    /// The table over a part of the box: halved along `t` or not each time, and then the second half or the first.
+    fn cut(&self, ways: &[(bool, bool)]) -> Table {
+        let mut other = vec![0.0; self.len()];
+        let mut part = |of: &[f64]| {
+            let mut now = of.to_vec();
+            for &(along_t, second) in ways {
+                halve(&mut now, &mut other, (self.r, self.c), along_t);
+                if second {
+                    std::mem::swap(&mut now, &mut other);
+                }
+            }
+            now
+        };
+        Table { r: self.r, c: self.c, constant: part(&self.constant), x: part(&self.x), y: part(&self.y), z: part(&self.z) }
+    }
+
     /// Whether the polynomial's coefficients for a point are all of one sign, stopping as soon as that's known not to be.
     fn one_sign(&self, p: Vec3) -> bool {
         const AT_ONCE: usize = 8;
@@ -329,7 +352,7 @@ struct Waiting {
 /// Where a cell keeps its leaves.
 #[derive(Default)]
 struct Slot {
-    leaves: RwLock<Option<Arc<Vec<Leaf>>>>,
+    leaves: RwLock<Option<Arc<Leaves>>>,
     /// How many times any cell's leaves had been made when these were last wanted.
     used: AtomicU64,
     bytes: AtomicUsize,
@@ -600,6 +623,96 @@ struct Leaf {
     tables: OnceLock<[Table; 2]>,
 }
 
+/// How many leaves in a row, which lie together, have a box round them all.
+const IN_A_GROUP: usize = 8;
+
+/// A cell's leaves, with what makes a search among them quicker.
+struct Leaves {
+    all: Vec<Leaf>,
+    /// The box round each `IN_A_GROUP` of them.
+    groups: Vec<(Vec3, Vec3)>,
+    /// The stationary polynomials over the whole cell, which the leaves' own are cut from.
+    whole: [Table; 2],
+}
+
+impl std::ops::Deref for Leaves {
+    type Target = [Leaf];
+    fn deref(&self) -> &[Leaf] {
+        &self.all
+    }
+}
+
+impl Leaves {
+    fn new(all: Vec<Leaf>, whole: [Table; 2]) -> Leaves {
+        let groups = all.chunks(IN_A_GROUP).map(|g| g.iter().fold((g[0].lo, g[0].hi), |(lo, hi), l| (lo.min(l.lo), hi.max(l.hi)))).collect();
+        Leaves { all, groups, whole }
+    }
+
+    fn bytes(&self) -> usize {
+        size_of_val(&self.all[..]) + size_of_val(&self.groups[..]) + (self.whole[0].len() + self.whole[1].len()) * 32
+    }
+
+    /// Those that could matter, in order, a group at a time: none of a group is nearer than the box round it.
+    fn group(&self, k: usize, p: Vec3, best: f64) -> &[Leaf] {
+        let (lo, hi) = self.groups[k];
+        if box_distance(p, lo, hi) < best {
+            &self.all[k * IN_A_GROUP..((k + 1) * IN_A_GROUP).min(self.all.len())]
+        } else {
+            &[]
+        }
+    }
+}
+
+/// A short piece of a patch's side: it's all within `room` of the straight line between two points.
+struct Reachable {
+    from: Vec3,
+    along: Vec3,
+    /// One over the square of its length, or nothing for a piece that's a point.
+    over: f64,
+    room: f64,
+}
+
+/// A side as such pieces, and which of them was in reach the last time, since the next search is mostly close by. That only
+/// decides which is looked at first, so it doesn't matter who changes it.
+struct SidePieces(Vec<Reachable>, AtomicUsize);
+
+/// How many times each stretch of a side between knots is halved for those.
+const SIDE_LEVELS: usize = 3;
+
+impl Reachable {
+    fn along(side: &Spline) -> Vec<Reachable> {
+        let mut out = Vec::new();
+        for (_, _, h) in side.bezier_spans() {
+            let mut level = vec![Grid { r: 1, c: h.len(), a: h }];
+            for _ in 0..SIDE_LEVELS {
+                level = level.into_iter().flat_map(|g| <[_; 2]>::from(g.halves(true))).collect();
+            }
+            out.extend(level.iter().map(|g| {
+                // The piece is in the hull of its control points, and so is no further from the line than they are.
+                let (from, to) = (g.a[0].point(), g.a[g.c - 1].point());
+                let along = to - from;
+                let long = along.norm2();
+                let mut piece = Reachable { from, along, over: if long > 0.0 { 1.0 / long } else { 0.0 }, room: 0.0 };
+                piece.room = g.a.iter().fold(0.0f64, |m, q| m.max(piece.off(q.point()).sqrt()));
+                piece
+            }));
+        }
+        out
+    }
+
+    /// The square of how far a point is from its straight line.
+    fn off(&self, p: Vec3) -> f64 {
+        let r = p - self.from;
+        (r - self.along * (r.dot(self.along) * self.over).clamp(0.0, 1.0)).norm2()
+    }
+
+    /// Whether all of it is further from a point than `reach`.
+    fn is_beyond(&self, p: Vec3, reach: f64) -> bool {
+        let clear = reach + self.room;
+        self.off(p) > clear * clear
+    }
+}
+
 /// A small piece of a surface as a box along it, and as a ball: all of it is in both.
 pub(crate) struct Slab {
     center: Vec3,
@@ -660,7 +773,12 @@ struct BezierCell {
     levels: u32,
     leaves: Arc<Slot>,
     lean: OnceLock<[Lean; 2]>,
+    /// Its corners, the middles of its sides and its own middle, across `t` first: where every search near it looks first.
+    nine: OnceLock<Box<[Vec3; 9]>>,
 }
+
+/// Where along a cell those are.
+const NINE: [f64; 3] = [0.0, 0.5, 1.0];
 
 impl BezierCell {
     fn new(u: (f64, f64), v: (f64, f64), m: usize, n: usize, h: Vec<Hom>) -> BezierCell {
@@ -670,7 +788,7 @@ impl BezierCell {
             lo = lo.min(p);
             hi = hi.max(p);
         }
-        let mut out = BezierCell { u, v, m, n, h, lo, hi, speed: (0.0, 0.0), center: Vec3::ZERO, levels: 3, leaves: Arc::default(), lean: OnceLock::new() };
+        let mut out = BezierCell { u, v, m, n, h, lo, hi, speed: (0.0, 0.0), center: Vec3::ZERO, levels: 3, leaves: Arc::default(), lean: OnceLock::new(), nine: OnceLock::new() };
         out.center = out.point(0.5, 0.5);
         let (ns, nt, _, _) = out.tangent_numerators();
         let least = out.h.iter().fold(f64::INFINITY, |m, q| m.min(q.w));
@@ -754,7 +872,7 @@ impl BezierCell {
     }
 
     /// Its leaves, made the first time they're wanted, and again if they were let go of since.
-    fn leaves(&self) -> Arc<Vec<Leaf>> {
+    fn leaves(&self) -> Arc<Leaves> {
         self.leaves.used.store(KEPT.made.load(Ordering::Relaxed), Ordering::Relaxed);
         if let Some(there) = &*self.leaves.leaves.read().unwrap_or_else(PoisonError::into_inner) {
             return there.clone();
@@ -762,16 +880,22 @@ impl BezierCell {
         let made = Arc::new(self.make_leaves());
         *self.leaves.leaves.write().unwrap_or_else(PoisonError::into_inner) = Some(made.clone());
         self.leaves.used.store(KEPT.made.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
-        KEPT.keep(&self.leaves, made.len() * size_of::<Leaf>());
+        KEPT.keep(&self.leaves, made.bytes());
         made
     }
 
-    fn make_leaves(&self) -> Vec<Leaf> {
-        let mut level = vec![self.whole()];
+    fn nine(&self) -> &[Vec3; 9] {
+        self.nine.get_or_init(|| Box::new(std::array::from_fn(|k| self.point(NINE[k / 3], NINE[k % 3]))))
+    }
+
+    fn make_leaves(&self) -> Leaves {
+        let whole = self.whole();
+        let tables = [Table::new(&whole.cs, &whole.vs), Table::new(&whole.ct, &whole.vt)];
+        let mut level = vec![whole];
         for _ in 0..2 * self.levels {
             level = level.into_iter().flat_map(Growing::halves).collect();
         }
-        level.into_iter().map(|g| self.leaf(g)).collect()
+        Leaves::new(level.into_iter().map(|g| self.leaf(g)).collect(), tables)
     }
 
     /// The whole cell, to be cut down to leaves.
@@ -791,14 +915,20 @@ impl BezierCell {
     }
 
     /// A leaf's coefficients, cut down from the cell's just as they were for its boxes, so that they're the same numbers.
-    fn tables<'a>(&self, leaf: &'a Leaf) -> &'a [Table; 2] {
+    fn tables<'a>(&self, whole: &[Table; 2], leaf: &'a Leaf) -> &'a [Table; 2] {
         leaf.tables.get_or_init(|| {
-            let mut g = self.whole();
+            // Which half it is each time, as `Growing::halves` goes about it.
+            let mut ways = Vec::with_capacity(2 * self.levels as usize);
+            let (mut s, mut t) = ((0.0, 1.0), (0.0, 1.0));
             for _ in 0..2 * self.levels {
-                let [a, b] = g.halves();
-                g = if leaf.s.0 >= b.s.0 && leaf.t.0 >= b.t.0 { b } else { a };
+                let along_t = t.1 - t.0 > s.1 - s.0;
+                let (now, there) = if along_t { (&mut t, leaf.t.0) } else { (&mut s, leaf.s.0) };
+                let mid = (now.0 + now.1) / 2.0;
+                let second = there >= mid;
+                *now = if second { (mid, now.1) } else { (now.0, mid) };
+                ways.push((along_t, second));
             }
-            let made = [Table::new(&g.cs, &g.vs), Table::new(&g.ct, &g.vt)];
+            let made = [whole[0].cut(&ways), whole[1].cut(&ways)];
             // Each coefficient is four numbers.
             KEPT.more(&self.leaves, (made[0].len() + made[1].len()) * 32);
             made
@@ -1060,6 +1190,8 @@ pub struct Patch {
     /// The boundary, as `v = v0`, `u = u1`, `v = v1` and `u = u0`, with their bounding boxes. A side that has shrunk to
     /// a point is a pole, and has no curve.
     sides: Vec<Option<(Spline, Vec3, Vec3)>>,
+    /// The sides as short, nearly straight pieces, once something has wanted to know if one is out of reach.
+    side_pieces: [OnceLock<SidePieces>; 4],
     /// The poles, as points.
     poles: Vec<Vec3>,
     /// Chart units per unit of `u` and `v`. Large enough that 3D distance never exceeds chart distance.
@@ -1174,7 +1306,7 @@ impl Patch {
     /// All of it as bits, with what was worked out from the control points, but not its id, which is a new one each time, nor
     /// the leaves of its cells, which are worked out when first wanted. For `saved`'s comparisons.
     pub(crate) fn every_bit(&self, out: &mut Vec<u64>) {
-        let Patch { id: _, number: _, degree, knots, count, points, weights, cells, breaks, sides, poles, scale, lo, hi, min_radius, offset, moved_poles, pole_normals } = self;
+        let Patch { id: _, number: _, degree, knots, count, points, weights, cells, breaks, sides, side_pieces: _, poles, scale, lo, hi, min_radius, offset, moved_poles, pole_normals } = self;
         let put = |out: &mut Vec<u64>, p: &Vec3| out.extend([p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]);
         out.extend([degree.0, degree.1, count.0, count.1, knots.0.len(), knots.1.len(), points.len(), cells.len(), breaks.0.len(), breaks.1.len(), poles.len()].map(|n| n as u64));
         out.extend([&knots.0, &knots.1, weights, &breaks.0, &breaks.1].into_iter().flatten().map(|x| x.to_bits()));
@@ -1184,7 +1316,7 @@ impl Patch {
             put(out, n);
         });
         out.extend([scale.0, scale.1, *min_radius, *offset].map(|x| x.to_bits()));
-        for BezierCell { u, v, m, n, h, lo, hi, speed, center, levels, leaves: _, lean: _ } in cells {
+        for BezierCell { u, v, m, n, h, lo, hi, speed, center, levels, leaves: _, lean: _, nine: _ } in cells {
             out.extend([*m as u64, *n as u64, *levels as u64]);
             out.extend([u.0, u.1, v.0, v.1, speed.0, speed.1].map(|x| x.to_bits()));
             for q in h {
@@ -1341,6 +1473,7 @@ impl Patch {
             cells,
             breaks: (breaks_u, breaks_v),
             sides,
+            side_pieces: Default::default(),
             moved_poles: poles.clone(),
             pole_normals: Vec::new(),
             poles,
@@ -1874,7 +2007,7 @@ impl Patch {
         if !(nearest > beyond) {
             return (Reach::Unclear, (u, v));
         }
-        let mut open: Vec<(&BezierCell, Arc<Vec<Leaf>>, usize)> = Vec::new();
+        let mut open: Vec<(&BezierCell, Arc<Leaves>, usize)> = Vec::new();
         let mut near_side = [false; 4];
         for cell in &self.cells {
             if box_distance(p, cell.lo, cell.hi) > nearest {
@@ -1903,14 +2036,14 @@ impl Patch {
             }
         }
         // Many of them often have nothing to search in after all, which takes a closer look to tell.
-        if open.len() > FEW && open.iter().filter(|(cell, leaves, i)| !cell.tables(&leaves[*i]).iter().any(|t| t.one_sign(p))).nth(FEW).is_some() {
+        if open.len() > FEW && open.iter().filter(|(cell, leaves, i)| !cell.tables(&leaves.whole, &leaves[*i]).iter().any(|t| t.one_sign(p))).nth(FEW).is_some() {
             return (Reach::Unclear, (u, v));
         }
         // With a side as near as that, the foot may be on it, and then it's the height that counts, which could be anything.
         for (k, entry) in self.sides.iter().enumerate() {
             let Some((side, lo, hi)) = entry else { continue };
             if near_side[k] && box_distance(p, *lo, *hi) <= nearest * (1.0 + 1e-9) {
-                if !(self.on_side(k, side, p).1 > nearest * (1.0 + 1e-9)) {
+                if !self.side_is_beyond(k, side, p, nearest * (1.0 + 1e-9)) && !(self.on_side(k, side, p).1 > nearest * (1.0 + 1e-9)) {
                     return (Reach::Unclear, (u, v));
                 }
             }
@@ -1931,6 +2064,23 @@ impl Patch {
                 found
             }
         })
+    }
+
+    /// True only if all of side `k`, `side`, is clearly further from a point than `reach`, by far more than rounding, so that
+    /// `on_side` would come to more than that as well.
+    fn side_is_beyond(&self, k: usize, side: &Spline, p: Vec3, reach: f64) -> bool {
+        let reach = reach + 1e-9 * (1.0 + reach + p.norm());
+        let SidePieces(pieces, last) = self.side_pieces[k].get_or_init(|| SidePieces(Reachable::along(side), AtomicUsize::new(0)));
+        if !pieces[last.load(Ordering::Relaxed)].is_beyond(p, reach) {
+            return false;
+        }
+        match pieces.iter().position(|x| !x.is_beyond(p, reach)) {
+            Some(near) => {
+                last.store(near, Ordering::Relaxed);
+                false
+            }
+            None => true,
+        }
     }
 
     fn search(&self, p: Vec3) -> PatchFoot {
@@ -1959,14 +2109,12 @@ impl Patch {
         holding.sort_by(|a, b| a.1.total_cmp(&b.1));
         for &(cell, _) in holding.iter().take(4) {
             let (mut near, mut at) = (f64::INFINITY, (0.5, 0.5));
-            for a in 0..3 {
-                for b in 0..3 {
-                    let (s, t) = (0.5 * a as f64, 0.5 * b as f64);
-                    let d = consider(cell, s, t, p, &mut best);
-                    if d < near {
-                        near = d;
-                        at = (s, t);
-                    }
+            for (k, q) in cell.nine().iter().enumerate() {
+                let (s, t) = (NINE[k / 3], NINE[k % 3]);
+                let d = consider_at(cell, *q, s, t, p, &mut best);
+                if d < near {
+                    near = d;
+                    at = (s, t);
                 }
             }
             if let Some((s, t)) = cell.newton(at.0, at.1, p) {
@@ -1984,7 +2132,7 @@ impl Patch {
             if let Some((cell, _)) = first {
                 if let Some(leaf) = cell.leaves().iter().min_by(|a, b| a.center.dist(p).total_cmp(&b.center.dist(p))) {
                     let (s, t) = ((leaf.s.0 + leaf.s.1) / 2.0, (leaf.t.0 + leaf.t.1) / 2.0);
-                    consider(cell, s, t, p, &mut best);
+                    consider_at(cell, leaf.middle, s, t, p, &mut best);
                     if let Some((s, t)) = cell.newton(s, t, p) {
                         consider(cell, s, t, p, &mut best);
                         root = Some((std::ptr::from_ref(cell), s, t));
@@ -2022,14 +2170,17 @@ impl Patch {
                     continue;
                 }
                 let known = root.filter(|r| std::ptr::eq(r.0, cell)).map(|r| (r.1, r.2));
-                for leaf in cell.leaves().iter() {
-                    if leaf.could_be_within(p, best.0) {
-                        near_side[0] |= leaf.t.0 == 0.0 && sides[0];
-                        near_side[1] |= leaf.s.1 == 1.0 && sides[1];
-                        near_side[2] |= leaf.t.1 == 1.0 && sides[2];
-                        near_side[3] |= leaf.s.0 == 0.0 && sides[3];
-                        if !nothing && !leaf.lean.iter().any(|l| l.one_sign(p)) {
-                            self.search_leaf(cell, leaf, p, known, &mut waiting, &mut best, &mut budget, &mut proven);
+                let leaves = cell.leaves();
+                for group in 0..leaves.groups.len() {
+                    for leaf in leaves.group(group, p, best.0) {
+                        if leaf.could_be_within(p, best.0) {
+                            near_side[0] |= leaf.t.0 == 0.0 && sides[0];
+                            near_side[1] |= leaf.s.1 == 1.0 && sides[1];
+                            near_side[2] |= leaf.t.1 == 1.0 && sides[2];
+                            near_side[3] |= leaf.s.0 == 0.0 && sides[3];
+                            if !nothing && !leaf.lean.iter().any(|l| l.one_sign(p)) {
+                                self.search_leaf(cell, &leaves.whole, leaf, p, known, &mut waiting, &mut best, &mut budget, &mut proven);
+                            }
                         }
                     }
                 }
@@ -2037,7 +2188,7 @@ impl Patch {
         }
         for (k, entry) in self.sides.iter().enumerate() {
             let Some((side, lo, hi)) = entry else { continue };
-            if near_side[k] && box_distance(p, *lo, *hi) < best.0 {
+            if near_side[k] && box_distance(p, *lo, *hi) < best.0 && !self.side_is_beyond(k, side, p, best.0) {
                 let (t, d) = self.on_side(k, side, p);
                 // A stationary point right on the boundary is the same point, and better conditioned.
                 if d < best.0 * (1.0 - 1e-12) - 1e-15 {
@@ -2064,12 +2215,12 @@ impl Patch {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn search_leaf(&self, cell: &BezierCell, leaf: &Leaf, p: Vec3, known: Option<(f64, f64)>, waiting: &mut Waiting, best: &mut (f64, f64, f64), budget: &mut usize, proven: &mut f64) {
+    fn search_leaf(&self, cell: &BezierCell, whole: &[Table; 2], leaf: &Leaf, p: Vec3, known: Option<(f64, f64)>, waiting: &mut Waiting, best: &mut (f64, f64, f64), budget: &mut usize, proven: &mut f64) {
         // Too far off for its first box to be looked into. Its polynomials would only say the same, and they take far longer.
         if leaf.middle.dist(p) - leaf.moves >= best.0 {
             return;
         }
-        let [along_s, along_t] = cell.tables(leaf);
+        let [along_s, along_t] = cell.tables(whole, leaf);
         if along_s.one_sign(p) || along_t.one_sign(p) {
             return;
         }
@@ -2089,7 +2240,7 @@ impl Patch {
             let (gs, gt) = coefficients[start..].split_at(first);
             let (gs, gt) = (View { r: shapes.0 .0, c: shapes.0 .1, a: gs }, View { r: shapes.1 .0, c: shapes.1 .1, a: gt });
             let (s, t) = ((s0 + s1) / 2.0, (t0 + t1) / 2.0);
-            let d = consider(cell, s, t, p, best);
+            let d = if depth == 0 { consider_at(cell, leaf.middle, s, t, p, best) } else { consider(cell, s, t, p, best) };
             // Nothing in the box is closer than this, given how fast the surface can move.
             let reach = cell.speed.0 * (s1 - s0) / 2.0 + cell.speed.1 * (t1 - t0) / 2.0;
             if d - reach >= best.0 || gs.one_sign() || gt.one_sign() {
@@ -2584,7 +2735,12 @@ fn merged_spans(mut spans: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
 }
 
 fn consider(cell: &BezierCell, s: f64, t: f64, p: Vec3, best: &mut (f64, f64, f64)) -> f64 {
-    let d = cell.point(s, t).dist(p);
+    consider_at(cell, cell.point(s, t), s, t, p, best)
+}
+
+/// The same for a place whose point is known already, as `BezierCell::point` works it out.
+fn consider_at(cell: &BezierCell, at: Vec3, s: f64, t: f64, p: Vec3, best: &mut (f64, f64, f64)) -> f64 {
+    let d = at.dist(p);
     if d < best.0 {
         *best = (d, cell.u.0 + (cell.u.1 - cell.u.0) * s, cell.v.0 + (cell.v.1 - cell.v.0) * t);
     }
@@ -2849,8 +3005,8 @@ mod tests {
             }
             sum
         };
-        let (a, b) = g.halves(false);
-        let (c, d) = g.halves(true);
+        let (a, b) = g.clone().halves(false);
+        let (c, d) = g.clone().halves(true);
         for (s, t) in [(0.2, 0.3), (0.7, 0.9), (0.45, 0.05)] {
             assert!((value(&a, s, t) - value(&g, s / 2.0, t)).abs() < 1e-12);
             assert!((value(&b, s, t) - value(&g, 0.5 + s / 2.0, t)).abs() < 1e-12);
@@ -3021,6 +3177,43 @@ mod tests {
         }
     }
 
+    /// What a search leaves out unseen has to be what it would have looked at for nothing, or its answers would change.
+    #[test]
+    fn a_search_only_passes_over_what_cannot_matter() {
+        let mut rng = Rng::new(77);
+        let (mut groups, mut sides) = (0, 0);
+        for patch in [wavy(), wavy_rational(), torus_piece(20.0, 5.0)] {
+            let center = (patch.lo + patch.hi) / 2.0;
+            let size = (patch.hi - patch.lo).norm();
+            for _ in 0..300 {
+                let p = center + v3(rng.range(-1.0, 1.0), rng.range(-1.0, 1.0), rng.range(-1.0, 1.0)) * size;
+                let reach = p.dist(center) * rng.range(0.0, 1.2);
+                for cell in &patch.cells {
+                    let leaves = cell.leaves();
+                    assert_eq!(leaves.groups.len(), leaves.len().div_ceil(IN_A_GROUP));
+                    for k in 0..leaves.groups.len() {
+                        if leaves.group(k, p, reach).is_empty() {
+                            groups += 1;
+                            assert!(leaves.iter().skip(k * IN_A_GROUP).take(IN_A_GROUP).all(|l| !l.could_be_within(p, reach)));
+                        }
+                    }
+                    for (k, at) in cell.nine().iter().enumerate() {
+                        assert_eq!(at.dist(cell.point(0.5 * (k / 3) as f64, 0.5 * (k % 3) as f64)), 0.0);
+                    }
+                }
+                for (k, entry) in patch.sides.iter().enumerate() {
+                    let Some((side, ..)) = entry else { continue };
+                    if patch.side_is_beyond(k, side, p, reach) {
+                        sides += 1;
+                        let (a, b) = side.domain();
+                        assert!(side.closest(p, a, b).1 > reach);
+                    }
+                }
+            }
+        }
+        assert!(groups > 1000 && sides > 100, "{groups} {sides}");
+    }
+
     #[test]
     fn a_reflected_patch_has_the_reflected_normal() {
         let p = wavy_rational();
@@ -3149,7 +3342,7 @@ mod tests {
             for cell in &patch.cells {
                 let whole = cell.clearly_no_root(p);
                 for leaf in cell.leaves().iter() {
-                    let plain = cell.tables(leaf).iter().any(|x| x.one_sign(p));
+                    let plain = cell.tables(&cell.leaves().whole, leaf).iter().any(|x| x.one_sign(p));
                     let quick = leaf.lean.iter().any(|l| l.one_sign(p));
                     assert!(plain || !(quick || whole));
                     asked += plain as usize;

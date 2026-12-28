@@ -64,6 +64,7 @@ progress happens on the `next` branch in `.worktrees/next`, so the main working 
 
 | Commit | Change | What to do |
 |---|---|---|
+| Quicker closest-point search | Nothing breaking, and every result is the same to the last bit. Searches on free-form faces pass over more of what can't matter without looking at it, and keep more of what they'd work out again. A change that rebuilds many smooth fillets takes about a tenth less processor time | Nothing |
 | Pockets with leaning walls rounded at once | Nothing breaking. A plain fillet refused where edges that go in and ones that stick out are picked together is tried again with those that go in first. Whatever built before is the same to the last bit | Nothing |
 | Second tries for refused fillets | Nothing breaking. A fillet that's refused where its end runs past an edge of a free-form face is tried again with the fit starting afresh there, so some that were refused build. Whatever built before is the same to the last bit | Nothing |
 | Solves stay near where a spline kept through points was | **Some solved sketches change,** only those with a spline that has `through_at`. A new constraint, such as a tangent at a steep end, could throw its points far off. They now go to the nearest place that meets the constraints, as they do in a drag. What's already solved stays as it is | Nothing |
