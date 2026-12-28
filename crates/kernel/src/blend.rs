@@ -21,7 +21,7 @@ use crate::hash::HashMap;
 use crate::math::*;
 use crate::profile::{PathBuilder, Profile, Wire};
 use crate::surface::Surface;
-use crate::topo::{Body, Edge, FaceOrigin, FaceTag};
+use crate::topo::{Body, Coedge, Edge, FaceOrigin, FaceTag};
 use std::cell::Cell;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -193,7 +193,101 @@ fn fillet_again(body: &Body, edges: &[usize], radius: f64, options: BlendOptions
         return None;
     }
     let afresh = beside_free_form(body, edges).then(|| fillet_alone(body, edges, radius, options, true, feature).ok()).flatten();
-    afresh.or_else(|| inside_first(body, edges, radius, options, feature))
+    afresh.or_else(|| inside_first(body, edges, radius, options, feature)).or_else(|| over_a_narrow_gap(body, edges, radius, options, feature))
+}
+
+/// The widest gap `over_a_narrow_gap` goes over, as the angle between the faces either side of it. A wider one is a place of
+/// its own, and closing it off at the side isn't something to do unasked.
+const NARROW_GAP: f64 = PI / 18.0;
+
+/// Rounds edges that end where a face starts that leans back along one of theirs, such as an ear's slanted underside against
+/// the round part it's on. The gap between the two is so narrow there that the ball never gets into it: it touches the ear's
+/// side further out than the gap reaches, and rolls on past it. So the gap is filled first, by taking that face off, and
+/// opened again under the fillet once that's made. What closes the gap at the side then is the fillet's own back.
+fn over_a_narrow_gap(body: &Body, edges: &[usize], radius: f64, options: BlendOptions, feature: u32) -> Option<Body> {
+    let selected = if options.propagate { propagate_tangents(body, edges).ok()? } else { edges.to_vec() };
+    let uses = body.edge_uses();
+    let walls: Vec<usize> = selected.iter().flat_map(|&e| uses[e].iter().map(|u| u.0)).collect();
+    let mut across: Vec<usize> = Vec::new();
+    for &e in &selected {
+        if edge_is_convex(body, &uses, e) != Some(false) {
+            continue;
+        }
+        for v in [body.edges[e].v0, body.edges[e].v1] {
+            let p = body.vertices[v];
+            for f in (0..body.faces.len()).filter(|f| !walls.contains(f) && !across.contains(f)).collect::<Vec<_>>() {
+                let leans_back = |c: &Coedge| {
+                    let edge = &body.edges[c.edge];
+                    (edge.v0 == v || edge.v1 == v)
+                        && edge_is_convex(body, &uses, c.edge) == Some(false)
+                        && uses[c.edge].iter().any(|u| uses[e].iter().any(|w| w.0 == u.0) && body.faces[f].outward_normal(p).dot(body.faces[u.0].outward_normal(p)) < -NARROW_GAP.cos())
+                };
+                if body.faces[f].loops.iter().flatten().any(leans_back) {
+                    across.push(f);
+                }
+            }
+        }
+    }
+    if across.is_empty() {
+        return None;
+    }
+    let volume = |b: &Body| crate::mass::mass_properties(b).volume;
+    let slack = 1e-9 * volume(body).abs().max(1.0);
+    let filled = crate::delete::delete_faces(body, &across).ok()?;
+    let gap = crate::boolean::subtract(&filled, body).ok()?;
+    // Taking the faces off may only have added something, or opening the gap again wouldn't give back what was there.
+    if (volume(&filled) - volume(body) - volume(&gap)).abs() > slack {
+        return None;
+    }
+    let filled_uses = filled.edge_uses();
+    let mut picked = Vec::new();
+    for &e in &selected {
+        let (old, own) = (&body.edges[e], sides(body, &uses[e]));
+        let on = |a: &Edge, b: &Edge| b.curve.closest(a.eval_mid(), b.t0, b.t1).1 < 1e-7;
+        let now: Vec<usize> = (0..filled.edges.len()).filter(|&g| sides(&filled, &filled_uses[g]) == own && (on(old, &filled.edges[g]) || on(&filled.edges[g], old))).collect();
+        if now.is_empty() {
+            return None;
+        }
+        picked.extend(now);
+    }
+    picked.sort_unstable();
+    picked.dedup();
+    let rounded = fillet_alone(&filled, &picked, radius, options, false, feature).ok()?;
+    let index = Index::new(body);
+    // The ball has to touch the part itself all the way, and not what the gap was filled with.
+    let own: Vec<FaceTag> = walls.iter().map(|&f| body.faces[f].tag).collect();
+    for (g, list) in rounded.edge_uses().iter().enumerate() {
+        let is_new = |f: usize| rounded.faces[f].tag.feature == feature;
+        if !(list.iter().any(|u| is_new(u.0)) && list.iter().any(|u| !is_new(u.0) && own.contains(&rounded.faces[u.0].tag))) {
+            continue;
+        }
+        let edge = &rounded.edges[g];
+        if (0..=16).any(|k| index.locate_in_body(edge.curve.eval(edge.t0 + (edge.t1 - edge.t0) * k as f64 / 16.0)) == BodyLoc::Outside) {
+            return None;
+        }
+    }
+    let mut out = crate::boolean::subtract(&rounded, &gap).ok()?;
+    if out.solid_count() != body.solid_count() || (volume(&out) - volume(body) - (volume(&rounded) - volume(&filled))).abs() > slack {
+        return None;
+    }
+    // Where the fillet covers the gap its back is in line with the wall it touches, and has that wall's name from the filling.
+    // It isn't part of the wall, so it's named as the fillet's.
+    let rounds: Vec<FaceOrigin> = out.faces.iter().filter(|f| f.tag.feature == feature).map(|f| f.origin.clone()).collect();
+    for f in 0..out.faces.len() {
+        let face = &out.faces[f];
+        if face.tag.feature == feature {
+            continue;
+        }
+        let inside = crate::boolean::trace::interior_points(&face.surface, &face.chart, &out.edges, &face.loops, 1, false);
+        if index.locate_in_body(face.surface.from_chart(&face.chart, *inside.first()?)) == BodyLoc::Outside {
+            let round = rounds.iter().find(|r| r.between.contains(&face.tag))?.clone();
+            out.faces[f].tag = FaceTag { feature, slot: crate::build::SLOT_START_CAP };
+            out.faces[f].origin = round;
+        }
+    }
+    let along: Vec<(Vec3, bool, bool)> = selected.iter().map(|&e| (body.edges[e].eval_mid(), edge_is_convex(body, &uses, e) == Some(true), true)).collect();
+    check_blend(body, &out, &along, "fillet").ok()?;
+    Some(out)
 }
 
 /// Rounds the edges that go in before the ones that stick out, as one would do a pocket by hand: its floor and uprights, and
@@ -2776,6 +2870,33 @@ mod tests {
     }
 
     /// A circle of radius 10, cut by planes 6 above its centre in y and 8 beside it in x, and touched by one 10 above it.
+    /// An ear on a flat wall, with an underside that comes out of the wall at a height of 10 and is `gap` away from it at the
+    /// foot, 5 further down. The fillet runs from the foot to the ear's top at 20, as a plain cylinder.
+    #[test]
+    fn a_fillet_over_a_narrow_gap_needs_the_ball_to_touch_the_part() {
+        let part = |gap: f64| {
+            let wall = box_solid(&Frame { origin: v3(-5.0, -20.0, -10.0), ..Frame::WORLD }, 5.0, 40.0, 50.0, 1).unwrap();
+            let path = PathBuilder::new(v2(-gap / 5.0, 11.0)).line_to(v2(gap, 5.0)).line_to(v2(12.0, 5.0)).line_to(v2(12.0, 20.0)).line_to(v2(-2.0, 20.0)).line_to(v2(-2.0, 11.0)).close();
+            let ear = extrude(&Profile::new(path), &Frame::new(v3(0.0, 3.0, 0.0), -Vec3::Y, Vec3::X), 6.0, 2).unwrap();
+            crate::boolean::union(&wall, &ear).unwrap()
+        };
+        let volume = |b: &Body| crate::mass::mass_properties(b).volume;
+        let over = |b: &Body, r: f64| {
+            let e = (0..b.edges.len()).find(|&e| b.edges[e].eval_mid().dist(v3(0.0, 3.0, 15.0)) < 1e-9).unwrap();
+            over_a_narrow_gap(b, &[e], r, BlendOptions { propagate: true }, 9)
+        };
+        for (gap, r) in [(0.4, 0.5), (0.4, 1.0), (0.4, 2.0), (0.8, 1.0)] {
+            let b = part(gap);
+            let done = over(&b, r).unwrap();
+            let (added, expected) = (volume(&done) - volume(&b), (1.0 - PI / 4.0) * r * r * 15.0);
+            assert!((added - expected).abs() < 1e-8, "{gap} {r}: {added} instead of {expected}");
+        }
+        // Here the ball would come down on what isn't there, or the gap is no narrow one.
+        for (gap, r) in [(0.4, 0.3), (0.8, 0.5), (0.8, 0.75), (1.0, 2.0)] {
+            assert!(over(&part(gap), r).is_none(), "{gap} {r}");
+        }
+    }
+
     #[test]
     fn where_a_circle_meets_a_wall_again() {
         let circle = Frame::new(v3(5.0, -3.0, 2.0), Vec3::Z, Vec3::X);
