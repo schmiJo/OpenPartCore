@@ -17,6 +17,7 @@
 //! 6. Classify each region against the other body and keep what the operation asks.
 //! 7. Assemble shells, separate non-manifold contacts, simplify and validate.
 
+mod apart;
 pub mod again;
 pub mod classify;
 mod near_touch;
@@ -893,11 +894,8 @@ fn surfaces_meet(a: &Body, b: &Body, index: &[Index; 2], fa: usize, fb: usize) -
         (_, Surface::Free { .. }) => false,
         _ => area_a <= area_b,
     };
-    let curves = if use_a {
-        again::contour(&face_a.surface, &face_a.chart, la, ha, &face_b.surface, &region, &relevant)?
-    } else {
-        again::contour(&face_b.surface, &face_b.chart, lb, hb, &face_a.surface, &region, &relevant)?
-    };
+    let (one, two) = ((a, &index[0], fa), (b, &index[1], fb));
+    let curves = if use_a { again::contour(one, two, (la, ha), &region, &relevant)? } else { again::contour(two, one, (lb, hb), &region, &relevant)? };
     Ok(Ssi::Curves { curves, crossings: Vec::new() })
 }
 

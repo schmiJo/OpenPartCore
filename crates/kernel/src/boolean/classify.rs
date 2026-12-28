@@ -219,6 +219,11 @@ impl<'a> Index<'a> {
         })
     }
 
+    /// Whether a free-form face stays on its patch.
+    pub(super) fn on_patch(&self, f: usize) -> bool {
+        self.on_patch[f]
+    }
+
     /// A face's box, as `Body::face_aabb` makes it.
     pub fn face_box(&self, f: usize) -> Aabb {
         *self.face_boxes[f].get_or_init(|| self.body.face_aabb_with(f, &self.edge_boxes))

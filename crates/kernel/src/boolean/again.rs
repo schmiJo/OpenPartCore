@@ -8,6 +8,7 @@
 //!
 //! All of it can be taken as bytes, for the next run of the program to start with: see `take` and `offer`.
 
+use super::apart::FaceOf;
 use super::roots::Contact;
 use super::ssi::SsiCurve;
 use crate::clock;
@@ -179,6 +180,22 @@ impl Making {
         self.with(|out, ways| surface_bits_with(s, out, ways));
     }
 
+    /// All that says where a face is on its surface.
+    fn face(&mut self, (body, _, f): FaceOf) {
+        let face = &body.faces[f];
+        self.words.extend([face.flipped as u64, face.chart.u0.to_bits(), face.chart.v0.to_bits(), face.loops.len() as u64]);
+        self.words.extend(frame_bits(&face.chart.frame));
+        for lp in &face.loops {
+            self.words.push(lp.len() as u64);
+            for c in lp {
+                let e = &body.edges[c.edge];
+                self.words.extend([c.reversed as u64, e.t0.to_bits(), e.t1.to_bits()]);
+                self.words.extend([body.vertices[e.v0], body.vertices[e.v1]].into_iter().flat_map(|p| [p.x, p.y, p.z]).map(f64::to_bits));
+                self.curve(&e.curve);
+            }
+        }
+    }
+
     /// A long curve goes by a number, as one edge is held against many faces, and its points would be in the key of each.
     fn curve(&mut self, c: &Curve) {
         if !matches!(c, Curve::Sampled(_) | Curve::Spline(_)) {
@@ -197,8 +214,34 @@ impl Making {
 /// Besides the surfaces and where to look, it goes by what `relevant` says about a few points, which is up to the faces. So
 /// those are asked about again, and only the same answers will do. It asks for the next one only by what the ones before said,
 /// so they're also the ones it would ask about.
+///
+/// Two free-form faces that are clearly `apart` need no tracing, and that's kept as well. It goes by the faces' edges, so
+/// they're in its key, and what it found is no curves, with nothing asked.
+pub(super) fn contour(one: FaceOf, two: FaceOf, (lo, hi): (Vec2, Vec2), region: &Aabb, relevant: &dyn Fn(Vec3) -> bool) -> crate::error::Result<Vec<SsiCurve>> {
+    let (face, other) = (&one.0.faces[one.2], &two.0.faces[two.2]);
+    let clear = |key: &Making| {
+        if !matches!((&face.surface, &other.surface), (Surface::Free { .. }, Surface::Free { .. })) {
+            return false;
+        }
+        let mut key = Making { words: key.words.clone(), inner: key.inner.clone() };
+        key.face(one);
+        key.face(two);
+        if TRACED.with(|all| all.get(&key.words, MOST[1])).is_some() {
+            return true;
+        }
+        let start = clock::now();
+        let clear = super::apart::apart(one, two, (lo, hi), region);
+        if clear {
+            keep(&TRACED, key.words, Answer { what: Traced { asked: Vec::new(), curves: Vec::new() }, inner: key.inner, ms: clock::since(start) }, 0, MOST[1]);
+            ADDED.fetch_add(1, Ordering::Relaxed);
+        }
+        clear
+    };
+    traced(&face.surface, &face.chart, lo, hi, &other.surface, region, relevant, &clear)
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(super) fn contour(a: &Surface, chart: &Chart, lo: Vec2, hi: Vec2, b: &Surface, region: &Aabb, relevant: &dyn Fn(Vec3) -> bool) -> crate::error::Result<Vec<SsiCurve>> {
+fn traced(a: &Surface, chart: &Chart, lo: Vec2, hi: Vec2, b: &Surface, region: &Aabb, relevant: &dyn Fn(Vec3) -> bool, clear: &dyn Fn(&Making) -> bool) -> crate::error::Result<Vec<SsiCurve>> {
     let mut key = Making::new(vec![crate::measuring::now() as u64]);
     key.surface(a);
     key.surface(b);
@@ -213,6 +256,9 @@ pub(super) fn contour(a: &Surface, chart: &Chart, lo: Vec2, hi: Vec2, b: &Surfac
             };
             return Ok(before.what.curves.iter().map(curve).collect());
         }
+    }
+    if clear(&key) {
+        return Ok(Vec::new());
     }
     let start = clock::now();
     let asked = RefCell::new(Vec::new());
@@ -547,9 +593,10 @@ mod tests {
             says
         };
         let (lo, hi) = (v2(lo.x.min(hi.x), lo.y.min(hi.y)), v2(lo.x.max(hi.x), lo.y.max(hi.y)));
-        let find = if before { contour } else { super::super::ssi::contour };
+        let again = |relevant: &dyn Fn(Vec3) -> bool| traced(a, &chart, lo, hi, b, &region, relevant, &|_| false);
+        let plain = |relevant: &dyn Fn(Vec3) -> bool| super::super::ssi::contour(a, &chart, lo, hi, b, &region, relevant);
         let mut bits = Vec::new();
-        for c in find(a, &chart, lo, hi, b, &region, &relevant).unwrap() {
+        for c in (if before { again(&relevant) } else { plain(&relevant) }).unwrap() {
             curve_bits(&c.curve, &mut bits);
             bits.extend([c.closed as u64, c.t0.to_bits(), c.t1.to_bits()]);
         }
@@ -604,7 +651,7 @@ mod tests {
         let region = Aabb { min: v3(0.0, 0.0, -5.0), max: v3(30.0, 30.0, 10.0) };
         // Planted among the kept ones: no curves, for faces that say yes at one point.
         let (lo, hi) = (v2(-1.0, -1.0), v2(31.0, 31.0));
-        let find = |says: bool| contour(&a, &chart, lo, hi, &b, &region, &|_| says).unwrap().len();
+        let find = |says: bool| traced(&a, &chart, lo, hi, &b, &region, &|_| says, &|_| false).unwrap().len();
         let truly = find(false);
         assert!(truly > 0);
         TRACED.with(|all| {
@@ -641,7 +688,7 @@ mod tests {
         let (a, b) = (bump(up), slanted());
         let chart = Chart::default();
         let region = Aabb { min: v3(0.0, 0.0, -5.0), max: v3(30.0, 30.0, 10.0) };
-        let found = contour(&a, &chart, v2(-1.0, -1.0), v2(31.0, 31.0), &b, &region, &|_| true).unwrap();
+        let found = traced(&a, &chart, v2(-1.0, -1.0), v2(31.0, 31.0), &b, &region, &|_| true, &|_| false).unwrap();
         for c in &found {
             let other = bump(up + 0.5);
             contact(&c.curve, (c.t0, c.t1), &other, TOL, false, || curve_surface_contact(&c.curve, c.t0, c.t1, &other, TOL));

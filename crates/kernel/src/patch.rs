@@ -600,6 +600,28 @@ struct Leaf {
     tables: OnceLock<[Table; 2]>,
 }
 
+/// A small piece of a surface as a box along it, and as a ball: all of it is in both.
+pub(crate) struct Slab {
+    center: Vec3,
+    axes: [Vec3; 3],
+    range: [(f64, f64); 3],
+    pub(crate) middle: Vec3,
+    pub(crate) moves: f64,
+}
+
+impl Slab {
+    pub(crate) fn could_be_within(&self, p: Vec3, reach: f64) -> bool {
+        let r = p - self.center;
+        let mut sum = 0.0;
+        for (axis, (lo, hi)) in self.axes.iter().zip(self.range) {
+            let along = r.dot(*axis);
+            let past = (lo - along).max(along - hi).max(0.0);
+            sum += past * past;
+        }
+        !(sum > reach * reach)
+    }
+}
+
 /// A leaf while it's still being cut down to size, with its coefficients as they were worked out.
 struct Growing {
     s: (f64, f64),
@@ -1495,6 +1517,22 @@ impl Patch {
             }
         }
         (lo, hi)
+    }
+
+    /// The surface's small pieces that may come within `room` of a box, in the patch's own coordinates.
+    pub(crate) fn slabs(&self, lo: Vec3, hi: Vec3, room: f64) -> Vec<Slab> {
+        let room = room + self.offset.abs();
+        let meets = |a: Vec3, b: Vec3| {
+            a.x - room <= hi.x && b.x + room >= lo.x && a.y - room <= hi.y && b.y + room >= lo.y && a.z - room <= hi.z && b.z + room >= lo.z
+        };
+        let mut out = Vec::new();
+        for cell in self.cells.iter().filter(|c| meets(c.lo, c.hi)) {
+            for leaf in cell.leaves().iter().filter(|l| meets(l.lo, l.hi)) {
+                let room = self.offset.abs();
+                out.push(Slab { center: leaf.center, axes: leaf.axes, range: leaf.range.map(|(a, b)| (a - room, b + room)), middle: leaf.middle, moves: leaf.moves + room });
+            }
+        }
+        out
     }
 
     /// The tightest bend, as a radius, sampled. It guides how fine a trace is, and isn't a proof.
