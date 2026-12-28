@@ -608,7 +608,11 @@ mod tests {
         let truly = find(false);
         assert!(truly > 0);
         TRACED.with(|all| {
-            let key = all.recent.iter().find(|(k, _)| k.contains(&(if let Surface::Free { patch, .. } = &a { number(patch) } else { 0 }))).unwrap().0.clone();
+            // Other tests fill the table too, and a patch's number is small enough to be in their keys as something else, so only
+            // where the first patch's number belongs counts.
+            let Surface::Free { patch, .. } = &a else { unreachable!() };
+            let ours = |k: &[u64], v: &Answer<Traced>| v.inner.first().is_some_and(|&at| k[at as usize] == number(patch));
+            let key: Key = all.all().find(|(k, v)| ours(k, v)).unwrap().0.into();
             all.put(key, Arc::new(Answer { what: Traced { asked: vec![(Vec3::ZERO, true)], curves: Vec::new() }, inner: Vec::new(), ms: None }), 0, MOST[1]);
         });
         assert_eq!(find(true), 0);
@@ -665,17 +669,22 @@ mod tests {
 
     #[test]
     fn a_limit_in_bytes_is_kept_to() {
-        let all = some_bytes(5.0, usize::MAX);
+        some_bytes(5.0, 0);
         let count = |b: &[u8]| read(b, "a build").unwrap().1.len();
-        let mut last = 0;
-        for part in [8, 4, 2] {
-            let some = some_bytes(5.0, all.len() / part);
-            assert!(some.len() <= all.len() / part);
-            assert!(count(&some) >= last);
-            last = count(&some);
-        }
-        assert!(last > 0);
-        assert_eq!(count(&some_bytes(5.0, 0)), 0);
+        // All from the tables as they are at one moment, as other tests put answers in too.
+        PIECES.with(|pieces| {
+            TRACED.with(|traced| {
+                CONTACTS.with(|contacts| {
+                    let some = |most: usize| written("a build", most, pieces, traced, contacts);
+                    let all = some(usize::MAX);
+                    for part in [8, 4, 2, 1] {
+                        assert!(some(all.len() / part).len() <= all.len() / part);
+                    }
+                    assert!(count(&some(all.len() / 2)) > 0);
+                    assert_eq!(count(&some(0)), 0);
+                })
+            })
+        });
     }
 
     /// What goes first is what took longest for its size, and an answer whose patch was let go of is left out.
@@ -690,6 +699,9 @@ mod tests {
         }
         let kept = |most: usize| -> Vec<u64> { read(&written("b", most, &pieces, &Answers::new(), &contacts), "b").unwrap().1.iter().map(|a| a.0.words[0]).collect() };
         assert_eq!(kept(usize::MAX), (0..100).filter(|k| *k != 50).collect::<Vec<u64>>());
+        // These are all of one size, so more room never holds fewer. A big one could take the place of several small ones.
+        let counts: Vec<usize> = (0..60).map(|k| kept(k * 100).len()).collect();
+        assert!(counts.is_sorted() && counts[0] == 0 && counts[59] > counts[10]);
         let some = kept(1000);
         assert!(some.len() > 5 && some.len() < 50);
         assert_eq!(some, (100 - some.len() as u64..100).collect::<Vec<u64>>());
