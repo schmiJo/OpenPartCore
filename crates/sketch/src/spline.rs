@@ -16,7 +16,15 @@ pub struct SplineShape {
     pub knots: Vec<f64>,
     pub points: Vec<P2>,
     pub weights: Vec<f64>,
+    /// The parameters of the points it was drawn through, as many as control points, from one end to the other. The curve's
+    /// places there are points of the sketch, `7.t0`, `7.t1` and on, and what stays put when it's solved is those and not
+    /// the control points. Empty if it wasn't drawn through points, or they aren't to be kept.
+    pub through_at: Vec<f64>,
 }
+
+/// The least say a control point can have at its own through-point. With none, the points wouldn't settle the curve, and
+/// with next to none, a small move of one would throw the curve a long way.
+const LEAST_SAY: f64 = 1e-4;
 
 fn gauss_16() -> &'static [(f64, f64)] {
     static RULE: OnceLock<Vec<(f64, f64)>> = OnceLock::new();
@@ -50,7 +58,7 @@ fn gauss_16() -> &'static [(f64, f64)] {
 impl SplineShape {
     /// A spline from its control data, checked.
     pub fn new(degree: usize, knots: Vec<f64>, points: Vec<P2>, weights: Vec<f64>) -> Result<SplineShape, String> {
-        let shape = SplineShape { degree, knots, points, weights };
+        let shape = SplineShape { degree, knots, points, weights, through_at: Vec::new() };
         shape.check()?;
         Ok(shape)
     }
@@ -90,7 +98,55 @@ impl SplineShape {
                 return Err(format!("a spline's interior knot repeats more than {p} times"));
             }
         }
+        self.check_through()
+    }
+
+    fn check_through(&self) -> Result<(), String> {
+        let (at, n) = (&self.through_at, self.points.len());
+        if at.is_empty() {
+            return Ok(());
+        }
+        if at.len() != n {
+            return Err(format!("a spline has {} through-points for {n} control points, and needs as many", at.len()));
+        }
+        if !at.iter().all(|t| t.is_finite()) || at.windows(2).any(|w| !(w[1] > w[0])) {
+            return Err("the parameters of a spline's through-points must be finite and rise".to_string());
+        }
+        if (at[0], at[n - 1]) != self.domain() {
+            return Err("the first and last of a spline's through-points must be at its ends, on its first and last knots".to_string());
+        }
+        for k in 0..n {
+            let (first, say) = self.say_at(at[k]);
+            if !(k >= first && k < first + say.len() && say[k - first] >= LEAST_SAY) {
+                return Err(format!("a spline's through-points don't settle its shape: control point {k} has no say, or next to none, at through-point {k}"));
+            }
+        }
         Ok(())
+    }
+
+    /// This spline with its points at these parameters kept. See `through_at`.
+    pub fn keeping(mut self, through_at: Vec<f64>) -> Result<SplineShape, String> {
+        self.through_at = through_at;
+        self.check()?;
+        Ok(self)
+    }
+
+    /// The curve's place at through-point `i`, if it has one.
+    pub fn through_point(&self, i: usize) -> Option<P2> {
+        self.through_at.get(i).map(|t| self.eval(*t).0)
+    }
+
+    /// The share each control point has in the curve's place at `t`, from the first that has any. They add up to 1.
+    pub(crate) fn say_at(&self, t: f64) -> (usize, Vec<f64>) {
+        let span = self.span_of(t);
+        let first = span - self.degree;
+        let mut say = self.basis(span, t);
+        for (b, w) in say.iter_mut().zip(&self.weights[first..]) {
+            *b *= w;
+        }
+        let all: f64 = say.iter().sum();
+        say.iter_mut().for_each(|b| *b /= all);
+        (first, say)
     }
 
     /// A polynomial spline with evenly spaced knots, in units of its control polygon's length.
@@ -136,7 +192,7 @@ impl SplineShape {
         // Banded and totally positive, so elimination without pivoting is stable.
         let band = degree;
         let mut rows = vec![vec![0.0; 2 * band + 1]; n];
-        let shape = SplineShape { degree, knots: knots.clone(), points: vec![[0.0, 0.0]; n], weights: vec![1.0; n] };
+        let shape = SplineShape { degree, knots: knots.clone(), points: vec![[0.0, 0.0]; n], weights: vec![1.0; n], through_at: Vec::new() };
         for (k, row) in rows.iter_mut().enumerate() {
             let span = shape.span_of(u[k]);
             let basis = shape.basis(span, u[k]);

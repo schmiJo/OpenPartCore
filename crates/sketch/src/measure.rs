@@ -59,6 +59,7 @@ impl Sketch {
                 Part::Start => shape.points.first().copied(),
                 Part::End => shape.points.last().copied(),
                 Part::Control(i) => shape.points.get(i as usize).copied(),
+                Part::Through(i) => shape.through_point(i as usize),
                 _ => None,
             };
         }

@@ -109,8 +109,10 @@ pub(crate) struct Compiled {
     pub radii: Vec<u32>,
     /// What each radius started as.
     radius_start: Vec<f64>,
-    /// How expensive each variable is to move. One, apart from radii that have shrunk.
+    /// How expensive each variable is to move. One, apart from radii that have shrunk and what `System::costs` has.
     pub weights: Vec<f64>,
+    /// What moving two variables together costs on top: their columns, and how much. See `System::costs_together`.
+    together: Vec<(u32, u32, f64)>,
 }
 
 impl Compiled {
@@ -146,6 +148,9 @@ impl Compiled {
             }
             starts.push(slots.len() as u32);
         }
+        let first_together = triplets.len();
+        let together: Vec<(u32, u32, f64)> = sys.costs_together.iter().filter_map(|(a, b, cost)| Some((*col_of.get(a)?, *col_of.get(b)?, *cost))).collect();
+        triplets.extend(together.iter().map(|t| (t.0, t.1)));
         let first_soft = (n + hard.len()) as u32;
         let mut soft = Vec::with_capacity(soft_vars.len());
         for (k, v) in soft_vars.iter().enumerate() {
@@ -158,6 +163,9 @@ impl Compiled {
         let mut vals = vec![0.0; triplets.len()];
         for k in 0..soft.len() {
             vals[triplets.len() - soft.len() + k] = 1.0;
+        }
+        for (k, t) in together.iter().enumerate() {
+            vals[first_together + k] = t.2;
         }
         let radii: Vec<u32> = sys.radii.iter().filter_map(|v| col_of.get(v).copied()).collect();
         let radius_start = radii.iter().map(|&c| sys.x0[vars[c as usize] as usize]).collect();
@@ -174,7 +182,19 @@ impl Compiled {
             rhs: vec![0.0; total],
             radii,
             radius_start,
-            weights: vec![1.0; n],
+            weights: vars.iter().map(|v| sys.costs.binary_search_by_key(v, |c| c.0).map_or(1.0, |i| sys.costs[i].1)).collect(),
+            together,
+        }
+    }
+
+    /// Asks for the step that brings the variables back by `off`, as far as it goes: what that takes off their cost.
+    pub fn ask_back(&mut self, off: impl Fn(usize) -> f64) {
+        for (col, &v) in self.vars.iter().enumerate() {
+            self.rhs[col] = self.weights[col] * off(v as usize);
+        }
+        for &(a, b, cost) in &self.together {
+            self.rhs[a as usize] += cost * off(self.vars[b as usize] as usize);
+            self.rhs[b as usize] += cost * off(self.vars[a as usize] as usize);
         }
     }
 

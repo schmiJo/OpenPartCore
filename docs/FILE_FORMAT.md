@@ -1341,6 +1341,11 @@ A `spline` has `points` (its control points), with optional `degree` (default 3)
 (default all 1). By hand, `{"type": "spline", "through": [[0, 0], [5, 4], [10, 0]]}` makes the smooth curve through those points, and it's saved as
 control points after that. `"7.p2"` is control point 2, and `"7.start"` and `"7.end"` are the first and last.
 
+With `through_at`, a spline stays on the points it was drawn through. It's the list of their parameters, as many as control points, rising, from the first
+knot to the last. The curve's places there are `"7.t0"`, `"7.t1"` and on, for constraints, dimensions and `sketch_drag`. When the sketch is solved, those that
+nothing holds stay as near as they can to where they were, and the control points go where that takes them. The knots and the parameters stay as they are.
+A list that doesn't settle the curve, as when they're crowded into one end of it, is refused. Without a list, it's the control points that stay put.
+
 ### Text
 
 Text goes in an optional top-level list, `texts`, beside `entities`:
@@ -1395,7 +1400,7 @@ before the sketch, so whatever holds to it follows the part when the part change
 **Reference dimensions.** Any dimension can carry `"reference": true`. It then reports what the geometry measures and takes no
 part in solving. Solving writes the measured value into it, and a file may leave `value` out.
 
-**References.** `"7"` is a whole entity. `"7.start"`, `"7.end"`, `"7.center"`, `"7.major"` and `"7.p2"` are its parts. `"origin"`,
+**References.** `"7"` is a whole entity. `"7.start"`, `"7.end"`, `"7.center"`, `"7.major"`, `"7.p2"` and `"7.t2"` are its parts. `"origin"`,
 `"x_axis"` and `"y_axis"` are fixed reference geometry, and so is anything [projected](#projected-geometry) from a part.
 
 | Constraint `type` | Fields | Meaning |

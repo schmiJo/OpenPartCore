@@ -53,6 +53,11 @@ impl EntityId {
     pub fn control(self, i: u32) -> Ref {
         Ref { entity: self, part: Part::Control(i) }
     }
+
+    /// One of the points a spline is kept through, counting from 0. See [`SplineShape::through_at`].
+    pub fn through(self, i: u32) -> Ref {
+        Ref { entity: self, part: Part::Through(i) }
+    }
 }
 
 /// Which part of an entity a constraint refers to.
@@ -69,10 +74,12 @@ pub enum Part {
     Major,
     /// One of a spline's control points, counting from 0.
     Control(u32),
+    /// One of the points a spline is kept through, counting from 0.
+    Through(u32),
 }
 
 /// A reference to an entity or a part of one, written `7`, `7.start`, `7.end`, `7.center`, `7.major`,
-/// `7.p2` for a spline's control point, `origin`, `x_axis` or `y_axis`.
+/// `7.p2` for a spline's control point, `7.t2` for a point it's kept through, `origin`, `x_axis` or `y_axis`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Ref {
     pub entity: EntityId,
@@ -95,11 +102,12 @@ impl Ref {
             Part::Radius => format!("{base}.radius"),
             Part::Major => format!("{base}.major"),
             Part::Control(i) => format!("{base}.p{i}"),
+            Part::Through(i) => format!("{base}.t{i}"),
         }
     }
 
     pub fn parse(text: &str) -> Result<Ref, String> {
-        let bad = || format!("\"{text}\" is not a reference; they look like 7, 7.start, 7.end, 7.center, 7.major, 7.p2, origin, x_axis or y_axis");
+        let bad = || format!("\"{text}\" is not a reference; they look like 7, 7.start, 7.end, 7.center, 7.major, 7.p2, 7.t2, origin, x_axis or y_axis");
         let (base, part) = match text.split_once('.') {
             None => (text, Part::Whole),
             Some((b, "start")) => (b, Part::Start),
@@ -108,6 +116,9 @@ impl Ref {
             Some((b, "major")) => (b, Part::Major),
             Some((b, c)) if c.len() > 1 && c.starts_with('p') && c[1..].bytes().all(|d| d.is_ascii_digit()) => {
                 (b, Part::Control(c[1..].parse().map_err(|_| bad())?))
+            }
+            Some((b, c)) if c.len() > 1 && c.starts_with('t') && c[1..].bytes().all(|d| d.is_ascii_digit()) => {
+                (b, Part::Through(c[1..].parse().map_err(|_| bad())?))
             }
             Some(_) => return Err(bad()),
         };
@@ -556,6 +567,7 @@ impl Sketch {
                 Part::Start => Ok(shape.points[0].to_vec()),
                 Part::End => Ok(shape.points[shape.points.len() - 1].to_vec()),
                 Part::Control(i) => shape.points.get(i as usize).map(|q| q.to_vec()).ok_or_else(bad),
+                Part::Through(i) => shape.through_point(i as usize).map(|q| q.to_vec()).ok_or_else(bad),
                 _ => Err(bad()),
             };
         }

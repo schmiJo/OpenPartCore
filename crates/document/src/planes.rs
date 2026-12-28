@@ -784,6 +784,7 @@ pub(crate) fn sketch_point(sketch: &coreshape_sketch::Sketch, r: Ref) -> std::re
         (Geometry::Spline(s), Part::Start) => Some(s.eval(s.domain().0).0),
         (Geometry::Spline(s), Part::End) => Some(s.eval(s.domain().1).0),
         (Geometry::Spline(s), Part::Control(i)) => s.points.get(i as usize).copied(),
+        (Geometry::Spline(s), Part::Through(i)) => s.through_point(i as usize),
         _ => None,
     };
     found.ok_or_else(|| {

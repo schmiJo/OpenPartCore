@@ -108,6 +108,7 @@ impl DragSession {
                 (Geometry::Spline(_), Part::Start) => 0,
                 (Geometry::Spline(shape), Part::End) => 2 * (shape.points.len() as u32 - 1),
                 (Geometry::Spline(shape), Part::Control(i)) if (i as usize) < shape.points.len() => 2 * i,
+                (Geometry::Spline(shape), Part::Through(i)) if (i as usize) < shape.through_at.len() => 2 * (shape.points.len() as u32 + i),
                 (Geometry::Point { .. }, Part::Whole) => 0,
                 (Geometry::Line { .. }, Part::Start) => 0,
                 (Geometry::Line { .. }, Part::End) => 2,
@@ -239,7 +240,8 @@ impl DragSession {
 
     fn merit(&self, x: &[f64]) -> f64 {
         let mut sum = 0.0;
-        for &v in &self.compiled.vars {
+        // Where a spline is kept through points, those say how far it has come.
+        for &v in self.compiled.vars.iter().filter(|v| self.sys.follow.binary_search(v).is_err()) {
             let d = x[v as usize] - self.anchor[v as usize];
             sum += d * d;
         }
@@ -296,9 +298,8 @@ impl DragSession {
             steps += 1;
             self.compiled.eval(&self.sys, &self.x);
             self.compiled.factor(HARD_DAMPING, SOFTNESS);
-            for (col, &v) in self.compiled.vars.iter().enumerate() {
-                self.compiled.rhs[col] = self.compiled.weights[col] * (self.anchor[v as usize] - self.x[v as usize]);
-            }
+            let (anchor, x) = (&self.anchor, &self.x);
+            self.compiled.ask_back(|v| anchor[v] - x[v]);
             for r in 0..m {
                 self.compiled.rhs[n + r] = -self.compiled.f[r];
             }

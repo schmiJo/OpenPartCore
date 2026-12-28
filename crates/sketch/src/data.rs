@@ -294,6 +294,9 @@ pub fn geometry_value(g: &Geometry) -> Vec<(&'static str, Value)> {
             if shape.weights.iter().any(|w| *w != 1.0) {
                 items.push(("weights", Value::Arr(shape.weights.iter().map(|w| Value::Num(*w)).collect())));
             }
+            if !shape.through_at.is_empty() {
+                items.push(("through_at", Value::Arr(shape.through_at.iter().map(|t| Value::Num(*t)).collect())));
+            }
         }
         Geometry::Point { at } => items.push(("at", p2_value(at))),
         Geometry::Line { start, end } => {
@@ -379,7 +382,7 @@ fn geometry_from(v: &Value, extra: &[&str]) -> R<Geometry> {
         }
         "spline" => {
             let spline = |message: String| bad(Reason::BadSpline, &[], message);
-            check(&["degree", "points", "knots", "weights", "through"])?;
+            check(&["degree", "points", "knots", "weights", "through", "through_at"])?;
             let numbers = |key: &str| -> R<Option<Vec<f64>>> {
                 match v.get(key) {
                     None => Ok(None),
@@ -409,6 +412,9 @@ fn geometry_from(v: &Value, extra: &[&str]) -> R<Geometry> {
                 if v.get("points").is_some() || v.get("knots").is_some() {
                     return Err(spline("a spline has either \"through\" or \"points\", not both".to_string()));
                 }
+                if v.get("through_at").is_some() {
+                    return Err(spline("a spline's \"through_at\" goes with its \"points\" and \"knots\", as it's parameters between those".to_string()));
+                }
                 SplineShape::through(&through).map_err(spline)?
             } else {
                 let points = points_of("points")?.ok_or_else(|| bad(Reason::MissingField, &[], "a spline needs \"points\" or \"through\""))?;
@@ -426,6 +432,9 @@ fn geometry_from(v: &Value, extra: &[&str]) -> R<Geometry> {
                 if let Some(weights) = numbers("weights")? {
                     shape.weights = weights;
                     shape.check().map_err(spline)?;
+                }
+                if let Some(at) = numbers("through_at")? {
+                    shape = shape.keeping(at).map_err(spline)?;
                 }
                 shape
             };

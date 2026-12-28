@@ -11,7 +11,7 @@ use crate::model::*;
 use crate::nearest::Curve;
 use crate::fault::{bad, Bad, Reason};
 use crate::solve::{tolerance_for, ErrorKind, SketchError, COLLAPSED};
-use crate::spline::SplineShape;
+use crate::spline::{SplineShape, MAX_DEGREE};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -66,6 +66,9 @@ pub(crate) enum Eq {
     /// a row holds. So the row has p alone, and the rest is in `System::on_splines`, at this place. `System::vars_of` and
     /// `System::eval` know of both.
     OnSpline { index: u32 },
+    /// q, and then one coordinate of up to eight points: `q - sum(share * v)`, with the shares in `System::shares`, at this
+    /// place. A point a spline is kept through.
+    Blend { index: u32 },
 }
 
 /// The rest of an `Eq::OnSpline`.
@@ -335,7 +338,7 @@ impl Row {
                 let n1 = ellipse_normal(p(0), p(7), p(9), v(11), 0, 7, 9, 11);
                 finish(g, n0.cross(n1) * scale)
             }
-            Eq::OnSpline { .. } => unreachable!("System::eval does these"),
+            Eq::OnSpline { .. } | Eq::Blend { .. } => unreachable!("System::eval does these"),
         }
     }
 }
@@ -449,6 +452,16 @@ pub(crate) struct System {
     /// The first variable of each spline with a point on it that starts and ends in one place. Its ends being together is no
     /// collapse.
     pub closed: Vec<u32>,
+    /// For each `Eq::Blend`.
+    pub shares: Vec<[f64; MAX_DEGREE + 1]>,
+    /// The control points of splines that are kept through points, which go where those take them, in rising order.
+    pub follow: Vec<u32>,
+    /// What it costs to move a variable, by the square of how far, where that isn't 1, in rising order. A spline that's kept
+    /// through points costs what those move and nothing for its control points. As the equations need a cost on every
+    /// variable, it's shared: half is on the through-points, and half on the control points for how far they move them.
+    pub costs: Vec<(u32, f64)>,
+    /// The part of that which goes by how far two of them move together.
+    pub costs_together: Vec<(u32, u32, f64)>,
 }
 
 /// A fault of an entity, found before any constraint is looked at.
@@ -485,6 +498,10 @@ impl System {
             constraint_ids: sketch.constraints.iter().map(|c| c.id).collect(),
             on_splines: Vec::new(),
             closed: Vec::new(),
+            shares: Vec::new(),
+            follow: Vec::new(),
+            costs: Vec::new(),
+            costs_together: Vec::new(),
         };
         let mut seen = std::collections::HashSet::new();
         for e in &sketch.entities {
@@ -510,7 +527,9 @@ impl System {
             let values: Vec<f64> = match e.geometry {
                 Geometry::Spline(ref shape) => {
                     shape.check().map_err(|why| invalid(Reason::BadSpline, e.id, format!("entity {}: {why}", e.id.0)))?;
-                    shape.points.iter().flatten().copied().collect()
+                    // After them, the points it's kept through.
+                    let through = (0..shape.through_at.len()).filter_map(|i| shape.through_point(i));
+                    shape.points.iter().copied().chain(through).flatten().collect()
                 }
                 Geometry::Point { at } => at.to_vec(),
                 Geometry::Line { start, end } => vec![start[0], start[1], end[0], end[1]],
@@ -582,6 +601,49 @@ impl System {
                 }
             }
         }
+        // The same goes for the points a spline is kept through.
+        for e in sketch.entities.iter().filter(|e| e.projection.is_none()) {
+            let Geometry::Spline(ref shape) = e.geometry else { continue };
+            let (b, n) = (sys.base[&e.id], shape.points.len() as u32);
+            if !shape.through_at.is_empty() {
+                sys.follow.extend(b..b + 2 * n);
+                let mut costs = std::collections::BTreeMap::new();
+                for &t in &shape.through_at {
+                    let (first, say) = shape.say_at(t);
+                    for (i, p) in say.iter().enumerate() {
+                        for (j, q) in say.iter().enumerate().skip(i) {
+                            *costs.entry((first + i, first + j)).or_insert(0.0) += 0.5 * p * q;
+                        }
+                    }
+                }
+                for (&(i, j), &cost) in &costs {
+                    let (u, v) = (b + 2 * i as u32, b + 2 * j as u32);
+                    if i == j {
+                        sys.costs.extend([(u, cost), (u + 1, cost)]);
+                    } else if cost != 0.0 {
+                        sys.costs_together.extend([(u, v, cost), (u + 1, v + 1, cost)]);
+                    }
+                }
+                sys.costs.extend((b + 2 * n..b + 4 * n).map(|v| (v, 0.5)));
+            }
+            for (k, &t) in shape.through_at.iter().enumerate() {
+                let point = b + 2 * (n + k as u32);
+                let end = if k == 0 { Some(b) } else if k + 1 == shape.through_at.len() { Some(b + 2 * (n - 1)) } else { None };
+                let (first, say) = shape.say_at(t);
+                for c in 0..2 {
+                    if let Some(end) = end {
+                        sys.rows.push(row(None, Eq::Linear { coef: [1.0, -1.0, 0.0, 0.0], value: 0.0 }, &[point + c, end + c]));
+                        continue;
+                    }
+                    let mut shares = [0.0; MAX_DEGREE + 1];
+                    shares[..say.len()].copy_from_slice(&say);
+                    let mut vars = vec![point + c];
+                    vars.extend((0..say.len() as u32).map(|j| b + 2 * (first as u32 + j) + c));
+                    sys.rows.push(row(None, Eq::Blend { index: sys.shares.len() as u32 }, &vars));
+                    sys.shares.push(shares);
+                }
+            }
+        }
         let mut builder = Builder { sketch, env, sys, same: HashMap::new(), on_curve: Vec::new() };
         for c in &sketch.constraints {
             builder.note_contacts(c)?;
@@ -617,6 +679,15 @@ impl System {
     /// A row's value, with its gradient written into `g`, which `gradient` made, in the order of `vars_of`.
     pub fn eval(&self, row: usize, x: &[f64], g: &mut [f64]) -> f64 {
         let r = &self.rows[row];
+        if let Eq::Blend { index } = r.eq {
+            let mut sum = x[r.vars[0] as usize];
+            g[0] = 1.0;
+            for (j, share) in self.shares[index as usize][..r.count as usize - 1].iter().enumerate() {
+                sum -= share * x[r.vars[j + 1] as usize];
+                g[j + 1] = -share;
+            }
+            return sum;
+        }
         let Eq::OnSpline { index } = r.eq else {
             return r.eval(x, (&mut g[..MAX_VARS]).try_into().expect("room for a row"));
         };
@@ -737,10 +808,13 @@ impl System {
         for e in &sketch.entities {
             let b = self.base[&e.id] as usize;
             if let Geometry::Spline(ref shape) = e.geometry {
-                for i in 0..shape.points.len() {
-                    let part = Ref { entity: e.id, part: Part::Control(i as u32) };
-                    out[b + 2 * i] = Some(part);
-                    out[b + 2 * i + 1] = Some(part);
+                // One it's kept through is told of by those points, which are what can be held.
+                let n = shape.points.len();
+                let (from, part): (usize, fn(u32) -> Part) = if shape.through_at.is_empty() { (b, Part::Control) } else { (b + 2 * n, Part::Through) };
+                for i in 0..n {
+                    let part = Ref { entity: e.id, part: part(i as u32) };
+                    out[from + 2 * i] = Some(part);
+                    out[from + 2 * i + 1] = Some(part);
                 }
                 continue;
             }
@@ -845,6 +919,7 @@ impl Builder<'_> {
                 (Geometry::Spline(_), Part::Start) => 0,
                 (Geometry::Spline(shape), Part::End) => 2 * (shape.points.len() as u32 - 1),
                 (Geometry::Spline(shape), Part::Control(i)) if (i as usize) < shape.points.len() => 2 * i,
+                (Geometry::Spline(shape), Part::Through(i)) if (i as usize) < shape.through_at.len() => 2 * (shape.points.len() as u32 + i),
                 (Geometry::Point { .. }, Part::Whole) => 0,
                 (Geometry::Line { .. }, Part::Start) => 0,
                 (Geometry::Line { .. }, Part::End) => 2,

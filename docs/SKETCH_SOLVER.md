@@ -84,11 +84,18 @@ A spline is its control points, 2 lengths each, with its weights and knots stayi
 | `7.start`, `7.end`, `7.p2` | Points like any other, for `coincident`, `distance`, `horizontal`, `fix` and the rest. A clamped spline passes through its first and last |
 | `coincident` with the whole spline | A point on the curve, between its ends. It takes one freedom |
 | `tangent` | At an end it shares with a line, arc, circle, ellipse or spline. That's along its first or last control leg, whatever its weights, so the leg acts as a line in the equation |
+| `7.t0`, `7.t1` | Points it's kept through, if it has `through_at`. Points like any other |
 | `fix` | The whole thing, with all its control points in order |
-| `drag` | By any control point. By the edge, it moves the whole thing |
+| `drag` | By any control point, or any point it's kept through. By the edge, it moves the whole thing |
 
 `SplineShape::through(points)`, or `"through"` in a file, makes the smooth cubic through some points by chord length. Only the control points stay in the sketch, so moving one
-later doesn't keep the curve on those points.
+later doesn't keep the curve on those points, unless it has `through_at`.
+
+**A spline kept through points** (`through_at`, a parameter for each control point) has those points, `7.t0` and on, as variables too, each tied to the
+control points by a linear equation, its shares by the basis. Moving the spline costs what those points move, and nothing for the control points.
+As the equations need a cost on every variable, it's shared: half on the points, and half on the control points for how far they move the points, which is the same sum.
+A small cost on the control points alone was tried, and loses digits. Points that are held are met like any others. In 40,000 random curves, points that
+nothing held stayed within 0.0001 mm at degree 3 and below, and within 0.006 mm at degree 5, where a curve can swing far between its points.
 
 **A point on a spline** is one equation, the point's distance from the curve, with a sign for its side: `nearest.rs`. There's no unknown for the
 place along the curve. The nearest place is found anew at each evaluation, among all the spans, by halving each into pieces until they're nearly
