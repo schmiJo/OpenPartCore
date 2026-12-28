@@ -3,9 +3,9 @@
 //!
 //! No change needs what was built before it: features get their ids by counting, holes keep their numbers by the points they
 //! were and are at, and picks and followed faces are looked up by a rebuild and kept nowhere else. One thing in a document is
-//! left by a rebuild: where a sketch's projected entities are, which is saved as the sketch's last good build had it. With
-//! that sketch built at the end, it's where the parts are then, and that's the same however many rebuilds there were. With it
-//! suppressed, failed or behind a failure, the rebuilds in between show, and only then `document_edit` does them.
+//! left by a rebuild: where a sketch's projected entities were when it was first built, if it came without. With several
+//! changes the rebuild after the one that adds such a sketch puts them, and only then, and with others after it that can move
+//! what it's from, `document_edit` does the rebuilds in between.
 
 use super::*;
 use coreshape::breaking::BrokenOff;
@@ -328,6 +328,9 @@ impl Session {
             }
             edits.push(edit);
         }
+        // A new feature at the end moves nothing that's there.
+        let moves = |k: &usize| edits[*k].tool != "feature_add" || edits[*k].args.get("position").is_some();
+        let in_between = self.doc.has_unplaced() && telling.iter().skip(1).any(moves);
         let mut outcome = self.doc.rebuild(None);
         if !keep_failed {
             if let Some(refused) = self.newly_failed(&outcome, before, edits, &telling) {
@@ -335,7 +338,7 @@ impl Session {
             }
         }
         // See the top of this file.
-        if telling.len() > 1 && self.doc.keeps_an_earlier_place(&outcome) {
+        if in_between {
             self.doc = before.clone();
             for (k, edit) in edits.iter().enumerate() {
                 self.again(edit).map_err(|why| Refused::at(k, why))?;

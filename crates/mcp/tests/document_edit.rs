@@ -230,7 +230,8 @@ fn after_a_refusal_the_next_change_does_what_it_would_have() {
 
 #[test]
 fn a_projected_corner_stays_where_the_single_tools_leave_it() {
-    // The plate changes twice, and the sketch that has its corner is turned off between: it's saved where it last was.
+    // The plate changes twice, and the sketch that has its corner is turned off between: it's saved where it was first put,
+    // which is where it was drawn.
     let steps = [("parameter_set", r#"{"name": "w", "value": 60}"#), ("feature_suppress", r#"{"id": 5, "suppressed": true}"#), ("feature_suppress", r#"{"id": 4, "suppressed": true}"#), ("parameter_set", r#"{"name": "w", "value": 20}"#), ("feature_rename", r#"{"id": 1, "name": "Base"}"#)];
     let (mut one, mut all) = (start(), start());
     for (tool, args) in steps {
@@ -238,10 +239,20 @@ fn a_projected_corner_stays_where_the_single_tools_leave_it() {
     }
     edit(&mut all, steps.iter().map(|(t, a)| step(t, &v(a))).collect(), false).unwrap();
     assert_eq!(state(&mut one), state(&mut all));
-    // A box's far corner at 60, not at the 40 it was opened with nor at the 20 it has now.
+    // A box's far corner at the 40 it was opened with, not at the 60 it had for a while nor at the 20 it has now.
     let saved = json::parse(&all.document().save_text()).unwrap();
     let corner = saved.get("features").unwrap().as_array().unwrap()[3].get("sketch").unwrap().get("entities").unwrap().as_array().unwrap()[0].to_text();
-    assert!(corner.contains("60") && !corner.contains("40") && !corner.contains("20"), "{corner}");
+    assert!(corner.contains("40") && !corner.contains("60") && !corner.contains("20"), "{corner}");
+    // One that comes without a place, and what it's from then changes: the first rebuild puts it.
+    let sketch = r#"{"feature": {"type": "constrained_sketch", "plane": {"origin": [0, 0, 5]}, "sketch": {"format": "coreshape-sketch", "version": 1, "entities": [
+      {"id": 1, "type": "projected", "from": {"vertex": {"faces": ["f1:side.1", "f1:side.2", "f1:end"]}}}, {"id": 2, "type": "circle", "center": [35, 25], "radius": 2}], "constraints": []}}}"#;
+    let steps = [("feature_add", sketch), ("parameter_set", r#"{"name": "w", "value": 60}"#), ("parameter_set", r#"{"name": "w", "value": 30}"#)];
+    let (mut one, mut all) = (start(), start());
+    for (tool, args) in steps {
+        call(&mut one, tool, &v(args)).unwrap();
+    }
+    edit(&mut all, steps.iter().map(|(t, a)| step(t, &v(a))).collect(), false).unwrap();
+    assert_eq!(state(&mut one), state(&mut all));
 }
 
 #[test]

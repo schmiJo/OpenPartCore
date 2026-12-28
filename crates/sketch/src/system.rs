@@ -99,6 +99,8 @@ pub(crate) struct Row {
     pub eq: Eq,
     pub vars: [u32; MAX_VARS],
     pub count: u8,
+    /// For a distance from a line that has no sign of its own, the side it's kept on: 1 or -1, or 0 for whichever it's on.
+    pub side: f64,
 }
 
 fn wrap(a: f64) -> f64 {
@@ -110,6 +112,15 @@ fn wrap(a: f64) -> f64 {
 const TINY: f64 = 1e-14;
 
 impl Row {
+    /// Whether a distance from a line, which is `s` with its sign, counts the other way.
+    fn other_side(&self, s: f64) -> bool {
+        if self.side == 0.0 {
+            s < 0.0
+        } else {
+            self.side < 0.0
+        }
+    }
+
     /// The equation's value, with its gradient written into `g` in the order of `vars`. For any but a point on a spline.
     fn eval(&self, x: &[f64], g: &mut [f64; MAX_VARS]) -> f64 {
         let v = |i: usize| x[self.vars[i] as usize];
@@ -147,7 +158,7 @@ impl Row {
             }
             Eq::PointLine { value, unsigned } => {
                 let s = point_line(p(0), p(2), p(4), g, 0, 2, 4, 1.0);
-                if unsigned && s < 0.0 {
+                if unsigned && self.other_side(s) {
                     for gi in g.iter_mut().take(6) {
                         *gi = -*gi;
                     }
@@ -159,7 +170,7 @@ impl Row {
             Eq::PointLineRadius { gap } => {
                 let s = point_line(p(0), p(2), p(4), g, 0, 2, 4, 1.0);
                 g[6] = -1.0;
-                if s < 0.0 {
+                if self.other_side(s) {
                     for gi in g.iter_mut().take(6) {
                         *gi = -*gi;
                     }
@@ -247,7 +258,7 @@ impl Row {
                 let m = [(v(0) + v(2)) / 2.0, (v(1) + v(3)) / 2.0];
                 let mut h = [0.0; MAX_VARS];
                 let s = point_line(m, a, b, &mut h, 0, 2, 4, 1.0);
-                let sign = if unsigned && s < 0.0 { -1.0 } else { 1.0 };
+                let sign = if unsigned && self.other_side(s) { -1.0 } else { 1.0 };
                 g[0] = sign * h[0] / 2.0;
                 g[1] = sign * h[1] / 2.0;
                 g[2] = sign * h[0] / 2.0;
@@ -309,7 +320,7 @@ impl Row {
                 let s = n.dot(c.minus(la));
                 let (n1, n2) = (n.dot(w), n.dot(w.perp()));
                 let reach = (n1 * n1 + b * b * n2 * n2 / w.dot(w)).sqrt();
-                let side = if s.v < 0.0 { -1.0 } else { 1.0 };
+                let side = if self.other_side(s.v) { -1.0 } else { 1.0 };
                 finish(g, s * side - reach)
             }
             Eq::LineTangentEllipseAt { scale } => {
@@ -483,6 +494,9 @@ struct Builder<'a> {
     same: HashMap<u32, u32>,
     /// Pairs of (point's x variable, curve) from point-on-curve constraints.
     on_curve: Vec<(u32, EntityId)>,
+    /// The variables as they were when the sketch was drawn, if something projected has been put elsewhere since, and empty
+    /// otherwise. Which side things are on goes by these.
+    drawn: Vec<f64>,
 }
 
 impl System {
@@ -670,7 +684,8 @@ impl System {
                 }
             }
         }
-        let mut builder = Builder { sketch, env, sys, same: HashMap::new(), on_curve: Vec::new() };
+        let drawn = as_drawn(sketch, &sys);
+        let mut builder = Builder { sketch, env, sys, same: HashMap::new(), on_curve: Vec::new(), drawn };
         for e in &sketch.entities {
             if let Geometry::Spline(ref shape) = e.geometry {
                 if shape.closed {
@@ -892,6 +907,10 @@ impl System {
         for e in &mut out.entities {
             let b = self.base[&e.id] as usize;
             let p = |i: usize| [x[b + i], x[b + i + 1]];
+            // They belong together now.
+            if let Some(p) = &mut e.projection {
+                p.drawn = None;
+            }
             e.geometry = match e.geometry {
                 Geometry::Spline(ref shape) => {
                     let mut moved = (**shape).clone();
@@ -913,10 +932,47 @@ impl System {
     }
 }
 
+/// The variables as they were when the sketch was drawn, if something projected from a part has been put elsewhere since, and
+/// nothing otherwise.
+fn as_drawn(sketch: &Sketch, sys: &System) -> Vec<f64> {
+    let mut out = Vec::new();
+    for e in &sketch.entities {
+        let Some(was) = e.projection.as_ref().and_then(|p| p.drawn.as_ref()) else { continue };
+        let values = match (was, &e.geometry) {
+            (Geometry::Point { at }, Geometry::Point { .. }) => at.to_vec(),
+            (Geometry::Line { start, end }, Geometry::Line { start: a, end: b }) => {
+                // The part's edge may run the other way now, which says nothing about sides.
+                let (u, w) = (diff(*start, *end), diff(*a, *b));
+                let (from, to) = if u[0] * w[0] + u[1] * w[1] < 0.0 { (end, start) } else { (start, end) };
+                vec![from[0], from[1], to[0], to[1]]
+            }
+            // A rim that's cut into, or whole again.
+            (Geometry::Circle { center, radius } | Geometry::Arc { center, radius, .. }, Geometry::Circle { .. } | Geometry::Arc { .. }) => {
+                let mut all = vec![center[0], center[1], *radius];
+                if let (Geometry::Arc { start, end, .. }, Geometry::Arc { .. }) = (was, &e.geometry) {
+                    all.extend([start[0], start[1], end[0], end[1]]);
+                }
+                all
+            }
+            (Geometry::Ellipse { center, major, minor } | Geometry::EllipticalArc { center, major, minor, .. }, Geometry::Ellipse { .. } | Geometry::EllipticalArc { .. }) => {
+                vec![center[0], center[1], major[0], major[1], *minor]
+            }
+            // It's something else now, and there's no telling.
+            _ => continue,
+        };
+        if out.is_empty() {
+            out = sys.x0.clone();
+        }
+        let base = sys.base[&e.id] as usize;
+        out[base..base + values.len()].copy_from_slice(&values);
+    }
+    out
+}
+
 fn row(owner: Option<usize>, eq: Eq, vars: &[u32]) -> Row {
     let mut all = [0u32; MAX_VARS];
     all[..vars.len()].copy_from_slice(vars);
-    Row { owner, eq, vars: all, count: vars.len() as u8 }
+    Row { owner, eq, vars: all, count: vars.len() as u8, side: 0.0 }
 }
 
 fn linear(owner: usize, value: f64, terms: &[(u32, f64)]) -> Row {
@@ -1141,6 +1197,67 @@ impl Builder<'_> {
         self.sys.rows.push(r);
     }
 
+    /// Adds a distance from the line through `a` and `b`, which stays on the side of it that `of` was on in the sketch as it
+    /// was drawn. If nothing has been put elsewhere since, it's the side it's on now, and nothing holds it there.
+    fn push_beside(&mut self, mut r: Row, of: &[[u32; 2]], a: [u32; 2], b: [u32; 2]) {
+        if !self.drawn.is_empty() && !self.is_held(&r.vars[..r.count as usize]) {
+            let was = |p: [u32; 2]| [self.drawn[p[0] as usize], self.drawn[p[1] as usize]];
+            let (a, b) = (was(a), was(b));
+            let p = of.iter().fold([0.0; 2], |m, p| [m[0] + was(*p)[0] / of.len() as f64, m[1] + was(*p)[1] / of.len() as f64]);
+            let (u, w) = (diff(a, b), diff(a, p));
+            let s = (u[0] * w[1] - u[1] * w[0]) / norm2(u).sqrt().max(TINY);
+            if s.abs() > 1e-9 * self.sys.size.max(1.0) {
+                r.side = s.signum();
+            }
+        }
+        self.push(r);
+    }
+
+    /// Whether nothing can move any of these.
+    fn is_held(&self, vars: &[u32]) -> bool {
+        vars.iter().all(|v| self.sys.frozen[*v as usize])
+    }
+
+    /// Some variables as they were when the sketch was drawn. Where nothing can move them, only where they are now counts.
+    fn were<const N: usize>(&self, vars: [u32; N]) -> [f64; N] {
+        let now = self.drawn.is_empty() || self.is_held(&vars);
+        vars.map(|v| if now { self.at(v) } else { self.drawn[v as usize] })
+    }
+
+    /// For a distance between two points, or from a point to a circle about one. If what's projected has gone past the other
+    /// since the sketch was drawn, the solver starts with the other put along with it, as it would end on the wrong side of it.
+    fn start_beside(&mut self, a: [u32; 2], b: [u32; 2]) {
+        if self.drawn.is_empty() {
+            return;
+        }
+        let was = diff([self.drawn[a[0] as usize], self.drawn[a[1] as usize]], [self.drawn[b[0] as usize], self.drawn[b[1] as usize]]);
+        let is = diff([self.at(a[0]), self.at(a[1])], [self.at(b[0]), self.at(b[1])]);
+        if was == is || norm2(was) < TINY || was[0] * is[0] + was[1] * is[1] > 0.0 {
+            return;
+        }
+        let (moving, by) = if !self.sys.frozen[b[0] as usize] {
+            (b[0], diff(is, was))
+        } else {
+            (a[0], diff(was, is))
+        };
+        if self.sys.frozen[moving as usize] {
+            return;
+        }
+        // All of what the point is part of.
+        let Some((e, base)) = self.sketch.entities.iter().map(|e| (e, self.sys.base[&e.id])).filter(|(_, base)| *base <= moving).max_by_key(|(_, base)| *base) else { return };
+        let points: Vec<u32> = match &e.geometry {
+            Geometry::Spline(shape) => (0..(shape.points.len() + shape.through_at.len()) as u32).map(|i| 2 * i).collect(),
+            Geometry::Point { .. } | Geometry::Circle { .. } => vec![0],
+            Geometry::Line { .. } | Geometry::Ellipse { .. } => vec![0, 2],
+            Geometry::Arc { .. } => vec![0, 3, 5],
+            Geometry::EllipticalArc { .. } => vec![0, 2, 5, 7],
+        };
+        for i in points {
+            self.sys.x0[(base + i) as usize] += by[0];
+            self.sys.x0[(base + i + 1) as usize] += by[1];
+        }
+    }
+
     fn add(&mut self, i: usize, c: &Constraint) -> Result<(), Bad> {
         match &c.rule {
             Rule::Coincident { a, b } => {
@@ -1304,7 +1421,7 @@ impl Builder<'_> {
     }
 
     /// A distance between any two of a point, a line and a circle or arc. To a circle or arc, it's
-    /// the gap to the curve, on whichever side things are now. An arc counts as its full circle, and a
+    /// the gap to the curve. Things stay on the side they were on as the sketch was drawn. An arc counts as its full circle, and a
     /// line as infinite, as they do for other constraints.
     fn distance(&mut self, i: usize, a: Ref, b: Ref, v: f64) -> Result<(), Bad> {
         enum Thing {
@@ -1331,28 +1448,33 @@ impl Builder<'_> {
         let (ta, tb) = (thing(self, a)?, thing(self, b)?);
         match (ta, tb) {
             (Thing::Point(p), Thing::Point(q)) => {
+                self.start_beside(p, q);
                 self.push(row(Some(i), Eq::Dist { value: v }, &[p[0], p[1], q[0], q[1]]));
             }
             (Thing::Point(p), Thing::Line(l)) | (Thing::Line(l), Thing::Point(p)) => {
-                self.push(row(Some(i), Eq::PointLine { value: v, unsigned: true }, &[p[0], p[1], l[0], l[1], l[2], l[3]]));
+                self.push_beside(row(Some(i), Eq::PointLine { value: v, unsigned: true }, &[p[0], p[1], l[0], l[1], l[2], l[3]]), &[p], [l[0], l[1]], [l[2], l[3]]);
             }
             (Thing::Point(p), Thing::Curve(c, r)) | (Thing::Curve(c, r), Thing::Point(p)) => {
                 // Stay on the side it's on, unless the circle is too small for that.
-                let inside = self.length(p, c) < self.at(r) && v < self.at(r);
+                let [px, py, cx, cy, was] = self.were([p[0], p[1], c[0], c[1], r]);
+                let inside = (cx - px).hypot(cy - py) < was && v < was;
                 let gap = if inside { -v } else { v };
+                self.start_beside(c, p);
                 self.push(row(Some(i), Eq::DistToRadius { gap }, &[c[0], c[1], p[0], p[1], r]));
             }
             (Thing::Line(l), Thing::Curve(c, r)) | (Thing::Curve(c, r), Thing::Line(l)) => {
-                let (la, lb, center) = ([self.at(l[0]), self.at(l[1])], [self.at(l[2]), self.at(l[3])], [self.at(c[0]), self.at(c[1])]);
-                let length = diff(la, lb);
-                let from = diff(la, center);
+                let [ax, ay, bx, by, cx, cy, was] = self.were([l[0], l[1], l[2], l[3], c[0], c[1], r]);
+                let length = [bx - ax, by - ay];
+                let from = [cx - ax, cy - ay];
                 let across = (length[0] * from[1] - length[1] * from[0]).abs() / norm2(length).sqrt().max(TINY);
-                let inside = across < self.at(r) && v < self.at(r);
+                let inside = across < was && v < was;
                 let gap = if inside { -v } else { v };
-                self.push(row(Some(i), Eq::PointLineRadius { gap }, &[c[0], c[1], l[0], l[1], l[2], l[3], r]));
+                self.push_beside(row(Some(i), Eq::PointLineRadius { gap }, &[c[0], c[1], l[0], l[1], l[2], l[3], r]), &[c], [l[0], l[1]], [l[2], l[3]]);
             }
             (Thing::Curve(c0, r0), Thing::Curve(c1, r1)) => {
-                let (d, v0, v1) = (self.length(c0, c1), self.at(r0), self.at(r1));
+                let [x0, y0, x1, y1, v0, v1] = self.were([c0[0], c0[1], c1[0], c1[1], r0, r1]);
+                let d = (x1 - x0).hypot(y1 - y0);
+                self.start_beside(c0, c1);
                 let (s0, s1, gap) = if d <= (v0 - v1).abs() && v < v0.max(v1) {
                     // One inside the other.
                     if v0 >= v1 {
@@ -1369,7 +1491,8 @@ impl Builder<'_> {
                 // From the middle of one line to the other, which is the distance between them when
                 // they're parallel. A reference axis has no middle worth measuring from.
                 let (from, to) = if a.entity.is_reference() { (lb, la) } else { (la, lb) };
-                self.push(row(Some(i), Eq::MidpointLine { value: v, unsigned: true }, &[from[0], from[1], from[2], from[3], to[0], to[1], to[2], to[3]]));
+                let r = row(Some(i), Eq::MidpointLine { value: v, unsigned: true }, &[from[0], from[1], from[2], from[3], to[0], to[1], to[2], to[3]]);
+                self.push_beside(r, &[[from[0], from[1]], [from[2], from[3]]], [to[0], to[1]], [to[2], to[3]]);
             }
         }
         Ok(())
@@ -1419,7 +1542,7 @@ impl Builder<'_> {
             let l = self.line(other)?;
             match shared {
                 Some(p) => self.push(row(Some(i), Eq::LineTangentEllipseAt { scale }, &[p[0], p[1], own[0], own[1], own[2], own[3], own[4], l[0], l[1], l[2], l[3]])),
-                None => self.push(row(Some(i), Eq::LineTangentEllipse, &[l[0], l[1], l[2], l[3], own[0], own[1], own[2], own[3], own[4]])),
+                None => self.push_beside(row(Some(i), Eq::LineTangentEllipse, &[l[0], l[1], l[2], l[3], own[0], own[1], own[2], own[3], own[4]]), &[e.0], [l[0], l[1]], [l[2], l[3]]),
             }
             return Ok(());
         }
@@ -1461,7 +1584,7 @@ impl Builder<'_> {
                 // solution, because a point on both already fixes that distance to first order.
                 self.push(row(Some(i), Eq::PerpendicularToLine, &[center[0], center[1], p[0], p[1], l[0], l[1], l[2], l[3]]));
             } else {
-                self.push(row(Some(i), Eq::PointLineRadius { gap: 0.0 }, &[center[0], center[1], l[0], l[1], l[2], l[3], r]));
+                self.push_beside(row(Some(i), Eq::PointLineRadius { gap: 0.0 }, &[center[0], center[1], l[0], l[1], l[2], l[3], r]), &[center], [l[0], l[1]], [l[2], l[3]]);
             }
             return Ok(());
         }
@@ -1470,8 +1593,10 @@ impl Builder<'_> {
             let scale = self.scale_of(self.at(r0), self.at(r1));
             self.push(row(Some(i), Eq::Parallel { scale }, &[c0[0], c0[1], p[0], p[1], c1[0], c1[1], p[0], p[1]]));
         } else {
-            // Outside or inside each other, whichever the geometry is nearer to now.
-            let (d, v0, v1) = (self.length(c0, c1), self.at(r0), self.at(r1));
+            // Outside or inside each other, whichever the sketch is nearer to as it was drawn.
+            let [x0, y0, x1, y1, v0, v1] = self.were([c0[0], c0[1], c1[0], c1[1], r0, r1]);
+            let d = (x1 - x0).hypot(y1 - y0);
+            self.start_beside(c0, c1);
             let (s0, s1) = if (d - (v0 + v1)).abs() <= (d - (v0 - v1).abs()).abs() {
                 (1.0, 1.0)
             } else if v0 >= v1 {

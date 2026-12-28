@@ -214,6 +214,9 @@ pub struct Projection {
     pub from: crate::json::Value,
     /// Whether `geometry` holds where it was worked out. A new one has no place until its document places it.
     pub placed: bool,
+    /// Where it was as the sketch was drawn, if the document has put it elsewhere since. The sketch's own curves are still
+    /// where they were drawn, so this is what tells the side of it they're on. A solved sketch has none.
+    pub drawn: Option<Geometry>,
 }
 
 /// What a constraint requires. Dimensions hold expressions, which may name parameters.
@@ -408,16 +411,20 @@ impl Sketch {
     pub fn project(&mut self, from: crate::json::Value) -> EntityId {
         let id = EntityId(self.next_entity);
         self.next_entity += 1;
-        self.entities.push(Entity { id, geometry: Geometry::Point { at: [0.0, 0.0] }, construction: true, projection: Some(Projection { from, placed: false }) });
+        self.entities.push(Entity { id, geometry: Geometry::Point { at: [0.0, 0.0] }, construction: true, projection: Some(Projection { from, placed: false, drawn: None }) });
         id
     }
 
-    /// Puts a projected entity where its document worked out it is now.
+    /// Puts a projected entity where its document worked out it is now. What's on one side of it stays there when it's solved,
+    /// going by where it was before.
     pub fn place_projected(&mut self, id: EntityId, geometry: Geometry) -> Result<(), String> {
         let e = self.entities.iter_mut().find(|e| e.id == id).ok_or_else(|| format!("there is no entity {}", id.0))?;
         let p = e.projection.as_mut().ok_or_else(|| format!("entity {} isn't projected from a part", id.0))?;
+        let before = std::mem::replace(&mut e.geometry, geometry);
+        if p.placed && p.drawn.is_none() && before != e.geometry {
+            p.drawn = Some(before);
+        }
         p.placed = true;
-        e.geometry = geometry;
         Ok(())
     }
 

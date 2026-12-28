@@ -1400,8 +1400,13 @@ before the sketch, so whatever holds to it follows the part when the part change
   comes in as a spline too. A tangency with one works only at its ends, and a distance to the whole of one is refused.
 - **It's construction unless `"construction": false`.** Then it's one of the sketch's curves and can bound regions, as Onshape's
   Use does, and a face swept from it is named for it: `f5:side.10`.
-- **`geometry`** is where it last was, which a saved file keeps, so it reads sensibly on its own. One without it has no place
-  until its document works it out, and solving it alone says to give the sketch tools a `"context"`.
+- **`geometry`** is where it was when the sketch was drawn, so it belongs with the sketch's own curves, and a file keeps it as it
+  is while the part changes. What the sketch is built from is where the parts put it now. One without it is given its place by
+  the first rebuild that gets to it, and solving it alone says to give the sketch tools a `"context"`. The sketch these give back
+  has everything where it is now: write its projected entities and its own curves back together, never one without the other.
+- **Things stay on the side of it they were drawn on.** A line drawn 3 to the left of an edge stays 3 to its left wherever the
+  edge goes, also past where the line was drawn, and a circle drawn round a rim stays round it. It goes for distances and
+  tangencies to points, lines, circles and arcs, and for a line tangent to an ellipse. If that can't be, the sketch is refused.
 - **If what it comes from has gone,** or an edge selection picks no edge or several, the sketch fails and says which entity, as a
   gone region does. Deleting the features it projects from is refused while the sketch is there.
 

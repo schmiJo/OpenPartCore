@@ -475,7 +475,7 @@ impl Sketch {
             .map(|e| {
                 let mut items = vec![("id", Value::Num(e.id.0 as f64))];
                 match &e.projection {
-                    // Projected geometry is construction unless it says it isn't, and keeps where it last was.
+                    // Projected geometry is construction unless it says it isn't, and keeps where it was as it was drawn.
                     Some(p) => {
                         items.push(("type", Value::str("projected")));
                         items.push(("from", p.from.clone()));
@@ -578,8 +578,8 @@ impl Sketch {
                     return Err(bad(Reason::BadProjection, &[id], format!("projected entity {}'s \"from\" is {{\"vertex\": ...}} or {{\"edge\": ...}}", id.0)));
                 }
                 match item.get("geometry") {
-                    Some(g) => (geometry_from(g, &[]).map_err(within)?, Some(Projection { from: from.clone(), placed: true })),
-                    None => (Geometry::Point { at: [0.0, 0.0] }, Some(Projection { from: from.clone(), placed: false })),
+                    Some(g) => (geometry_from(g, &[]).map_err(within)?, Some(Projection { from: from.clone(), placed: true, drawn: None })),
+                    None => (Geometry::Point { at: [0.0, 0.0] }, Some(Projection { from: from.clone(), placed: false, drawn: None })),
                 }
             } else {
                 (geometry_from(item, &["id", "construction"]).map_err(|b| b.within(id))?, None)

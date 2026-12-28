@@ -2531,6 +2531,11 @@ fn read_projection(from: &Value) -> Result<ProjectFrom> {
     }
 }
 
+/// Whether a projected entity of a sketch has no place yet.
+fn unplaced(sketch: &coreshape_sketch::Sketch) -> bool {
+    sketch.projected().any(|e| e.projection.as_ref().is_some_and(|p| !p.placed))
+}
+
 /// A sketch with each projected entity put where the parts now put it, seen along the sketch's normal from `frame`.
 fn placed_sketch(doc: &Document, sketch: &coreshape_sketch::Sketch, frame: &Frame, all: &[Held], env: &Env) -> Result<coreshape_sketch::Sketch> {
     let mut out = sketch.clone();
@@ -3661,13 +3666,30 @@ impl Document {
         out
     }
 
-    /// Whether what's saved depends on more than the document as it is and this, its last rebuild: a sketch with projected
-    /// entities that didn't build this time is saved with them where an earlier rebuild put them.
-    pub fn keeps_an_earlier_place(&self, last: &Outcome) -> bool {
-        self.features.iter().any(|f| {
-            matches!(&f.op, Op::ConstrainedSketch { sketch, .. } if sketch.projected().next().is_some())
-                && !last.steps.iter().any(|s| s.id == f.id && matches!(s.state, StepState::Rebuilt | StepState::Reused))
-        })
+    /// Whether a sketch has a projected entity that no rebuild has put anywhere yet. The next one that gets to it does, and
+    /// that's where it stays as the sketch was drawn, so what the document is then depends on when it's rebuilt.
+    pub fn has_unplaced(&self) -> bool {
+        self.features.iter().any(|f| matches!(&f.op, Op::ConstrainedSketch { sketch, .. } if unplaced(sketch)))
+    }
+
+    /// Gives a feature's projected entities that have no place yet the one they have now, for the sketch to keep as the one it
+    /// was drawn with. One that can't be placed is for its build to complain of.
+    fn place_at_first(&mut self, i: usize, env: &Env, held: &[Held]) {
+        let Op::ConstrainedSketch { plane, sketch } = &self.features[i].op else { return };
+        if !unplaced(sketch) {
+            return;
+        }
+        let placed = Looker::new(self, env, held).placement(plane).and_then(|frame| placed_sketch(self, sketch, &frame, held, env));
+        forget_fault();
+        let Ok(placed) = placed else { return };
+        if let Op::ConstrainedSketch { sketch, .. } = &mut self.features[i].op {
+            let new: Vec<_> = sketch.projected().filter(|e| e.projection.as_ref().is_some_and(|p| !p.placed)).map(|e| e.id).collect();
+            for id in new {
+                if let Some(there) = placed.entity(id) {
+                    let _ = sketch.place_projected(id, there.geometry.clone());
+                }
+            }
+        }
     }
 
     /// A sketch with its projected entities put where the parts put them now, as the sketch tools need it to solve: on
@@ -4256,6 +4278,9 @@ impl Document {
         let strong_wanted = self.step_keys || !self.step_offers.is_empty();
         self.turn += 1;
         for i in 0..n {
+            if i < last && failed.is_none() && !self.features[i].suppressed {
+                self.place_at_first(i, &env, &held);
+            }
             let feature = self.features[i].clone();
             let kind = feature.op.kind();
             forget_fault();
@@ -6105,7 +6130,7 @@ impl Document {
     /// worked out once.
     pub fn to_json_omitting(&self, limit: usize) -> Value {
         let feature = |f: &Feature| {
-            let mut saved = self.as_saved(f);
+            let mut saved = f.clone();
             let left_out = match &mut saved.op {
                 Op::ImportStep { text, .. } | Op::ImportStepParts { text } if text.len() > limit => Some(std::mem::take(text)),
                 _ => None,
@@ -6143,17 +6168,6 @@ impl Document {
             Op::ImportStep { text, .. } | Op::ImportStepParts { text } => Some(text),
             _ => None,
         })
-    }
-
-    /// A feature as it's saved: a sketch's projected entities are where they last were.
-    fn as_saved(&self, f: &Feature) -> Feature {
-        let mut out = f.clone();
-        if let Op::ConstrainedSketch { sketch, .. } = &mut out.op {
-            if sketch.projected().next().is_some() {
-                *sketch = self.as_last_placed(f.id, sketch);
-            }
-        }
-        out
     }
 
     /// The document as the text of a file.
