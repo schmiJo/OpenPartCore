@@ -314,7 +314,7 @@ fn mode_number(m: Mode) -> usize {
 fn write(id: FeatureId, c: &Cached, build: &[u8; 32]) -> Result<Vec<u8>, SavedError> {
     let bad = |why: String| SavedError::NotSaveable(why);
     // Everything there is in a result is named here, so that a new field can't be forgotten.
-    let Cached { key: _, strong: Some(strong), own: _, ms, from_bytes: _, written: _, notes, names, copies, changed, added, sketch: None, tools, plane, listed, listed_gone, import: None } = c else {
+    let Cached { key: _, strong: Some(strong), own: _, ms, from_bytes: _, whole: _, written: _, notes, names, copies, changed, added, sketch: None, tools, plane, listed, listed_gone, import: None } = c else {
         return Err(bad("it's a sketch or an import, or has no key".into()));
     };
     if copies.iter().any(Option::is_some) {
@@ -516,7 +516,7 @@ fn contents(r: &mut Reader) -> Option<Cached> {
         strong: None,
         own: 0,
         ms: None,
-        from_bytes: true,
+        from_bytes: true, whole: false,
         written: Written::new(),
         notes,
         names,

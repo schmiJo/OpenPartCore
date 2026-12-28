@@ -1,5 +1,8 @@
 //! Results that a step has had before, kept for a while in memory, so that going back and forth between two states of a
 //! document, by undoing or trying a dimension both ways, doesn't build the slow steps again.
+//!
+//! Dragging a value builds the history only up to a feature, dozens of times in a row. What those builds leave behind never
+//! pushes out what was part of a build of the whole history, so that going back to that builds nothing.
 
 use crate::{Cached, Document, FeatureId};
 use coreshape::memory::body_memory;
@@ -8,7 +11,8 @@ use std::sync::Arc;
 
 /// Only a step that took this long, in milliseconds, is worth keeping. One whose time isn't known isn't kept.
 const SLOW_MS: f64 = 100.0;
-/// How many results of one step are kept besides the one it has now.
+/// How many results of one step are kept besides the one it has now, of those that were part of a build of the whole history,
+/// and as many again of those that weren't.
 const PER_STEP: usize = 2;
 /// How much all of them may take, in bytes, beyond what the document's present results take anyway, unless it's told otherwise.
 pub const EARLIER_LIMIT: usize = 200 << 20;
@@ -71,10 +75,12 @@ impl Document {
 
     fn put_away(&mut self, id: FeatureId, built: Cached) {
         self.earlier.retain(|e| !e.is_of(id) || e.built.key != built.key);
+        let whole = built.whole;
         self.earlier.push(Earlier { feature: id, built, turn: self.turn });
         // They're in the order they were put away in, the latest last.
-        while self.earlier.iter().filter(|e| e.is_of(id)).count() > PER_STEP {
-            let first = self.earlier.iter().position(|e| e.is_of(id)).expect("there are some");
+        let alike = |e: &Earlier| e.is_of(id) && e.built.whole == whole;
+        while self.earlier.iter().filter(|e| alike(e)).count() > PER_STEP {
+            let first = self.earlier.iter().position(alike).expect("there are some");
             self.earlier.remove(first);
         }
     }
@@ -90,8 +96,8 @@ impl Document {
         Some(found)
     }
 
-    /// Lets go of what was put away longest ago, and of the quickest among those from one rebuild, until the rest takes no
-    /// more than this.
+    /// Lets go of what was never part of a whole build, then of what was put away longest ago, and of the quickest among those
+    /// from one rebuild, until the rest takes no more than this.
     fn keep_within(&mut self, bytes: usize) {
         if bytes == 0 || self.earlier.is_empty() {
             self.earlier = Vec::new();
@@ -105,7 +111,7 @@ impl Document {
         let ms = |e: &Earlier| e.built.ms.unwrap_or(0.0);
         order.sort_by(|a, b| {
             let (a, b) = (&self.earlier[*a], &self.earlier[*b]);
-            b.turn.cmp(&a.turn).then(ms(b).total_cmp(&ms(a)))
+            b.built.whole.cmp(&a.built.whole).then(b.turn.cmp(&a.turn)).then(ms(b).total_cmp(&ms(a)))
         });
         let mut sum = 0;
         let mut keep = vec![false; self.earlier.len()];
@@ -204,6 +210,41 @@ mod tests {
         assert_eq!([10.0, 12.0, 10.0, 12.0, 14.0, 10.0, 12.0, 14.0].map(|w| built(&mut doc, w)), [3, 2, 0, 0, 2, 0, 0, 0]);
         // A fourth state pushes out the one that was left longest ago, which is 10 by then.
         assert_eq!([16.0, 12.0, 14.0, 10.0].map(|w| built(&mut doc, w)), [2, 0, 0, 2]);
+    }
+
+    /// The states of the steps after building the history up to one of them.
+    fn tried(doc: &mut Document, w: f64, upto: usize) -> Vec<StepState> {
+        doc.set_parameter("w", w).unwrap();
+        doc.rebuild(Some(upto)).steps.into_iter().map(|s| s.state).collect()
+    }
+
+    #[test]
+    fn dragging_a_value_pushes_out_nothing_that_was_whole() {
+        use StepState::*;
+        each_takes(500.0);
+        let mut doc = block();
+        assert_eq!([10.0, 12.0, 14.0].map(|w| built(&mut doc, w)), [3, 2, 2]);
+        for k in 0..40 {
+            assert_eq!(tried(&mut doc, 20.0 + k as f64, 0), [Rebuilt, RolledBack, RolledBack]);
+        }
+        // The latest of what was tried are there too, and no more of them than of the others.
+        assert_eq!([58.0, 57.0, 59.0, 56.0].map(|w| tried(&mut doc, w, 0)[0].clone()), [Reused, Reused, Reused, Rebuilt]);
+        assert_eq!(doc.earlier.iter().filter(|e| e.is_of(FeatureId(1))).count(), 2 * PER_STEP);
+        // Letting go of the change builds nothing, and neither does undoing the one before it.
+        assert_eq!([14.0, 12.0].map(|w| built(&mut doc, w)), [0; 2]);
+        // Keeping it builds only what wasn't.
+        assert_eq!(tried(&mut doc, 30.0, 0)[0], Rebuilt);
+        assert_eq!([30.0, 12.0].map(|w| built(&mut doc, w)), [1, 0]);
+        // Where there isn't room for all, what was only tried goes first.
+        for w in [40.0, 41.0, 42.0] {
+            tried(&mut doc, w, 1);
+        }
+        let mut seen = HashSet::new();
+        doc.cache.values().for_each(|c| _ = memory(c, &mut seen));
+        let whole = doc.earlier.iter().filter(|e| e.built.whole).map(|e| memory(&e.built, &mut seen)).sum();
+        doc.set_earlier_limit(whole);
+        assert!(!doc.earlier.is_empty() && doc.earlier.iter().all(|e| e.built.whole));
+        assert_eq!(built(&mut doc, 12.0), 0);
     }
 
     #[test]

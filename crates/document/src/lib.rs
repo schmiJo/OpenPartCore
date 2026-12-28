@@ -2266,6 +2266,8 @@ struct Cached {
     ms: Option<f64>,
     /// Whether it was read from bytes that were offered.
     from_bytes: bool,
+    /// Whether it was ever part of a build of the whole history, and not only of one up to some feature: see `earlier`.
+    whole: bool,
     written: Written,
     notes: Vec<String>,
     names: Vec<Option<String>>,
@@ -4423,6 +4425,7 @@ impl Document {
                             own: own_hash,
                             ms,
                             from_bytes: false,
+                            whole: false,
                             written: Written::new(),
                             notes: result.notes,
                             names: result.names,
@@ -4456,6 +4459,9 @@ impl Document {
         // Offers of imports are for this rebuild, and hold on to every part of a file.
         self.offers.clear();
         for s in &steps {
+            if last == n && matches!(s.state, StepState::Rebuilt | StepState::Reused) {
+                self.cache.entry(s.id).and_modify(|c| c.whole = true);
+            }
             match s.state {
                 StepState::Rebuilt | StepState::Reused => self.standing.insert(s.id),
                 // Not got to this time, so nothing has changed about it.

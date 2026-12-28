@@ -100,11 +100,11 @@ const TOOLS: &[(&str, &str, &str, &str)] = &[
     ("document_show", "The whole document as JSON, in the file format. With omit_texts_over, a feature's text longer than that many bytes, such as an imported STEP file's, is given as {\"bytes\": n, \"sha256\": \"...\"}, for document_open to take back through blobs.", r#"{"omit_texts_over": {"type": "integer", "description": "Bytes."}}"#, "[]"),
     ("parameter_set", "Creates or changes a named parameter, then rebuilds. The value is a number or an expression over other parameters. Several go in values instead, all of them set or none, with one rebuild.", r#"{"name": {"type": "string"}, "value": {"type": ["number", "string"]}, "values": {"type": "object", "description": "Several, in place of name and value: {\"width\": 12, \"depth\": \"width * 2\"}. They can use each other, in any order."}, "mass": {"type": "boolean", "description": "False leaves volumes and areas out and doesn't work them out: see mass_properties."}}"#, "[]"),
     ("parameter_remove", "Removes a parameter nothing uses.", r#"{"name": {"type": "string"}}"#, r#"["name"]"#),
-    ("feature_add", "Adds a feature, then rebuilds. Gives its permanent id and what the rebuild did. See format_guide for the fields. An extrude, revolve, sweep, helix, fill or sheet_metal can take single regions of sketches in \"regions\", by the ids sketch_arrangement gives, those it gives with \"imprint\" as {\"sketch\": 4, \"region\": \"r...\", \"imprint\": true}, those it gives with other sketches in the context's \"with\" with the same \"with\": [19], or by a point in each, {\"sketch\": 4, \"inside\": [12, 4]}, and a sweep's path some of a sketch's curves, {\"sketch\": 5, \"curves\": [3, 7]}. With several bodies it acts on all of them unless the feature lists \"bodies\", like [\"f3.2\"], and it leaves alone any it doesn't reach. The mode new_body makes bodies of their own, so that parts can touch or overlap. On sheets, open surfaces, extend moves boundary edges by a distance or up to a face or part, mutual_trim cuts two by each other and joins them, and delete_face takes leave_open.", r#"{"feature": {"type": "object", "description": "A feature, without id: {\"type\": \"extrude\", \"sketch\": 1, \"length\": 10}."}, "name": {"type": "string"}, "position": {"type": "integer", "description": "Where in the history. The end, if left out."}, "id": {"type": "integer", "description": "Puts a deleted feature back under the id it had, as an undo does, so that what names it still does. Refused if a feature has it. What the feature built comes back with it, if nothing it depends on has changed. A new id, if left out."}, "mass": {"type": "boolean", "description": "False leaves volumes and areas out and doesn't work them out: see mass_properties."}}"#, r#"["feature"]"#),
-    ("feature_edit", "Replaces what a feature does, keeping its id, name and position, then rebuilds. It keeps the bodies it acts on unless the feature lists \"bodies\", and an empty list means all of them.", r#"{"id": {"type": "integer"}, "feature": {"type": "object"}, "mass": {"type": "boolean", "description": "False leaves out every volume and area, and doesn't work them out: mass_properties gives them afterwards. True unless given."}}"#, r#"["id", "feature"]"#),
+    ("feature_add", "Adds a feature, then rebuilds. Gives its permanent id and what the rebuild did. See format_guide for the fields. An extrude, revolve, sweep, helix, fill or sheet_metal can take single regions of sketches in \"regions\", by the ids sketch_arrangement gives, those it gives with \"imprint\" as {\"sketch\": 4, \"region\": \"r...\", \"imprint\": true}, those it gives with other sketches in the context's \"with\" with the same \"with\": [19], or by a point in each, {\"sketch\": 4, \"inside\": [12, 4]}, and a sweep's path some of a sketch's curves, {\"sketch\": 5, \"curves\": [3, 7]}. With several bodies it acts on all of them unless the feature lists \"bodies\", like [\"f3.2\"], and it leaves alone any it doesn't reach. The mode new_body makes bodies of their own, so that parts can touch or overlap. On sheets, open surfaces, extend moves boundary edges by a distance or up to a face or part, mutual_trim cuts two by each other and joins them, and delete_face takes leave_open.", r#"{"feature": {"type": "object", "description": "A feature, without id: {\"type\": \"extrude\", \"sketch\": 1, \"length\": 10}."}, "name": {"type": "string"}, "position": {"type": "integer", "description": "Where in the history. The end, if left out."}, "id": {"type": "integer", "description": "Puts a deleted feature back under the id it had, as an undo does, so that what names it still does. Refused if a feature has it. What the feature built comes back with it, if nothing it depends on has changed. A new id, if left out."}, "upto": {"type": "integer", "description": "Builds only through the feature at this position, counted with the change made, and answers as rebuild does with it: for showing a value while it's dragged. The change is made all the same. Later features aren't built and are \"rolledback\", and the next call that needs them builds them. All of them, if left out."}, "mass": {"type": "boolean", "description": "False leaves volumes and areas out and doesn't work them out: see mass_properties."}}"#, r#"["feature"]"#),
+    ("feature_edit", "Replaces what a feature does, keeping its id, name and position, then rebuilds. It keeps the bodies it acts on unless the feature lists \"bodies\", and an empty list means all of them.", r#"{"id": {"type": "integer"}, "feature": {"type": "object"}, "upto": {"type": "integer", "description": "Builds only through the feature at this position, counted with the change made, and answers as rebuild does with it: for showing a value while it's dragged. The change is made all the same. Later features aren't built and are \"rolledback\", and the next call that needs them builds them. All of them, if left out."}, "mass": {"type": "boolean", "description": "False leaves out every volume and area, and doesn't work them out: mass_properties gives them afterwards. True unless given."}}"#, r#"["id", "feature"]"#),
     ("feature_rename", "Renames a feature.", r#"{"id": {"type": "integer"}, "name": {"type": "string"}}"#, r#"["id", "name"]"#),
     ("feature_suppress", "Turns a feature off or on, then rebuilds.", r#"{"id": {"type": "integer"}, "suppressed": {"type": "boolean"}, "mass": {"type": "boolean", "description": "False leaves volumes and areas out and doesn't work them out: see mass_properties."}}"#, r#"["id", "suppressed"]"#),
-    ("feature_delete", "Deletes a feature nothing refers to, then rebuilds.", r#"{"id": {"type": "integer"}, "mass": {"type": "boolean", "description": "False leaves volumes and areas out and doesn't work them out: see mass_properties."}}"#, r#"["id"]"#),
+    ("feature_delete", "Deletes a feature nothing refers to, then rebuilds.", r#"{"id": {"type": "integer"}, "upto": {"type": "integer", "description": "Builds only through the feature at this position, counted with the change made, and answers as rebuild does with it: for showing a value while it's dragged. The change is made all the same. Later features aren't built and are \"rolledback\", and the next call that needs them builds them. All of them, if left out."}, "mass": {"type": "boolean", "description": "False leaves volumes and areas out and doesn't work them out: see mass_properties."}}"#, r#"["id"]"#),
     ("feature_move", "Moves a feature in the history, if that keeps every reference pointing backward, then rebuilds.", r#"{"id": {"type": "integer"}, "position": {"type": "integer"}, "mass": {"type": "boolean", "description": "False leaves volumes and areas out and doesn't work them out: see mass_properties."}}"#, r#"["id", "position"]"#),
     ("features_list", "The history: each feature's id, name, type, state and any error.", "{}", "[]"),
     ("rebuild", "Rebuilds, reusing whatever didn't change. Gives each feature's state and the solid's volume, area, size and validity.", r#"{"upto": {"type": "integer", "description": "Stop after the feature at this position, to see an earlier state."}, "mass": {"type": "boolean", "description": "False leaves out every volume and area, and doesn't work them out: mass_properties gives them afterwards. True unless given."}}"#, "[]"),
@@ -422,6 +422,8 @@ pub struct Session {
     facts: std::cell::RefCell<std::collections::HashMap<usize, (Arc<Body>, Arc<Facts>)>>,
     /// Each body's bounds, the same way. A copy's are its part's mesh moved, which is worth doing once.
     bounds: std::cell::RefCell<std::collections::HashMap<usize, (Arc<Body>, coreshape::Aabb)>>,
+    /// Where the bodies are that the last summary of a whole history was of: their facts and bounds stay while less is built.
+    whole: std::cell::RefCell<std::collections::HashSet<usize>>,
     /// Saved imports for the next document that's opened.
     offers: Vec<Arc<SavedImport>>,
     /// The program's build, which saved steps go by: see `set_build`.
@@ -491,7 +493,7 @@ impl Session {
     pub fn new(root: PathBuf) -> Session {
         let project = Project::new();
         let studio = project.tabs[0].id;
-        Session { doc: Document::new(), outcome: None, root, project, studio, active: studio, meshes: Vec::new(), facts: Default::default(), bounds: Default::default(), offers: Vec::new(), build: None, step_offers: Vec::new(), earlier_limit: EARLIER_LIMIT, measuring: Measuring::Quick, break_off: None, changed: false }
+        Session { doc: Document::new(), outcome: None, root, project, studio, active: studio, meshes: Vec::new(), facts: Default::default(), bounds: Default::default(), whole: Default::default(), offers: Vec::new(), build: None, step_offers: Vec::new(), earlier_limit: EARLIER_LIMIT, measuring: Measuring::Quick, break_off: None, changed: false }
     }
 
     /// A built import as bytes, for `offer_saved_import` when the document is opened again. It's of the Part Studio being
@@ -1106,12 +1108,17 @@ impl Session {
         (facts, bounds)
     }
 
-    /// Forgets what isn't among these bodies any more.
-    fn keep_facts_of(&self, bodies: &[NamedBody]) {
-        let live: std::collections::HashSet<usize> = bodies.iter().map(|b| Arc::as_ptr(b.copy_of.as_ref().map_or(&b.body, |c| &c.body)) as usize).collect();
+    /// Forgets what isn't among an outcome's bodies any more. What the last whole history had stays while only a part of it is
+    /// built, as it's often gone back to.
+    fn keep_facts_of(&self, o: &Outcome) {
+        let mut live: std::collections::HashSet<usize> = o.bodies.iter().flat_map(|b| [&b.body, b.copy_of.as_ref().map_or(&b.body, |c| &c.body)]).map(|b| Arc::as_ptr(b) as usize).collect();
+        if edit::rolled_back(o) {
+            live.extend(self.whole.borrow().iter());
+        } else {
+            self.whole.replace(live.clone());
+        }
         self.facts.borrow_mut().retain(|k, _| live.contains(k));
-        let shown: std::collections::HashSet<usize> = bodies.iter().map(|b| Arc::as_ptr(&b.body) as usize).collect();
-        self.bounds.borrow_mut().retain(|k, _| shown.contains(k));
+        self.bounds.borrow_mut().retain(|k, _| live.contains(k));
     }
 
     /// The volume and area of one of the bodies: a copy's are those of what it's a copy of.
@@ -1266,7 +1273,7 @@ impl Session {
                 // Hundreds of parts can take a while the first time, so it says how far it's got.
                 self.measure_new(&o.bodies, mass);
                 let measured: Vec<(Arc<Facts>, coreshape::Aabb)> = o.bodies.iter().map(|b| self.measured(b)).collect();
-                self.keep_facts_of(&o.bodies);
+                self.keep_facts_of(o);
                 let mut bounds: Option<coreshape::Aabb> = None;
                 for (_, b) in &measured {
                     bounds = Some(match bounds {

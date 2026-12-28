@@ -92,6 +92,11 @@ enum Stand {
     Fine,
 }
 
+/// Whether it's of the history up to some feature only.
+pub(super) fn rolled_back(o: &Outcome) -> bool {
+    o.steps.iter().any(|s| s.state == StepState::RolledBack)
+}
+
 fn stand(o: &Outcome, id: FeatureId) -> Stand {
     match o.steps.iter().find(|s| s.id == id).map(|s| &s.state) {
         Some(StepState::Failed(why)) => Stand::Failed(why.clone()),
@@ -111,11 +116,21 @@ impl Session {
             Ok(mass) => mass,
             Err(why) => return Some(Err(why)).filter(|_| CHANGES.contains(&name)),
         };
+        let upto = match position_arg(args, "upto") {
+            Ok(upto) => upto,
+            Err(why) => return Some(Err(why)).filter(|_| CHANGES.contains(&name)),
+        };
         Some(self.change(name, args)?.and_then(|done| {
             self.changed = true;
             let mut out: Vec<Value> = done.said.map(text).into_iter().collect();
             match done.then {
-                Then::Rebuild => out.extend(self.rebuilt(None, mass)?),
+                Then::Rebuild => {
+                    out.extend(self.rebuilt(upto, mass)?);
+                    // The next call is about the whole document, and builds the rest of it first.
+                    if self.outcome.as_ref().is_some_and(rolled_back) {
+                        self.outcome = None;
+                    }
+                }
                 Then::Forget => self.outcome = None,
                 Then::Nothing => {}
             }
@@ -293,6 +308,9 @@ impl Session {
             if edit.args.get("mass").is_some() {
                 return Err(Refused::at(k, "\"mass\" goes beside \"steps\", for all of them together, and not in a step".into()));
             }
+            if edit.args.get("upto").is_some() {
+                return Err(Refused::at(k, "a step has no \"upto\": document_edit rebuilds the whole history once, after all of them".into()));
+            }
             let done = known_fields(&edit.tool, &edit.args).and_then(|()| self.change(&edit.tool, &edit.args).unwrap_or_else(|| Err(not_a_change(&edit.tool))));
             let done = done.map_err(|error| {
                 // A new feature's id isn't the id of what's wrong, and may be another's.
@@ -345,7 +363,7 @@ impl Session {
         let StepState::Failed(why) = &step.state else { return None };
         // How it stood, which the last outcome says if it's of the whole history.
         let was = match &self.outcome {
-            Some(o) if !o.steps.iter().any(|s| s.state == StepState::RolledBack) => stand(o, step.id),
+            Some(o) if !rolled_back(o) => stand(o, step.id),
             _ => stand(&before.clone().rebuild(None), step.id),
         };
         if !matches!(was, Stand::Fine) {

@@ -18,7 +18,7 @@ under the root, which is the current folder unless given. A path that leaves it,
 | `format_guide` | The fields of every feature, constraint and edge selection |
 | `document_new`, `document_open`, `document_save`, `document_show` | The whole document. `document_show` with `omit_texts_over` gives a large text, such as an imported STEP file's, by its size and SHA-256, and `document_open` takes the text back in `blobs`: see [FILE_FORMAT.md](FILE_FORMAT.md#features). The text keeps its SHA-256, so it's worked out once. `document_open` keeps what the open document built for every feature the new one has with the same id and the same inputs, so opening a document again builds only what differs, and lets go of the rest before it builds anything |
 | `parameter_set`, `parameter_remove` | Named values and expressions. `values` sets several at once, all or none |
-| `feature_add`, `feature_edit`, `feature_rename`, `feature_suppress`, `feature_delete`, `feature_move`, `features_list` | The history. Each change rebuilds and reports what happened. `feature_add` with an `id` puts a deleted feature back under the id it had, as an undo does, refused if a feature has that id, and what it built when it was deleted comes back with it if nothing it depends on has changed. What the last eight deleted features built is kept for that |
+| `feature_add`, `feature_edit`, `feature_rename`, `feature_suppress`, `feature_delete`, `feature_move`, `features_list` | The history. Each change rebuilds and reports what happened, with `upto` only [through some feature](#showing-a-change-while-a-value-is-dragged). `feature_add` with an `id` puts a deleted feature back under the id it had, as an undo does, refused if a feature has that id, and what it built when it was deleted comes back with it if nothing it depends on has changed. What the last eight deleted features built is kept for that |
 | `document_edit` | Several changes at once, all or none, with one rebuild: see [below](#several-changes-at-once) |
 | `rebuild` | Each feature's state, and the solid's volume, area, size and validity, or with `"mass": false` all but volume and area. `upto` shows an earlier state. A feature that built but has something to say, such as the parts of a STEP file it left out and why, has `notes`, and they're in the summary's `notes` too |
 | `mass_properties` | The volumes and areas that a `rebuild`, `document_open` or change with `"mass": false` left out: the solid's, and with several bodies each one's. See [below](#leaving-out-volumes-and-areas) |
@@ -268,6 +268,28 @@ Building a part always goes as before, so no feature, name, refusal, saved step 
 measures quickly works out again for the parts where they can differ. An app that calls the kernel itself chooses with
 `coreshape::measured(way, || mass_properties(&body))`, and gets the way from before if it doesn't.
 [How far the two are apart](KNOWN_LIMITS.md#two-ways-of-measuring).
+
+## Showing a change while a value is dragged
+
+A change to an early feature rebuilds everything after it, which a dialog that shows the part as it stood at that feature doesn't
+need yet. `feature_add`, `feature_edit` and `feature_delete` take `upto` for that, the position of the last feature to build,
+counted in the history with the change made:
+
+```
+feature_edit { "id": 3, "feature": { "type": "fillet", "edges": { "on_face": "f2:end" }, "radius": 1.4 }, "upto": 2, "mass": false }
+```
+
+- **The change is made as always,** and refused for the same reasons. The answer is the one `rebuild` gives with that `upto`: the
+  features after it are `rolledback`, which says nothing about whether they'd build. A position past the end builds everything.
+- **Whatever is called next without an `upto` builds the rest first,** `mass_properties` and the tools that only read too. That's
+  where a later feature that no longer builds shows. For the volumes at that feature, leave out `"mass": false`.
+- **Going back is quick.** What later features built stays, and so does the state that the features before had when everything was
+  last built, however many values are tried in between, within what `set_earlier_limit` allows. So putting the old value back
+  builds nothing again but steps quicker than 0.1 s. In a browser that takes `set_clock`, as without a clock no step counts as slow.
+- **The final shape is the same to the last bit** as if everything had been built after each change.
+- A step in `document_edit` takes no `upto`, as that rebuilds once anyway.
+
+It has nothing to do with [breaking off a call](#breaking-off-a-call-thats-no-longer-wanted), and works in WebAssembly as well.
 
 ## Leaving out volumes and areas
 
