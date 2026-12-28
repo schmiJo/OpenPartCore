@@ -455,8 +455,7 @@ impl Body {
             return vec![body.clone()];
         }
         // A sheet has no voids: each of its shells is a piece of its own, and its facing isn't worked out.
-        let volumes: Vec<f64> = (0..body.shells.len()).map(|s| if body.sheet { 0.0 } else { crate::mass::shell_facing(body, s) }).collect();
-        let outers: Vec<usize> = (0..body.shells.len()).filter(|&s| body.sheet || volumes[s] >= 0.0).collect();
+        let outers: Vec<usize> = (0..body.shells.len()).filter(|&s| body.sheet || crate::mass::shell_facing(body, s) >= 0.0).collect();
         if outers.len() < 2 {
             return vec![body.clone()];
         }
@@ -492,7 +491,11 @@ impl Body {
         let mut belonging: Vec<Vec<usize>> = outers.iter().map(|&s| vec![s]).collect();
         let by_size = {
             let mut order: Vec<usize> = (0..outers.len()).collect();
-            order.sort_by(|&a, &b| volumes[outers[a]].total_cmp(&volumes[outers[b]]));
+            // With no void to give to any of them, their sizes aren't wanted.
+            if outers.len() < body.shells.len() {
+                let sizes: Vec<f64> = outers.iter().map(|&s| crate::mass::shell_size(body, s)).collect();
+                order.sort_by(|&a, &b| sizes[a].total_cmp(&sizes[b]));
+            }
             order
         };
         for v in (0..body.shells.len()).filter(|s| !outers.contains(s)) {

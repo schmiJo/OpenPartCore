@@ -969,16 +969,60 @@ pub fn rough_shell_volume(body: &Body, shell: usize) -> (f64, f64) {
     })
 }
 
-/// Which way a shell faces: positive if it encloses material, and negative if it's a void. That's the sign of its volume,
-/// which all a reader needs of it, and on a traced curve the exact volume can be most of what reading a file takes. So it
-/// goes by a rough one when that's clear, and otherwise works out the exact one.
+/// Which way a shell faces: positive if it encloses material, and negative if it's a void. Only the sign says anything. It's
+/// that of its volume, and on a traced curve the exact volume can be most of what reading a file takes. So it goes by a rough
+/// one when that's clear, which it never is for a thin wall, then by rays, and only if those can't tell by the exact one.
 pub fn shell_facing(body: &Body, shell: usize) -> f64 {
     let (volume, parts) = rough_shell_volume(body, shell);
     if volume.abs() > CLEARLY * parts {
-        volume
-    } else {
-        shell_volume(body, shell)
+        return volume;
     }
+    match faces_out(body, shell) {
+        Some(true) => 1.0,
+        Some(false) => -1.0,
+        None => shell_volume(body, shell),
+    }
+}
+
+/// A shell's signed volume, only roughly if that leaves no doubt about its sign: for telling which shell is the bigger one.
+pub(crate) fn shell_size(body: &Body, shell: usize) -> f64 {
+    let (volume, parts) = rough_shell_volume(body, shell);
+    if volume.abs() > CLEARLY * parts { volume } else { shell_volume(body, shell) }
+}
+
+/// Whether a closed shell has its outside out, by what rays from outside it meet: they go into it first and out of it last if
+/// so, and the other way round if it's a void, taking turns in between. `None` unless two rays, each with nothing doubtful
+/// about it, say the same.
+fn faces_out(body: &Body, shell: usize) -> Option<bool> {
+    // An open one has no outside.
+    if body.sheet {
+        return None;
+    }
+    let faces = &body.shells[shell];
+    let index = crate::boolean::classify::Index::new(body);
+    let mut bounds = crate::math::Aabb::EMPTY;
+    for &f in faces {
+        bounds.union(&index.face_box(f));
+    }
+    let far = bounds.diagonal() + 1.0;
+    let mut rng = Rng::new(0xFACE);
+    let mut said = None;
+    for _ in 0..24 {
+        crate::breaking::look();
+        let through = v3(rng.range(bounds.min.x, bounds.max.x), rng.range(bounds.min.y, bounds.max.y), rng.range(bounds.min.z, bounds.max.z));
+        let d = rng.unit_vector();
+        let Some(hits) = index.clean_crossings(faces, through - d * far, d, 2.0 * far) else { continue };
+        let Some(&(_, out)) = hits.first() else { continue };
+        let in_turns = hits.len() % 2 == 0 && hits.windows(2).all(|w| w[0].1 != w[1].1 && w[1].0 - w[0].0 > 1e-4);
+        if !in_turns {
+            continue;
+        }
+        match said {
+            None => said = Some(out),
+            Some(before) => return (before == out).then_some(out),
+        }
+    }
+    None
 }
 
 /// How much of a shell's parts have to survive adding up, for a rough volume's sign to be believed.
@@ -1009,6 +1053,51 @@ mod tests {
         assert!(!volume_changed(&tee, &turned, 1e-9));
         let tip = crate::build::cylinder(&Frame::new(v3(0.0, 0.0, 39.9), Vec3::Z, Vec3::X), 20.0, 5.0, 3).unwrap();
         assert!(volume_changed(&tee, &crate::boolean::subtract(&tee, &tip).unwrap(), 1e-9));
+    }
+
+    /// A body with every face turned over.
+    fn inside_out(body: &Body) -> Body {
+        let mut out = body.clone();
+        for face in &mut out.faces {
+            face.flipped = !face.flipped;
+            for lp in &mut face.loops {
+                lp.reverse();
+                lp.iter_mut().for_each(|c| c.reversed = !c.reversed);
+            }
+        }
+        out
+    }
+
+    /// Thin walls and thin hollows, whichever way out, with traced edges and turned every way: rays decide them all, and as
+    /// the exact volume does.
+    #[test]
+    fn rays_say_which_way_a_thin_wall_faces() {
+        use crate::boolean::{subtract, union};
+        use crate::build::{box_solid, cylinder};
+        let mut rng = Rng::new(77);
+        let (mut outs, mut voids) = (0, 0);
+        for k in 0..12 {
+            let at = Frame::new(v3(rng.range(-30.0, 30.0), rng.range(-30.0, 30.0), 5.0), rng.unit_vector(), Vec3::X);
+            let on = |x: f64, y: f64, z: f64, up: Vec3, side: Vec3| Frame::new(at.to_world(v3(x, y, z)), at.dir_to_world(up), at.dir_to_world(side));
+            let wall = rng.range(0.4, 1.5);
+            let cup = subtract(&cylinder(&on(0.0, 0.0, 0.0, Vec3::Z, Vec3::X), 50.0, 100.0, 1).unwrap(), &cylinder(&on(0.0, 0.0, wall, Vec3::Z, Vec3::X), 50.0 - wall, if k % 2 == 0 { 100.0 } else { 100.0 - 2.0 * wall }, 2).unwrap()).unwrap();
+            let boss = cylinder(&on(30.0, 0.0, 50.0, Vec3::X, Vec3::Y), 10.0, 40.0, 3).unwrap();
+            let part = if k % 3 == 0 { union(&cup, &boss).unwrap() } else { subtract(&cup, &boss).unwrap() };
+            let around = box_solid(&on(-90.0, -90.0, -20.0, Vec3::Z, Vec3::X), 180.0, 180.0, 160.0, 4).unwrap();
+            let hollow = subtract(&around, &part).unwrap();
+            for body in [&part, &hollow, &inside_out(&part), &inside_out(&hollow)] {
+                for s in 0..body.shells.len() {
+                    let exact = shell_volume(body, s);
+                    assert_eq!(faces_out(body, s), Some(exact > 0.0), "case {k}, shell {s}: {exact}");
+                    if exact > 0.0 { outs += 1 } else { voids += 1 }
+                }
+            }
+        }
+        assert!(outs > 30 && voids > 30, "{outs} {voids}");
+        // An open sheet has no outside.
+        let mut sheet = box_solid(&Frame::WORLD, 1.0, 1.0, 1.0, 5).unwrap();
+        sheet.sheet = true;
+        assert_eq!(faces_out(&sheet, 0), None);
     }
 
     /// A blend's edges are splines of hundreds of pieces. Taken by how far they turn, a few do, and the volume is still close.

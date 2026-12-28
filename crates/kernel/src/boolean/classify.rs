@@ -419,6 +419,34 @@ impl<'a> Index<'a> {
         Some(out)
     }
 
+    /// Where a ray crosses these faces, nearest first, and whether against the way each faces, so into what it bounds. `None` if
+    /// anything about it is in doubt: at an edge, along a face, or where it can't be told from here.
+    pub(crate) fn clean_crossings(&self, faces: &[usize], p: Vec3, d: Vec3, reach: f64) -> Option<Vec<(f64, bool)>> {
+        let mut out = Vec::new();
+        for &f in faces {
+            if !ray_hits_box(p, d, &self.quick_boxes[f].inflated(TOL * 2.0)) || !ray_hits_box(p, d, &self.face_box(f).inflated(TOL * 2.0)) {
+                continue;
+            }
+            let face = &self.body.faces[f];
+            for t in self.surface_crossings(f, p, d, reach)?.into_iter().filter(|t| *t > 0.0) {
+                let q = p + d * t;
+                match self.locate_on_face(f, q, TOL * 2.0) {
+                    FaceLoc::Outside => {}
+                    FaceLoc::Boundary => return None,
+                    FaceLoc::Inside => {
+                        let along = face.outward_normal(q).dot(d);
+                        if along.abs() < 1e-2 {
+                            return None;
+                        }
+                        out.push((t, along < 0.0));
+                    }
+                }
+            }
+        }
+        out.sort_by(|a, b| a.0.total_cmp(&b.0));
+        Some(out)
+    }
+
     fn cast_ray(&self, p: Vec3, d: Vec3, reach: f64) -> Option<bool> {
         let mut inside = false;
         for f in 0..self.body.faces.len() {
