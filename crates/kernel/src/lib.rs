@@ -26,6 +26,7 @@ pub mod hash;
 pub mod gear;
 pub mod helix;
 pub mod import;
+mod kept;
 pub mod loft;
 mod loft_match;
 mod loft_sheet;

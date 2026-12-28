@@ -2,6 +2,7 @@
 //! intersection curves have no closed form, so they are stored as refined
 //! samples that are snapped back onto both defining surfaces on evaluation.
 
+use crate::kept::Kept;
 use crate::math::*;
 use crate::spline::Spline;
 use crate::surface::{refine_on_two, refine_on_two_hinted, Hints, Surface};
@@ -21,6 +22,33 @@ pub enum Curve {
     Spline(Arc<Spline>),
 }
 
+/// Tells one traced curve from every other made while the program runs. A copy counts as another curve, as its samples
+/// can be changed.
+#[derive(Debug)]
+struct CurveId(u64);
+
+impl CurveId {
+    fn new() -> CurveId {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        CurveId(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+impl Clone for CurveId {
+    fn clone(&self) -> CurveId {
+        CurveId::new()
+    }
+}
+
+/// A curve, one of its segments, and where along that.
+type PointKey = (u64, u32, u64);
+
+/// Points of traced curves on free-form surfaces, as found. Finding one takes a search on both surfaces, and the same ones
+/// are asked for again and again: an edge is boxed, checked and integrated at the same places in every body it's in, and
+/// most edges go through an operation unchanged. A point goes by nothing but its curve and place. All of them take 26 MB
+/// at most.
+static POINTS: Kept<PointKey, Vec3> = Kept::new(16 * 14_336);
+
 /// An intersection curve between two surfaces, held as samples on both.
 #[derive(Clone, Debug)]
 pub struct SampledCurve {
@@ -31,11 +59,13 @@ pub struct SampledCurve {
     /// Where each sample is on each free-form surface, worked out when first wanted: a point between two samples starts
     /// looking from there, in place of searching the whole surface.
     hints: std::sync::OnceLock<Vec<Hints>>,
+    /// What its points are kept under.
+    id: CurveId,
 }
 
 impl SampledCurve {
     pub fn new(points: Vec<Vec3>, tangents: Vec<Vec3>, surfaces: (Surface, Surface)) -> SampledCurve {
-        SampledCurve { points, tangents, surfaces, hints: std::sync::OnceLock::new() }
+        SampledCurve { points, tangents, surfaces, hints: std::sync::OnceLock::new(), id: CurveId::new() }
     }
 
     /// About how many bytes it takes in memory, without its surfaces' own.
@@ -70,10 +100,16 @@ impl SampledCurve {
         if !self.touches_free_form() {
             return refine_on_two(a, b, p).unwrap_or(p);
         }
+        let key = (self.id.0, i as u32, s.to_bits());
+        if let Some(found) = POINTS.get(&key) {
+            return found;
+        }
         // The nearer sample is on both surfaces, and says where on them to look.
         let hints = self.hints.get_or_init(|| Hints::along(a, b, &self.points));
         let mut near = hints[if s < 0.5 { i } else { i + 1 }];
-        refine_on_two_hinted(a, b, p, &mut near).unwrap_or(p)
+        let found = refine_on_two_hinted(a, b, p, &mut near).unwrap_or(p);
+        POINTS.put(key, found);
+        found
     }
 
     pub fn eval(&self, t: f64) -> Vec3 {

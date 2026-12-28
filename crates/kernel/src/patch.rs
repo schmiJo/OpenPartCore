@@ -1040,6 +1040,10 @@ impl Feet {
     }
 }
 
+/// What searches have found, for all threads and for longer than `Feet` has room for: a change to a large part asks about
+/// more points than that, and about most of them again in the next step. They take 30 MB at most.
+static FOUND: crate::kept::Kept<(u64, [u64; 3]), PatchFoot> = crate::kept::Kept::new(16 * 7_168);
+
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// A rational B-spline surface with clamped ends. `points` and `weights` run over `u` first: index
@@ -1792,8 +1796,12 @@ impl Patch {
             }
         }
         let foot = FEET.with(|f| f.borrow().get(self.id, key)).unwrap_or_else(|| {
-            let foot = self.search(p);
-            let foot = if self.offset == 0.0 { foot } else { self.moved_foot(p, foot) };
+            let foot = FOUND.get(&(self.id, key)).unwrap_or_else(|| {
+                let foot = self.search(p);
+                let foot = if self.offset == 0.0 { foot } else { self.moved_foot(p, foot) };
+                FOUND.put((self.id, key), foot);
+                foot
+            });
             FEET.with(|f| f.borrow_mut().put(self.id, key, foot));
             foot
         });
