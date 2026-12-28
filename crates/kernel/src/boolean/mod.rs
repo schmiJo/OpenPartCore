@@ -54,6 +54,16 @@ pub fn union(a: &Body, b: &Body) -> Result<Body> {
     boolean(a, b, BoolOp::Union)
 }
 
+/// Two solids as one, or `None` if that leaves more than one, as where they don't touch. It's `union` with all its checks, and
+/// refuses what that refuses. Only counting what came out is left out where nothing of one met anything of the other.
+pub fn union_if_one(a: &Body, b: &Body) -> Result<Option<Body>> {
+    a.needs_solid("a Boolean")?;
+    b.needs_solid("a Boolean")?;
+    let mut touched = true;
+    let made = run_from(a, b, Plan::Solids(BoolOp::Union, Checks::Full), false, &mut touched).map_err(|why| explained(a, b, why))?;
+    Ok((touched && made.solid_count() <= 1).then_some(made))
+}
+
 pub fn subtract(a: &Body, b: &Body) -> Result<Body> {
     boolean(a, b, BoolOp::Subtract)
 }
@@ -156,7 +166,11 @@ pub fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Body> {
 pub fn boolean_with(a: &Body, b: &Body, op: BoolOp, checks: Checks) -> Result<Body> {
     a.needs_solid("a Boolean")?;
     b.needs_solid("a Boolean")?;
-    run(a, b, Plan::Solids(op, checks)).map_err(|why| near_touch::explained(a, b, why).unwrap_or_else(|why| settle::explained(a, b, why)))
+    run(a, b, Plan::Solids(op, checks)).map_err(|why| explained(a, b, why))
+}
+
+fn explained(a: &Body, b: &Body, why: Error) -> Error {
+    near_touch::explained(a, b, why).unwrap_or_else(|why| settle::explained(a, b, why))
 }
 
 /// Subtracts a body whose surface comes nowhere near the other's, as is known already, so that no face or edge has to be
@@ -164,7 +178,7 @@ pub fn boolean_with(a: &Body, b: &Body, op: BoolOp, checks: Checks) -> Result<Bo
 pub(crate) fn subtract_apart(a: &Body, b: &Body) -> Result<Body> {
     a.needs_solid("a Boolean")?;
     b.needs_solid("a Boolean")?;
-    run_from(a, b, Plan::Solids(BoolOp::Subtract, Checks::Full), true)
+    run_from(a, b, Plan::Solids(BoolOp::Subtract, Checks::Full), true, &mut true)
 }
 
 /// Which part of a sheet a trim keeps.
@@ -308,11 +322,11 @@ enum Plan {
 }
 
 fn run(a: &Body, b: &Body, plan: Plan) -> Result<Body> {
-    run_from(a, b, plan, false)
+    run_from(a, b, plan, false, &mut true)
 }
 
 /// `apart` says that the two surfaces are known not to meet.
-fn run_from(a: &Body, b: &Body, plan: Plan, apart: bool) -> Result<Body> {
+fn run_from(a: &Body, b: &Body, plan: Plan, apart: bool, touched: &mut bool) -> Result<Body> {
     for p in a.vertices.iter().chain(&b.vertices) {
         // Written so that a NaN fails too.
         if !(p.x.abs().max(p.y.abs()).max(p.z.abs()) <= MAX_COORD) {
@@ -587,6 +601,15 @@ fn run_from(a: &Body, b: &Body, plan: Plan, apart: bool) -> Result<Body> {
 
     if plan == Plan::Split {
         sheet_reaches_through(&pieces, &selected, &arr)?;
+    }
+
+    // Two solids with every edge whole, no corner shared, no face cut and every face outside the other are left as they were.
+    if matches!(plan, Plan::Solids(BoolOp::Union, _)) {
+        let corners: HashSet<usize> = vertex_map[0].iter().copied().collect();
+        *touched = vertex_map[1].iter().any(|v| corners.contains(v))
+            || sub_edges.iter().flatten().any(|pieces| pieces.len() > 1)
+            || extras.iter().flatten().any(|e| !e.is_empty())
+            || selected.len() != a.faces.len() + b.faces.len();
     }
 
     // Step 7: assemble.

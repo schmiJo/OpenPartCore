@@ -14,7 +14,7 @@
 //! changes, edits, suppression and reordering alike.
 
 use coreshape::blend::{chamfer_two, chamfer_with, fillet_with, BlendOptions, TwoDistances};
-use coreshape::boolean::{intersect, split_by_sheet, subtract, trim_sheet, trim_sheet_by_plane, union, BoolOp, Keep};
+use coreshape::boolean::{intersect, split_by_sheet, subtract, trim_sheet, trim_sheet_by_plane, union, union_if_one, BoolOp, Keep};
 use coreshape::multi::{boolean_many, merged_tools, sweep, PathStep};
 use coreshape::sweep_path::{path_of_steps, sweep_path, SweepOptions};
 use coreshape::PathPiece;
@@ -2820,10 +2820,7 @@ fn combined(scope: &[(BodyId, Arc<Body>)], tools: Vec<Body>, mode: Mode, feature
                     if !boxes_meet(&body, &piece) {
                         continue;
                     }
-                    let made = union(&body, &piece)?;
-                    if made.solid_count() > 1 {
-                        continue;
-                    }
+                    let Some(made) = union_if_one(&body, &piece)? else { continue };
                     piece = made;
                     touched[i] = true;
                     if home.is_none() {
