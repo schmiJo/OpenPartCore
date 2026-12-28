@@ -383,13 +383,37 @@ pub fn body_bits(b: &Body) -> Vec<u64> {
 /// A 128-bit hash of `body_bits`, for telling whether two bodies are the same without holding all of that, which can be a
 /// hundred megabytes. A difference in one place always shows.
 pub fn body_sum(b: &Body) -> [u64; 2] {
-    let mut sum = [0x243f6a8885a308d3u64, 0x13198a2e03707344];
-    bits_in_parts(b, &mut |part| {
-        for x in part.drain(..) {
-            sum[0] = (sum[0] ^ x).wrapping_mul(0x9e3779b97f4a7c15).rotate_left(29);
-            sum[1] = (sum[1].rotate_left(23) ^ x).wrapping_mul(0xc2b2ae3d27d4eb4f);
+    let mut sum = SUM;
+    bits_in_parts(b, &mut |part| part.drain(..).for_each(|x| add_to_sum(&mut sum, x)));
+    sum
+}
+
+const SUM: [u64; 2] = [0x243f6a8885a308d3, 0x13198a2e03707344];
+
+fn add_to_sum(sum: &mut [u64; 2], x: u64) {
+    sum[0] = (sum[0] ^ x).wrapping_mul(0x9e3779b97f4a7c15).rotate_left(29);
+    sum[1] = (sum[1].rotate_left(23) ^ x).wrapping_mul(0xc2b2ae3d27d4eb4f);
+}
+
+/// A hash like `body_sum` of what bounds a face in its chart: its surface, its chart, and its edges in order. Curves and
+/// patches go in by their numbers, so it's quick, and holds only while the program runs.
+pub(crate) fn bounds_sum(b: &Body, f: usize) -> [u64; 2] {
+    let face = &b.faces[f];
+    let ways = Ways { spline: &|s, out| out.push(s.number()), patch: &|p, out| out.push(p.id()) };
+    let mut out = Vec::with_capacity(256);
+    surface_bits_with(&face.surface, &mut out, &ways);
+    out.extend([face.chart.u0.to_bits(), face.chart.v0.to_bits()]);
+    out.extend(frame_bits(&face.chart.frame));
+    for c in face.loops.iter().flatten() {
+        let e = &b.edges[c.edge];
+        match e.curve.id() {
+            Some(id) => out.extend([5, id]),
+            None => curve_bits_with(&e.curve, &mut out, &ways),
         }
-    });
+        out.extend([e.t0.to_bits(), e.t1.to_bits(), c.reversed as u64]);
+    }
+    let mut sum = SUM;
+    out.into_iter().for_each(|x| add_to_sum(&mut sum, x));
     sum
 }
 

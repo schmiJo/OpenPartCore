@@ -1166,6 +1166,11 @@ impl Patch {
         out.extend([self.scale.0, self.scale.1, self.min_radius, self.offset].map(|x| x.to_bits()));
     }
 
+    /// Its number, which no other patch has.
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
     /// All of it as bits, with what was worked out from the control points, but not its id, which is a new one each time, nor
     /// the leaves of its cells, which are worked out when first wanted. For `saved`'s comparisons.
     pub(crate) fn every_bit(&self, out: &mut Vec<u64>) {

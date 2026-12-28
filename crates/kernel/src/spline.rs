@@ -13,6 +13,7 @@
 //! both ends along its end tangents. That makes it the graph of a function over that direction, which
 //! divides the plane in two, and its signed distance is then 1-Lipschitz everywhere.
 
+use crate::curve::CurveId;
 use crate::error::{Error, Result};
 use crate::math::*;
 
@@ -80,6 +81,8 @@ pub struct Spline {
     speed_bound: f64,
     /// About the smallest radius of curvature, from samples: it sizes searches but proves nothing.
     min_radius: f64,
+    /// What's worked out about it is kept under this.
+    id: CurveId,
 }
 
 impl PartialEq for Spline {
@@ -282,6 +285,11 @@ pub(crate) fn box_distance(p: Vec3, lo: Vec3, hi: Vec3) -> f64 {
 }
 
 impl Spline {
+    /// Its number, which no other curve has.
+    pub(crate) fn number(&self) -> u64 {
+        self.id.number()
+    }
+
     /// The part of `every_bit` that the rest is worked out from.
     pub(crate) fn what_makes_it(&self, out: &mut Vec<u64>) {
         out.extend([self.degree as u64, self.knots.len() as u64, self.points.len() as u64]);
@@ -291,7 +299,7 @@ impl Spline {
 
     /// All of it as bits, with what was worked out from the control data. For `saved`'s comparisons.
     pub(crate) fn every_bit(&self, out: &mut Vec<u64>) {
-        let Spline { degree, knots, points, weights, spans, speed_bound, min_radius } = self;
+        let Spline { degree, knots, points, weights, spans, speed_bound, min_radius, id: _ } = self;
         out.extend([*degree as u64, knots.len() as u64, points.len() as u64, spans.len() as u64, speed_bound.to_bits(), min_radius.to_bits()]);
         out.extend(knots.iter().chain(weights).map(|x| x.to_bits()));
         out.extend(points.iter().flat_map(|p| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]));
@@ -339,7 +347,7 @@ impl Spline {
                 return bad(format!("an interior knot repeats more than {degree} times"));
             }
         }
-        let mut out = Spline { degree, knots, points, weights, spans: Vec::new(), speed_bound: 0.0, min_radius: f64::INFINITY };
+        let mut out = Spline { degree, knots, points, weights, spans: Vec::new(), speed_bound: 0.0, min_radius: f64::INFINITY, id: CurveId::new() };
         out.build_spans();
         if !(out.speed_bound > 0.0) {
             return bad("all its control points are in one place".to_string());
@@ -683,7 +691,7 @@ impl Spline {
         let knots = self.knots.iter().rev().map(|k| u0 + u1 - k).collect();
         let points = self.points.iter().rev().copied().collect();
         let weights = self.weights.iter().rev().copied().collect();
-        let mut out = Spline { degree: self.degree, knots, points, weights, spans: Vec::new(), speed_bound: 0.0, min_radius: f64::INFINITY };
+        let mut out = Spline { degree: self.degree, knots, points, weights, spans: Vec::new(), speed_bound: 0.0, min_radius: f64::INFINITY, id: CurveId::new() };
         out.build_spans();
         out
     }
@@ -692,7 +700,7 @@ impl Spline {
     /// matching point, including past the ends.
     pub fn mapped(&self, f: impl Fn(Vec3) -> Vec3) -> Spline {
         let points = self.points.iter().map(|p| f(*p)).collect();
-        let mut out = Spline { degree: self.degree, knots: self.knots.clone(), points, weights: self.weights.clone(), spans: Vec::new(), speed_bound: 0.0, min_radius: f64::INFINITY };
+        let mut out = Spline { degree: self.degree, knots: self.knots.clone(), points, weights: self.weights.clone(), spans: Vec::new(), speed_bound: 0.0, min_radius: f64::INFINITY, id: CurveId::new() };
         out.build_spans();
         out
     }

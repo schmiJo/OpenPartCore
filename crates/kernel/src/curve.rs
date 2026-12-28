@@ -22,13 +22,17 @@ pub enum Curve {
     Spline(Arc<Spline>),
 }
 
-/// Tells one traced curve from every other made while the program runs. A copy counts as another curve, as its samples
+/// Tells one traced curve or spline from every other made while the program runs. A copy counts as another curve, as it
 /// can be changed.
 #[derive(Debug)]
-struct CurveId(u64);
+pub(crate) struct CurveId(u64);
 
 impl CurveId {
-    fn new() -> CurveId {
+    pub(crate) fn number(&self) -> u64 {
+        self.0
+    }
+
+    pub(crate) fn new() -> CurveId {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         CurveId(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
     }
@@ -61,6 +65,17 @@ pub struct SampledCurve {
     hints: std::sync::OnceLock<Vec<Hints>>,
     /// What its points are kept under.
     id: CurveId,
+}
+
+impl Curve {
+    /// A traced curve's or a spline's number, which no other one has. The rest are few enough numbers to go by those.
+    pub(crate) fn id(&self) -> Option<u64> {
+        match self {
+            Curve::Sampled(s) => Some(s.id.0),
+            Curve::Spline(s) => Some(s.number()),
+            _ => None,
+        }
+    }
 }
 
 impl SampledCurve {

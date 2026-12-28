@@ -8,8 +8,16 @@
 use crate::curve::Curve;
 use crate::error::{Error, Result};
 use crate::hash::HashMap;
+use crate::kept::Kept;
 use crate::math::*;
 use crate::surface::{Chart, Surface};
+
+/// Boxes of points along pieces of traced curves and splines, by the curve's number and the piece's ends. Every body an
+/// edge is in is boxed several times in each step, and most edges go through a step unchanged. They take 5 MB at most.
+static ALONG: Kept<(u64, u64, u64), Aabb> = Kept::new(16 * 1_792);
+
+/// `Body::face_chart_bounds` of faces it takes long for, by `saved::bounds_sum`. They take 2 MB at most.
+static CHART_BOUNDS: Kept<[u64; 2], (Vec2, Vec2)> = Kept::new(16 * 896);
 
 /// One use of an edge by a face loop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -235,9 +243,18 @@ impl Edge {
         }
         let n = 32;
         let dt = (self.t1 - self.t0) / n as f64;
-        for i in 0..=n {
-            b.add(self.curve.eval(self.t0 + dt * i as f64));
-        }
+        let key = self.curve.id().map(|id| (id, self.t0.to_bits(), self.t1.to_bits()));
+        let along = key.and_then(|k| ALONG.get(&k)).unwrap_or_else(|| {
+            let mut along = Aabb::EMPTY;
+            for i in 0..=n {
+                along.add(self.curve.eval(self.t0 + dt * i as f64));
+            }
+            if let Some(k) = key {
+                ALONG.put(k, along);
+            }
+            along
+        });
+        b.union(&along);
         b.inflated(self.curve.speed_bound() * dt / 2.0)
     }
 }
@@ -758,6 +775,11 @@ impl Body {
     /// Bounds of the face boundary in its chart.
     pub fn face_chart_bounds(&self, f: usize) -> (Vec2, Vec2) {
         let face = &self.faces[f];
+        // Placing a point on these takes a search.
+        let key = matches!(face.surface, Surface::Free { .. } | Surface::Revolved { .. }).then(|| crate::saved::bounds_sum(self, f));
+        if let Some(found) = key.and_then(|k| CHART_BOUNDS.get(&k)) {
+            return found;
+        }
         let (mut lo, mut hi) = (v2(f64::INFINITY, f64::INFINITY), v2(f64::NEG_INFINITY, f64::NEG_INFINITY));
         for lp in &face.loops {
             for &c in lp {
@@ -767,6 +789,9 @@ impl Body {
                     hi = v2(hi.x.max(uv.x), hi.y.max(uv.y));
                 }
             }
+        }
+        if let Some(k) = key {
+            CHART_BOUNDS.put(k, (lo, hi));
         }
         (lo, hi)
     }
