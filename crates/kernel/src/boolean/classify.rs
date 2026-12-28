@@ -4,6 +4,7 @@ use super::roots::{curve_surface_contact, Contact};
 use super::winding::{is_straight, step_count, Outline};
 use crate::curve::Curve;
 use crate::math::*;
+use crate::spline::box_distance;
 use crate::surface::{Chart, Surface};
 use crate::topo::{Body, Edge};
 
@@ -368,6 +369,15 @@ impl<'a> Index<'a> {
         }
         // Extremely unlikely: every random direction hit an edge or grazed a face.
         BodyLoc::Outside
+    }
+
+    /// Whether a point is inside the body with no face nearer than `room`. A point that is may be missed, never the reverse:
+    /// a face is no nearer than its surface or its box is.
+    pub fn is_deep_inside(&self, p: Vec3, room: f64) -> bool {
+        (0..self.body.faces.len()).all(|f| {
+            let b = &self.quick_boxes[f];
+            box_distance(p, b.min, b.max) > room || self.body.faces[f].surface.sdf(p).abs() > room
+        }) && matches!(self.locate_in_body(p), BodyLoc::Inside)
     }
 
     /// Where a ray crosses a face's surface, whether or not that's on the face itself. `None` if that can't be told from here.

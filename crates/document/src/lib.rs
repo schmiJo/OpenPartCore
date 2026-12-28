@@ -5854,7 +5854,9 @@ impl Document {
                         continue;
                     }
                     let made = boolean_many(target, &near, BoolOp::Subtract)?;
-                    if made.faces.is_empty() || coreshape::mass::volume_changed(target, &made, 1e-9) {
+                    // Most cuts are clear without a volume.
+                    let cut = || near.iter().any(|tool| coreshape::boolean::clearly_overlap(target, tool));
+                    if made.faces.is_empty() || cut() || coreshape::mass::volume_changed(target, &made, 1e-9) {
                         reached = true;
                         out.settle(*id, made, tag);
                     }

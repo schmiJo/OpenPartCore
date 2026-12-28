@@ -54,6 +54,41 @@ pub fn union(a: &Body, b: &Body) -> Result<Body> {
     boolean(a, b, BoolOp::Union)
 }
 
+/// Whether two solids clearly overlap: by a ball inside both that's more than 1e-8 of the volume of a cube round either. It's
+/// far quicker than comparing volumes before and after, which on free-form faces takes longer than the Boolean itself.
+/// `false` says only that no such ball was found.
+pub fn clearly_overlap(a: &Body, b: &Body) -> bool {
+    if a.sheet || b.sheet {
+        return false;
+    }
+    let index = [Index::new(a), Index::new(b)];
+    let [p, q] = [&index[0].bounds, &index[1].bounds];
+    let lo = v3(p.min.x.max(q.min.x), p.min.y.max(q.min.y), p.min.z.max(q.min.z));
+    let hi = v3(p.max.x.min(q.max.x), p.max.y.min(q.max.y), p.max.z.min(q.max.z));
+    // A ball of a radius r has more than 4 r^3 in it.
+    let room = (1e-8 / 4.0f64).cbrt() * p.diagonal().max(q.diagonal()).max(1.0);
+    if !(lo.x + 2.0 * room < hi.x && lo.y + 2.0 * room < hi.y && lo.z + 2.0 * room < hi.z) {
+        return false;
+    }
+    let deep = |at: Vec3| index[1].is_deep_inside(at, room) && index[0].is_deep_inside(at, room);
+    let mut rng = Rng::new(0xBA11);
+    if (0..60).any(|_| deep(v3(rng.range(lo.x, hi.x), rng.range(lo.y, hi.y), rng.range(lo.z, hi.z)))) {
+        return true;
+    }
+    // Places taken at random seldom fall into a thin wall. Just inside its edges is always in it.
+    let both = Aabb { min: lo, max: hi };
+    [b, a].into_iter().any(|body| {
+        let uses = body.edge_uses();
+        body.edges.iter().zip(&uses).any(|(e, used)| {
+            let [f, g] = used.as_slice() else { return false };
+            let p = e.eval_mid();
+            let into = body.faces[f.0].outward_normal(p) + body.faces[g.0].outward_normal(p);
+            let at = p - into * (1.5 * room);
+            both.contains(at) && deep(at)
+        })
+    })
+}
+
 /// Two solids as one, or `None` if that leaves more than one, as where they don't touch. It's `union` with all its checks, and
 /// refuses what that refuses. Only counting what came out is left out where nothing of one met anything of the other.
 pub fn union_if_one(a: &Body, b: &Body) -> Result<Option<Body>> {
