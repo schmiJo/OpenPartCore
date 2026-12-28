@@ -1994,6 +1994,20 @@ fn rounded_into_open(body: &Body, open: &[usize]) -> Option<Vec3> {
     })
 }
 
+/// The open faces that meet one that stays at an inside corner, as the top of a foot does the side of an upright on it.
+fn walled_open(body: &Body, open: &[usize]) -> Vec<usize> {
+    let uses = body.edge_uses();
+    let mut out = Vec::new();
+    for (e, used) in uses.iter().enumerate() {
+        let [a, b] = used.as_slice() else { continue };
+        let (f, stays) = if open.contains(&a.0) { (a.0, b.0) } else { (b.0, a.0) };
+        if open.contains(&f) && !open.contains(&stays) && !out.contains(&f) && edge_kind(body, &uses, e) == Some(false) {
+            out.push(f);
+        }
+    }
+    out
+}
+
 /// Hollows a body to walls of `thickness`, inward from every face, leaving the listed faces open.
 /// Inner faces are named for feature `feature`, with the slot of the face they follow.
 pub fn shell(body: &Body, open: &[usize], thickness: f64, feature: u32) -> Result<Body> {
@@ -2004,8 +2018,10 @@ pub fn shell(body: &Body, open: &[usize], thickness: f64, feature: u32) -> Resul
     if let Some(&bad) = open.iter().find(|&&f| f >= body.faces.len()) {
         return Err(refuse(format!("there is no face {bad}")));
     }
-    // Open faces move out, so that the cavity passes cleanly through them.
-    let distances: Vec<f64> = (0..body.faces.len()).map(|f| if open.contains(&f) { thickness } else { -thickness }).collect();
+    // Open faces move out, so that the cavity passes cleanly through them. One that a wall stands on stays where it is, or
+    // the cavity would go on up into the foot of that wall.
+    let walled = walled_open(body, open);
+    let distances: Vec<f64> = (0..body.faces.len()).map(|f| if walled.contains(&f) { 0.0 } else if open.contains(&f) { thickness } else { -thickness }).collect();
     let mut inner = offset_faces(body, &distances).map_err(|why| match (why, rounded_into_open(body, open)) {
         (Error::InvalidInput(why), Some(p)) => Error::InvalidInput(format!(
             "{why}. The open face runs smoothly into a rounded one near ({:.3}, {:.3}, {:.3}), which leaves no edge for the wall to end at: shell the part first, and round that edge afterwards, by less than the wall's thickness",
