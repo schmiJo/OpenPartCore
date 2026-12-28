@@ -449,7 +449,7 @@ pub(crate) struct System {
     pub size: f64,
     pub constraint_ids: Vec<ConstraintId>,
     pub on_splines: Vec<OnSpline>,
-    /// The first variable of each spline with a point on it that starts and ends in one place. Its ends being together is no
+    /// The first variable of each spline that's closed, or has a point on it and starts and ends in one place. Its ends being together is no
     /// collapse.
     pub closed: Vec<u32>,
     /// For each `Eq::Blend`.
@@ -605,6 +605,23 @@ impl System {
         for e in sketch.entities.iter().filter(|e| e.projection.is_none()) {
             let Geometry::Spline(ref shape) = e.geometry else { continue };
             let (b, n) = (sys.base[&e.id], shape.points.len() as u32);
+            let seam = shape.seam();
+            if shape.closed {
+                sys.closed.push(b);
+            }
+            for (k, part) in seam.iter().enumerate() {
+                for c in 0..2 {
+                    let vars: Vec<u32> = part.iter().map(|(i, _)| b + 2 * *i as u32 + c).collect();
+                    if k == 0 {
+                        sys.rows.push(row(None, Eq::Linear { coef: [1.0, -1.0, 0.0, 0.0], value: 0.0 }, &vars));
+                        continue;
+                    }
+                    let mut shares = [0.0; MAX_DEGREE + 1];
+                    part[1..].iter().zip(&mut shares).for_each(|((_, by), share)| *share = -by);
+                    sys.rows.push(row(None, Eq::Blend { index: sys.shares.len() as u32 }, &vars));
+                    sys.shares.push(shares);
+                }
+            }
             if !shape.through_at.is_empty() {
                 sys.follow.extend(b..b + 2 * n);
                 let mut costs = std::collections::BTreeMap::new();
@@ -616,6 +633,15 @@ impl System {
                         }
                     }
                 }
+                // A closed one has fewer through-points than control points. What holds it together costs nothing to add, as it's
+                // nothing, and with it the control points all have a cost.
+                for part in &seam {
+                    for &(i, p) in part {
+                        for &(j, q) in part.iter().filter(|(j, _)| *j >= i) {
+                            *costs.entry((i, j)).or_insert(0.0) += 0.5 * p * q;
+                        }
+                    }
+                }
                 for (&(i, j), &cost) in &costs {
                     let (u, v) = (b + 2 * i as u32, b + 2 * j as u32);
                     if i == j {
@@ -624,11 +650,11 @@ impl System {
                         sys.costs_together.extend([(u, v, cost), (u + 1, v + 1, cost)]);
                     }
                 }
-                sys.costs.extend((b + 2 * n..b + 4 * n).map(|v| (v, 0.5)));
+                sys.costs.extend((b + 2 * n..b + 2 * (n + shape.through_at.len() as u32)).map(|v| (v, 0.5)));
             }
             for (k, &t) in shape.through_at.iter().enumerate() {
                 let point = b + 2 * (n + k as u32);
-                let end = if k == 0 { Some(b) } else if k + 1 == shape.through_at.len() { Some(b + 2 * (n - 1)) } else { None };
+                let end = if k == 0 { Some(b) } else if !shape.closed && k + 1 == shape.through_at.len() { Some(b + 2 * (n - 1)) } else { None };
                 let (first, say) = shape.say_at(t);
                 for c in 0..2 {
                     if let Some(end) = end {
@@ -645,6 +671,14 @@ impl System {
             }
         }
         let mut builder = Builder { sketch, env, sys, same: HashMap::new(), on_curve: Vec::new() };
+        for e in &sketch.entities {
+            if let Geometry::Spline(ref shape) = e.geometry {
+                if shape.closed {
+                    let b = builder.sys.base[&e.id];
+                    builder.same.insert(b + 2 * (shape.points.len() as u32 - 1), b);
+                }
+            }
+        }
         for c in &sketch.constraints {
             builder.note_contacts(c)?;
         }
@@ -1551,7 +1585,13 @@ impl Builder<'_> {
             Some(Geometry::Spline(ref shape)) => {
                 need(2 * shape.points.len())?;
                 let b = self.sys.base[&what.entity];
-                for (k, v) in at.iter().enumerate() {
+                // A closed one's last control points follow from the others.
+                let seam = shape.seam();
+                let size = at.iter().fold(1.0f64, |m, v| m.max(v.abs()));
+                if seam.iter().any(|part| (0..2).any(|c| part.iter().map(|(k, by)| by * at[2 * k + c]).sum::<f64>().abs() > 1e-6 * size)) {
+                    return Err(bad(Reason::BadNumber, &[what.entity], format!("{} is closed, and the places it's fixed at don't close smoothly", what.name())));
+                }
+                for (k, v) in at[..at.len() - 2 * seam.len()].iter().enumerate() {
                     self.push(linear(i, *v, &[(b + k as u32, 1.0)]));
                 }
             }

@@ -1346,6 +1346,14 @@ knot to the last. The curve's places there are `"7.t0"`, `"7.t1"` and on, for co
 nothing holds stay as near as they can to where they were, and the control points go where that takes them. The knots and the parameters stay as they are.
 A list that doesn't settle the curve, as when they're crowded into one end of it, is refused. Without a list, it's the control points that stay put.
 
+With `"closed": true`, a spline ends where it starts and goes on there without a corner: with the same direction and speed, and from degree 3 with the
+same bend. The sketch holds it to that whenever it's solved. It needs degree 2 or more, at least three more control points than its degree, weights that
+are all the same, and end knots that repeat once more than its degree and no more often. By hand,
+`{"type": "spline", "through": [[30, 0], [0, 20], [-25, 0]], "closed": true}` makes the smooth closed curve through those points. Give the first one only
+once. It has three control points more than points, and is kept on them: its `through_at` has each point once, `"7.t0"` being where it closes, and is the
+first knot and the inner ones, each once. That's the only list a closed spline can have, and only one of degree 3 can have it. The field is only written
+when it's true.
+
 ### Text
 
 Text goes in an optional top-level list, `texts`, beside `entities`:

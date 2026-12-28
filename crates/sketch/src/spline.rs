@@ -18,9 +18,16 @@ pub struct SplineShape {
     pub weights: Vec<f64>,
     /// The parameters of the points it was drawn through, as many as control points, from one end to the other. The curve's
     /// places there are points of the sketch, `7.t0`, `7.t1` and on, and what stays put when it's solved is those and not
-    /// the control points. Empty if it wasn't drawn through points, or they aren't to be kept.
+    /// the control points. Empty if it wasn't drawn through points, or they aren't to be kept. A closed spline's has each
+    /// point once, the one where it closes first: its inner knots, and the first.
     pub through_at: Vec<f64>,
+    /// It ends where it starts, and goes on there with the same direction and speed, and from degree 3 with the same bend. The
+    /// sketch holds it to that when it's solved.
+    pub closed: bool,
 }
+
+/// One condition for a spline to close smoothly: these shares of these control points add up to nothing.
+pub(crate) type Seam = Vec<(usize, f64)>;
 
 /// The least say a control point can have at its own through-point. With none, the points wouldn't settle the curve, and
 /// with next to none, a small move of one would throw the curve a long way.
@@ -58,7 +65,7 @@ fn gauss_16() -> &'static [(f64, f64)] {
 impl SplineShape {
     /// A spline from its control data, checked.
     pub fn new(degree: usize, knots: Vec<f64>, points: Vec<P2>, weights: Vec<f64>) -> Result<SplineShape, String> {
-        let shape = SplineShape { degree, knots, points, weights, through_at: Vec::new() };
+        let shape = SplineShape { degree, knots, points, weights, through_at: Vec::new(), closed: false };
         shape.check()?;
         Ok(shape)
     }
@@ -98,12 +105,55 @@ impl SplineShape {
                 return Err(format!("a spline's interior knot repeats more than {p} times"));
             }
         }
+        if self.closed {
+            if p < 2 || n < p + 3 {
+                return Err(format!("a closed spline needs degree 2 or more and at least {} control points, not degree {p} and {n}", p.max(2) + 3));
+            }
+            if self.weights.iter().any(|w| *w != self.weights[0]) {
+                return Err("a closed spline's weights must all be the same".to_string());
+            }
+            if !(self.knots[p + 1] > first && self.knots[n - 1] < last) {
+                return Err(format!("a closed spline's first and last knots must each repeat {} times and no more", p + 1));
+            }
+        }
         self.check_through()
+    }
+
+    /// What holds a closed spline together: that it ends where it starts, and that its slope and its bend are the same there.
+    /// Each is scaled to be about as large as what it's off by. The first is always the two ends.
+    pub(crate) fn seam(&self) -> Vec<Seam> {
+        if !self.closed {
+            return Vec::new();
+        }
+        let (p, n) = (self.degree, self.points.len());
+        let (first, last) = self.domain();
+        let (a, b) = (self.knots[p + 1] - first, self.knots[p + 2] - first);
+        let (c, d) = (last - self.knots[n - 1], last - self.knots[n - 2]);
+        let mut out = vec![vec![(0, 1.0), (n - 1, -1.0)], vec![(0, 1.0), (1, -c / (a + c)), (n - 2, -a / (a + c))]];
+        if p >= 3 {
+            let bend = [(0, 1.0 / (a * a)), (1, -1.0 / (a * b) - 1.0 / (a * a)), (2, 1.0 / (a * b)), (n - 3, -1.0 / (c * d)), (n - 2, 1.0 / (c * d) + 1.0 / (c * c)), (n - 1, -1.0 / (c * c))];
+            // The largest first, which the rest are measured by.
+            let lead = if bend[1].1.abs() >= bend[4].1.abs() { 1 } else { 4 };
+            let mut row = vec![(bend[lead].0, 1.0)];
+            row.extend((0..6).filter(|i| *i != lead).map(|i| (bend[i].0, bend[i].1 / bend[lead].1)));
+            out.push(row);
+        }
+        out
     }
 
     fn check_through(&self) -> Result<(), String> {
         let (at, n) = (&self.through_at, self.points.len());
         if at.is_empty() {
+            return Ok(());
+        }
+        if self.closed {
+            // The curve through points at its knots is settled whatever they are.
+            if self.degree != 3 || at.len() != n - 3 || at[..] != self.knots[3..n] || at.windows(2).any(|w| !(w[1] > w[0])) {
+                return Err(format!(
+                    "a closed spline can be kept through points if its degree is 3, and then its through-points are its first knot and its inner ones, {} of them, each once",
+                    n - 3
+                ));
+            }
             return Ok(());
         }
         if at.len() != n {
@@ -192,7 +242,7 @@ impl SplineShape {
         // Banded and totally positive, so elimination without pivoting is stable.
         let band = degree;
         let mut rows = vec![vec![0.0; 2 * band + 1]; n];
-        let shape = SplineShape { degree, knots: knots.clone(), points: vec![[0.0, 0.0]; n], weights: vec![1.0; n], through_at: Vec::new() };
+        let shape = SplineShape { degree, knots: knots.clone(), points: vec![[0.0, 0.0]; n], weights: vec![1.0; n], through_at: Vec::new(), closed: false };
         for (k, row) in rows.iter_mut().enumerate() {
             let span = shape.span_of(u[k]);
             let basis = shape.basis(span, u[k]);
@@ -228,6 +278,81 @@ impl SplineShape {
             solved[k] = [sum[0] / rows[k][band], sum[1] / rows[k][band]];
         }
         SplineShape::new(degree, knots, solved, vec![1.0; n])
+    }
+
+    /// The smooth closed cubic through these points and back to the first, spaced by the chords between them, and kept on them.
+    /// Give the first point once.
+    pub fn through_closed(points: &[P2]) -> Result<SplineShape, String> {
+        let m = points.len();
+        if m < 3 {
+            return Err("a closed curve through points needs at least three of them".to_string());
+        }
+        let mut u = vec![0.0; m + 1];
+        let mut h = vec![0.0; m];
+        for i in 0..m {
+            let (p, q) = (points[i], points[(i + 1) % m]);
+            h[i] = (q[0] - p[0]).hypot(q[1] - p[1]);
+            if !(h[i] > 1e-9) {
+                return Err(format!("through-points {i} and {} of a closed curve are in one place. It goes back to the first by itself", (i + 1) % m));
+            }
+            u[i + 1] = u[i] + h[i];
+        }
+        // The second derivatives at the points: a ring of equations, each with its two neighbours. It's solved as a chain, with
+        // the link between its ends put back afterwards.
+        let slope = |i: usize| [0, 1].map(|k| (points[(i + 1) % m][k] - points[i][k]) / h[i]);
+        let before = |i: usize| (i + m - 1) % m;
+        let link = h[m - 1];
+        let mut diagonal: Vec<f64> = (0..m).map(|i| 2.0 * (h[before(i)] + h[i])).collect();
+        let g = -diagonal[0];
+        diagonal[0] -= g;
+        diagonal[m - 1] -= link * link / g;
+        // Three right-hand sides: across, up, and the link.
+        let mut rhs: Vec<[f64; 3]> = (0..m)
+            .map(|i| {
+                let (s, t) = (slope(before(i)), slope(i));
+                [6.0 * (t[0] - s[0]), 6.0 * (t[1] - s[1]), if i == 0 { g } else if i == m - 1 { link } else { 0.0 }]
+            })
+            .collect();
+        for i in 1..m {
+            let f = h[i - 1] / diagonal[i - 1];
+            diagonal[i] -= f * h[i - 1];
+            for k in 0..3 {
+                rhs[i][k] -= f * rhs[i - 1][k];
+            }
+        }
+        for i in (0..m).rev() {
+            for k in 0..3 {
+                let next = if i + 1 < m { h[i] * rhs[i + 1][k] } else { 0.0 };
+                rhs[i][k] = (rhs[i][k] - next) / diagonal[i];
+            }
+        }
+        let through = |k: usize| rhs[0][k] + link / g * rhs[m - 1][k];
+        let bend: Vec<P2> = (0..m).map(|i| [0, 1].map(|k| rhs[i][k] - rhs[i][2] * through(k) / (1.0 + through(2)))).collect();
+        let mut knots = vec![0.0; 3];
+        knots.extend_from_slice(&u);
+        knots.extend([u[m]; 3]);
+        // A control point is the blossom of the cubic between the middle two of its knots, at the three inner ones.
+        let control = (0..m + 3)
+            .map(|j| {
+                let i = (j + 1).clamp(3, m + 2) - 3;
+                let [a, b, c] = [1, 2, 3].map(|k| knots[j + k] - u[i]);
+                let (now, next, d) = (bend[i], bend[(i + 1) % m], slope(i));
+                [0, 1].map(|k| {
+                    let first = d[k] - h[i] * (2.0 * now[k] + next[k]) / 6.0;
+                    points[i][k] + first * (a + b + c) / 3.0 + now[k] / 2.0 * (a * b + b * c + c * a) / 3.0 + (next[k] - now[k]) / (6.0 * h[i]) * a * b * c
+                })
+            })
+            .collect();
+        let shape = SplineShape { degree: 3, knots, points: control, weights: vec![1.0; m + 3], through_at: u[..m].to_vec(), closed: true };
+        shape.check()?;
+        Ok(shape)
+    }
+
+    /// This spline held closed. See `closed`.
+    pub fn closing(mut self) -> Result<SplineShape, String> {
+        self.closed = true;
+        self.check()?;
+        Ok(self)
     }
 
     pub fn domain(&self) -> (f64, f64) {

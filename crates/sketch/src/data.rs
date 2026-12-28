@@ -297,6 +297,9 @@ pub fn geometry_value(g: &Geometry) -> Vec<(&'static str, Value)> {
             if !shape.through_at.is_empty() {
                 items.push(("through_at", Value::Arr(shape.through_at.iter().map(|t| Value::Num(*t)).collect())));
             }
+            if shape.closed {
+                items.push(("closed", Value::Bool(true)));
+            }
         }
         Geometry::Point { at } => items.push(("at", p2_value(at))),
         Geometry::Line { start, end } => {
@@ -382,7 +385,12 @@ fn geometry_from(v: &Value, extra: &[&str]) -> R<Geometry> {
         }
         "spline" => {
             let spline = |message: String| bad(Reason::BadSpline, &[], message);
-            check(&["degree", "points", "knots", "weights", "through", "through_at"])?;
+            check(&["degree", "points", "knots", "weights", "through", "through_at", "closed"])?;
+            let closed = match v.get("closed") {
+                None => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => return Err(value("a spline's \"closed\" must be true or false".to_string())),
+            };
             let numbers = |key: &str| -> R<Option<Vec<f64>>> {
                 match v.get(key) {
                     None => Ok(None),
@@ -415,7 +423,11 @@ fn geometry_from(v: &Value, extra: &[&str]) -> R<Geometry> {
                 if v.get("through_at").is_some() {
                     return Err(spline("a spline's \"through_at\" goes with its \"points\" and \"knots\", as it's parameters between those".to_string()));
                 }
-                SplineShape::through(&through).map_err(spline)?
+                if closed {
+                    SplineShape::through_closed(&through).map_err(spline)?
+                } else {
+                    SplineShape::through(&through).map_err(spline)?
+                }
             } else {
                 let points = points_of("points")?.ok_or_else(|| bad(Reason::MissingField, &[], "a spline needs \"points\" or \"through\""))?;
                 let degree = match v.get("degree") {
@@ -432,6 +444,9 @@ fn geometry_from(v: &Value, extra: &[&str]) -> R<Geometry> {
                 if let Some(weights) = numbers("weights")? {
                     shape.weights = weights;
                     shape.check().map_err(spline)?;
+                }
+                if closed {
+                    shape = shape.closing().map_err(spline)?;
                 }
                 if let Some(at) = numbers("through_at")? {
                     shape = shape.keeping(at).map_err(spline)?;

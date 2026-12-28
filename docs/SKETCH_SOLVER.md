@@ -99,6 +99,10 @@ nothing held stayed within 0.0001 mm at degree 3 and below, and within 0.006 mm 
 Once such a sketch is solved, it goes on to the nearest answer to where it began, as a drag does. Newton's first step can be far too long, as where a
 steep end has to turn level for a tangent, and without a pull back the points stayed wherever that landed.
 
+**A closed spline** (`closed`) has two or three more pairs of equations, all linear: its ends are one place, its slope is the same on both sides of it, and from
+degree 3 its second derivative as well. So it has that many control points fewer to move, and a closed cubic through `m` points has their `2 m` freedoms and
+no more. Fixing the whole of one holds all but its last two or three control points, which follow from the rest, and places that don't close are refused.
+
 **A point on a spline** is one equation, the point's distance from the curve, with a sign for its side: `nearest.rs`. There's no unknown for the
 place along the curve. The nearest place is found anew at each evaluation, among all the spans, by halving each into pieces until they're nearly
 straight and leaving out those whose control points are all further off. The distance doesn't change to first order as that place slides, so the
