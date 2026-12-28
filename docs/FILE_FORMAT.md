@@ -1383,7 +1383,7 @@ and the sketch's feature notes it; `⌀`, which it hasn't got, is set as `Ø`. S
 
 ### Projected geometry
 
-A `projected` entity is part geometry seen along the sketch's normal, as Onshape's links to a part and its Use make: a point on a
+A `projected` entity is part geometry, or a curve of another sketch, seen along the sketch's normal, as Onshape's links to a part and its Use make: a point on a
 part's corner, or a part's edge brought in as a curve. It's worked out again at every rebuild, from the model as it stands just
 before the sketch, so whatever holds to it follows the part when the part changes.
 
@@ -1395,6 +1395,9 @@ before the sketch, so whatever holds to it follows the part when the part change
 
 - **`from`** is a vertex, as `vertices_list` gives it and an extrude's `up_to_vertex` takes it, or an edge selection that picks
   one edge, as `edges_list` gives it in `select`, or all the pieces of one line, circle or ellipse, if they meet end to end.
+  Or it's a curve or point of an earlier constrained sketch: `{"sketch": 1, "entity": 5}` for the whole entity, and
+  `{"sketch": 1, "entity": "5.start"}` for one of its points, by the names constraints use. It follows that sketch as solved,
+  whatever plane either is on, and construction geometry and projected entities can be used too. The outline of a text can't.
 - **What it becomes:** a vertex is a `point`. An edge is whatever its projection is: a `line`, an `arc` or `circle`, an `ellipse`
   or `elliptical_arc`, or a `spline`. An edge seen end on is a `point`, and a round edge seen edge on is a `line` over as far as
   it reaches. The kernel splits a whole circle into halves, so one half of a hole's rim is an arc, and

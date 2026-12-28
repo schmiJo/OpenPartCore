@@ -575,7 +575,7 @@ impl Sketch {
                 known(item, &["id", "type", "from", "geometry", "construction"]).map_err(within)?;
                 let from = field(item, "from", "a projected entity").map_err(within)?;
                 if !matches!(from, Value::Obj(_)) {
-                    return Err(bad(Reason::BadProjection, &[id], format!("projected entity {}'s \"from\" is {{\"vertex\": ...}} or {{\"edge\": ...}}", id.0)));
+                    return Err(bad(Reason::BadProjection, &[id], format!("projected entity {}'s \"from\" is {{\"vertex\": ...}}, {{\"edge\": ...}} or {{\"sketch\": 1, \"entity\": 5}}", id.0)));
                 }
                 match item.get("geometry") {
                     Some(g) => (geometry_from(g, &[]).map_err(within)?, Some(Projection { from: from.clone(), placed: true, drawn: None })),

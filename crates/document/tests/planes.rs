@@ -199,7 +199,7 @@ fn three_points_from_a_sketch_follow_it_and_bad_ones_are_named() {
     let op = read_op(&json::parse(&three(&p.0.to_string(), &format!("{}.center", l.0), &q.0.to_string())).unwrap(), &[]).unwrap();
     doc.edit(plane, op).unwrap();
     let why = failure(&mut doc);
-    assert!(why.contains("is a line, which has no a center") || why.contains("has no"), "{why}");
+    assert!(why.contains("is a line, which has no center") || why.contains("has no"), "{why}");
 }
 
 #[test]

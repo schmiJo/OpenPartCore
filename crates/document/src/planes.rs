@@ -788,7 +788,8 @@ pub(crate) fn sketch_point(sketch: &coreshape_sketch::Sketch, r: Ref) -> std::re
         _ => None,
     };
     found.ok_or_else(|| {
-        let what = if r.part == Part::Whole { "a point".to_string() } else { format!("a {}", r.name().rsplit('.').next().unwrap_or("")) };
+        let name = r.name();
+        let what = if r.part == Part::Whole { "point of its own" } else { name.rsplit('.').next().unwrap_or("") };
         (format!("entity {} is a {}, which has no {what}", r.entity.0, e.geometry.kind()), Reason::NotAPoint)
     })
 }
@@ -829,7 +830,7 @@ fn at_length(curve: &Curve, t0: f64, t1: f64, fraction: f64) -> f64 {
 
 // ----- Reading and writing -----
 
-fn feature_id(v: &Value, what: &str) -> Result<FeatureId> {
+pub(crate) fn feature_id(v: &Value, what: &str) -> Result<FeatureId> {
     v.as_f64()
         .filter(|n| n.fract() == 0.0 && *n >= 1.0 && *n < u32::MAX as f64)
         .map(|n| FeatureId(n as u32))

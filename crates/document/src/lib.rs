@@ -2505,6 +2505,8 @@ fn whole_of(all: &[Held]) -> Option<Arc<Body>> {
 enum ProjectFrom {
     Vertex(VertexRef),
     Edge(EdgeSelect),
+    /// A curve or point of an earlier sketch.
+    Sketch(FeatureId, coreshape_sketch::Ref),
 }
 
 impl ProjectFrom {
@@ -2517,11 +2519,13 @@ impl ProjectFrom {
             }
             ProjectFrom::Vertex(VertexRef::Point(_)) => {}
             ProjectFrom::Edge(edges) => edges.references(out),
+            ProjectFrom::Sketch(id, _) => out.push(*id),
         }
     }
 }
 
-/// `{"vertex": <vertex>}`, as an extrude's up_to_vertex takes it, or `{"edge": <edge selection>}` picking one edge.
+/// `{"vertex": <vertex>}`, as an extrude's up_to_vertex takes it, or `{"edge": <edge selection>}` picking one edge, or
+/// `{"sketch": 1, "entity": 5}` for a curve or point of an earlier sketch, or `"entity": "5.start"` for a point of a curve.
 fn read_projection(from: &Value) -> Result<ProjectFrom> {
     if let Some(v) = from.get("vertex") {
         known_keys(from, &["vertex"])?;
@@ -2529,9 +2533,94 @@ fn read_projection(from: &Value) -> Result<ProjectFrom> {
     } else if let Some(e) = from.get("edge") {
         known_keys(from, &["edge"])?;
         Ok(ProjectFrom::Edge(read_edge_select(e)?))
+    } else if let Some(id) = from.get("sketch") {
+        use coreshape_sketch::{model, Ref};
+        known_keys(from, &["sketch", "entity"])?;
+        let bad = || Error::InvalidInput("a sketch's curve or point is {\"sketch\": 1, \"entity\": 5}, and a point of one of its curves {\"sketch\": 1, \"entity\": \"5.start\"}".into());
+        let of = match from.get("entity") {
+            Some(Value::Num(n)) if n.fract() == 0.0 && *n >= 1.0 && *n < 4e9 => coreshape_sketch::EntityId(*n as u32).whole(),
+            Some(Value::Str(text)) => Ref::parse(text).map_err(Error::InvalidInput)?,
+            _ => return Err(bad()),
+        };
+        if of.entity == model::X_AXIS || of.entity == model::Y_AXIS {
+            return Err(Error::InvalidInput(format!("\"{}\" isn't a curve or point of a sketch", of.name())));
+        }
+        Ok(ProjectFrom::Sketch(planes::feature_id(id, "\"sketch\"")?, of))
     } else {
-        Err(Error::InvalidInput("a projection is from {\"vertex\": {\"faces\": [...], \"near\": [x, y, z]}} or {\"edge\": <edge selection>}".into()))
+        Err(Error::InvalidInput("a projection is from {\"vertex\": {\"faces\": [...], \"near\": [x, y, z]}}, {\"edge\": <edge selection>} or {\"sketch\": 1, \"entity\": 5}".into()))
     }
+}
+
+/// A curve or point of a solved sketch lying on `there`, seen along the normal of `frame`.
+fn project_entity(sketch: &coreshape_sketch::Sketch, there: &Frame, of: coreshape_sketch::Ref, frame: &Frame) -> std::result::Result<coreshape_sketch::Geometry, String> {
+    use coreshape_sketch::{Geometry as G, Part, SplineShape};
+    let at = |p: [f64; 2]| there.origin + there.x * p[0] + there.y * p[1];
+    let geometry = match sketch.entity(of.entity) {
+        Some(e) if of.part == Part::Whole => e.geometry.clone(),
+        None if sketch.texts.iter().any(|t| t.id == of.entity) => return Err(format!("{} is a text, which can't be projected", of.entity.0)),
+        _ => G::Point { at: planes::sketch_point(sketch, of).map_err(|(why, _)| why)? },
+    };
+    // Its own shape, without what keeps it as it's solved.
+    let plain = |s: &SplineShape| SplineShape::new(s.degree, s.knots.clone(), s.points.clone(), s.weights.clone());
+    if (there.origin, there.x, there.y) == (frame.origin, frame.x, frame.y) {
+        return Ok(match geometry {
+            G::Spline(s) => G::Spline(Arc::new(plain(&s)?)),
+            same => same,
+        });
+    }
+    // How far apart the ends or the control points are, for what counts as nothing.
+    let (curve, t0, t1, ends, size) = match &geometry {
+        G::Point { at: p } => {
+            let q = frame.to_local(at(*p));
+            return Ok(G::Point { at: [q.x, q.y] });
+        }
+        G::Line { start, end } => {
+            let (a, b) = (at(*start), at(*end));
+            let long = a.dist(b);
+            (Curve::Line { origin: a, dir: (b - a) * (1.0 / long) }, 0.0, long, [a, b], long)
+        }
+        G::Circle { center, radius } => {
+            let around = Frame { origin: at(*center), ..there.clone() };
+            let start = at([center[0] + radius, center[1]]);
+            (Curve::Circle { frame: around, radius: *radius }, 0.0, TAU, [start, start], *radius)
+        }
+        G::Arc { center, radius, start, end } => {
+            let angle = |p: &[f64; 2]| (p[1] - center[1]).atan2(p[0] - center[0]);
+            let (t0, t1) = onwards(angle(start), angle(end));
+            (Curve::Circle { frame: Frame { origin: at(*center), ..there.clone() }, radius: *radius }, t0, t1, [at(*start), at(*end)], *radius)
+        }
+        G::Ellipse { center, major, minor } | G::EllipticalArc { center, major, minor, .. } => {
+            let long = (major[0] - center[0]).hypot(major[1] - center[1]);
+            let u = [(major[0] - center[0]) / long, (major[1] - center[1]) / long];
+            let (x, y) = (there.x * u[0] + there.y * u[1], there.y * u[0] - there.x * u[1]);
+            let curve = Curve::Ellipse { frame: Frame { origin: at(*center), x, y, z: there.z }, major: long, minor: *minor };
+            let angle = |p: &[f64; 2]| {
+                let d = [p[0] - center[0], p[1] - center[1]];
+                ((d[1] * u[0] - d[0] * u[1]) / minor).atan2((d[0] * u[0] + d[1] * u[1]) / long)
+            };
+            match &geometry {
+                G::EllipticalArc { start, end, .. } => {
+                    let (t0, t1) = onwards(angle(start), angle(end));
+                    (curve, t0, t1, [at(*start), at(*end)], long)
+                }
+                _ => (curve, 0.0, TAU, [at(*major), at(*major)], long),
+            }
+        }
+        G::Spline(s) => {
+            let points: Vec<Vec3> = s.points.iter().map(|p| at(*p)).collect();
+            let size = points.iter().map(|p| p.dist(points[0])).fold(0.0, f64::max);
+            let ends = [points[0], points[points.len() - 1]];
+            let (t0, t1) = s.domain();
+            let curve = Spline::new(s.degree, s.knots.clone(), points, s.weights.clone()).map_err(|why| why.to_string())?;
+            (Curve::Spline(Arc::new(curve)), t0, t1, ends, size)
+        }
+    };
+    project_curve(&curve, t0, t1, ends, size, frame).map_err(|why| why.to_string())
+}
+
+/// From one angle counter-clockwise on to another.
+fn onwards(from: f64, to: f64) -> (f64, f64) {
+    (from, if to > from { to } else { to + TAU })
 }
 
 /// Whether a projected entity of a sketch has no place yet.
@@ -2564,6 +2653,10 @@ fn placed_sketch(doc: &Document, sketch: &coreshape_sketch::Sketch, frame: &Fram
                         .ok_or_else(|| fail(format!("that picks {} edges, where a projection takes one, or the pieces of one line, circle or ellipse that meet end to end", edges.len())))?,
                 };
                 project_edge(body, body.rough_size(), &one, frame).map_err(|why| fail(why.to_string()))?
+            }
+            ProjectFrom::Sketch(id, of) => {
+                let (there, solved) = doc.solved_sketch(id).map_err(|why| fail(why.to_string()))?;
+                project_entity(&solved, &there, of, frame).map_err(fail)?
             }
         };
         out.place_projected(e.id, geometry).map_err(Error::InvalidInput)?;
@@ -2624,17 +2717,28 @@ fn long_part(edge: &coreshape::Edge, i: usize) -> f64 {
 /// spline, or a point if it's seen end on, or a line if a curve is seen edge on.
 // `size` is the part's `rough_size`, which takes longer to work out than the rest of this.
 fn project_edge(body: &Body, size: f64, edge: &coreshape::Edge, frame: &Frame) -> Result<coreshape_sketch::Geometry> {
+    let ends = [body.vertices[edge.v0], body.vertices[edge.v1]];
+    // A traced edge has no exact form, so the spline that keeps to it goes in its place.
+    if let Curve::Sampled(_) = &edge.curve {
+        let followed = coreshape::traced::follow_traced(edge, &body.vertices)?;
+        let (t0, t1) = followed.domain();
+        return project_curve(&Curve::Spline(Arc::new(followed)), t0, t1, ends, size, frame);
+    }
+    project_curve(&edge.curve, edge.t0, edge.t1, ends, size, frame)
+}
+
+/// A curve from `t0` to `t1`, with its `ends` there, seen along a plane's normal. See `project_edge`.
+fn project_curve(curve: &Curve, t0: f64, t1: f64, ends: [Vec3; 2], size: f64, frame: &Frame) -> Result<coreshape_sketch::Geometry> {
     use coreshape_sketch::Geometry as G;
     let flat = |p: Vec3| {
         let q = frame.to_local(p);
         [q.x, q.y]
     };
     let flat_dir = |d: Vec3| v2(d.dot(frame.x), d.dot(frame.y));
-    let (a, b) = (body.vertices[edge.v0], body.vertices[edge.v1]);
     let tiny = 1e-9 * size;
     let gap = |p: [f64; 2], q: [f64; 2]| (p[0] - q[0]).hypot(p[1] - q[1]);
     // The ends are where the vertices are, so that they meet projected vertices exactly.
-    let (start, end) = (flat(a), flat(b));
+    let (start, end) = (flat(ends[0]), flat(ends[1]));
     // A circle or ellipse: center plus u cos t plus v sin t, from t0 to t1.
     let conic = |center: Vec3, u: Vec3, v: Vec3| -> Result<G> {
         let c = flat(center);
@@ -2645,16 +2749,16 @@ fn project_edge(body: &Body, size: f64, edge: &coreshape::Edge, frame: &Frame) -
         let major = pu * k + pv * s;
         let minor = pv * k - pu * s;
         let along = |t: f64| major.dot(major).sqrt() * (t - t_major).cos();
-        let whole = edge.t1 - edge.t0 >= TAU - 1e-9;
+        let whole = t1 - t0 >= TAU - 1e-9;
         if minor.norm() <= tiny {
             // Seen edge on: a line over as far as it reaches either way.
             if major.norm() <= tiny {
                 return Ok(G::Point { at: c });
             }
-            let mut reach = vec![along(edge.t0), along(edge.t1)];
+            let mut reach = vec![along(t0), along(t1)];
             for k in -2..=3 {
                 let t = t_major + k as f64 * PI;
-                if t > edge.t0 && t < edge.t1 {
+                if t > t0 && t < t1 {
                     reach.push(along(t));
                 }
             }
@@ -2673,18 +2777,13 @@ fn project_edge(body: &Body, size: f64, edge: &coreshape::Edge, frame: &Frame) -
         let tip = [c[0] + major.x, c[1] + major.y];
         Ok(if whole { G::Ellipse { center: c, major: tip, minor: minor.norm() } } else { G::EllipticalArc { center: c, major: tip, minor: minor.norm(), start: from, end: to } })
     };
-    // A traced edge has no exact form, so the spline that keeps to it goes in its place.
-    let followed = match &edge.curve {
-        Curve::Sampled(_) => Some(Curve::Spline(Arc::new(coreshape::traced::follow_traced(edge, &body.vertices)?))),
-        _ => None,
-    };
-    match followed.as_ref().unwrap_or(&edge.curve) {
+    match curve {
         Curve::Line { .. } => Ok(if gap(start, end) <= tiny { G::Point { at: start } } else { G::Line { start, end } }),
         Curve::Circle { frame: around, radius } => conic(around.origin, around.x * *radius, around.y * *radius),
         Curve::Ellipse { frame: around, major, minor } => conic(around.origin, around.x * *major, around.y * *minor),
         Curve::Spline(s) => {
             let (u0, u1) = s.domain();
-            let part = if followed.is_none() && (edge.t0 > u0 || edge.t1 < u1) { s.sub(edge.t0.max(u0), edge.t1.min(u1))? } else { (**s).clone() };
+            let part = if t0 > u0 || t1 < u1 { s.sub(t0.max(u0), t1.min(u1))? } else { (**s).clone() };
             let points: Vec<[f64; 2]> = part.points().iter().map(|p| flat(*p)).collect();
             if points.iter().all(|p| gap(*p, points[0]) <= tiny) {
                 return Ok(G::Point { at: points[0] });
@@ -2693,7 +2792,7 @@ fn project_edge(body: &Body, size: f64, edge: &coreshape::Edge, frame: &Frame) -
                 .map_err(|why| Error::InvalidInput(format!("its projection isn't a spline a sketch can hold: {why}")))?;
             Ok(G::Spline(Arc::new(shape)))
         }
-        Curve::Sampled(_) => unreachable!("followed by a spline above"),
+        Curve::Sampled(_) => unreachable!("a spline that follows it goes in its place"),
     }
 }
 
@@ -3741,7 +3840,7 @@ impl Document {
     /// A constrained sketch as solved, with its frame, for picking its points and lines.
     fn solved_sketch(&self, id: FeatureId) -> Result<(Frame, Arc<coreshape_sketch::Sketch>)> {
         let out = self.sketch_output(id)?;
-        let solved = out.solved.ok_or_else(|| Error::InvalidInput(format!("points and lines are picked from a constrained sketch, and f{} is a sketch of shapes", id.0)))?;
+        let solved = out.solved.ok_or_else(|| Error::InvalidInput(format!("points and curves are picked from a constrained sketch, and f{} is a sketch of shapes", id.0)))?;
         Ok((out.frame, solved))
     }
 
@@ -3992,6 +4091,13 @@ impl Document {
         }
         op.check_sketches_beside(before)?;
         let (mut planes, mut sketches) = (Vec::new(), Vec::new());
+        if let Op::ConstrainedSketch { sketch, .. } = op {
+            for e in sketch.projected() {
+                if let Some(Ok(ProjectFrom::Sketch(id, _))) = e.projection.as_ref().map(|p| read_projection(&p.from)) {
+                    sketches.push(id);
+                }
+            }
+        }
         for g in op.geo() {
             g.planes(&mut planes);
             g.sketches(&mut sketches);
@@ -4006,7 +4112,7 @@ impl Document {
         for id in sketches {
             if let Some(f) = before.iter().find(|f| f.id == id) {
                 if !matches!(f.op, Op::ConstrainedSketch { .. }) {
-                    return Err(Error::InvalidInput(format!("points and lines are picked from a constrained sketch, and f{} is a {}", id.0, f.op.kind())));
+                    return Err(Error::InvalidInput(format!("points and curves are picked from a constrained sketch, and f{} is a {}", id.0, f.op.kind())));
                 }
             }
         }
