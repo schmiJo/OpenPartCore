@@ -64,6 +64,7 @@ progress happens on the `next` branch in `.worktrees/next`, so the main working 
 
 | Commit | Change | What to do |
 |---|---|---|
+| Pockets with leaning walls rounded at once | Nothing breaking. A plain fillet refused where edges that go in and ones that stick out are picked together is tried again with those that go in first. Whatever built before is the same to the last bit | Nothing |
 | Second tries for refused fillets | Nothing breaking. A fillet that's refused where its end runs past an edge of a free-form face is tried again with the fit starting afresh there, so some that were refused build. Whatever built before is the same to the last bit | Nothing |
 | Solves stay near where a spline kept through points was | **Some solved sketches change,** only those with a spline that has `through_at`. A new constraint, such as a tangent at a steep end, could throw its points far off. They now go to the nearest place that meets the constraints, as they do in a drag. What's already solved stays as it is | Nothing |
 | Splines kept through points | Nothing breaking. A sketch spline can have `through_at`, the parameters of the points it was drawn through, which are then points of the sketch (`7.t1`) and stay put when it's solved. `Part` gained `Through`, and `SplineShape` gained `through_at` | Match `Part::Through`. Build a `SplineShape` with `SplineShape::new` and `keeping`. An older version refuses a document with such a list |

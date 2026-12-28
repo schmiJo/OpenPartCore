@@ -192,7 +192,39 @@ fn fillet_again(body: &Body, edges: &[usize], radius: f64, options: BlendOptions
     if !(radius.is_finite() && radius >= MIN_FEATURE) || edges.iter().any(|&e| e >= body.edges.len()) {
         return None;
     }
-    beside_free_form(body, edges).then(|| fillet_alone(body, edges, radius, options, true, feature).ok()).flatten()
+    let afresh = beside_free_form(body, edges).then(|| fillet_alone(body, edges, radius, options, true, feature).ok()).flatten();
+    afresh.or_else(|| inside_first(body, edges, radius, options, feature))
+}
+
+/// Rounds the edges that go in before the ones that stick out, as one would do a pocket by hand: its floor and uprights, and
+/// then its mouth, which runs smoothly round what's there by then. `odd_ones_at_corners` does only the uprights first, and where
+/// the walls lean, the floor's round can't get from a wall on to an upright's: they cross at a slant, and it takes a ball in
+/// the corner, which they get when they're made together.
+fn inside_first(body: &Body, edges: &[usize], radius: f64, options: BlendOptions, feature: u32) -> Option<Body> {
+    let selected = propagate_tangents(body, edges).ok()?;
+    // What's done second follows on smoothly round what's done first, so only where it was to follow on at all.
+    if !options.propagate && selected.iter().any(|e| !edges.contains(e)) {
+        return None;
+    }
+    let uses = body.edge_uses();
+    let (inside, rest): (Vec<usize>, Vec<usize>) = selected.iter().partition(|&&e| edge_is_convex(body, &uses, e) == Some(false));
+    if inside.is_empty() || rest.is_empty() {
+        return None;
+    }
+    let follow_on = BlendOptions { propagate: true };
+    let done = fillet_alone(body, &inside, radius, follow_on, false, feature).ok()?;
+    let left = edges_left_in(body, &rest, &done, radius).ok()?;
+    // Round the end of a first one it can come to an edge that's to stay sharp, which isn't for it to go on along.
+    let sharp: Vec<usize> = (0..body.edges.len()).filter(|e| !selected.contains(e)).collect();
+    let chain = propagate_tangents(&done, &left).ok()?;
+    if same_edges_in(body, &sharp, &done).iter().any(|e| chain.contains(e)) {
+        return None;
+    }
+    let out = fillet_alone(&done, &left, radius, follow_on, false, feature).ok()?;
+    // Each step was checked against what it started from. All of it against the part itself, too, as if done at once.
+    let along: Vec<(Vec3, bool, bool)> = selected.iter().map(|&e| (body.edges[e].eval_mid(), !inside.contains(&e), true)).collect();
+    check_blend(body, &out, &along, "fillet").ok()?;
+    Some(out)
 }
 
 /// Whether one of these edges, or one carrying on from them, is on a face whose surface has edges or knot lines, which are
