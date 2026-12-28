@@ -857,7 +857,83 @@ fn surface_feature(s: &Surface) -> f64 {
 enum Trouble {
     /// Something finer than the grid is going on. A finer grid may resolve it.
     TooCoarse(String),
+    /// The surfaces touch at a point of the first one's chart and cross in two curves there. Only said if it's asked for.
+    Crossing(Vec2),
     Fatal(Error),
+}
+
+/// Places where two surfaces touch and two curves cross, in the first one's chart, for a trace to end its curves at.
+struct Crossings<'a> {
+    /// Those known so far.
+    at: &'a [Vec2],
+    /// How far from zero the distance may be at one.
+    exact: f64,
+}
+
+impl Crossings<'_> {
+    fn known(&self, uv: Vec2) -> bool {
+        self.at.iter().any(|x| x.dist(uv) < 1e-6)
+    }
+
+    /// What to say of a place where the surfaces are tangent, or nearly.
+    fn trouble(&self, a: &Surface, chart: &Chart, b: &Surface, uv: Vec2, f0: f64, why: String) -> Trouble {
+        if self.at.len() < MOST_CROSSINGS && !self.known(uv) && f0.abs() <= self.exact && ways_out(a, chart, b, uv).is_some() {
+            Trouble::Crossing(uv)
+        } else {
+            Trouble::TooCoarse(why)
+        }
+    }
+}
+
+/// More than two faces that merely lie flush could have. With more, something else is going on.
+const MOST_CROSSINGS: usize = 16;
+/// How many cells round a crossing are left out of a trace, as the curves are too near each other there.
+const LEFT_OUT: f64 = 3.0;
+/// How near a crossing a curve is followed point by point, for how small the surfaces' bends are. From there it's as good as
+/// straight.
+const FOLLOWED: f64 = 5e-4;
+
+/// The four ways that curves leave a point of `a` where it's tangent to `b`, in its chart, each across from the one two after
+/// it. None if the distance to `b` doesn't clearly rise one way and fall another there.
+fn ways_out(a: &Surface, chart: &Chart, b: &Surface, uv: Vec2) -> Option<[Vec2; 4]> {
+    let h = surface_feature(a).min(surface_feature(b)).max(1e-3) * 1e-3;
+    let f = |x: f64, y: f64| b.sdf(a.from_chart(chart, uv + v2(x * h, y * h)));
+    let m = f(0.0, 0.0);
+    let (xx, yy) = ((f(1.0, 0.0) - 2.0 * m + f(-1.0, 0.0)) / (h * h), (f(0.0, 1.0) - 2.0 * m + f(0.0, -1.0)) / (h * h));
+    let xy = (f(1.0, 1.0) - f(1.0, -1.0) - f(-1.0, 1.0) + f(-1.0, -1.0)) / (4.0 * h * h);
+    let (mean, spread) = ((xx + yy) / 2.0, ((xx - yy) / 2.0).hypotenuse(xy));
+    // One bend is up and the other down, and neither is next to nothing beside the other.
+    let (up, down) = (mean + spread, mean - spread);
+    if !(up > 0.0 && down < 0.0 && up.min(-down) > 0.005 * up.max(-down)) {
+        return None;
+    }
+    // Along the bend up, and so far to either side of it that the two cancel out.
+    let along = xy.atan2((xx - yy) / 2.0) / 2.0;
+    let off = (up / -down).sqrt().atan();
+    Some([along + off, along - off, along + off + PI, along - off + PI].map(|t| v2(t.cos(), t.sin())))
+}
+
+/// A curve from a crossing at `from` out to `reach` in the chart, starting off along `way`, by points that double their distance.
+fn out_of_crossing(a: &Surface, chart: &Chart, b: &Surface, from: Vec2, way: Vec2, reach: f64) -> Option<Vec<Vec3>> {
+    let mut far = surface_feature(a).min(surface_feature(b)).clamp(1e-3, 1.0) * FOLLOWED;
+    let mut out = vec![a.from_chart(chart, from)];
+    let mut way = way;
+    loop {
+        far = far.min(reach);
+        let p = refine_on_two(a, b, a.from_chart(chart, from + way * far))?;
+        let off = a.to_chart(chart, p) - from;
+        // About as far as it was to go, and on the same curve still.
+        let gone = off.norm();
+        if !(0.8..1.25).contains(&(gone / far)) || off.dot(way) < 0.95 * gone {
+            return None;
+        }
+        out.push(p);
+        way = off / gone;
+        if far >= reach {
+            return Some(out);
+        }
+        far *= 2.0;
+    }
 }
 
 /// Newton's method on the gradient of `f = b.sdf(a(uv))`, looking for a critical
@@ -895,6 +971,10 @@ fn critical_point(a: &Surface, chart: &Chart, b: &Surface, start: Vec2, limit: f
 ///
 /// `relevant` says whether a point matters to the faces being intersected, so that
 /// a tangency somewhere else on the surfaces is no reason to give up.
+///
+/// `crossings` lets curves cross where the surfaces touch. Without it that's refused, which fillets go by to tell that a
+/// corner takes more than cutting with one tool after another.
+#[allow(clippy::too_many_arguments)]
 pub fn contour(
     a: &Surface,
     chart: &Chart,
@@ -903,21 +983,44 @@ pub fn contour(
     b: &Surface,
     region: &Aabb,
     relevant: &dyn Fn(Vec3) -> bool,
+    crossings: bool,
 ) -> Result<Vec<SsiCurve>> {
     let mut scale = 1.0;
     for attempt in 0..3 {
-        match contour_at(a, chart, lo, hi, b, region, relevant, scale) {
+        match contour_at(a, chart, lo, hi, b, region, relevant, scale, None) {
             Ok(curves) => return Ok(curves),
             Err(Trouble::Fatal(e)) => return Err(e),
+            Err(Trouble::Crossing(_)) => unreachable!("nobody asked for it"),
             Err(Trouble::TooCoarse(why)) => {
                 if attempt == 2 {
-                    return Err(Error::NearDegenerate(why));
+                    let through = if crossings { contour_through_crossings(a, chart, lo, hi, b, region, relevant) } else { None };
+                    return through.ok_or(Error::NearDegenerate(why));
                 }
                 scale *= 0.25;
             }
         }
     }
     unreachable!()
+}
+
+/// Traces what no grid can, because curves cross where the surfaces touch: two roundings that run into one flat face do, where
+/// the lines they end at cross. Each curve then ends there.
+fn contour_through_crossings(a: &Surface, chart: &Chart, lo: Vec2, hi: Vec2, b: &Surface, region: &Aabb, relevant: &dyn Fn(Vec3) -> bool) -> Option<Vec<SsiCurve>> {
+    let far = [region.min, region.max].iter().flat_map(|p| [p.x, p.y, p.z]).fold(1.0f64, |m, x| m.max(x.abs()));
+    let mut at: Vec<Vec2> = Vec::new();
+    let mut scale = 1.0;
+    for _ in 0..3 {
+        loop {
+            match contour_at(a, chart, lo, hi, b, region, relevant, scale, Some(Crossings { at: &at, exact: 1e-12 * far.max(10.0) })) {
+                Ok(curves) => return Some(curves),
+                Err(Trouble::Crossing(uv)) => at.push(uv),
+                Err(Trouble::TooCoarse(_)) => break,
+                Err(Trouble::Fatal(_)) => return None,
+            }
+        }
+        scale *= 0.25;
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -930,6 +1033,7 @@ fn contour_at(
     region: &Aabb,
     relevant: &dyn Fn(Vec3) -> bool,
     scale: f64,
+    crossings: Option<Crossings>,
 ) -> std::result::Result<Vec<SsiCurve>, Trouble> {
     let feature = surface_feature(a).min(surface_feature(b)).max(1e-3);
     let span = (hi.x - lo.x).max(hi.y - lo.y).max(1e-9);
@@ -944,6 +1048,14 @@ fn contour_at(
     let ny = (((hi.y - lo.y) / cell).ceil() as i64).max(1);
     let (dx, dy) = ((hi.x - lo.x) / nx as f64, (hi.y - lo.y) / ny as f64);
     let corner = |i: i64, j: i64| v2(lo.x + dx * i as f64, lo.y + dy * j as f64);
+    let ends = crossings.as_ref().map_or(&[][..], |c| c.at);
+    let left_out = LEFT_OUT * dx.hypotenuse(dy);
+    let taken_over = left_out + 1.5 * dx.hypotenuse(dy);
+    let trouble = |uv: Vec2, f0: f64, why: String| match &crossings {
+        Some(c) => c.trouble(a, chart, b, uv, f0, why),
+        None => Trouble::TooCoarse(why),
+    };
+    let known = |uv: Vec2| crossings.as_ref().is_some_and(|c| c.known(uv));
 
     // A quadtree over the grid. The certificate discards cells the contour cannot
     // enter, since 3D distance never exceeds chart distance.
@@ -980,6 +1092,9 @@ fn contour_at(
             reach = if beyond { Reach::Beyond } else { Reach::Within };
         }
         if reach == Reach::Beyond {
+            continue;
+        }
+        if n == 1 && ends.iter().any(|e| e.dist(centre) <= left_out) {
             continue;
         }
         if n == 1 {
@@ -1035,9 +1150,9 @@ fn contour_at(
                 // the point is on the faces being intersected. Elsewhere, any pairing
                 // will do, because those pieces get discarded.
                 let centre = corner(i, j) + v2(dx / 2.0, dy / 2.0);
-                let at = critical_point(a, chart, b, centre, 2.0 * dx.hypotenuse(dy)).map_or(centre, |(uv, _)| uv);
+                let (at, f0) = critical_point(a, chart, b, centre, 2.0 * dx.hypotenuse(dy)).unwrap_or((centre, f64::INFINITY));
                 if relevant(b.project(a.from_chart(chart, at))) {
-                    return Err(Trouble::TooCoarse(format!("{} and {} intersect near a tangency", a.name(), b.name())));
+                    return Err(trouble(at, f0, format!("{} and {} intersect near a tangency", a.name(), b.name())));
                 }
                 for pair in found.as_chunks::<2>().0 {
                     links.entry(pair[0]).or_default().push(pair[1]);
@@ -1095,6 +1210,17 @@ fn contour_at(
     }
 
     let mut out = Vec::new();
+    // Each way out of each crossing, followed to where the cells take over, and whether a chain has carried it on.
+    let mut ways: Vec<(Vec<Vec3>, bool)> = Vec::new();
+    for &e in ends {
+        for way in ways_out(a, chart, b, e).into_iter().flatten() {
+            let Some(points) = out_of_crossing(a, chart, b, e, way, taken_over) else {
+                return Err(Trouble::TooCoarse("a curve can't be followed from where it crosses another".into()));
+            };
+            ways.push((points, false));
+        }
+    }
+    let mut runs: Vec<(Vec<Vec3>, bool)> = Vec::new();
     for (chain, closed) in chains {
         let mut points: Vec<Vec3> = Vec::with_capacity(chain.len() + 1);
         for edge in &chain {
@@ -1126,6 +1252,51 @@ fn contour_at(
         if points.len() < 2 {
             continue;
         }
+        let near = |p: Vec3| {
+            let uv = a.to_chart(chart, p);
+            ends.iter().any(|e| e.dist(uv) < taken_over)
+        };
+        if ends.is_empty() || !points.iter().any(|p| near(*p)) {
+            runs.push((points, closed));
+            continue;
+        }
+        if closed {
+            return Err(Trouble::TooCoarse("a loop passes by where two curves cross".into()));
+        }
+        // What's near a crossing is there already, and the rest goes on from it.
+        let at: Vec<bool> = points.iter().map(|p| near(*p)).collect();
+        let mut i = 0;
+        while i < points.len() {
+            if at[i] {
+                i += 1;
+                continue;
+            }
+            let from = i;
+            while i < points.len() && !at[i] {
+                i += 1;
+            }
+            let mut run = points[from..i].to_vec();
+            for before in [i < points.len(), from > 0] {
+                run.reverse();
+                if !before {
+                    continue;
+                }
+                // Its end comes first the first time round, and its start the second.
+                let first = run[0];
+                let next = ways.iter_mut().filter(|w| !w.1).map(|w| (w.0[w.0.len() - 1].dist(first), w)).min_by(|x, y| x.0.total_cmp(&y.0));
+                let Some((_, way)) = next.filter(|w| w.0 < 2.5 * dx.hypotenuse(dy)) else {
+                    return Err(Trouble::TooCoarse("a curve near where two cross isn't one of them".into()));
+                };
+                way.1 = true;
+                let meets = way.0[way.0.len() - 1].dist(first) < 1e-6;
+                run.splice(0..0, way.0[..way.0.len() - meets as usize].iter().copied());
+            }
+            runs.push((run, false));
+        }
+    }
+    // Those that the cells had nothing more of, as beside the edge of what was looked at.
+    runs.extend(ways.into_iter().filter(|w| !w.1).map(|w| (w.0, false)));
+    for (points, closed) in runs {
         // Where the surfaces come close to tangent along this curve, look for the
         // exact point of tangency. A curve through such a point crosses another
         // branch there, and only a grid fine enough to separate them is trustworthy.
@@ -1137,8 +1308,8 @@ fn contour_at(
             if sines[i] < 0.6 && sines[i] <= before && sines[i] <= after {
                 let start = a.to_chart(chart, points[i]);
                 if let Some((uv, f0)) = critical_point(a, chart, b, start, 4.0 * dx.hypotenuse(dy)) {
-                    if f0.abs() <= resolvable_gap && relevant(b.project(a.from_chart(chart, uv))) {
-                        return Err(Trouble::TooCoarse(format!(
+                    if f0.abs() <= resolvable_gap && !known(uv) && relevant(b.project(a.from_chart(chart, uv))) {
+                        return Err(trouble(uv, f0, format!(
                             "{} and {} are tangent at a point on their intersection",
                             a.name(),
                             b.name()

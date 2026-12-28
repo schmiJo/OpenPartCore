@@ -107,6 +107,14 @@ pub fn intersect(a: &Body, b: &Body) -> Result<Body> {
     boolean(a, b, BoolOp::Intersect)
 }
 
+/// What two solids share, to measure it: as `intersect`, and also where they lie flush and their rounds touch, so that the
+/// curves they meet in cross. `intersect` refuses that.
+pub fn common(a: &Body, b: &Body) -> Result<Body> {
+    a.needs_solid("a Boolean")?;
+    b.needs_solid("a Boolean")?;
+    run_through(a, b, Plan::Solids(BoolOp::Intersect, Checks::Full), false, true, &mut true).map_err(|why| explained(a, b, why))
+}
+
 /// Points this close are one vertex.
 const MERGE: f64 = TOL * 1.5;
 
@@ -362,6 +370,11 @@ fn run(a: &Body, b: &Body, plan: Plan) -> Result<Body> {
 
 /// `apart` says that the two surfaces are known not to meet.
 fn run_from(a: &Body, b: &Body, plan: Plan, apart: bool, touched: &mut bool) -> Result<Body> {
+    run_through(a, b, plan, apart, false, touched)
+}
+
+/// `crossings` as in `ssi::contour`.
+fn run_through(a: &Body, b: &Body, plan: Plan, apart: bool, crossings: bool, touched: &mut bool) -> Result<Body> {
     for p in a.vertices.iter().chain(&b.vertices) {
         // Written so that a NaN fails too.
         if !(p.x.abs().max(p.y.abs()).max(p.z.abs()) <= MAX_COORD) {
@@ -525,7 +538,7 @@ fn run_from(a: &Body, b: &Body, plan: Plan, apart: bool, touched: &mut bool) -> 
     }
     // Where the surfaces meet is found for many pairs at once, and what's made of it one pair after another, in order.
     let slow = pairs.iter().filter(|&&(fa, fb)| is_slow(&a.faces[fa].surface) || is_slow(&b.faces[fb].surface)).count();
-    let meet = |&(fa, fb): &(usize, usize)| surfaces_meet(a, b, &index, fa, fb);
+    let meet = |&(fa, fb): &(usize, usize)| surfaces_meet(a, b, &index, fa, fb, crossings);
     let mut met = crate::par::ahead(&pairs, slow >= 2, meet);
     for (i, pair) in pairs.iter().enumerate() {
         crate::breaking::look();
@@ -887,7 +900,7 @@ fn verify_by_meshing(body: &Body, params: &crate::tess::TessParams) -> Result<()
 
 /// Where the surfaces of two faces meet, near both faces, with a curve that has no closed form traced. This is the costly part
 /// of cutting two faces along each other, and depends on nothing but the two, so it can be done for many pairs at once.
-fn surfaces_meet(a: &Body, b: &Body, index: &[Index; 2], fa: usize, fb: usize) -> Result<Ssi> {
+fn surfaces_meet(a: &Body, b: &Body, index: &[Index; 2], fa: usize, fb: usize, crossings: bool) -> Result<Ssi> {
     let (face_a, face_b) = (&a.faces[fa], &b.faces[fb]);
     let (ba, bb) = (&index[0].face_box(fa), &index[1].face_box(fb));
     let mut region = Aabb {
@@ -953,7 +966,7 @@ fn surfaces_meet(a: &Body, b: &Body, index: &[Index; 2], fa: usize, fb: usize) -
         _ => area_a <= area_b,
     };
     let (one, two) = ((a, &index[0], fa), (b, &index[1], fb));
-    let curves = if use_a { again::contour(one, two, (la, ha), &region, &relevant)? } else { again::contour(two, one, (lb, hb), &region, &relevant)? };
+    let curves = if use_a { again::contour(one, two, (la, ha), &region, &relevant, crossings)? } else { again::contour(two, one, (lb, hb), &region, &relevant, crossings)? };
     Ok(Ssi::Curves { curves, crossings: Vec::new() })
 }
 

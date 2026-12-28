@@ -8,7 +8,7 @@
 //! it, and moving a part by `d` changes the volume it shares with another by no more than `d` times the area of either. So
 //! each answer either holds for the parts where they really are, or comes with the most it can be off by, or isn't given.
 
-use coreshape::boolean::{intersect, settle};
+use coreshape::boolean::{common, settle};
 use coreshape::{mass_properties, Body, Error};
 
 /// Parts that a move this small, in millimetres, takes out of each other only touch. It's how far a corner of the box
@@ -30,7 +30,7 @@ pub struct Overlap {
 }
 
 fn shared(a: &Body, b: &Body) -> Result<f64, Error> {
-    let common = intersect(a, b)?;
+    let common = common(a, b)?;
     Ok(if common.faces.is_empty() { 0.0 } else { mass_properties(&common).volume })
 }
 

@@ -179,7 +179,7 @@ mod tests {
         let clear = apart((a, &index[0], 0), (b, &index[1], 0), window, &region);
         let shared = |p: Vec3| (0..2).all(|s| index[s].locate_on_face(0, p, 1e-6) != FaceLoc::Outside);
         // A trace that's refused says nothing.
-        let curves = ssi::contour(&a.faces[0].surface, &a.faces[0].chart, window.0, window.1, &b.faces[0].surface, &region, &shared).unwrap_or_default();
+        let curves = ssi::contour(&a.faces[0].surface, &a.faces[0].chart, window.0, window.1, &b.faces[0].surface, &region, &shared, false).unwrap_or_default();
         let meets = curves.iter().any(|c| (0..=200).any(|k| shared(c.curve.eval(c.t0 + (c.t1 - c.t0) * k as f64 / 200.0))));
         (clear, meets)
     }

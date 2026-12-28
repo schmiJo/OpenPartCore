@@ -217,7 +217,7 @@ impl Making {
 ///
 /// Two free-form faces that are clearly `apart` need no tracing, and that's kept as well. It goes by the faces' edges, so
 /// they're in its key, and what it found is no curves, with nothing asked.
-pub(super) fn contour(one: FaceOf, two: FaceOf, (lo, hi): (Vec2, Vec2), region: &Aabb, relevant: &dyn Fn(Vec3) -> bool) -> crate::error::Result<Vec<SsiCurve>> {
+pub(super) fn contour(one: FaceOf, two: FaceOf, (lo, hi): (Vec2, Vec2), region: &Aabb, relevant: &dyn Fn(Vec3) -> bool, crossings: bool) -> crate::error::Result<Vec<SsiCurve>> {
     let (face, other) = (&one.0.faces[one.2], &two.0.faces[two.2]);
     let clear = |key: &Making| {
         if !matches!((&face.surface, &other.surface), (Surface::Free { .. }, Surface::Free { .. })) {
@@ -237,12 +237,12 @@ pub(super) fn contour(one: FaceOf, two: FaceOf, (lo, hi): (Vec2, Vec2), region: 
         }
         clear
     };
-    traced(&face.surface, &face.chart, lo, hi, &other.surface, region, relevant, &clear)
+    traced(&face.surface, &face.chart, lo, hi, &other.surface, region, relevant, crossings, &clear)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn traced(a: &Surface, chart: &Chart, lo: Vec2, hi: Vec2, b: &Surface, region: &Aabb, relevant: &dyn Fn(Vec3) -> bool, clear: &dyn Fn(&Making) -> bool) -> crate::error::Result<Vec<SsiCurve>> {
-    let mut key = Making::new(vec![crate::measuring::now() as u64]);
+fn traced(a: &Surface, chart: &Chart, lo: Vec2, hi: Vec2, b: &Surface, region: &Aabb, relevant: &dyn Fn(Vec3) -> bool, crossings: bool, clear: &dyn Fn(&Making) -> bool) -> crate::error::Result<Vec<SsiCurve>> {
+    let mut key = Making::new(vec![crate::measuring::now() as u64 | (crossings as u64) << 8]);
     key.surface(a);
     key.surface(b);
     key.words.extend([chart.u0, chart.v0, lo.x, lo.y, hi.x, hi.y].map(f64::to_bits));
@@ -266,7 +266,7 @@ fn traced(a: &Surface, chart: &Chart, lo: Vec2, hi: Vec2, b: &Surface, region: &
         let said = relevant(p);
         asked.borrow_mut().push((p, said));
         said
-    })?;
+    }, crossings)?;
     let found = |c: &SsiCurve| match &c.curve {
         Curve::Sampled(s) => Some(Found { points: s.points.clone(), tangents: s.tangents.clone(), closed: c.closed, range: (c.t0, c.t1) }),
         _ => None,
@@ -593,8 +593,8 @@ mod tests {
             says
         };
         let (lo, hi) = (v2(lo.x.min(hi.x), lo.y.min(hi.y)), v2(lo.x.max(hi.x), lo.y.max(hi.y)));
-        let again = |relevant: &dyn Fn(Vec3) -> bool| traced(a, &chart, lo, hi, b, &region, relevant, &|_| false);
-        let plain = |relevant: &dyn Fn(Vec3) -> bool| super::super::ssi::contour(a, &chart, lo, hi, b, &region, relevant);
+        let again = |relevant: &dyn Fn(Vec3) -> bool| traced(a, &chart, lo, hi, b, &region, relevant, false, &|_| false);
+        let plain = |relevant: &dyn Fn(Vec3) -> bool| super::super::ssi::contour(a, &chart, lo, hi, b, &region, relevant, false);
         let mut bits = Vec::new();
         for c in (if before { again(&relevant) } else { plain(&relevant) }).unwrap() {
             curve_bits(&c.curve, &mut bits);
@@ -651,7 +651,7 @@ mod tests {
         let region = Aabb { min: v3(0.0, 0.0, -5.0), max: v3(30.0, 30.0, 10.0) };
         // Planted among the kept ones: no curves, for faces that say yes at one point.
         let (lo, hi) = (v2(-1.0, -1.0), v2(31.0, 31.0));
-        let find = |says: bool| traced(&a, &chart, lo, hi, &b, &region, &|_| says, &|_| false).unwrap().len();
+        let find = |says: bool| traced(&a, &chart, lo, hi, &b, &region, &|_| says, false, &|_| false).unwrap().len();
         let truly = find(false);
         assert!(truly > 0);
         TRACED.with(|all| {
@@ -688,7 +688,7 @@ mod tests {
         let (a, b) = (bump(up), slanted());
         let chart = Chart::default();
         let region = Aabb { min: v3(0.0, 0.0, -5.0), max: v3(30.0, 30.0, 10.0) };
-        let found = traced(&a, &chart, v2(-1.0, -1.0), v2(31.0, 31.0), &b, &region, &|_| true, &|_| false).unwrap();
+        let found = traced(&a, &chart, v2(-1.0, -1.0), v2(31.0, 31.0), &b, &region, &|_| true, false, &|_| false).unwrap();
         for c in &found {
             let other = bump(up + 0.5);
             contact(&c.curve, (c.t0, c.t1), &other, TOL, false, || curve_surface_contact(&c.curve, c.t0, c.t1, &other, TOL));
