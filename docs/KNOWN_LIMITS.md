@@ -530,8 +530,21 @@ These move a body's surfaces, so they are exact.
 - **Walls that cross are settled by taking the part apart.** Moving in, a part with a pocket is its surroundings moved in, less the pocket moved out, which is an exact identity: a point is that far inside the part if and only if it's that far inside the surroundings and that far from the pocket. Moving out, a part with a boss is the part without it moved out, together with the boss moved out. Neither piece crosses itself, and a Boolean settles what they do to each other, which covers a wall opening through, two pockets joining, a hole breaking out of an edge, two bosses growing together, and a part splitting into separate solids. The faces of the result keep the names they came from.
 - **A shell opened at a face that a wall stands on, such as the top of a foot with an upright on it, is right since
   2026-12-28.** Before, the wall was missing a strip as high as the shell is thick along its foot, without a word. Where the
-  hollow can't go up to exactly that face, it's refused now: 22 of 482 random parts, most with slivers, walls thinner than
-  the shell, or an opening squeezed between a pocket and a leaning boss. All 22 came out wrong before.
+  hollow can't go up to exactly that face, it's refused now: 24 of 600 random parts, most with slivers, walls thinner than
+  the shell, or an opening squeezed between a pocket and a leaning boss. All 24 came out wrong before. 2 of them build by
+  the second try below.
+- **A refused shell with openings gets a second try, since 2026-12-28:** it's hollowed with nothing open, and then each
+  opening is cut through into the hollow. That way the open face needn't move differently from one it meets smoothly, so a
+  face with a rounded rim can be opened. There's no edge there for the wall to end at, so a flat lip as wide as the walls
+  are thick is left inside the round, square down through the wall. Beside any other face the opening ends at that wall's
+  inner side, as in any shell. Openings have to be flat. It's refused, with what was said first, where the opening would
+  come nearer than the walls' thickness to a face that stays, as over a pocket from the other side, where nothing's left of
+  it, where its outline would have to be untangled, or where the hollow itself can't be made. Blocks, discs and leaning
+  walls match sums worked out by hand to 1e-6 mm³ (`crates/kernel/tests/m53_shell_cut_open.rs`), and random parts match
+  the shell made in one go. A shell that's refused takes about twice as long to be.
+  With walls thicker than the round, the lip hangs over the hollow a little, as the round's own inner side starts further in.
+  - **The side of an upright with rounded corners, standing on a slab,** is still refused, though what the second try makes
+    there looks right: a check against ledges left at inside corners takes the lip's foot for one. 9 of 600 random parts.
 - **A neck between flat walls is cut across, since 2026-11-23.** Moving in past half a neck's width parts the part, and a neck needn't be a pocket or a boss of anything, as a dumbbell's in outline isn't. Where taking apart finds nothing, two flat walls facing each other closer than twice the distance are a neck: the part is cut across the middle of where they face each other, one way across them or the other, each side moves in on its own, and they're put together. That's what moving the whole would give as long as the cut's own faces have gone from both results, which is checked, as is every point of the result being the distance clear of the part. The dumbbell moved in 3, past its neck's 2, comes out as its two lobes exactly, and shells, closed or open at the top; at 1.9 it stays one piece with a neck 0.2 wide. At exactly 2 the neck's walls would meet and leave the lobes touching along a face, which is no solid, so walls that meet exactly are taken as a neck too, before anything else is tried; the shelled dumbbell demo found that, at 5 of 200 positions, as an internal error. A shell's faces move by different amounts, open ones out, and each side's faces move as the part's they're on. **Round necks too, since 2026-12-23.** A part whose faces all turn about one axis, made of planes, cylinders, cones, spheres and tori, is moved as its outline in the half-plane through the axis: lines and arcs move, corners go to where they cross, and what ends up across the axis is cut away. So a flared neck leaves each side with a point on the axis, exactly: two balls with a flared rod between match an integral of the outline to 1e-14, and a hole beside the neck is taken off first and put back. A rod that isn't on the axis of what it joins, such as one between two blocks or off the middle of two balls, is cut across halfway along, as a flat neck is. Both are checked two ways: no point of the result is nearer a face than it moved, and every point of a face, moved as far, is on the result unless something else is nearer, so nothing can go missing.
 - **Any other neck is cut out where all of it goes, since 2026-12-24** (`necks.rs`). A mesh says where a part is narrower
   than its walls move, and the neck is followed both ways for as long as every section of it lies within reach of a wall that
@@ -568,9 +581,10 @@ These move a body's surfaces, so they are exact.
   as it does, with one radius all along, is taken this way, and only where moving the faces fails. All 81 combinations tried
   work: three sizes, radii 1, 2 and 4, walls of 1, 1.5 and 3, and neither, one or both ends open. The walls' thickness was
   checked with a test's own distances to the outside's mesh. Still refused:
-  - **Opening a face whose rim is rounded.** The face runs smoothly into the fillet, which leaves no edge for the wall to end
-    at. The refusal says to shell first and round the edge afterwards, by less than the wall's thickness. That worked in all
-    36 cases tried with a radius below the wall's thickness, and in none with one above it.
+  - **Opening a face whose rim is rounded, where the second try can't take it,** as on a loft whose closed shell is refused.
+    The face runs smoothly into the fillet, which leaves no edge for the wall to end at. The refusal says to shell first and
+    round the edge afterwards, by less than the wall's thickness. That worked in all 36 cases tried with a radius below the
+    wall's thickness, and in none with one above it.
   - **Some closed shells with the round end's rim filleted,** 16 of the 27 tried: the fillet there is four faces in a ring,
     which are given up together or not at all.
 - **A refused offset or shell is refused soon, since 2026-12-26.** Whatever stopped it, every fillet was taken off to try
