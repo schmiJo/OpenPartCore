@@ -1350,7 +1350,16 @@ control points after that. `"7.p2"` is control point 2, and `"7.start"` and `"7.
 With `through_at`, a spline stays on the points it was drawn through. It's the list of their parameters, as many as control points, rising, from the first
 knot to the last. The curve's places there are `"7.t0"`, `"7.t1"` and on, for constraints, dimensions and `sketch_drag`. When the sketch is solved, those that
 nothing holds stay as near as they can to where they were, and the control points go where that takes them. The knots and the parameters stay as they are.
-A list that doesn't settle the curve, as when they're crowded into one end of it, is refused. Without a list, it's the control points that stay put.
+A list that doesn't settle the curve, as when they're crowded into one end of it, is refused.
+
+An open spline of degree 2 or more may have one or two parameters fewer than control points, and then one end or both have room to turn: it can be tangent to
+something while all of its points stay. The first and last parameters are still the first and last knots. With two fewer, through-point `k` between the ends
+has to have a say in control point `k + 1`, and with one fewer all of them in `k + 1`, if the start has the room, or all of them in `k`, if the end does. Where one end only is tangent
+to something, that's the one that turns. How far the control point beside such an end is from it stays in proportion to the way from the end to the next
+through-point, so what's left is where it points. Without a tangent that's free, and told of as `"7.p1"` or the last control point but one.
+Putting a knot into the first stretch, or the last, as Boehm's way does, gives an end room and leaves the curve as it is: `SplineShape::with_room`.
+
+Without a list, it's the control points that stay put.
 
 With `"closed": true`, a spline ends where it starts and goes on there without a corner: with the same direction and speed, and from degree 3 with the
 same bend. The sketch holds it to that whenever it's solved. It needs degree 2 or more, at least three more control points than its degree, weights that

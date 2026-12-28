@@ -11,7 +11,7 @@ use crate::model::*;
 use crate::nearest::Curve;
 use crate::fault::{bad, Bad, Reason};
 use crate::solve::{tolerance_for, ErrorKind, SketchError, COLLAPSED};
-use crate::spline::{SplineShape, MAX_DEGREE};
+use crate::spline::{SplineShape, MAX_DEGREE, TURNING};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -30,6 +30,8 @@ pub(crate) enum Eq {
     DistToRadius { gap: f64 },
     /// a0, a1, b0, b1: `|a1 - a0| - |b1 - b0|`.
     EqualLength,
+    /// a0, a1, b0, b1: `|a1 - a0| - ratio |b1 - b0|`.
+    InProportion { ratio: f64 },
     /// p, a, b: the signed distance from p to line ab, or its size, minus `value`.
     PointLine { value: f64, unsigned: bool },
     /// p, a, b, r: `|distance from p to line ab| - r - gap`.
@@ -78,6 +80,20 @@ pub(crate) struct OnSpline {
     base: u32,
     /// Whether they move. A spline projected from a part doesn't.
     moves: bool,
+}
+
+/// An end of a spline with room to turn: see `SplineShape::room`.
+pub(crate) struct Turning {
+    entity: EntityId,
+    /// Which control point is next to the end.
+    control: u32,
+    /// The end, and that control point.
+    pub leg: [u32; 4],
+    /// The through-point next to the end.
+    next: [u32; 2],
+    /// The spline's first variable, and how many control points it has.
+    base: u32,
+    points: u32,
 }
 
 /// Where a spline with a point on it is nearest some other place.
@@ -155,6 +171,15 @@ impl Row {
                 set(g, 4, u1);
                 set(g, 6, [-u1[0], -u1[1]]);
                 n0 - n1
+            }
+            Eq::InProportion { ratio } => {
+                let (n0, u0) = length_and_unit(p(0), p(2));
+                let (n1, u1) = length_and_unit(p(4), p(6));
+                set(g, 0, [-u0[0], -u0[1]]);
+                set(g, 2, u0);
+                set(g, 4, [ratio * u1[0], ratio * u1[1]]);
+                set(g, 6, [-ratio * u1[0], -ratio * u1[1]]);
+                n0 - ratio * n1
             }
             Eq::PointLine { value, unsigned } => {
                 let s = point_line(p(0), p(2), p(4), g, 0, 2, 4, 1.0);
@@ -467,12 +492,16 @@ pub(crate) struct System {
     pub shares: Vec<[f64; MAX_DEGREE + 1]>,
     /// The control points of splines that are kept through points, which go where those take them, in rising order.
     pub follow: Vec<u32>,
+    /// The ends of splines that have room to turn: the end's variables and those of the control point next to it.
+    pub turning: Vec<Turning>,
     /// What it costs to move a variable, by the square of how far, where that isn't 1, in rising order. A spline that's kept
     /// through points costs what those move and nothing for its control points. As the equations need a cost on every
     /// variable, it's shared: half is on the through-points, and half on the control points for how far they move them.
     pub costs: Vec<(u32, f64)>,
     /// The part of that which goes by how far two of them move together.
     pub costs_together: Vec<(u32, u32, f64)>,
+    /// The control points of the splines that have an end with room to turn, which costs next to nothing.
+    pub light: Vec<std::ops::Range<u32>>,
 }
 
 /// A fault of an entity, found before any constraint is looked at.
@@ -514,8 +543,10 @@ impl System {
             closed: Vec::new(),
             shares: Vec::new(),
             follow: Vec::new(),
+            turning: Vec::new(),
             costs: Vec::new(),
             costs_together: Vec::new(),
+            light: Vec::new(),
         };
         let mut seen = std::collections::HashSet::new();
         for e in &sketch.entities {
@@ -656,6 +687,16 @@ impl System {
                         }
                     }
                 }
+                // Where there are fewer because an end has room to turn, its leg goes by no point.
+                if !shape.closed && shape.through_at.len() < shape.points.len() {
+                    sys.light.push(b..b + 2 * n);
+                    let last = shape.points.len() - 1;
+                    for low in [0, last - 1] {
+                        for (at, cost) in [((low, low), TURNING), ((low, low + 1), -TURNING), ((low + 1, low + 1), TURNING)] {
+                            *costs.entry(at).or_insert(0.0) += cost;
+                        }
+                    }
+                }
                 for (&(i, j), &cost) in &costs {
                     let (u, v) = (b + 2 * i as u32, b + 2 * j as u32);
                     if i == j {
@@ -697,12 +738,15 @@ impl System {
         for c in &sketch.constraints {
             builder.note_contacts(c)?;
         }
+        builder.sys.turning = builder.turning_ends();
+        let from = builder.sys.rows.len();
         for (i, c) in sketch.constraints.iter().enumerate() {
             // A reference dimension reports. It takes no part in solving.
             if !c.reference {
                 builder.add(i, c).map_err(|b| invalid_in(c, b))?;
             }
         }
+        builder.keep_legs(from);
         Ok(builder.sys)
     }
 
@@ -780,6 +824,91 @@ impl System {
         let far = |q: &P2| norm2(diff(from, *q));
         out.sort_by(|a, b| far(a).total_cmp(&far(b)));
         out.into_iter().map(|q| (point, q)).collect()
+    }
+
+    /// These places, with each spline's end that has room to turn turned to what it's to be tangent to: a quarter turn away, the
+    /// equations don't say which way to go. Its other control points go where they keep it on its through-points. `None` if
+    /// there's none of them in these rows.
+    pub fn turned_to_tangents(&self, rows: &[usize], x: &[f64]) -> Option<Vec<f64>> {
+        let mut out: Option<Vec<f64>> = None;
+        let mut turned: Vec<(u32, u32)> = Vec::new();
+        for r in rows.iter().map(|&r| &self.rows[r]) {
+            let way = |x: &[f64], i: usize| [2, 3].map(|k| x[r.vars[i + k] as usize] - x[r.vars[i + k - 2] as usize]);
+            let (leg, square) = match r.eq {
+                Eq::Parallel { .. } => ([0, 4], false),
+                Eq::PerpendicularToLine => ([4, 0], true),
+                _ => continue,
+            };
+            // Two splines' ends can meet, and then the first with room turns.
+            let sides: &[[usize; 2]] = if square { &[leg] } else { &[leg, [4, 0]] };
+            for [own, other] in sides {
+                let Some(t) = self.turning.iter().find(|t| [r.vars[*own], r.vars[own + 2]].contains(&t.leg[2])) else { continue };
+                let x = out.get_or_insert_with(|| x.to_vec());
+                let (now, to) = ([0, 1].map(|k| x[t.leg[2 + k] as usize] - x[t.leg[k] as usize]), way(x, *other));
+                let to = if square { [-to[1], to[0]] } else { to };
+                let (long, far) = (now[0].hypot(now[1]), to[0].hypot(to[1]));
+                if long > TINY && far > TINY {
+                    let by = if now[0] * to[0] + now[1] * to[1] < 0.0 { -long / far } else { long / far };
+                    (0..2).for_each(|k| x[t.leg[2 + k] as usize] = x[t.leg[k] as usize] + by * to[k]);
+                    turned.push((t.base, t.points));
+                }
+                break;
+            }
+        }
+        turned.sort_unstable();
+        turned.dedup();
+        for (base, points) in turned {
+            self.back_onto_points(base, points, rows, out.as_mut()?);
+        }
+        out
+    }
+
+    /// Moves a spline's control points, but for its ends and those next to an end with room, to where they take it through its
+    /// through-points. They stay if that doesn't settle them.
+    fn back_onto_points(&self, base: u32, points: u32, rows: &[usize], x: &mut [f64]) {
+        let end = base + 2 * points;
+        let legs: Vec<u32> = self.turning.iter().filter(|t| t.base == base).map(|t| t.leg[2]).collect();
+        let free: Vec<u32> = (1..points - 1).map(|i| base + 2 * i).filter(|v| !legs.contains(v)).collect();
+        for c in 0..2 {
+            // One equation for each through-point between the ends, with what isn't free on the right.
+            let mut m: Vec<Vec<f64>> = Vec::with_capacity(free.len());
+            for r in rows.iter().map(|&r| &self.rows[r]) {
+                let Eq::Blend { index } = r.eq else { continue };
+                if r.vars[0] < end || r.vars[1] < base || r.vars[1] >= end || r.vars[1] % 2 != (base + c) % 2 {
+                    continue;
+                }
+                let mut line = vec![0.0; free.len() + 1];
+                line[free.len()] = x[r.vars[0] as usize];
+                for (v, share) in r.vars[1..r.count as usize].iter().zip(&self.shares[index as usize]) {
+                    match free.iter().position(|f| f + c == *v) {
+                        Some(k) => line[k] += share,
+                        None => line[free.len()] -= share * x[*v as usize],
+                    }
+                }
+                m.push(line);
+            }
+            if m.len() != free.len() {
+                return;
+            }
+            for k in 0..free.len() {
+                let best = (k..free.len()).max_by(|&i, &j| m[i][k].abs().total_cmp(&m[j][k].abs())).unwrap_or(k);
+                if m[best][k].abs() < 1e-6 {
+                    return;
+                }
+                m.swap(k, best);
+                for i in k + 1..free.len() {
+                    let f = m[i][k] / m[k][k];
+                    if f != 0.0 {
+                        let (above, below) = m.split_at_mut(i);
+                        below[0][k..].iter_mut().zip(&above[k][k..]).for_each(|(a, b)| *a -= f * b);
+                    }
+                }
+            }
+            for k in (0..free.len()).rev() {
+                let rest: f64 = (k + 1..free.len()).map(|j| m[k][j] * x[(free[j] + c) as usize]).sum();
+                x[(free[k] + c) as usize] = (m[k][free.len()] - rest) / m[k][k];
+            }
+        }
     }
 
     /// Splits into independent parts. Rows with no moving variable are left out.
@@ -860,10 +989,17 @@ impl System {
                 // One it's kept through is told of by those points, which are what can be held.
                 let n = shape.points.len();
                 let (from, part): (usize, fn(u32) -> Part) = if shape.through_at.is_empty() { (b, Part::Control) } else { (b + 2 * n, Part::Through) };
-                for i in 0..n {
+                let count = if shape.through_at.is_empty() { n } else { shape.through_at.len() };
+                for i in 0..count {
                     let part = Ref { entity: e.id, part: part(i as u32) };
                     out[from + 2 * i] = Some(part);
                     out[from + 2 * i + 1] = Some(part);
+                }
+                // And where an end with room to turn points, by the control point next to it.
+                for t in self.turning.iter().filter(|t| t.entity == e.id) {
+                    let part = Ref { entity: e.id, part: Part::Control(t.control) };
+                    out[t.leg[2] as usize] = Some(part);
+                    out[t.leg[3] as usize] = Some(part);
                 }
                 continue;
             }
@@ -1133,6 +1269,56 @@ impl Builder<'_> {
             }
         }
         Ok(())
+    }
+
+    /// The ends of splines that have room to turn. With one through-point fewer than control points it's the end with a tangent,
+    /// if only one has.
+    fn turning_ends(&self) -> Vec<Turning> {
+        let mut out = Vec::new();
+        for e in self.sketch.entities.iter().filter(|e| e.projection.is_none()) {
+            let Geometry::Spline(ref shape) = e.geometry else { continue };
+            let mut room = shape.room();
+            if room == [false, false] {
+                continue;
+            }
+            let (b, n, m) = (self.sys.base[&e.id], shape.points.len() as u32, shape.through_at.len() as u32);
+            let ends = [(b, 1, 1), (b + 2 * (n - 1), n - 2, m - 2)];
+            if m + 1 == n {
+                let held = ends.map(|(end, ..)| {
+                    self.sketch.constraints.iter().any(|c| match c.rule {
+                        Rule::Tangent { a, b } if a == e.id || b == e.id => self.shared_point(a, b).is_some_and(|p| self.root(p[0]) == self.root(end)),
+                        _ => false,
+                    })
+                });
+                if held[0] != held[1] {
+                    room = held;
+                }
+            }
+            for ((end, control, next), _) in ends.into_iter().zip(room).filter(|(_, has)| *has) {
+                let (leg, next) = (b + 2 * control, b + 2 * (n + next));
+                out.push(Turning { entity: e.id, control, leg: [end, end + 1, leg, leg + 1], next: [next, next + 1], base: b, points: n });
+            }
+        }
+        out
+    }
+
+    /// Such an end's leg stays as long, against the way to the next through-point, as it is, which leaves only where it points.
+    /// Not where a constraint is on the leg's own control point, as that says where it goes. These come before the
+    /// constraints' rows, which begin at `from`.
+    fn keep_legs(&mut self, from: usize) {
+        let mut kept = Vec::new();
+        for t in &self.sys.turning {
+            let [a, b, c, d] = t.leg;
+            let held = self.sys.rows[from..].iter().any(|r| {
+                let turns = matches!(r.eq, Eq::Parallel { .. } | Eq::PerpendicularToLine | Eq::LineTangentEllipseAt { .. });
+                !turns && r.vars[..r.count as usize].iter().any(|v| *v == c || *v == d)
+            });
+            let (long, way) = (self.length([a, b], [c, d]), self.length([a, b], t.next));
+            if !held && long > TINY && way > TINY {
+                kept.push(row(None, Eq::InProportion { ratio: long / way }, &[a, b, c, d, a, b, t.next[0], t.next[1]]));
+            }
+        }
+        self.sys.rows.splice(from..from, kept);
     }
 
     fn endpoints(&self, id: EntityId) -> Vec<[u32; 2]> {
@@ -1741,6 +1927,7 @@ mod tests {
             (Eq::DistToRadius { gap: 0.0 }, 5),
             (Eq::DistToRadius { gap: 1.5 }, 5),
             (Eq::EqualLength, 8),
+            (Eq::InProportion { ratio: 0.3 }, 8),
             (Eq::PointLine { value: 2.0, unsigned: false }, 6),
             (Eq::PointLine { value: 2.0, unsigned: true }, 6),
             (Eq::PointLineRadius { gap: 0.0 }, 7),

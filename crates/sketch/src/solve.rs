@@ -159,7 +159,11 @@ impl Compiled {
             triplets.push((c, first_soft + k as u32));
         }
         let is_row = (0..total).map(|v| v >= n).collect();
-        let ldl = Ldl::new(total, &triplets, is_row);
+        let mut light = vec![false; total];
+        for (c, v) in vars.iter().enumerate() {
+            light[c] = sys.light.iter().any(|l| l.contains(v));
+        }
+        let ldl = Ldl::new(total, &triplets, is_row, &light);
         let mut vals = vec![0.0; triplets.len()];
         for k in 0..soft.len() {
             vals[triplets.len() - soft.len() + k] = 1.0;
@@ -1087,11 +1091,13 @@ impl Sketch {
             if largest <= tol {
                 continue;
             }
-            match solve_rows(&sys, &comp.vars, &comp.rows, &x, &mut out, index as u64) {
+            let turned = sys.turned_to_tangents(&comp.rows, &x);
+            let from = turned.as_ref().unwrap_or(&x);
+            match solve_rows(&sys, &comp.vars, &comp.rows, from, &mut out, index as u64) {
                 Ok(i) => {
                     iterations += i;
                     if comp.vars.iter().any(|v| sys.follow.binary_search(v).is_ok()) && !has_collapsed(&sys, &comp.vars, &out) {
-                        iterations += nearest(&sys, &comp.vars, &comp.rows, &x, &mut out);
+                        iterations += nearest(&sys, &comp.vars, &comp.rows, from, &mut out);
                     }
                     for &v in &comp.vars {
                         x[v as usize] = out[v as usize];

@@ -8,7 +8,9 @@
 //! dense, while here it is simply eliminated last.
 //!
 //! An equation's own diagonal is tiny, so an equation only becomes a good pivot once one of its
-//! variables has been eliminated. The order respects that.
+//! variables has been eliminated. The order respects that. Where some variables have next to no weight of their own, that isn't
+//! enough: a variable that another equation already pins leaves the equation as bad a pivot as before, and what it then puts on
+//! the light ones drowns their weight. So an equation can be told to wait for all of certain variables.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -37,8 +39,10 @@ pub struct Ldl {
 }
 
 /// A minimum-degree order on the graph of the matrix, with equations held back until a variable
-/// next to them has been eliminated.
-fn order(n: usize, mut adj: Vec<Vec<u32>>, is_row: &[bool]) -> Vec<u32> {
+/// next to them has been eliminated, and all of those next to them that are `light`.
+fn order(n: usize, mut adj: Vec<Vec<u32>>, is_row: &[bool], light: &[bool]) -> Vec<u32> {
+    let mut waits: Vec<usize> = (0..n).map(|v| if is_row[v] { adj[v].iter().filter(|&&u| light[u as usize]).count() } else { 0 }).collect();
+    let of_light: Vec<Vec<u32>> = (0..n).map(|v| if light[v] { adj[v].iter().copied().filter(|&u| is_row[u as usize]).collect() } else { Vec::new() }).collect();
     let mut eligible: Vec<bool> = is_row.iter().map(|r| !r).collect();
     let mut done = vec![false; n];
     let mut heap = BinaryHeap::with_capacity(n);
@@ -58,6 +62,7 @@ fn order(n: usize, mut adj: Vec<Vec<u32>>, is_row: &[bool]) -> Vec<u32> {
         }
         done[v] = true;
         out.push(v as u32);
+        of_light[v].iter().for_each(|&row| waits[row as usize] -= 1);
         let around = std::mem::take(&mut adj[v]);
         for &u in &around {
             let u = u as usize;
@@ -83,7 +88,7 @@ fn order(n: usize, mut adj: Vec<Vec<u32>>, is_row: &[bool]) -> Vec<u32> {
                 }
             }
             std::mem::swap(&mut adj[u], &mut merged);
-            if !is_row[v] && is_row[u] {
+            if !is_row[v] && is_row[u] && waits[u] == 0 {
                 eligible[u] = true;
             }
             if eligible[u] {
@@ -103,7 +108,8 @@ fn order(n: usize, mut adj: Vec<Vec<u32>>, is_row: &[bool]) -> Vec<u32> {
 
 impl Ldl {
     /// `triplets` lists the matrix's entries, each once, on or above the diagonal in either order.
-    pub fn new(n: usize, triplets: &[(u32, u32)], is_row: Vec<bool>) -> Ldl {
+    /// `light` says which variables have next to no weight.
+    pub fn new(n: usize, triplets: &[(u32, u32)], is_row: Vec<bool>, light: &[bool]) -> Ldl {
         let mut adj = vec![Vec::new(); n];
         for &(i, j) in triplets {
             if i != j {
@@ -111,7 +117,7 @@ impl Ldl {
                 adj[j as usize].push(i);
             }
         }
-        let perm = order(n, adj, &is_row);
+        let perm = order(n, adj, &is_row, light);
         let mut pinv = vec![0u32; n];
         for (new, &old) in perm.iter().enumerate() {
             pinv[old as usize] = new as u32;
@@ -320,7 +326,7 @@ mod tests {
                 dense[v][v] = vals[v];
             }
             let is_row = (0..n).map(|v| v >= vars).collect();
-            let mut ldl = Ldl::new(n, &trip, is_row);
+            let mut ldl = Ldl::new(n, &trip, is_row, &vec![false; n]);
             ldl.factor(&vals);
             let truth: Vec<f64> = (0..n).map(|_| rng.range(-1.0, 1.0)).collect();
             let mut b: Vec<f64> = (0..n).map(|i| (0..n).map(|j| dense[i][j] * truth[j]).sum()).collect();
@@ -355,7 +361,7 @@ mod tests {
             }
         }
         let is_row = (0..n).map(|v| v >= vars).collect();
-        let ldl = Ldl::new(n, &trip, is_row);
+        let ldl = Ldl::new(n, &trip, is_row, &vec![false; n]);
         // With J Jᵀ this would be a dense triangle of about 125,000 entries.
         assert!(ldl.factor_size() < 40_000, "{} entries", ldl.factor_size());
     }

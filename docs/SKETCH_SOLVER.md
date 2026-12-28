@@ -99,6 +99,14 @@ nothing held stayed within 0.0001 mm at degree 3 and below, and within 0.006 mm 
 Once such a sketch is solved, it goes on to the nearest answer to where it began, as a drag does. Newton's first step can be far too long, as where a
 steep end has to turn level for a tangent, and without a pull back the points stayed wherever that landed.
 
+**An end with room to turn** is what a spline kept through points has for each through-point it has fewer than control points. The control point
+beside that end goes by none of them. One equation keeps its distance from the end in proportion to the way to the next through-point, so that a tangent there
+takes the last freedom, and the leg can't shrink away instead of turning. Turning costs a millionth of what moving a point does. Before Newton starts, such a leg is
+turned to its tangent and the other control points go where that keeps the curve on its points, as a quarter turn away the equations don't say which way to go.
+In 3,000 random curves with their ends turned by up to 180°, no point moved by more than 1e-13 mm.
+As such a leg's own cost is so small, the equations on that spline's control points wait in the elimination until all of those are gone. Taken as soon as
+one variable was, an equation whose point a dimension already holds is a pivot of the damping's size, 1e-12, and drowns that cost in rounding.
+
 **A closed spline** (`closed`) has two or three more pairs of equations, all linear: its ends are one place, its slope is the same on both sides of it, and from
 degree 3 its second derivative as well. So it has that many control points fewer to move, and a closed cubic through `m` points has their `2 m` freedoms and
 no more. Fixing the whole of one holds all but its last two or three control points, which follow from the rest, and places that don't close are refused.

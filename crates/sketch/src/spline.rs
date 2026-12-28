@@ -18,7 +18,7 @@ pub struct SplineShape {
     pub weights: Vec<f64>,
     /// The parameters of the points it was drawn through, as many as control points, from one end to the other. The curve's
     /// places there are points of the sketch, `7.t0`, `7.t1` and on, and what stays put when it's solved is those and not
-    /// the control points. Empty if it wasn't drawn through points, or they aren't to be kept. A closed spline's has each
+    /// the control points. One or two fewer leave an end room to turn while they all stay: see `room`. Empty if it wasn't drawn through points, or they aren't to be kept. A closed spline's has each
     /// point once, the one where it closes first: its inner knots, and the first.
     pub through_at: Vec<f64>,
     /// It ends where it starts, and goes on there with the same direction and speed, and from degree 3 with the same bend. The
@@ -28,6 +28,10 @@ pub struct SplineShape {
 
 /// One condition for a spline to close smoothly: these shares of these control points add up to nothing.
 pub(crate) type Seam = Vec<(usize, f64)>;
+
+/// What an end's direction costs to turn where it has room to, against what the points cost. It's there to say where the end
+/// goes, and little enough that the points don't give way for it.
+pub(crate) const TURNING: f64 = 1e-6;
 
 /// The least say a control point can have at its own through-point. With none, the points wouldn't settle the curve, and
 /// with next to none, a small move of one would throw the curve a long way.
@@ -156,22 +160,95 @@ impl SplineShape {
             }
             return Ok(());
         }
-        if at.len() != n {
-            return Err(format!("a spline has {} through-points for {n} control points, and needs as many", at.len()));
+        if at.len() > n || at.len() + 2 < n || at.len() < 2 {
+            return Err(format!("a spline has {} through-points for {n} control points, and needs as many, or one fewer for each end that has room to turn", at.len()));
+        }
+        if at.len() < n && self.degree < 2 {
+            return Err("a spline of degree 1 has no room for an end to turn, and needs as many through-points as control points".to_string());
         }
         if !at.iter().all(|t| t.is_finite()) || at.windows(2).any(|w| !(w[1] > w[0])) {
             return Err("the parameters of a spline's through-points must be finite and rise".to_string());
         }
-        if (at[0], at[n - 1]) != self.domain() {
+        if (at[0], at[at.len() - 1]) != self.domain() {
             return Err("the first and last of a spline's through-points must be at its ends, on its first and last knots".to_string());
         }
-        for k in 0..n {
-            let (first, say) = self.say_at(at[k]);
-            if !(k >= first && k < first + say.len() && say[k - first] >= LEAST_SAY) {
-                return Err(format!("a spline's through-points don't settle its shape: control point {k} has no say, or next to none, at through-point {k}"));
+        let shift = self.room()[0] as usize;
+        for k in 0..at.len() {
+            let own = self.settled_by(k, shift);
+            if self.say_of(own, at[k]) < LEAST_SAY {
+                return Err(format!("a spline's through-points don't settle its shape: control point {own} has no say, or next to none, at through-point {k}"));
             }
         }
         Ok(())
+    }
+
+    /// The control point that through-point `k` settles, the rest being settled by the others. `shift` is 1 if the start has room.
+    fn settled_by(&self, k: usize, shift: usize) -> usize {
+        match k {
+            0 => 0,
+            k if k + 1 == self.through_at.len() => self.points.len() - 1,
+            k => k + shift,
+        }
+    }
+
+    /// The share control point `i` has in the curve's place at `t`.
+    fn say_of(&self, i: usize, t: f64) -> f64 {
+        let (first, say) = self.say_at(t);
+        i.checked_sub(first).and_then(|j| say.get(j)).copied().unwrap_or(0.0)
+    }
+
+    /// Whether the start and the end have room to turn while the curve stays on its through-points: with two fewer of those than
+    /// control points both do, and with one fewer the end where the points settle the rest best, by the least share any has.
+    pub fn room(&self) -> [bool; 2] {
+        let (n, m) = (self.points.len(), self.through_at.len());
+        if self.closed || m == 0 || m >= n {
+            return [false, false];
+        }
+        if m + 2 <= n {
+            return [true, true];
+        }
+        let least = |shift: usize| (1..m - 1).map(|k| self.say_of(k + shift, self.through_at[k])).fold(1.0, f64::min);
+        let start = least(1) >= least(0);
+        [start, !start]
+    }
+
+    /// The same curve with room for its ends to turn, with one control point more for each: see `room`. It has to be kept
+    /// through as many points as it has control points.
+    pub fn with_room(&self, start: bool, end: bool) -> Result<SplineShape, String> {
+        if self.closed || self.through_at.len() != self.points.len() {
+            return Err("room to turn is given to an open spline kept through as many points as it has control points".to_string());
+        }
+        let mut out = self.clone();
+        let p = self.degree;
+        let breaks = self.breaks();
+        let mid = |a: f64, b: f64| 0.5 * (a + b);
+        let last = breaks.len() - 1;
+        let at = match (start, end, last) {
+            (true, true, 1) => vec![breaks[0] + (breaks[1] - breaks[0]) / 3.0, breaks[0] + (breaks[1] - breaks[0]) * 2.0 / 3.0],
+            _ => [start.then(|| mid(breaks[0], breaks[1])), end.then(|| mid(breaks[last - 1], breaks[last]))].into_iter().flatten().collect(),
+        };
+        for t in at {
+            // Boehm's way to put in a knot, with the weights as a third coordinate.
+            let span = out.span_of(t);
+            let h: Vec<[f64; 3]> = out.points.iter().zip(&out.weights).map(|(q, w)| [q[0] * w, q[1] * w, *w]).collect();
+            let new: Vec<[f64; 3]> = (0..=h.len())
+                .map(|i| {
+                    if i + p <= span {
+                        h[i]
+                    } else if i > span {
+                        h[i - 1]
+                    } else {
+                        let a = (t - out.knots[i]) / (out.knots[i + p] - out.knots[i]);
+                        [0, 1, 2].map(|k| h[i - 1][k] * (1.0 - a) + h[i][k] * a)
+                    }
+                })
+                .collect();
+            out.points = new.iter().map(|q| [q[0] / q[2], q[1] / q[2]]).collect();
+            out.weights = new.iter().map(|q| q[2]).collect();
+            out.knots.insert(span + 1, t);
+        }
+        out.check()?;
+        Ok(out)
     }
 
     /// This spline with its points at these parameters kept. See `through_at`.
