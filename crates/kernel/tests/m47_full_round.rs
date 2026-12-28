@@ -112,3 +112,22 @@ fn what_it_refuses_says_why() {
     let said = why(&ell, f(&ell, v3(20.0, 0.0, 10.0), -Vec3::Y), f(&ell, v3(20.0, 5.0, 20.0), Vec3::Z), f(&ell, v3(20.0, 10.0, 10.0), Vec3::Y));
     assert!(said.contains("doesn't take up all"), "{said}");
 }
+
+/// The two halves of a full round just touch along the middle. In sizes that have no exact binary number the radius came out
+/// a last digit too big now and then, and the round over the end of an ear was refused.
+#[test]
+fn ears_in_tenths_of_a_millimetre() {
+    let side = Frame::new(v3(24.0, 0.0, 0.0), Vec3::X, Vec3::Y);
+    let ear = |a: f64, b: f64| extrude(&Profile::new(Wire::polygon(&[v2(-4.0, a), v2(4.0, a), v2(4.0, b), v2(-4.0, b)])), &side, 20.0, 1).unwrap();
+    let sizes = [(54.0, 70.0), (54.1, 70.3), (2.3, 9.9), (52.6, 59.7), (31.1, 50.8), (50.0, 60.6), (43.8, 60.9)];
+    let more = (0..60).map(|k| (54.0 + k as f64 / 10.0, 70.3 + (k * 7 % 23) as f64 / 10.0));
+    for (a, b) in sizes.into_iter().chain(more) {
+        let (body, h) = (ear(a, b), b - a);
+        let m = (a + b) / 2.0;
+        let [low, end, high] = [(v3(30.0, 0.0, a), -Vec3::Z), (v3(44.0, 0.0, m), Vec3::X), (v3(30.0, 0.0, b), Vec3::Z)].map(|(p, n)| face(&body, p, n));
+        let what = format!("an ear from {a} to {b}");
+        let out = made(&what, &body, &[low], &[end], &[high]);
+        assert_eq!(out.faces.len(), 6, "{what}");
+        near(&what, volume(&out), 8.0 * (20.0 * h - two(h / 2.0)));
+    }
+}

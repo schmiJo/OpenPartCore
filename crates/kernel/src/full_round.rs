@@ -15,6 +15,9 @@ use crate::topo::Body;
 /// Where along an edge the ball is looked at, as shares of its length.
 const PLACES: [f64; 7] = [0.1, 0.25, 0.4, 0.5, 0.6, 0.75, 0.9];
 
+/// By how much of itself the radius is made smaller, one after the other, where the two rounds can't be told apart.
+const SHORT: [f64; 3] = [1e-14, 1e-13, 1e-12];
+
 /// Rounds a face off completely: `middle` gives way to a round that's tangent to it and to the faces on either side.
 pub fn full_round(body: &Body, side1: &[usize], middle: &[usize], side2: &[usize], feature: u32) -> Result<Body> {
     body.needs_solid("a full round")?;
@@ -97,7 +100,12 @@ pub fn full_round(body: &Body, side1: &[usize], middle: &[usize], side2: &[usize
     }
     let mut sorted: Vec<f64> = radii.iter().map(|x| x.0).collect();
     sorted.sort_unstable_by(f64::total_cmp);
-    let out = fillet_with(body, &both, sorted[sorted.len() / 2], BlendOptions { propagate: true }, feature)?;
+    let radius = sorted[sorted.len() / 2];
+    let round = |radius: f64| fillet_with(body, &both, radius, BlendOptions { propagate: true }, feature);
+    // The two rounds just touch, along the middle. When rounding has made the radius the least bit too big, they cross instead,
+    // and as slowly as they part there, that's far enough off the middle to be neither one line nor two. A hair less, far
+    // below what a point's place is good for, and they just miss each other.
+    let out = round(radius).or_else(|why| SHORT.iter().find_map(|by| round(radius * (1.0 - by)).ok()).ok_or(why))?;
 
     // All of the middle has to be gone. What's left of it would be a face between the same names.
     for &m in middle {
