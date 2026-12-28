@@ -68,11 +68,23 @@ fn a_block_with_a_rounded_rim() {
 fn a_disc_with_a_rounded_rim() {
     let sharp = cylinder(&Frame::WORLD, 20.0, 15.0, 1).unwrap();
     let b = fillet_with(&sharp, &rim(&sharp, 15.0), 3.0, ON, 2).unwrap();
-    for t in [1.0, 2.0, 4.0] {
+    for t in [1.0, 2.0] {
         let s = shell(&b, &at_height(&b, 15.0), t, 9).unwrap_or_else(|why| panic!("walls of {t}: {why}"));
         validate(&s).unwrap();
-        let right = disc(20.0, 15.0, 3.0) - disc(20.0 - t, 15.0 - 2.0 * t, f64::max(3.0 - t, 0.0)) - PI * (17.0 - t) * (17.0 - t) * t;
+        let right = disc(20.0, 15.0, 3.0) - disc(20.0 - t, 15.0 - 2.0 * t, 3.0 - t) - PI * (17.0 - t) * (17.0 - t) * t;
         assert!((volume(&s) - right).abs() < 1e-6, "walls of {t}: {} and by hand {right}", volume(&s));
+    }
+    // With walls thicker than the round, the round has no inner side, and nothing keeps this from being made in one go: the
+    // hollow goes straight up through the opening. It's what comes of shelling the sharp disc and rounding its rim after.
+    for t in [4.0, 6.0] {
+        let s = shell(&b, &at_height(&b, 15.0), t, 9).unwrap_or_else(|why| panic!("walls of {t}: {why}"));
+        validate(&s).unwrap();
+        let right = disc(20.0, 15.0, 3.0) - PI * (20.0 - t) * (20.0 - t) * (15.0 - t);
+        assert!((volume(&s) - right).abs() < 1e-6, "walls of {t}: {} and by hand {right}", volume(&s));
+        let first = shell(&sharp, &at_height(&sharp, 15.0), t, 9).unwrap();
+        let outside: Vec<usize> = rim(&first, 15.0).into_iter().filter(|&e| { let p = first.edges[e].eval_mid(); (p.x.hypot(p.y) - 20.0).abs() < 1e-6 }).collect();
+        let after = fillet_with(&first, &outside, 3.0, ON, 2).unwrap();
+        assert!((volume(&s) - volume(&after)).abs() < 1e-6, "walls of {t}: {} and rounded after {}", volume(&s), volume(&after));
     }
 }
 

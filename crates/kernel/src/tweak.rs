@@ -2028,8 +2028,8 @@ fn shell_cut_open(body: &Body, open: &[usize], thickness: f64, feature: u32) -> 
     let uses = body.edge_uses();
     let mut inner = offset_faces(body, &vec![-thickness; body.faces.len()])?;
     let index = Index::new(body);
-    if let Some(p) = inner.vertices.iter().find(|p| index.locate_in_body(**p) != BodyLoc::Inside) {
-        return Err(refuse(format!("walls of {thickness} don't fit: the cavity would reach outside the part {}", near(*p))));
+    if let Some((_, p)) = corners(&inner).find(|(_, p)| index.locate_in_body(*p) != BodyLoc::Inside) {
+        return Err(refuse(format!("walls of {thickness} don't fit: the cavity would reach outside the part {}", near(p))));
     }
     for f in &mut inner.faces {
         if f.origin.between.is_empty() {
@@ -2223,6 +2223,17 @@ fn no_ledge_past(body: &Body, open: &[usize], inner: &Body, thickness: f64) -> R
     Ok(())
 }
 
+/// The corners a body's edges run between. A part turned all the way round also has a point on its axis for each flat end that
+/// goes across it. No edge runs to that, so it's nowhere on the outline, and it stays where it was when the faces move.
+fn corners(body: &Body) -> impl Iterator<Item = (usize, Vec3)> + '_ {
+    let mut used = vec![false; body.vertices.len()];
+    for edge in &body.edges {
+        used[edge.v0] = true;
+        used[edge.v1] = true;
+    }
+    body.vertices.iter().copied().enumerate().filter(move |(v, _)| used[*v])
+}
+
 /// The shell in one go: every face moved to where the cavity's is, with the open ones moved out of the way.
 fn shell_at_once(body: &Body, open: &[usize], thickness: f64, feature: u32) -> Result<Body> {
     body.needs_solid("a shell")?;
@@ -2246,13 +2257,13 @@ fn shell_at_once(body: &Body, open: &[usize], thickness: f64, feature: u32) -> R
     // The cavity has to be inside the part wherever it's closed. Faces can have gone along the way, so it's by name.
     let open_names: Vec<FaceTag> = open.iter().map(|&f| body.faces[f].tag).collect();
     let index = Index::new(body);
-    for (v, p) in inner.vertices.iter().enumerate() {
+    for (v, p) in corners(&inner) {
         let touches_open = inner.faces.iter().any(|face| open_names.contains(&face.tag) && face.loops.iter().flatten().any(|c| {
             let e = &inner.edges[c.edge];
             e.v0 == v || e.v1 == v
         }));
-        if !touches_open && index.locate_in_body(*p) != BodyLoc::Inside {
-            return Err(refuse(format!("walls of {thickness} don't fit: the cavity would reach outside the part {}", near(*p))));
+        if !touches_open && index.locate_in_body(p) != BodyLoc::Inside {
+            return Err(refuse(format!("walls of {thickness} don't fit: the cavity would reach outside the part {}", near(p))));
         }
     }
     for f in &mut inner.faces {
