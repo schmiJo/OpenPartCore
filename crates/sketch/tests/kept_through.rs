@@ -242,3 +242,59 @@ fn lists_that_cannot_be_kept_to_are_refused() {
     (1..5).for_each(|i| crowded[i] = 0.1 * i as f64);
     refused(crowded, "settle");
 }
+
+/// Where the kept points of a curve go when its last leg is made level: the nearest answer, worked out on its own. The heights
+/// are a linear problem with one condition, and across nothing has to move.
+fn levelled(s: &SplineShape, points: &[P2]) -> Vec<P2> {
+    let n = points.len();
+    // How the height of the last control point but one goes by each point's: the curve through heights that are 1 at one of them.
+    let by: Vec<f64> = (0..n)
+        .map(|k| {
+            let one: Vec<P2> = (0..n).map(|i| [0.0, f64::from(i == k)]).collect();
+            let c = solve_through(s, &one);
+            c[c.len() - 2][1]
+        })
+        .collect();
+    let end = points[n - 1][1];
+    let off = end - by.iter().zip(points).map(|(b, p)| b * p[1]).sum::<f64>();
+    // The last point is held.
+    let sum: f64 = by[..n - 1].iter().map(|b| b * b).sum();
+    points.iter().enumerate().map(|(i, p)| if i == n - 1 { *p } else { [p[0], p[1] + off * by[i] / sum] }).collect()
+}
+
+fn levelled_by_a_tangent(points: &[P2]) -> Result<(Sketch, EntityId), SketchError> {
+    let end = points[points.len() - 1];
+    let mut s = Sketch::new();
+    let c = s.spline(through(points));
+    let l = s.line(end, [end[0] + 22.0, end[1]]);
+    s.constrain(Rule::Fix { what: l.whole(), at: vec![end[0], end[1], end[0] + 22.0, end[1]] });
+    s.constrain(Rule::Coincident { a: c.end(), b: l.start() });
+    s.constrain(Rule::Tangent { a: c, b: l });
+    Ok((s.solve()?.sketch, c))
+}
+
+#[test]
+fn a_new_tangent_moves_the_points_no_further_than_it_has_to() {
+    let points = [[-30.0, 5.0], [-14.0, 18.0], [10.0, -22.0], [28.0, 17.0]];
+    let (solved, c) = levelled_by_a_tangent(&points).unwrap();
+    assert_near(&kept(&solved, c), &levelled(&through(&points), &points), &[], 1e-5);
+}
+
+#[test]
+fn random_curves_made_tangent_stay_as_near_as_they_can() {
+    let mut rng = Rng::new(2028);
+    for case in 0..400 {
+        let mut at = [0.0, 0.0];
+        let points: Vec<P2> = (0..rng.range(3.0, 9.0) as usize)
+            .map(|_| {
+                at = [at[0] + rng.range(-10.0, 30.0), at[1] + rng.range(-30.0, 30.0)];
+                at
+            })
+            .collect();
+        let best = levelled(&through(&points), &points);
+        let (solved, c) = levelled_by_a_tangent(&points).unwrap_or_else(|e| panic!("case {case}: {e}"));
+        let now = kept(&solved, c);
+        let far = |q: &[P2]| q.iter().zip(&points).map(|(a, b)| dist(*a, *b).powi(2)).sum::<f64>().sqrt();
+        assert!(far(&now) <= far(&best) * (1.0 + 1e-6) + 1e-6, "case {case}: moved {} where {} is enough", far(&now), far(&best));
+    }
+}

@@ -96,6 +96,8 @@ control points by a linear equation, its shares by the basis. Moving the spline 
 As the equations need a cost on every variable, it's shared: half on the points, and half on the control points for how far they move the points, which is the same sum.
 A small cost on the control points alone was tried, and loses digits. Points that are held are met like any others. In 40,000 random curves, points that
 nothing held stayed within 0.0001 mm at degree 3 and below, and within 0.006 mm at degree 5, where a curve can swing far between its points.
+Once such a sketch is solved, it goes on to the nearest answer to where it began, as a drag does. Newton's first step can be far too long, as where a
+steep end has to turn level for a tangent, and without a pull back the points stayed wherever that landed.
 
 **A point on a spline** is one equation, the point's distance from the curve, with a sign for its side: `nearest.rs`. There's no unknown for the
 place along the curve. The nearest place is found anew at each evaluation, among all the spans, by halving each into pieces until they're nearly

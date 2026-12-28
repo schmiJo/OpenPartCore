@@ -573,6 +573,55 @@ pub(crate) fn solve_rows(sys: &System, vars: &[u32], rows: &[usize], x0: &[f64],
     Err(total)
 }
 
+/// From an answer in `x`, goes to the nearest one there is to `x0` without leaving the equations. Newton's first step can be
+/// far too long, as where a steep end of a spline has to turn level, and it stays wherever it lands then.
+fn nearest(sys: &System, vars: &[u32], rows: &[usize], x0: &[f64], x: &mut Vec<f64>) -> usize {
+    let tol = tolerance_for(sys);
+    let n = vars.len();
+    let mut c = Compiled::new(sys, vars, rows, &[]);
+    // Where a spline is kept through points, those say how far it has come.
+    let counted: Vec<usize> = vars.iter().filter(|v| sys.follow.binary_search(v).is_err()).map(|&v| v as usize).collect();
+    let away = |x: &[f64]| counted.iter().map(|&v| (x[v] - x0[v]).powi(2)).sum::<f64>();
+    let mut now = away(x);
+    let mut trial = x.clone();
+    for step in 0..60 {
+        c.eval(sys, x);
+        c.factor(1e-10, 1.0);
+        c.ask_back(|v| x0[v] - x[v]);
+        for (r, v) in c.f.iter().enumerate() {
+            c.rhs[n + r] = -v;
+        }
+        let mut rhs = std::mem::take(&mut c.rhs);
+        c.ldl.solve(&mut rhs);
+        let dx = rhs[..n].to_vec();
+        c.rhs = rhs;
+        if dx.iter().fold(0.0f64, |a, v| a.max(v.abs())) < 1e-10 * sys.size {
+            return step;
+        }
+        let mut alpha = step_limit(&c, x, &dx);
+        let mut accepted = None;
+        for _ in 0..10 {
+            trial.copy_from_slice(x);
+            for (&v, d) in vars.iter().zip(&dx) {
+                trial[v as usize] += alpha * d;
+            }
+            if newton(sys, &mut c, &mut trial, tol, 8).is_ok() && !has_collapsed(sys, vars, &trial) && away(&trial) < now {
+                accepted = Some(away(&trial));
+                break;
+            }
+            alpha /= 2.0;
+        }
+        let Some(next) = accepted else { return step };
+        x.copy_from_slice(&trial);
+        let done = now - next <= 1e-11 * now;
+        now = next;
+        if done {
+            return step;
+        }
+    }
+    60
+}
+
 /// The rank of a component's equations at `x`, by elimination with rows taken in order, so that
 /// the constraint added last is the one that gets called redundant.
 pub(crate) struct Rank {
@@ -1041,6 +1090,9 @@ impl Sketch {
             match solve_rows(&sys, &comp.vars, &comp.rows, &x, &mut out, index as u64) {
                 Ok(i) => {
                     iterations += i;
+                    if comp.vars.iter().any(|v| sys.follow.binary_search(v).is_ok()) && !has_collapsed(&sys, &comp.vars, &out) {
+                        iterations += nearest(&sys, &comp.vars, &comp.rows, &x, &mut out);
+                    }
                     for &v in &comp.vars {
                         x[v as usize] = out[v as usize];
                     }
