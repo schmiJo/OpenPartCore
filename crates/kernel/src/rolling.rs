@@ -2120,15 +2120,31 @@ pub(crate) fn blend(body: &Body, edges: &[usize], kind: Kind, firsts: &Firsts, f
     blend_with(body, edges, kind, firsts, None, feature)
 }
 
-/// The same, also where two chains meet at a corner that hardly bends, inwards, as where a line leaves a circle it nearly
+/// The same, with the fit starting afresh past an open end too, where the section passes an edge or a knot line of the face
+/// it's on. Past an edge a face's surface carries on only along its tangents, so there the ball's path has a kink in it that
+/// one smooth cubic can't follow. That's for where nothing else worked, so that what's built without it stays as it is.
+pub(crate) fn blend_afresh(body: &Body, edges: &[usize], kind: Kind, firsts: &Firsts, feature: u32) -> Result<Body> {
+    blend_chains(body, edges, kind, firsts, None, feature, Tries { slight: false, afresh: true })
+}
+
+/// What's only tried once a blend was refused without it.
+#[derive(Clone, Copy, Default)]
+struct Tries {
+    /// Going on round a corner that hardly bends, inwards.
+    slight: bool,
+    /// Starting the fit afresh past open ends.
+    afresh: bool,
+}
+
+/// The same as `blend`, also where two chains meet at a corner that hardly bends, inwards, as where a line leaves a circle it nearly
 /// touches. That's for where nothing else worked: this route goes on round such a corner to the next edge, where stopping
 /// square at it, as the exact one does, is what a part may have been built with.
 pub(crate) fn blend_round_slight_corners(body: &Body, edges: &[usize], kind: Kind, firsts: &Firsts, feature: u32) -> Result<Body> {
-    blend_chains(body, edges, kind, firsts, None, feature, true)
+    blend_chains(body, edges, kind, firsts, None, feature, Tries { slight: true, afresh: false })
 }
 
 fn blend_with(body: &Body, edges: &[usize], kind: Kind, firsts: &Firsts, varying: Option<&Varying>, feature: u32) -> Result<Body> {
-    blend_chains(body, edges, kind, firsts, varying, feature, false).map_err(|why| {
+    blend_chains(body, edges, kind, firsts, varying, feature, Tries::default()).map_err(|why| {
         // With one edge there's no doubt which it's about, whatever it was that failed.
         match edges {
             [only] if *only < body.edges.len() => why.at(body.edges[*only].eval_mid()),
@@ -2137,7 +2153,7 @@ fn blend_with(body: &Body, edges: &[usize], kind: Kind, firsts: &Firsts, varying
     })
 }
 
-fn blend_chains(body: &Body, edges: &[usize], kind: Kind, firsts: &Firsts, varying: Option<&Varying>, feature: u32, slight: bool) -> Result<Body> {
+fn blend_chains(body: &Body, edges: &[usize], kind: Kind, firsts: &Firsts, varying: Option<&Varying>, feature: u32, tries: Tries) -> Result<Body> {
     let uses = body.edge_uses();
     let mut at_vertex: Vec<Vec<usize>> = vec![Vec::new(); body.vertices.len()];
     for (i, e) in body.edges.iter().enumerate() {
@@ -2197,11 +2213,11 @@ fn blend_chains(body: &Body, edges: &[usize], kind: Kind, firsts: &Firsts, varyi
         (&with_phantoms, uses, at_vertex, Index::new(&with_phantoms))
     };
     for m in &mut mitres {
-        m.slight = slight;
+        m.slight = tries.slight;
     }
     // Each chain's fit goes by what's there already and by nothing of the others', so they can be done side by side. The first
     // to be refused is the one that's told of, in the chains' order.
-    let fit = |chain: &Chain| fit_chain(body, &index, chain, kind, laws.as_ref(), &uses, &at_vertex, &balls, &mitres, &pyramids).map_err(|e| e.at(chain.middle(body)));
+    let fit = |chain: &Chain| fit_chain(body, &index, chain, kind, laws.as_ref(), &uses, &at_vertex, &balls, &mitres, &pyramids, tries.afresh).map_err(|e| e.at(chain.middle(body)));
     let mut fits = crate::par::ahead(&chains, true, fit);
     let fitted: Vec<Fitted> = chains.iter().enumerate().map(|(i, chain)| fits.take(i, || fit(chain))).collect::<Result<_>>()?;
     for m in &mut mitres {
@@ -3303,6 +3319,7 @@ fn fit_chain(
     balls: &[(usize, Ball)],
     mitres: &[Mitre],
     pyramids: &[Pyramid],
+    afresh: bool,
 ) -> Result<Fitted> {
     let els = &chain.elements;
     let size = kind.size();
@@ -3819,7 +3836,7 @@ fn fit_chain(
             // reflex corner is past the corner.
             let at_least = if matches!(start_end, Some(Finish::Mitre(..) | Finish::Pyramid(..))) { 4.0 * size } else { 0.0 };
             let slight = matches!(&start_end, Some(Finish::Mitre(k, _)) if mitres[*k].slight);
-            (before, breaks_before) = extend(body, &solver, els[0].point(body, 0.0), els[0].tangent(body, 0.0), -step.min(size * 0.5).max(size * 0.05), a.third, stations[0].clone(), els[0].point(body, 0.5), kind, at_least, slight).map_err(|e| e.at(els[0].point(body, 0.0)))?;
+            (before, breaks_before) = extend(body, &solver, els[0].point(body, 0.0), els[0].tangent(body, 0.0), -step.min(size * 0.5).max(size * 0.05), a.third, stations[0].clone(), els[0].point(body, 0.5), kind, at_least, slight, afresh).map_err(|e| e.at(els[0].point(body, 0.0)))?;
         }
         if let Some(Finish::Cut(z) | Finish::Mitre(_, z) | Finish::Pyramid(_, z)) = &finish_end {
             let l = els.len() - 1;
@@ -3827,7 +3844,7 @@ fn fit_chain(
             let solver = solver_past(&els[l], kind_at(l, 1.0));
             let at_least = if matches!(finish_end, Some(Finish::Mitre(..) | Finish::Pyramid(..))) { 4.0 * size } else { 0.0 };
             let slight = matches!(&finish_end, Some(Finish::Mitre(k, _)) if mitres[*k].slight);
-            (after, breaks_after) = extend(body, &solver, els[l].point(body, 1.0), els[l].tangent(body, 1.0), step.min(size * 0.5).max(size * 0.05), z.third, stations[stations.len() - 1].clone(), els[l].point(body, 0.5), kind, at_least, slight).map_err(|e| e.at(els[l].point(body, 1.0)))?;
+            (after, breaks_after) = extend(body, &solver, els[l].point(body, 1.0), els[l].tangent(body, 1.0), step.min(size * 0.5).max(size * 0.05), z.third, stations[stations.len() - 1].clone(), els[l].point(body, 0.5), kind, at_least, slight, afresh).map_err(|e| e.at(els[l].point(body, 1.0)))?;
         }
         let lead = before.len();
         // Where on the chain's edges the stretch after a station is.
@@ -4051,10 +4068,10 @@ struct Ridden {
 /// the direction of travel, which says which face is on which side, also going backward from a chain's start, where
 /// the step is negative. With them, where among them a fit has to start afresh: where a side crosses a knot line of
 /// its face's surface or goes past one of its edges, where the surface carries on only along its tangents. That
-/// matters into a mitre, which keeps some of what's past the end, so those are looked for only when `at_least` asks to
-/// go some way past.
+/// matters into a mitre, which keeps some of what's past the end, so those are looked for when `at_least` asks to go some
+/// way past, and otherwise only on a second try (`afresh`).
 #[allow(clippy::too_many_arguments)]
-fn extend(body: &Body, solver: &Solver, from: Vec3, travel: Vec3, step: f64, third: usize, first: Station, inside: Vec3, kind: Kind, at_least: f64, slight: bool) -> Result<(Vec<Station>, Vec<usize>)> {
+fn extend(body: &Body, solver: &Solver, from: Vec3, travel: Vec3, step: f64, third: usize, first: Station, inside: Vec3, kind: Kind, at_least: f64, slight: bool, afresh: bool) -> Result<(Vec<Station>, Vec<usize>)> {
     let c = &body.faces[third];
     let near_side = c.surface.sdf(inside);
     let points = |s: &Station| -> Vec<Vec3> { s.section.iter().map(|q| q.point()).chain([s.mid]).collect() };
@@ -4105,7 +4122,7 @@ fn extend(body: &Body, solver: &Solver, from: Vec3, travel: Vec3, step: f64, thi
             return reached(out, breaks, far_enough).ok_or_else(|| Error::InvalidInput(too_big(kind)));
         };
         let now = within(&st);
-        if at_least > 0.0 && now != was {
+        if (at_least > 0.0 || afresh) && now != was {
             // Just where it goes past.
             let (mut lo, mut hi) = (step * (k - 1) as f64, step * k as f64);
             let mut at = None;

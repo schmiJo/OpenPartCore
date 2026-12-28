@@ -8,7 +8,7 @@
 //! So here the fillet is taken off, the part without it is moved, and the edge that leaves is rounded again, as far as it's
 //! sharp. The radius is measured on the fillet, against both its walls, and one that isn't the same all along is left alone.
 
-use crate::blend::fillet;
+use crate::blend::{fillet_once, BlendOptions};
 use crate::boolean::classify::{FaceLoc, Index};
 use crate::boolean::intersect;
 use crate::build::box_solid;
@@ -178,7 +178,7 @@ fn one(body: &Body, distances: &[f64], round: &Round, offset: &dyn Fn(&Body, &[f
         .min_by(|&x, &y| moved.edges[x].eval_mid().dist(middle).total_cmp(&moved.edges[y].eval_mid().dist(middle)))
         .ok_or_else(|| refuse("the moved walls don't meet in an edge"))?;
     let edge = as_far_as_sharp(&mut moved, edge, uses[edge][0].0, uses[edge][1].0)?;
-    let mut done = fillet(&moved, &[edge], radius.abs(), AGAIN)?;
+    let mut done = fillet_once(&moved, &[edge], radius.abs(), BlendOptions { propagate: true }, AGAIN)?;
     let old = &body.faces[round.face];
     for f in &mut done.faces {
         if f.tag.feature == AGAIN {

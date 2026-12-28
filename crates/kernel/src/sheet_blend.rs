@@ -6,11 +6,11 @@
 //! boundary it ends on the wall that stands there: a flat one, where the two edges of the boundary that meet at the fold lie in
 //! one plane, so a panel cut off square stays cut off square.
 
-use crate::blend::{chamfer_two, chamfer_with, first_faces, first_sides, fillet_shaped, fillet_with, BlendOptions, FilletShape, TwoDistances};
+use crate::blend::{chamfer_two, chamfer_with, first_faces, first_sides, fillet_once, fillet_shaped_once, BlendOptions, FilletShape, TwoDistances};
 use crate::boolean::ssi;
 use crate::error::{Error, Result};
 use crate::math::*;
-use crate::radii::{fillet_radii, fillet_width, Radius};
+use crate::radii::{fillet_radii, fillet_width_by, Radius};
 use crate::sheet::{sheet_from_faces, turned_over};
 use crate::sheet_move::{at, finished, meets_smoothly, samples};
 use crate::sheet_offset::slab;
@@ -157,12 +157,12 @@ fn blended(sheet: &Body, edges: &[usize], what: &str, work: &dyn Fn(&Body, &[usi
 
 /// Rounds edges between a sheet's faces with one radius. Where the blend reaches the sheet's boundary it ends there.
 pub fn fillet_sheet(sheet: &Body, edges: &[usize], radius: f64, options: BlendOptions, feature: u32) -> Result<Body> {
-    blended(sheet, edges, "a fillet", &|solid, list| fillet_with(solid, list, radius, options, feature))
+    blended(sheet, edges, "a fillet", &|solid, list| fillet_once(solid, list, radius, options, feature))
 }
 
 /// The same by how wide the round is from rim to rim.
 pub fn fillet_sheet_width(sheet: &Body, edges: &[usize], width: f64, options: BlendOptions, feature: u32) -> Result<Body> {
-    blended(sheet, edges, "a fillet", &|solid, list| fillet_width(solid, list, width, options, feature))
+    blended(sheet, edges, "a fillet", &|solid, list| fillet_width_by(solid, list, width, options, fillet_once, feature))
 }
 
 /// Cuts edges between a sheet's faces off flat, `distance` back along each face.
@@ -186,10 +186,10 @@ fn turned_on(sheet: &Body, turned: &[usize], solid: &Body, list: &[usize]) -> Re
 /// Rounds edges between a sheet's faces with a section other than one circle's arc.
 pub fn fillet_sheet_shaped(sheet: &Body, edges: &[usize], shape: &FilletShape, options: BlendOptions, feature: u32) -> Result<Body> {
     if shape.first == shape.second {
-        return blended(sheet, edges, "a fillet", &|solid, list| fillet_shaped(solid, list, &FilletShape { turned: Vec::new(), ..shape.clone() }, options, feature));
+        return blended(sheet, edges, "a fillet", &|solid, list| fillet_shaped_once(solid, list, &FilletShape { turned: Vec::new(), ..shape.clone() }, options, feature));
     }
     first_sides(sheet, edges, &shape.turned, "fillet", "radii")?;
-    blended(sheet, edges, "a fillet", &|solid, list| fillet_shaped(solid, list, &FilletShape { turned: turned_on(sheet, &shape.turned, solid, list)?, ..shape.clone() }, options, feature))
+    blended(sheet, edges, "a fillet", &|solid, list| fillet_shaped_once(solid, list, &FilletShape { turned: turned_on(sheet, &shape.turned, solid, list)?, ..shape.clone() }, options, feature))
 }
 
 /// Rounds edges between a sheet's faces with radii that differ from edge to edge, or vary along them.

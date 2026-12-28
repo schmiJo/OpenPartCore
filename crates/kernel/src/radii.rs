@@ -185,6 +185,11 @@ pub fn fillet_radii(body: &Body, sets: &[(Vec<usize>, Radius)], feature: u32) ->
 /// Fillets edges so that the round is as wide as this from one of its rims to the other, measured straight across, wherever
 /// along an edge that is. Between faces at one angle all along that's one radius, and otherwise the radius changes with it.
 pub fn fillet_width(body: &Body, edges: &[usize], width: f64, options: BlendOptions, feature: u32) -> Result<Body> {
+    fillet_width_by(body, edges, width, options, fillet_with, feature)
+}
+
+/// The same, where it comes to one radius made by `plain`.
+pub(crate) fn fillet_width_by(body: &Body, edges: &[usize], width: f64, options: BlendOptions, plain: fn(&Body, &[usize], f64, BlendOptions, u32) -> Result<Body>, feature: u32) -> Result<Body> {
     body.needs_solid("a fillet")?;
     if !(width.is_finite() && width >= MIN_FEATURE) {
         return Err(Error::InvalidInput(format!("fillet width {width} is too small")));
@@ -196,7 +201,7 @@ pub fn fillet_width(body: &Body, edges: &[usize], width: f64, options: BlendOpti
     let level: Option<Vec<(usize, f64)>> = radii.iter().map(|(e, table)| Some((*e, table.level()?))).collect();
     if let Some(((_, first), rest)) = level.as_deref().and_then(|l| l.split_first()) {
         if rest.iter().all(|x| (x.1 - first).abs() <= 1e-9 * first) {
-            return fillet_with(body, edges, *first, options, feature);
+            return plain(body, edges, *first, options, feature);
         }
     }
     if !options.propagate {
