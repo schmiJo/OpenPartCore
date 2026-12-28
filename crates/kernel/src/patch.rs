@@ -1171,8 +1171,9 @@ impl Feet {
 }
 
 /// What searches have found, for all threads and for longer than `Feet` has room for: a change to a large part asks about
-/// more points than that, and about most of them again in the next step. They take 30 MB at most.
-static FOUND: crate::kept::Kept<(u64, [u64; 3]), PatchFoot> = crate::kept::Kept::new(16 * 7_168);
+/// more points than that, and about most of them again in the next step. They take 60 MB at
+/// most, and half of that in a browser.
+static FOUND: crate::kept::Kept<(u64, [u64; 3]), PatchFoot> = crate::kept::Kept::new(crate::kept::ROOM * 16 * 7_168);
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 

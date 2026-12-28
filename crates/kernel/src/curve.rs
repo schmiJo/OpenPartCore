@@ -49,9 +49,9 @@ type PointKey = (u64, u32, u64);
 
 /// Points of traced curves on free-form surfaces, as found. Finding one takes a search on both surfaces, and the same ones
 /// are asked for again and again: an edge is boxed, checked and integrated at the same places in every body it's in, and
-/// most edges go through an operation unchanged. A point goes by nothing but its curve and place. All of them take 26 MB
-/// at most.
-static POINTS: Kept<PointKey, Vec3> = Kept::new(16 * 14_336);
+/// most edges go through an operation unchanged. A point goes by nothing but its curve and place. All of them take 52 MB
+/// at most, and half of that in a browser.
+static POINTS: Kept<PointKey, Vec3> = Kept::new(crate::kept::ROOM * 16 * 14_336);
 
 /// An intersection curve between two surfaces, held as samples on both.
 #[derive(Clone, Debug)]

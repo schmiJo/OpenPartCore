@@ -43,6 +43,7 @@ use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+mod ahead;
 mod earlier;
 pub use earlier::EARLIER_LIMIT;
 #[doc(hidden)]
@@ -2308,7 +2309,7 @@ pub enum ImportSource {
 }
 
 /// What running one feature produced.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct RunResult {
     changed: Vec<(BodyId, Option<Arc<Body>>)>,
     added: Vec<Arc<Body>>,
@@ -2328,7 +2329,34 @@ struct RunResult {
     import: Option<Arc<Imported>>,
 }
 
+impl RunResult {
+    /// The same, as what's kept of a step.
+    fn kept(self, key: u64, strong: Option<[u8; 32]>, own: u64, ms: Option<f64>) -> Cached {
+        Cached {
+            key,
+            strong,
+            own,
+            ms,
+            from_bytes: false,
+            whole: false,
+            written: Written::new(),
+            notes: self.notes,
+            names: self.names,
+            copies: self.copies,
+            changed: self.changed,
+            added: self.added,
+            sketch: self.sketch,
+            tools: self.tools,
+            plane: self.plane,
+            listed: self.listed,
+            listed_gone: self.listed_gone,
+            import: self.import,
+        }
+    }
+}
+
 /// A body during a rebuild. Its key covers everything it depends on, so a change to one body doesn't rebuild another.
+#[derive(Clone)]
 struct Held {
     id: BodyId,
     body: Arc<Body>,
@@ -2405,6 +2433,57 @@ fn take_result(held: &mut Vec<Held>, feature: FeatureId, key: Key, changed: &[(B
             copy_of: copies.get(k).cloned().flatten(),
         });
     }
+}
+
+/// What a step's result depends on, as far as the step itself knows: see `Document::head_of`.
+struct Head {
+    /// What the feature itself is, with every expression's value, and where what it's placed by is now.
+    own: String,
+    /// A hash of its own inputs alone.
+    own_hash: u64,
+    /// What only the words of a refusal depend on.
+    said: String,
+    /// The bodies it acts on.
+    scope: Vec<(BodyId, Arc<Body>)>,
+    bodies: Vec<(BodyId, Key)>,
+    tools: Vec<(BodyId, Key)>,
+    features: Vec<(FeatureId, Key)>,
+}
+
+impl Head {
+    /// Whatever a result depends on goes in here, and both keys are made from it.
+    fn parts<'a>(&'a self, feature: &'a Feature) -> Parts<'a> {
+        let file = match &feature.op {
+            Op::ImportStep { text, .. } | Op::ImportStepParts { text, .. } => Some(text),
+            _ => None,
+        };
+        Parts { feature: feature.id, own: &self.own, file, bodies: self.bodies.clone(), tools: self.tools.clone(), features: self.features.clone() }
+    }
+
+    /// What a failure is kept under. What it says of why it failed can name any body, not only those that a result would
+    /// depend on.
+    fn failure_key(&self, key: u64, held: &[Held]) -> u64 {
+        let key = if self.said.is_empty() { key } else { hash_text(key, &self.said) };
+        held.iter().fold(key, |sum, h| hash_text(sum ^ h.key.short, &h.id.text()))
+    }
+}
+
+/// The bodies a feature works with besides those it acts on.
+fn body_tools(op: &Op) -> &[BodyId] {
+    match op {
+        Op::BooleanBodies { tools, .. } => tools,
+        Op::Trim { tool: TrimTool::Body(id) | TrimTool::ExtendedBody(id), .. } | Op::Split { tool: SplitTool::Body(id), .. } | Op::MutualTrim { tool: id, .. } => std::slice::from_ref(id),
+        _ => &[],
+    }
+}
+
+/// Whether a feature is made from faces or edges, which can be on any part, or ends at one.
+fn looks_around(op: &Op) -> bool {
+    matches!(op.plain(), Op::Extrude { end, faces, .. } if *end != ExtrudeEnd::Blind || !faces.is_empty() || op.asked_faces().is_some())
+        || matches!(op, Op::Sweep { path, .. } if path.looks_around())
+        || matches!(op, Op::Hole { end: HoleEnd::UpTo(_), .. } | Op::Hole { at: HoleAt::Cylinder { .. }, .. })
+        || matches!(op, Op::Split { tool: SplitTool::Face(_), .. })
+        || matches!(op, Op::ExtendSheet { .. })
 }
 
 /// Everything there is as one body, for finding faces and edges by name, whose counting takes in all of them.
@@ -3458,6 +3537,8 @@ pub struct Document {
     earlier_limit: Option<usize>,
     /// How many rebuilds there have been.
     turn: u64,
+    /// Steps built ahead of their turn, which no rebuild has got to yet: see `ahead`.
+    early: Vec<ahead::Early>,
 }
 
 /// How many deleted features' results are kept.
@@ -4167,6 +4248,10 @@ impl Document {
 
         // Each feature's key, for what depends on it.
         let mut keys: HashMap<FeatureId, Key> = HashMap::new();
+        // And all of them together, in order, for a step that was built ahead of its turn.
+        let mut before = 0;
+        // The first step from which it's worth building some ahead, if it still is.
+        let mut ahead_from = 0;
         let mut pool = coreshape::streams::Pool::default();
         let strong_wanted = self.step_keys || !self.step_offers.is_empty();
         self.turn += 1;
@@ -4197,154 +4282,18 @@ impl Document {
             faults::forget_faults();
             // A failure, with what's at fault in a sketch, which is this feature if nothing says otherwise.
             let failure = |why: String| {
-                let mut faults = faults::faults_behind(&why);
-                for f in faults.iter_mut().filter(|_| matches!(feature.op, Op::ConstrainedSketch { .. })) {
-                    f.sketch.get_or_insert(feature.id);
-                }
+                let faults = faults::faults_of(&why, &feature);
                 Step { faults, ..step(StepState::Failed(why)) }
             };
-            let mut own = match Self::own_text(&feature, &env) {
-                Ok(text) => text,
-                Err(e) => {
+            let head = match self.head_of(&feature, &env, &held, &keys) {
+                Ok(head) => head,
+                Err(why) => {
                     failed = Some(i);
-                    steps.push(failure(e.to_string()));
+                    steps.push(failure(why));
                     continue;
                 }
             };
-            let own_hash = hash_text(7, &own);
-            // A query depends on which features made holes of a size, and the words of its refusal on a little more. The bodies'
-            // keys come from the holes' own and so change with them as well: this is so that a query needn't rely on that.
-            let (asked, said) = self.asked_about(&feature.op, &env);
-            own.push_str(&asked);
-            // Following a face or a plane, or naming planes, points or lines, it depends on where they've got to, and nothing
-            // else about what they're on.
-            match self.resolved_refs(&feature.op, &env, &held) {
-                Ok(text) => own.push_str(&text),
-                Err(e) => {
-                    failed = Some(i);
-                    steps.push(failure(e.to_string()));
-                    continue;
-                }
-            }
-            // Geometry projected from parts depends on where those parts are now, and on nothing else about the bodies.
-            if let Op::ConstrainedSketch { plane, sketch } = &feature.op {
-                if sketch.projected().next().is_some() {
-                    match Looker::new(self, &env, &held).placement(plane).and_then(|frame| placed_sketch(self, sketch, &frame, &held, &env)) {
-                        Ok(placed) => {
-                            for e in placed.projected() {
-                                own.push_str(&format!(" {:?}", e.geometry));
-                            }
-                        }
-                        Err(e) => {
-                            failed = Some(i);
-                            steps.push(failure(e.to_string()));
-                            continue;
-                        }
-                    }
-                }
-            }
-            // A constrained sketch's open curves are refused unless a surface is what they're for.
-            if matches!(feature.op, Op::ConstrainedSketch { .. }) && self.features.iter().any(|f| f.op.uses_open_curves_of(feature.id)) {
-                own.push_str(" for a surface");
-            }
-            // Regions made with the edges of the face it's on depend on those edges.
-            if let Op::ConstrainedSketch { plane, .. } = &feature.op {
-                if self.features.iter().any(|f| f.op.uses_imprint_of(feature.id)) {
-                    let look = Looker::new(self, &env, &held);
-                    match look.placement(plane).and_then(|frame| face_edges(plane, &frame, &look, false)) {
-                        Ok(edges) => own.push_str(&edges.text()),
-                        Err(why) => own.push_str(&format!(" with no edges: {why}")),
-                    }
-                }
-            }
-            // So does a feature that picks such regions with the edges as it finds them, and on nothing else about that face.
-            for (sketch, edges) in self.edges_here(&feature.op, &Looker::new(self, &env, &held)) {
-                match edges {
-                    Ok(edges) => own.push_str(&format!(" f{}{}", sketch.0, edges.text())),
-                    Err(why) => own.push_str(&format!(" f{} with no edges: {why}", sketch.0)),
-                }
-            }
-            // The bodies it acts on: those it names, or all of them. One that isn't there is for it to say so.
-            let missing = feature.scope.iter().find(|id| !held.iter().any(|h| h.id == **id));
-            if let (Some(id), false) = (missing, feature.op.is_reference()) {
-                failed = Some(i);
-                steps.push(step(StepState::Failed(format!("it acts on body {}, which isn't there at this point", id.text()))));
-                continue;
-            }
-            let scope: Vec<(BodyId, Arc<Body>)> = if feature.op.is_reference() {
-                Vec::new()
-            } else if feature.scope.is_empty() {
-                // A sheet has no inside to cut or add to, and one lying around mustn't get in the way of what does.
-                held.iter().filter(|h| feature.op.takes_sheets() || !h.body.sheet).map(|h| (h.id, h.body.clone())).collect()
-            } else {
-                feature.scope.iter().filter_map(|id| held.iter().find(|h| h.id == *id).map(|h| (h.id, h.body.clone()))).collect()
-            };
-            // Copies are refused with nothing there to copy, even those that go by nothing else about the bodies.
-            if matches!(feature.op, Op::Pattern { .. } | Op::Mirror { .. }) && scope.is_empty() {
-                own.push_str(" with nothing there");
-            }
-            // A sketch depends only on its own inputs. Everything else also depends on the bodies it acts on, and on its
-            // sketch or what it copies when it has them. A new body needs nothing from the others, unless it's made
-            // from their faces.
-            let makes_its_own = |f: &FeatureId| self.feature(*f).is_some_and(|g| matches!(g.op.mode(), Some(Mode::NewBody | Mode::Surface)));
-            // So does one made from faces or edges, which can be on any part.
-            let looks_around = matches!(feature.op.plain(), Op::Extrude { end, faces, .. } if *end != ExtrudeEnd::Blind || !faces.is_empty() || feature.op.asked_faces().is_some())
-                || matches!(&feature.op, Op::Sweep { path, .. } if path.looks_around())
-                || matches!(&feature.op, Op::Hole { end: HoleEnd::UpTo(_), .. } | Op::Hole { at: HoleAt::Cylinder { .. }, .. })
-                || matches!(&feature.op, Op::Split { tool: SplitTool::Face(_), .. })
-                || matches!(&feature.op, Op::ExtendSheet { .. });
-            let independent = match feature.op.plain() {
-                Op::Thicken { .. } => false,
-                _ if looks_around => false,
-                Op::Pattern { of, .. } | Op::Mirror { of, .. } => !of.is_empty() && of.iter().all(makes_its_own),
-                op => matches!(op.mode(), Some(Mode::NewBody | Mode::Surface)),
-            };
-            let key_of = |id: &BodyId| (*id, held.iter().find(|h| h.id == *id).map_or(Key::default(), |h| h.key));
-            let (mut bodies, mut tool_bodies): (Vec<(BodyId, Key)>, Vec<(BodyId, Key)>) = Default::default();
-            if !independent {
-                // Where it ends can be on any part, in the scope or not.
-                if looks_around {
-                    bodies.extend(held.iter().map(|h| (h.id, h.key)));
-                } else {
-                    bodies.extend(scope.iter().map(|(id, _)| key_of(id)));
-                }
-                if let Op::BooleanBodies { tools, .. } = &feature.op {
-                    tool_bodies.extend(tools.iter().map(key_of));
-                }
-                if let Op::Trim { tool: TrimTool::Body(id) | TrimTool::ExtendedBody(id), .. } | Op::Split { tool: SplitTool::Body(id), .. } | Op::MutualTrim { tool: id, .. } = &feature.op {
-                    tool_bodies.push(key_of(id));
-                }
-            }
-            let mut used: Vec<FeatureId> = match feature.op.plain() {
-                Op::Extrude { sketch, regions, .. } => sketch.iter().copied().chain(regions.iter().map(|r| r.sketch)).collect(),
-                Op::Revolve { sketch, regions, .. } | Op::Helix { sketch, regions, .. } | Op::Fill { sketch, regions } | Op::SheetMetal { sketch, regions, .. } => {
-                    std::iter::once(*sketch).chain(regions.iter().map(|r| r.sketch)).collect()
-                }
-                Op::Sweep { sketch, path, regions, .. } => std::iter::once(*sketch).chain(regions.iter().map(|r| r.sketch)).chain(path.sketches()).collect(),
-                Op::Trim { tool: TrimTool::Sketch(sketch), .. }
-                | Op::Tab { sketch }
-                | Op::Bend { sketch, .. }
-                | Op::Rip { sketch, .. }
-                | Op::Rib { sketch, .. }
-                | Op::Hole { at: HoleAt::Sketch { sketch, .. }, .. } => vec![*sketch],
-                Op::Loft { sections, shape, .. } => sections.iter().map(|s| s.sketch).chain(shape.guides.iter().copied()).collect(),
-                Op::Pattern { of, .. } | Op::Mirror { of, .. } => of.clone(),
-                _ => Vec::new(),
-            };
-            used.extend(feature.op.sketches_beside());
-            let file = match &feature.op {
-                Op::ImportStep { text, .. } | Op::ImportStepParts { text, .. } => Some(text),
-                _ => None,
-            };
-            // Whatever a result depends on goes in here, and both keys are made from it.
-            let parts = Parts {
-                feature: feature.id,
-                own: &own,
-                file,
-                bodies,
-                tools: tool_bodies,
-                features: used.iter().map(|id| (*id, keys.get(id).copied().unwrap_or_default())).collect(),
-            };
+            let parts = head.parts(&feature);
             let key = parts.short();
             let mut cached = self.cache.get(&feature.id).filter(|c| c.key == key).cloned();
             // What it built when it was deleted is taken up if it's for the same key, and otherwise it never will be.
@@ -4366,7 +4315,7 @@ impl Document {
             }
             if let (None, Some(strong)) = (&cached, &strong) {
                 if let Some(c) = self.take_offered(feature.id, strong, &mut pool) {
-                    let c = Cached { key, own: own_hash, ..c };
+                    let c = Cached { key, own: head.own_hash, ..c };
                     self.failures.remove(&feature.id);
                     self.take_up(feature.id, c.clone());
                     cached = Some(c);
@@ -4375,6 +4324,7 @@ impl Document {
             let keyed = Key { short: key, strong: strong.unwrap_or_default() };
             if let Some(c) = cached {
                 keys.insert(feature.id, keyed);
+                before = ahead::after(before, key);
                 if !feature.op.is_sketch() {
                     take_result(&mut held, feature.id, keyed, &c.changed, &c.added, &c.names, &c.copies);
                 }
@@ -4385,24 +4335,37 @@ impl Document {
                 steps.push(Step { notes: c.notes.clone(), ..step(StepState::Reused) });
                 continue;
             }
-            // What it says of why it failed can name any body, not only those that a result would depend on.
-            let failure_key = if said.is_empty() { key } else { hash_text(key, &said) };
-            let failure_key = held.iter().fold(failure_key, |sum, h| hash_text(sum ^ h.key.short, &h.id.text()));
+            let failure_key = head.failure_key(key, &held);
             if let Some((_, why, faults, query_fault)) = self.failures.get(&feature.id).filter(|f| f.0 == failure_key) {
                 failed = Some(i);
                 steps.push(Step { faults: faults.clone(), query_fault: query_fault.clone(), ..step(StepState::Failed(why.clone())) });
                 continue;
             }
-            coreshape::progress::feature(Some(feature.id.0));
-            coreshape::progress::report("rebuild", i, last);
-            let start = saved_steps::now();
-            // Only here can it be broken off, where nothing has been changed for this feature yet.
-            let ran = coreshape::breaking::allowed(|| self.run(&feature, &env, &scope, &held, &listed));
-            coreshape::progress::feature(None);
+            let mut early = self.take_early(feature.id, key, before);
+            if early.is_none() && i >= ahead_from {
+                ahead_from = self.work_ahead(i, last, &env, &held, &keys, &listed, before);
+                early = self.take_early(feature.id, key, before);
+            }
+            let (ran, ms) = match early {
+                Some(early) => (early.ran, early.ms),
+                None => {
+                    coreshape::progress::feature(Some(feature.id.0));
+                    coreshape::progress::report("rebuild", i, last);
+                    let start = saved_steps::now();
+                    // Only here can it be broken off, where nothing has been changed for this feature yet.
+                    let ran = coreshape::breaking::allowed(|| self.run(&feature, &env, &head.scope, &held, &listed));
+                    coreshape::progress::feature(None);
+                    let ran = ran.map_err(|e| {
+                        let Step { faults, query_fault, .. } = failure(e.to_string());
+                        ahead::Refused { why: e.to_string(), faults, query_fault }
+                    });
+                    (ran, saved_steps::since(start))
+                }
+            };
             match ran {
                 Ok(mut result) => {
-                    let ms = saved_steps::since(start);
                     keys.insert(feature.id, keyed);
+                    before = ahead::after(before, key);
                     self.failures.remove(&feature.id);
                     let nothing = did_nothing(&feature.op, feature.id, &held, &result);
                     result.notes.extend(nothing);
@@ -4416,45 +4379,29 @@ impl Document {
                     let notes = result.notes.clone();
                     self.take_up(
                         feature.id,
-                        Cached {
-                            key,
-                            strong,
-                            own: own_hash,
-                            ms,
-                            from_bytes: false,
-                            whole: false,
-                            written: Written::new(),
-                            notes: result.notes,
-                            names: result.names,
-                            copies: result.copies,
-                            changed: result.changed,
-                            added: result.added,
-                            sketch: result.sketch,
-                            tools: result.tools,
-                            plane: result.plane,
-                            listed: result.listed,
-                            listed_gone: result.listed_gone,
-                            import: result.import,
-                        },
+                        result.kept(key, strong, head.own_hash, ms),
                     );
                     steps.push(Step { notes, ..step(StepState::Rebuilt) });
                 }
                 // The previous result stays cached under its own key, so going back to the
                 // earlier inputs reuses it.
-                Err(e) => {
+                Err(ahead::Refused { why, faults, query_fault }) => {
                     failed = Some(i);
-                    let failure = failure(e.to_string());
                     // An import can be offered what it needs by the next time.
                     if !matches!(feature.op.plain(), Op::ImportStep { .. } | Op::ImportStepParts { .. }) {
-                        self.failures.insert(feature.id, (failure_key, e.to_string(), failure.faults.clone(), failure.query_fault.clone()));
+                        self.failures.insert(feature.id, (failure_key, why.clone(), faults.clone(), query_fault.clone()));
                     }
-                    steps.push(failure);
+                    steps.push(Step { faults, query_fault, ..step(StepState::Failed(why)) });
                 }
             }
         }
         coreshape::progress::report("rebuild", last, last);
         // Offers of imports are for this rebuild, and hold on to every part of a file.
         self.offers.clear();
+        // What was built ahead and is still there was for something else. After a failure it can be for the steps past it.
+        if failed.is_none() {
+            self.early = Vec::new();
+        }
         for s in &steps {
             if last == n && matches!(s.state, StepState::Rebuilt | StepState::Reused) {
                 self.cache.entry(s.id).and_modify(|c| c.whole = true);
@@ -4467,6 +4414,114 @@ impl Document {
             };
         }
         finished(steps, &held, failed, planes, listed, &mut self.whole)
+    }
+
+    /// What a step goes by, with the bodies as they are when it's its turn, or why it can't be built.
+    fn head_of(&self, feature: &Feature, env: &Env, held: &[Held], keys: &HashMap<FeatureId, Key>) -> std::result::Result<Head, String> {
+        let mut own = Self::own_text(feature, env).map_err(|e| e.to_string())?;
+        let own_hash = hash_text(7, &own);
+        // A query depends on which features made holes of a size, and the words of its refusal on a little more. The bodies'
+        // keys come from the holes' own and so change with them as well: this is so that a query needn't rely on that.
+        let (asked, said) = self.asked_about(&feature.op, env);
+        own.push_str(&asked);
+        // Following a face or a plane, or naming planes, points or lines, it depends on where they've got to, and nothing
+        // else about what they're on.
+        own.push_str(&self.resolved_refs(&feature.op, env, held).map_err(|e| e.to_string())?);
+        // Geometry projected from parts depends on where those parts are now, and on nothing else about the bodies.
+        if let Op::ConstrainedSketch { plane, sketch } = &feature.op {
+            if sketch.projected().next().is_some() {
+                let placed = Looker::new(self, env, held).placement(plane).and_then(|frame| placed_sketch(self, sketch, &frame, held, env)).map_err(|e| e.to_string())?;
+                for e in placed.projected() {
+                    own.push_str(&format!(" {:?}", e.geometry));
+                }
+            }
+        }
+        // A constrained sketch's open curves are refused unless a surface is what they're for.
+        if matches!(feature.op, Op::ConstrainedSketch { .. }) && self.features.iter().any(|f| f.op.uses_open_curves_of(feature.id)) {
+            own.push_str(" for a surface");
+        }
+        // Regions made with the edges of the face it's on depend on those edges.
+        if let Op::ConstrainedSketch { plane, .. } = &feature.op {
+            if self.features.iter().any(|f| f.op.uses_imprint_of(feature.id)) {
+                let look = Looker::new(self, env, held);
+                match look.placement(plane).and_then(|frame| face_edges(plane, &frame, &look, false)) {
+                    Ok(edges) => own.push_str(&edges.text()),
+                    Err(why) => own.push_str(&format!(" with no edges: {why}")),
+                }
+            }
+        }
+        // So does a feature that picks such regions with the edges as it finds them, and on nothing else about that face.
+        for (sketch, edges) in self.edges_here(&feature.op, &Looker::new(self, env, held)) {
+            match edges {
+                Ok(edges) => own.push_str(&format!(" f{}{}", sketch.0, edges.text())),
+                Err(why) => own.push_str(&format!(" f{} with no edges: {why}", sketch.0)),
+            }
+        }
+        // The bodies it acts on: those it names, or all of them. One that isn't there is for it to say so.
+        let missing = feature.scope.iter().find(|id| !held.iter().any(|h| h.id == **id));
+        if let (Some(id), false) = (missing, feature.op.is_reference()) {
+            return Err(format!("it acts on body {}, which isn't there at this point", id.text()));
+        }
+        let scope: Vec<(BodyId, Arc<Body>)> = if feature.op.is_reference() {
+            Vec::new()
+        } else if feature.scope.is_empty() {
+            // A sheet has no inside to cut or add to, and one lying around mustn't get in the way of what does.
+            held.iter().filter(|h| feature.op.takes_sheets() || !h.body.sheet).map(|h| (h.id, h.body.clone())).collect()
+        } else {
+            feature.scope.iter().filter_map(|id| held.iter().find(|h| h.id == *id).map(|h| (h.id, h.body.clone()))).collect()
+        };
+        // Copies are refused with nothing there to copy, even those that go by nothing else about the bodies.
+        if matches!(feature.op, Op::Pattern { .. } | Op::Mirror { .. }) && scope.is_empty() {
+            own.push_str(" with nothing there");
+        }
+        // A sketch depends only on its own inputs. Everything else also depends on the bodies it acts on, and on its
+        // sketch or what it copies when it has them. A new body needs nothing from the others, unless it's made
+        // from their faces.
+        let makes_its_own = |f: &FeatureId| self.feature(*f).is_some_and(|g| matches!(g.op.mode(), Some(Mode::NewBody | Mode::Surface)));
+        let looks_around = looks_around(&feature.op);
+        let independent = match feature.op.plain() {
+            Op::Thicken { .. } => false,
+            _ if looks_around => false,
+            Op::Pattern { of, .. } | Op::Mirror { of, .. } => !of.is_empty() && of.iter().all(makes_its_own),
+            op => matches!(op.mode(), Some(Mode::NewBody | Mode::Surface)),
+        };
+        let key_of = |id: &BodyId| (*id, held.iter().find(|h| h.id == *id).map_or(Key::default(), |h| h.key));
+        let (mut bodies, mut tool_bodies): (Vec<(BodyId, Key)>, Vec<(BodyId, Key)>) = Default::default();
+        if !independent {
+            // Where it ends can be on any part, in the scope or not.
+            if looks_around {
+                bodies.extend(held.iter().map(|h| (h.id, h.key)));
+            } else {
+                bodies.extend(scope.iter().map(|(id, _)| key_of(id)));
+            }
+            tool_bodies.extend(body_tools(&feature.op).iter().map(key_of));
+        }
+        let mut used: Vec<FeatureId> = match feature.op.plain() {
+            Op::Extrude { sketch, regions, .. } => sketch.iter().copied().chain(regions.iter().map(|r| r.sketch)).collect(),
+            Op::Revolve { sketch, regions, .. } | Op::Helix { sketch, regions, .. } | Op::Fill { sketch, regions } | Op::SheetMetal { sketch, regions, .. } => {
+                std::iter::once(*sketch).chain(regions.iter().map(|r| r.sketch)).collect()
+            }
+            Op::Sweep { sketch, path, regions, .. } => std::iter::once(*sketch).chain(regions.iter().map(|r| r.sketch)).chain(path.sketches()).collect(),
+            Op::Trim { tool: TrimTool::Sketch(sketch), .. }
+            | Op::Tab { sketch }
+            | Op::Bend { sketch, .. }
+            | Op::Rip { sketch, .. }
+            | Op::Rib { sketch, .. }
+            | Op::Hole { at: HoleAt::Sketch { sketch, .. }, .. } => vec![*sketch],
+            Op::Loft { sections, shape, .. } => sections.iter().map(|s| s.sketch).chain(shape.guides.iter().copied()).collect(),
+            Op::Pattern { of, .. } | Op::Mirror { of, .. } => of.clone(),
+            _ => Vec::new(),
+        };
+        used.extend(feature.op.sketches_beside());
+        Ok(Head {
+            own,
+            own_hash,
+            said,
+            scope,
+            bodies,
+            tools: tool_bodies,
+            features: used.iter().map(|id| (*id, keys.get(id).copied().unwrap_or_default())).collect(),
+        })
     }
 
     /// Text covering everything a feature's result depends on: what it is, and the value

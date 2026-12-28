@@ -55,6 +55,15 @@ pub fn faults_behind(text: &str) -> Vec<SketchFault> {
     out
 }
 
+/// The same for a feature that failed, which is what's at fault if it's a sketch and nothing says otherwise.
+pub(crate) fn faults_of(why: &str, feature: &crate::Feature) -> Vec<SketchFault> {
+    let mut faults = faults_behind(why);
+    for f in faults.iter_mut().filter(|_| matches!(feature.op, crate::Op::ConstrainedSketch { .. })) {
+        f.sketch.get_or_insert(feature.id);
+    }
+    faults
+}
+
 /// Says which sketch it is that the faults noted without one are in.
 pub fn faults_are_in(sketch: FeatureId) {
     NOTES.with(|n| n.borrow_mut().iter_mut().flat_map(|note| &mut note.faults).for_each(|f| f.sketch = f.sketch.or(Some(sketch))));

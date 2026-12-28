@@ -99,6 +99,24 @@ pub fn threads() -> usize {
 #[cfg(not(target_arch = "wasm32"))]
 static HELPERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Counts a thread with work of its own among the helpers while it's held, so that there are fewer others beside it. What
+/// that thread shares out still goes to those that are free.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct OneMore(());
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for OneMore {
+    fn drop(&mut self) {
+        HELPERS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn one_more() -> OneMore {
+    HELPERS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    OneMore(())
+}
+
 /// Takes up to `want` helpers from what's free, giving how many it got.
 #[cfg(not(target_arch = "wasm32"))]
 fn take_helpers(want: usize) -> usize {

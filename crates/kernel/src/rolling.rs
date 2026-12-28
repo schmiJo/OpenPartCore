@@ -3943,13 +3943,12 @@ fn fit_chain(
             let last = if keeps(&finish_end) { b } else { b.min(lead + stations.len() - 1) };
             // With stations placed only where they're needed, a quarter of the way either side as well.
             let looks: &[f64] = if placed_by_length.is_some() { &[0.5, 0.25, 0.75] } else { &[0.5] };
-            for (j, look) in (first..last).flat_map(|j| looks.iter().map(move |x| (j, *x))) {
-                let v = if look == 0.5 { (params[j] + params[j + 1]) / 2.0 } else { params[j] + (params[j + 1] - params[j]) * look };
-                // Past an end, only as far as a corner usually reaches: where it meets the other further out, that's
-                // checked once it's known.
-                if (j < lead && params[lead] - v > PAST_CHECKED * size) || (j >= lead + stations.len() - 1 && v - params[lead + stations.len() - 1] > PAST_CHECKED * size) {
-                    continue;
-                }
+            let at = |(j, look): (usize, f64)| if look == 0.5 { (params[j] + params[j + 1]) / 2.0 } else { params[j] + (params[j + 1] - params[j]) * look };
+            // Past an end, only as far as a corner usually reaches: where it meets the other further out, that's
+            // checked once it's known.
+            let too_far = |j: usize, v: f64| (j < lead && params[lead] - v > PAST_CHECKED * size) || (j >= lead + stations.len() - 1 && v - params[lead + stations.len() - 1] > PAST_CHECKED * size);
+            let places: Vec<(usize, f64)> = (first..last).flat_map(|j| looks.iter().map(move |x| (j, at((j, *x))))).filter(|(j, v)| !too_far(*j, *v)).collect();
+            let off_at = |&(j, v): &(usize, f64)| -> f64 {
                 let (pa, pb) = (patch.eval(0.0, v), patch.eval(1.0, v));
                 // By a joint it can be on the next element's face, whose surface may not be this one's.
                 let solver = if j < lead {
@@ -3969,7 +3968,12 @@ fn fit_chain(
                         None => solver.holding(list, q).surface.sdf(q).abs(),
                     }
                 };
-                let here = off(0, pa, &solver.lefts).max(off(1, pb, &solver.rights));
+                off(0, pa, &solver.lefts).max(off(1, pb, &solver.rights))
+            };
+            // Each takes a search on every free-form face beside it, and goes by none of the others.
+            let slow = places.len() >= 16 && els.iter().any(|e| [e.left, e.right].iter().any(|f| matches!(body.faces[*f].surface, Surface::Free { .. })));
+            let found: Vec<f64> = if slow { crate::par::map(&places, off_at, |_| {}) } else { places.iter().map(off_at).collect() };
+            for (&(j, _), here) in places.iter().zip(found) {
                 if here > FIT {
                     off_on[if j < lead { 0 } else { owner.get(j - lead).copied().unwrap_or(els.len() - 1) }] = true;
                     off_between.push(j.saturating_sub(lead).min(owner.len() - 1));

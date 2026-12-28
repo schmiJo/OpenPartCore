@@ -73,6 +73,11 @@ pub fn watched<T>(flag: Option<&Flag>, work: impl FnOnce() -> T) -> Result<T, Br
     })
 }
 
+/// The flag this thread's work is watched with, for handing it on to work on other threads, in `watched` there.
+pub fn flag_here() -> Option<Flag> {
+    FLAG.with(|f| f.borrow().clone())
+}
+
 /// Does work that can be broken off at any point inside, as nothing outside it sees any of it until it's done.
 pub fn allowed<T>(work: impl FnOnce() -> T) -> T {
     if WATCHING.load(Ordering::Relaxed) == 0 {

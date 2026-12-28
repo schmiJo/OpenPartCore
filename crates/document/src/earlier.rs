@@ -85,6 +85,12 @@ impl Document {
         }
     }
 
+    /// The result a step had for this key, if it's still kept.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn had_earlier(&self, id: FeatureId, key: u64) -> Option<&Cached> {
+        self.earlier.iter().find(|e| e.is_of(id) && e.built.key == key).map(|e| &e.built)
+    }
+
     /// The result a step had for this key, if it's still kept. It's the step's own again, and the one it had is put away.
     pub(crate) fn bring_back(&mut self, id: FeatureId, key: u64) -> Option<Cached> {
         let at = self.earlier.iter().position(|e| e.is_of(id) && e.built.key == key)?;

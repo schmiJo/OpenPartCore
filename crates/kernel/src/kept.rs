@@ -10,6 +10,9 @@ use std::sync::{Mutex, MutexGuard};
 /// In parts, so that threads seldom wait for each other.
 const PARTS: usize = 16;
 
+/// How many times as much the two largest stores hold in a program of its own as in a browser, which has less memory to give.
+pub(crate) const ROOM: usize = if cfg!(target_arch = "wasm32") { 1 } else { 2 };
+
 /// Each part has a newer half and an older one. Once the newer is full it takes the older one's place, which is let go.
 /// What's asked for again is put in the newer half again, so what stays is what was used last.
 pub(crate) struct Kept<K, V> {

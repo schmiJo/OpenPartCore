@@ -12,6 +12,11 @@ pub fn set_clock(now_ms: fn() -> f64) {
     CLOCK.with(|c| c.set(Some(now_ms)));
 }
 
+/// Whether this thread has something of its own to tell the time by, which may not do so on another.
+pub fn is_given() -> bool {
+    CLOCK.with(|c| c.get()).is_some()
+}
+
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn own_clock() -> Option<f64> {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
