@@ -551,7 +551,7 @@ const HOLE_NAMES: [&str; 5] = ["M6 counterbored", "M6 countersunk", "M8 clearanc
 fn hole_plate(doc: &mut Document, variant: usize) {
     let s = doc.with(Op::sketch(xy(), vec![Region::new(Shape::centered("width", "depth"))]));
     let e = doc.with(Op::extrude(s, 0.0, "thick", Mode::Add));
-    let corner = |x: &str, y: &str| -> Point2 { [x.into(), y.into()] };
+    let corner = |x: &str, y: &str| HolePlace::At([x.into(), y.into()]);
     let points = vec![corner("-across / 2", "-along / 2"), corner("across / 2", "-along / 2"), corner("across / 2", "along / 2"), corner("-across / 2", "along / 2")];
     let (style, size, tapped, end) = match variant {
         0 => (HoleStyle::Counterbore, "M6", false, HoleEnd::ThroughAll),

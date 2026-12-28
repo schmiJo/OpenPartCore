@@ -77,12 +77,84 @@ pub enum HoleAt {
     /// none listed, every point entity in it. The holes go in against the sketch's normal. Holes are numbered by their
     /// point's entity id when it takes every point, and otherwise by their place in the list, but for what `HoleNumbers` says.
     Sketch { sketch: FeatureId, points: Vec<Ref> },
-    /// Points on a plane, in its coordinates. The holes go in against its normal: into the part, for a face's plane.
-    /// They're numbered by their place in the list.
-    Plane { plane: PlaneRef, points: Vec<Point2> },
+    /// Places on a plane. The holes go in against its normal: into the part, for a face's plane. They're numbered by
+    /// their place in the list.
+    Plane { plane: PlaneRef, points: Vec<HolePlace> },
     /// Places on a cylinder's face, each how far along its axis and how many degrees round it: see `on_cylinder`. The
     /// holes go in square to the face, into the part. They're numbered by their place in the list.
     Cylinder { face: FaceKey, points: Vec<Point2> },
+}
+
+/// A place on a plane for a hole to go at.
+#[derive(Clone, PartialEq)]
+pub enum HolePlace {
+    /// By the plane's coordinates.
+    At(Point2),
+    /// Where the axis of a round face, edge or sketch curve meets the plane, which it has to be square to. The hole stays in
+    /// the middle of it when it moves or grows.
+    Middle(LineRef),
+}
+
+/// One by coordinates shows as only those, as it did before there was another way, since what's built goes by this text.
+impl std::fmt::Debug for HolePlace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HolePlace::At(p) => p.fmt(f),
+            HolePlace::Middle(line) => f.debug_tuple("Middle").field(line).finish(),
+        }
+    }
+}
+
+impl From<Point2> for HolePlace {
+    fn from(p: Point2) -> HolePlace {
+        HolePlace::At(p)
+    }
+}
+
+/// How far from square to the plane an axis can be, as a sine: more than rounding makes it, and nothing anyone means.
+const SQUARE: f64 = 1e-6;
+
+impl HolePlace {
+    pub(super) fn exprs(&self) -> &[Expr] {
+        match self {
+            HolePlace::At(p) => p,
+            // The document counts the line's own.
+            HolePlace::Middle(_) => &[],
+        }
+    }
+
+    /// In the plane's coordinates.
+    fn on(&self, frame: &Frame, look: &Looker, env: &Env, number: u32) -> Result<[f64; 2]> {
+        let line = match self {
+            HolePlace::At(p) => return Ok([num(&p[0], env)?, num(&p[1], env)?]),
+            HolePlace::Middle(line) => line,
+        };
+        let (point, along) = look.line(line)?;
+        if along.cross(frame.z).norm() > SQUARE {
+            let off = along.dot(frame.z).abs().min(1.0).acos().to_degrees();
+            return Err(Error::InvalidInput(format!("hole {number} goes at the middle of something round whose axis is {} degrees off square to the holes' plane: choose the flat face it stands on, or a plane square to it", up_to::short(off))));
+        }
+        let q = frame.to_local(point + along * ((frame.origin - point).dot(frame.z) / along.dot(frame.z)));
+        Ok([q.x, q.y])
+    }
+
+    pub(super) fn to_json(&self) -> Value {
+        match self {
+            HolePlace::At(p) => point2_value(p),
+            HolePlace::Middle(line) => planes::line_ref_value(line),
+        }
+    }
+
+    pub(super) fn read(v: &Value) -> Result<HolePlace> {
+        if v.as_array().is_some() {
+            return Ok(HolePlace::At(read_point2(v)?));
+        }
+        let bad = || Error::InvalidInput("a hole's place on a plane is [x, y], or the middle of something round: {\"axis_of\": \"f2:side.1\"} with a round face, {\"axis_of\": {\"between\": [\"f2:end\", \"f2:side.1\"]}} with a round edge, or {\"sketch\": 4, \"line\": 9} with a sketch's circle or arc".into());
+        if v.get("axis_of").is_none() && v.get("sketch").is_none() {
+            return Err(bad());
+        }
+        planes::read_line_ref(v).map(HolePlace::Middle)
+    }
 }
 
 /// The numbers that holes keep once their list has been changed. Empty for a list as it was first given, whose holes are
@@ -95,7 +167,7 @@ pub struct HoleNumbers {
     /// For points on a plane or a cylinder: a number for each point listed.
     pub by_place: Vec<u32>,
     /// The ones of those that have gone.
-    pub gone: Vec<(Point2, u32)>,
+    pub gone: Vec<(HolePlace, u32)>,
     /// Whether an edit says these itself, if only that there are none, and so doesn't take on what the feature had. Not kept.
     pub given: bool,
 }
@@ -108,6 +180,17 @@ impl PartialEq for HoleNumbers {
 
 /// Added to an entity's id where another hole has that number already.
 const PAST_IDS: u32 = 500_000;
+
+impl HoleAt {
+    /// The places listed, but for a sketch's.
+    fn places(&self) -> Vec<HolePlace> {
+        match self {
+            HoleAt::Sketch { .. } => Vec::new(),
+            HoleAt::Plane { points, .. } => points.clone(),
+            HoleAt::Cylinder { points, .. } => points.iter().cloned().map(HolePlace::At).collect(),
+        }
+    }
+}
 
 impl HoleNumbers {
     pub fn is_empty(&self) -> bool {
@@ -165,8 +248,9 @@ impl HoleNumbers {
                 }
                 Ok(HoleNumbers { by_point, ..HoleNumbers::default() }.plainly(new.0))
             }
-            (HoleAt::Plane { points: from, .. }, HoleAt::Plane { points: to, .. }) | (HoleAt::Cylinder { points: from, .. }, HoleAt::Cylinder { points: to, .. }) => {
-                let mut left: Vec<Option<(&Point2, u32)>> = from.iter().enumerate().map(|(k, p)| Ok(Some((p, old.1.at_place(k)?)))).collect::<Result<_>>()?;
+            (HoleAt::Plane { .. }, HoleAt::Plane { .. }) | (HoleAt::Cylinder { .. }, HoleAt::Cylinder { .. }) => {
+                let (from, to) = (old.0.places(), new.0.places());
+                let mut left: Vec<Option<(&HolePlace, u32)>> = from.iter().enumerate().map(|(k, p)| Ok(Some((p, old.1.at_place(k)?)))).collect::<Result<_>>()?;
                 let mut gone = old.1.gone.clone();
                 // Those that are where one was, then as many again in their order, if none came or went: those have been moved.
                 let mut found: Vec<Option<u32>> = to.iter().map(|p| left.iter_mut().find(|l| l.is_some_and(|l| l.0 == p)).and_then(Option::take).map(|l| l.1)).collect();
@@ -177,7 +261,7 @@ impl HoleNumbers {
                 let mut next = found.iter().flatten().copied().chain(left.iter().flatten().map(|l| l.1)).chain(gone.iter().map(|g| g.1)).map(|n| n + 1).max().unwrap_or(0);
                 let by_place: Vec<u32> = found
                     .into_iter()
-                    .zip(to)
+                    .zip(&to)
                     .map(|(f, p)| {
                         f.or_else(|| gone.iter().position(|g| g.0 == *p).map(|i| gone.remove(i).1)).unwrap_or_else(|| {
                             next += 1;
@@ -213,7 +297,7 @@ impl HoleNumbers {
     fn fit(&self, at: &HoleAt) -> Result<()> {
         let (list, points) = match at {
             HoleAt::Sketch { .. } => (!self.by_place.is_empty() || !self.gone.is_empty(), 0),
-            HoleAt::Plane { points, .. } | HoleAt::Cylinder { points, .. } => (!self.by_point.is_empty(), points.len()),
+            HoleAt::Plane { .. } | HoleAt::Cylinder { .. } => (!self.by_point.is_empty(), at.places().len()),
         };
         if list {
             return Err(Error::InvalidInput("a hole's \"numbers\" are a list for points on a plane or a cylinder, and go by the points' names for a sketch's".into()));
@@ -237,7 +321,7 @@ impl HoleNumbers {
             out.push(("numbers", Value::Arr(self.by_place.iter().map(|n| Value::Num(*n as f64)).collect())));
         }
         if !self.gone.is_empty() {
-            out.push(("gone", Value::Arr(self.gone.iter().map(|(p, n)| Value::obj(vec![("at", point2_value(p)), ("number", Value::Num(*n as f64))])).collect())));
+            out.push(("gone", Value::Arr(self.gone.iter().map(|(p, n)| Value::obj(vec![("at", p.to_json()), ("number", Value::Num(*n as f64))])).collect())));
         }
         out
     }
@@ -253,7 +337,7 @@ impl HoleNumbers {
             Some(_) => return Err(bad()),
         }
         if let Some(list) = v.get("gone").filter(|g| **g != Value::Null) {
-            let one = |g: &Value| Ok((read_point2(g.get("at").ok_or_else(bad)?)?, number(g.get("number").ok_or_else(bad)?)?));
+            let one = |g: &Value| Ok((HolePlace::read(g.get("at").ok_or_else(bad)?)?, number(g.get("number").ok_or_else(bad)?)?));
             out.gone = list.as_array().ok_or_else(bad)?.iter().map(one).collect::<Result<_>>()?;
         }
         let mut all: Vec<u32> = out.by_point.iter().map(|p| p.1).chain(out.by_place.iter().copied()).chain(out.gone.iter().map(|g| g.1)).collect();
@@ -885,7 +969,7 @@ pub(super) fn drill(
                 return Err(Error::InvalidInput("holes on a plane need points to go at".into()));
             }
             let frame = look.plane(plane)?;
-            let list = points.iter().enumerate().map(|(k, p)| Ok((numbers.at_place(k)?, [num(&p[0], env)?, num(&p[1], env)?]))).collect::<Result<_>>()?;
+            let list = points.iter().enumerate().map(|(k, p)| numbers.at_place(k).and_then(|n| Ok((n, p.on(&frame, look, env, n)?)))).collect::<Result<_>>()?;
             flat(&frame, list)
         }
         HoleAt::Cylinder { face, points } => {

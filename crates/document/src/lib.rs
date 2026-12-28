@@ -90,7 +90,7 @@ pub use faults::SketchFault;
 use faults::{note_faults, noted, unsolved};
 pub use file_text::FileText;
 pub use rib::RibDirection;
-pub use hole::{on_cylinder, Fit, HoleAt, HoleCallout, HoleEnd, HoleFace, HoleNumbers, HoleSize, HoleSpec, HoleStyle, Tapped, ThreadCallout};
+pub use hole::{on_cylinder, Fit, HoleAt, HoleCallout, HoleEnd, HoleFace, HoleNumbers, HolePlace, HoleSize, HoleSpec, HoleStyle, Tapped, ThreadCallout};
 pub use planes::{default_x, line_ref_value, plane_ref_value, point_ref_value, read_line_ref, read_plane_ref, read_point_ref, AlongEdge, LineRef, PlaneDef, PlaneRef, PointRef, TangentAt};
 use planes::{Geo, Looker};
 pub use hole_tables::hole_sizes;
@@ -1637,8 +1637,9 @@ impl Op {
             | Op::Extrude { end: ExtrudeEnd::UpToPlane(plane), .. } => vec![Geo::Plane(plane)],
             Op::Hole { at, end, .. } => {
                 let mut out = Vec::new();
-                if let HoleAt::Plane { plane, .. } = at {
+                if let HoleAt::Plane { plane, points } = at {
                     out.push(Geo::Plane(plane));
+                    out.extend(points.iter().filter_map(|p| if let HolePlace::Middle(line) = p { Some(Geo::Line(line)) } else { None }));
                 }
                 if let HoleEnd::UpTo(ExtrudeEnd::UpToPlane(plane)) = end {
                     out.push(Geo::Plane(plane));
@@ -1894,8 +1895,10 @@ impl Op {
             Op::Rib { thickness, .. } => out.push(thickness),
             Op::Gear { spec, .. } => spec.exprs(&mut out),
             Op::Hole { at, spec, end, .. } => {
-                if let HoleAt::Plane { points, .. } | HoleAt::Cylinder { points, .. } = at {
-                    out.extend(points.iter().flatten());
+                match at {
+                    HoleAt::Plane { points, .. } => out.extend(points.iter().flat_map(HolePlace::exprs)),
+                    HoleAt::Cylinder { points, .. } => out.extend(points.iter().flatten()),
+                    HoleAt::Sketch { .. } => {}
                 }
                 spec.exprs(&mut out);
                 if let HoleEnd::Blind(depth) = end {
@@ -7690,7 +7693,7 @@ pub fn op_value(op: &Op) -> Value {
                 }
                 HoleAt::Plane { plane, points } => {
                     items.push(("plane", plane_ref_value(plane)));
-                    items.push(("points", Value::Arr(points.iter().map(point2_value).collect())));
+                    items.push(("points", Value::Arr(points.iter().map(HolePlace::to_json).collect())));
                 }
                 HoleAt::Cylinder { face, points } => {
                     items.push(("face", Value::str(face.text())));
@@ -8379,7 +8382,7 @@ fn read_plain_op(v: &Value, extra: &[&str], asked: bool) -> Result<Op> {
                         })
                         .collect::<Result<_>>()?,
                 },
-                (None, Some(plane), None) => HoleAt::Plane { plane: read_plane_ref(plane)?, points: points.iter().map(read_point2).collect::<Result<_>>()? },
+                (None, Some(plane), None) => HoleAt::Plane { plane: read_plane_ref(plane)?, points: points.iter().map(HolePlace::read).collect::<Result<_>>()? },
                 (None, None, Some(face)) => HoleAt::Cylinder {
                     face: FaceKey::parse(face.as_str().ok_or_else(|| Error::InvalidInput("a hole's \"face\" is a cylinder face's name or key, like \"f2:side.3\"".into()))?)?,
                     points: points.iter().map(read_point2).collect::<Result<_>>()?,
