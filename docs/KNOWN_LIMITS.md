@@ -530,11 +530,47 @@ These move a body's surfaces, so they are exact.
 - **A face that doesn't survive goes, and the change is tried again.** A fillet smaller than the wall of a shell, a chamfer that gets used up, a hole, pocket or slot that closes moving out, and a boss that goes moving in. By then the face is redundant, as its neighbours have moved past it, so this gives the same shape as a part that never had it. It uses [delete face](#delete-face), so what that refuses is refused here too.
 - **Only if it's really redundant.** A face can give way only in part, such as a tapered chamfer whose narrow end is used up while its wide end isn't, and just deleting that would give a plausible, wrong shape. So points across every face that went have to be the full distance from the result, on the right side, or that route is abandoned for the next one. That's sampled at up to 121 points of each face.
 - **Walls that cross are settled by taking the part apart.** Moving in, a part with a pocket is its surroundings moved in, less the pocket moved out, which is an exact identity: a point is that far inside the part if and only if it's that far inside the surroundings and that far from the pocket. Moving out, a part with a boss is the part without it moved out, together with the boss moved out. Neither piece crosses itself, and a Boolean settles what they do to each other, which covers a wall opening through, two pockets joining, a hole breaking out of an edge, two bosses growing together, and a part splitting into separate solids. The faces of the result keep the names they came from.
+- **Overlapping bosses and pockets with flat faces square to each other are right or refused, since 2026-12-29.** Taking a
+  part apart moves each boss and pocket on its own. Where the floor of a pocket moves out past the mouth it has in another
+  pocket, or a boss's top moves in past its foot in another boss, that left a sheet of wall standing between two rooms, or a
+  gap open between two walls, without a word. Every wall of a part put together again is now looked at: each place on it must
+  be straight out from one of the part's faces, or by an edge, no further than where the moved faces meet. Otherwise it's
+  refused, with the place, or taken apart another way. It goes by the faces near the place, so a round hole elsewhere doesn't
+  matter. The measure doesn't use the kernel: moving every face of an upright box part in by t leaves exactly the places where
+  a cube reaching t to every side fits. What it found on random plates with two or three upright boxes added or taken off,
+  where every part that was right is the same to the last bit:
+
+  | Moved | Plates | Wrong before | Refused now | Right now | Still wrong |
+  |---|---|---|---|---|---|
+  | In, as for a closed shell | 8,000 | 573 | 572 | 1 | 0 |
+  | In, with one side open | 7,889 | 405 | 404 | 1 | 0 |
+  | Out | 8,000 | 43 | 42 | 0 | 1 |
+
+  Places are sampled, so a sheet that's only a thousandth of the walls' thickness wide could still get by.
+- **Overlapping bosses and pockets that are round or lean can still come out wrong this way, without a word.** Near such faces
+  nothing is refused yet, as a wall can rightly carry on where a round boss or pocket no longer reaches it, and there's no
+  proven measure for that. Of 1,886 random shells that built, of plates with boxes, cylinders, cones or fillets, 27 are refused
+  now: each has a wall among flat, square faces where a cube fits on both sides of it. In 31 more the same check, let loose on
+  round and leaning faces too, would refuse a wall, and whether it's right to isn't known. Of the 17 of them that were measured, 8
+  are solid 1.9 to 2.8 times the walls' thickness away from every wall. That's too far among square faces, but can be right where
+  two sides meet at a narrow angle. Cut such a part open to look, or shell it before adding the second boss or pocket.
+- **Two corners that only just move past each other can still come out wrong.** The plate moved out that's left in the table has
+  two bosses whose corners end up 0.04 mm by 0.4 mm inside each other. The result crosses itself there, and its volume counts
+  that bit twice. Whether walls cross is found by sampling them, which misses a crossing as small as that.
+- **Two bosses that hardly overlap get one wall between their rooms.** Where a round boss runs only a little into another, or
+  into a plate's side, their moved sides don't meet any more once the walls are thick enough. The walls from the notches either
+  side then run into one, all across, so there's no way through between the rooms, even where a ball as wide as the walls are
+  thick would still fit. Thinner walls lead up to the same shape: the way through narrows to nothing where the sides just touch.
+  Moving out, a bite in a part's rim closes in the same way.
 - **A shell opened at a face that a wall stands on, such as the top of a foot with an upright on it, is right since
   2026-12-28.** Before, the wall was missing a strip as high as the shell is thick along its foot, without a word. Where the
   hollow can't go up to exactly that face, it's refused now: 24 of 600 random parts, most with slivers, walls thinner than
   the shell, or an opening squeezed between a pocket and a leaning boss. All 24 came out wrong before. 2 of them build by
   the second try below.
+- **A step lower than the walls are thick, right beside such an opening, is refused since 2026-12-29,** where the faces round it
+  are flat and square to each other. The hollow goes on level with the open face under the step, so the wall behind the step's
+  outer side was only as thick as the step is high, without a word. Five of the 7,889 plates with one side open came out that
+  way. Beside round or leaning faces it still can.
 - **A refused shell with openings gets a second try, since 2026-12-28:** it's hollowed with nothing open, and then each
   opening is cut through into the hollow. That way the open face needn't move differently from one it meets smoothly, so a
   face with a rounded rim can be opened. There's no edge there for the wall to end at, so a flat lip as wide as the walls
