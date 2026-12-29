@@ -209,3 +209,38 @@ fn an_edge_it_runs_into() {
     assert!(with(r#","overflow":"both""#).err().unwrap().to_string().contains("keep"));
     assert!(with(r#","overflow":"keep","rho":0.5"#).err().unwrap().to_string().contains("together"));
 }
+
+/// Asked for every edge, a blend leaves out the ones where two faces are tangent all along, and makes just what it does with
+/// the others picked by hand. A smooth edge that's picked is still refused, and so is a part that has no others.
+#[test]
+fn every_edge_leaves_out_the_smooth_ones() {
+    let with = |last: &str| {
+        let text = format!(
+            r#"{{"format":"coreshape-document","version":1,"next_id":9,"features":[
+            {{"id":1,"name":"A","type":"sketch","plane":{{"origin":[0,0,0],"z":[0,0,1],"x":[1,0,0]}},"regions":[{{"outer":{{"type":"circle","r":20}}}}]}},
+            {{"id":2,"name":"B","type":"sketch","plane":{{"origin":[0,0,50],"z":[0,0,1],"x":[1,0,0]}},"regions":[{{"outer":{{"type":"ellipse","rx":30,"ry":15}}}}]}},
+            {{"id":3,"name":"Loft","type":"loft","sections":[1,2],"mode":"new_body"}},
+            {{"id":4,"name":"Last",{last}}}]}}"#
+        );
+        Document::from_json(&parse(&text).unwrap()).unwrap()
+    };
+    let refused = |mut doc: Document| {
+        let out = doc.rebuild(None);
+        assert!(out.failed.is_some());
+        format!("{:?}", out.steps.last().unwrap().state)
+    };
+    let rims = r#"{"any":[{"between":["f3:start","f3:side.0"]},{"between":["f3:end","f3:side.0"]}]}"#;
+    for blend in [r#""type":"fillet","radius":2"#, r#""type":"chamfer","distance":1"#] {
+        let by_hand = built(&mut with(&format!(r#"{blend},"edges":{rims}"#)));
+        for every in [r#""all""#, r#"{"query":"all"}"#] {
+            assert_eq!(built(&mut with(&format!(r#"{blend},"edges":{every}"#))), by_hand, "{blend} {every}");
+        }
+        let why = refused(with(&format!(r#"{blend},"edges":{{"near":[25,0,25],"tolerance":1}}"#)));
+        assert!(why.contains("smooth"), "{why}");
+    }
+    let ball = r#"{"format":"coreshape-document","version":1,"next_id":4,"features":[
+        {"id":1,"name":"Ball","type":"solid","shape":"sphere","radius":10,"mode":"new_body"},
+        {"id":2,"name":"Fillet","type":"fillet","edges":"all","radius":1}]}"#;
+    let why = refused(Document::from_json(&parse(ball).unwrap()).unwrap());
+    assert!(why.contains("every edge here is smooth"), "{why}");
+}

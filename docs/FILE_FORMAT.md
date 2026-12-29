@@ -488,7 +488,7 @@ Repeats make copies, each of which counts as its own region:
 
 | Form | Meaning |
 |---|---|
-| `"all"` | Every edge |
+| `"all"` | Every edge. A fillet or chamfer leaves out those that are smooth all along, such as a loft's seams, and is refused if there's no other |
 | `{"between": ["f2:end", "f2:side.0"]}` | Edges between two named faces, or faces two keys pick |
 | `{"between": [a, b], "ends": [c]}` | Where faces `a` and `b` meet more than once: the place whose ends touch `c` |
 | `{"between": [a, b], "nth": 1}` | Where nothing at the ends tells them apart: place 1 by where it is, as for `~1` above |

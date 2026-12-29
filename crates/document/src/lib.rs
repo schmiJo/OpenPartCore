@@ -5489,7 +5489,7 @@ impl Document {
             }
             Op::Fillet { edges, radius, propagate } => {
                 let everything = whole().ok_or_else(|| Error::InvalidInput("a fillet needs a body to work on".into()))?;
-                let picked = self.picked_edges(edges, feature, &everything, all, env)?;
+                let picked = self.blended_edges(edges, feature, &everything, all, env)?;
                 let scope = &reached(feature, scope, all, &picked, |b| b.edges.len());
                 let options = BlendOptions { propagate: *propagate };
                 let r = num(radius, env)?;
@@ -5509,7 +5509,7 @@ impl Document {
             }
             Op::FilletOverflow { edges, radius, overflow, propagate } => {
                 let everything = whole().ok_or_else(|| Error::InvalidInput("a fillet needs a body to work on".into()))?;
-                let picked = self.picked_edges(edges, feature, &everything, all, env)?;
+                let picked = self.blended_edges(edges, feature, &everything, all, env)?;
                 let scope = &reached(feature, scope, all, &picked, |b| b.edges.len());
                 let r = num(radius, env)?;
                 let lists = by_body(all, scope, &picked, |b| b.edges.len());
@@ -5528,7 +5528,7 @@ impl Document {
             }
             Op::FilletWidth { edges, width, propagate } => {
                 let everything = whole().ok_or_else(|| Error::InvalidInput("a fillet needs a body to work on".into()))?;
-                let picked = self.picked_edges(edges, feature, &everything, all, env)?;
+                let picked = self.blended_edges(edges, feature, &everything, all, env)?;
                 let scope = &reached(feature, scope, all, &picked, |b| b.edges.len());
                 let w = num(width, env)?;
                 let lists = by_body(all, scope, &picked, |b| b.edges.len());
@@ -5545,7 +5545,7 @@ impl Document {
             }
             Op::FilletPart { edges, radius, from, to, start } => {
                 let everything = whole().ok_or_else(|| Error::InvalidInput("a fillet needs a body to work on".into()))?;
-                let picked = self.picked_edges(edges, feature, &everything, all, env)?;
+                let picked = self.blended_edges(edges, feature, &everything, all, env)?;
                 let scope = &reached(feature, scope, all, &picked, |b| b.edges.len());
                 let part = coreshape::Part { from: from.at(env)?, to: to.at(env)?, start: start.as_ref().map(at_point).transpose()? };
                 let r = num(radius, env)?;
@@ -5566,7 +5566,7 @@ impl Document {
                 let everything = whole().ok_or_else(|| Error::InvalidInput("a fillet needs a body to work on".into()))?;
                 // Each body's edges from each set, with the set's radius.
                 let mut for_body: Vec<(usize, Vec<(Vec<usize>, coreshape::Radius)>)> = Vec::new();
-                let picks = sets.iter().map(|set| self.picked_edges(&set.edges, feature, &everything, all, env)).collect::<Result<Vec<_>>>()?;
+                let picks = sets.iter().map(|set| self.blended_edges(&set.edges, feature, &everything, all, env)).collect::<Result<Vec<_>>>()?;
                 let scope = &reached(feature, scope, all, &picks.concat(), |b| b.edges.len());
                 for (set, picked) in sets.iter().zip(picks) {
                     if picked.is_empty() {
@@ -5604,7 +5604,7 @@ impl Document {
             }
             Op::Chamfer { edges, distance, propagate } => {
                 let everything = whole().ok_or_else(|| Error::InvalidInput("a chamfer needs a body to work on".into()))?;
-                let picked = self.picked_edges(edges, feature, &everything, all, env)?;
+                let picked = self.blended_edges(edges, feature, &everything, all, env)?;
                 let scope = &reached(feature, scope, all, &picked, |b| b.edges.len());
                 let options = BlendOptions { propagate: *propagate };
                 let d = num(distance, env)?;
@@ -5624,7 +5624,7 @@ impl Document {
             Op::ChamferTwo { edges, flipped, propagate, .. } | Op::FilletShaped { edges, flipped, propagate, .. } | Op::FilletCurved { edges, flipped, propagate, .. } => {
                 let what = if let Op::ChamferTwo { .. } = feature.op.plain() { "chamfer" } else { "fillet" };
                 let everything = whole().ok_or_else(|| Error::InvalidInput(format!("a {what} needs a body to work on")))?;
-                let picked = self.picked_edges(edges, feature, &everything, all, env)?;
+                let picked = self.blended_edges(edges, feature, &everything, all, env)?;
                 let scope = &reached(feature, scope, all, &picked, |b| b.edges.len());
                 let options = BlendOptions { propagate: *propagate };
                 let lists = by_body(all, scope, &picked, |b| b.edges.len());
@@ -5632,7 +5632,7 @@ impl Document {
                     return Err(Error::InvalidInput(format!("this {what}'s edges aren't on a body it works on")));
                 }
                 let turned = match flipped {
-                    Some(edges) => self.picked_edges(edges, feature, &everything, all, env)?,
+                    Some(edges) => self.blended_edges(edges, feature, &everything, all, env)?,
                     None => Vec::new(),
                 };
                 let mut turned = by_body(all, scope, &turned, |b| b.edges.len());

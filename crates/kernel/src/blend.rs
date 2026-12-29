@@ -889,6 +889,22 @@ pub fn edge_is_convex(body: &Body, uses: &[Vec<(usize, usize, usize, bool)>], e:
     Some(nb.cross(along).dot(na) < 0.0)
 }
 
+/// Whether an edge's two faces are tangent all along it, as at the seam of a smooth loft, so that there's no corner for a
+/// blend to go on. One that's smooth in some places only isn't, and nor is one with a single face. `uses` is the body's
+/// `edge_uses`.
+pub fn edge_is_smooth(body: &Body, uses: &[Vec<(usize, usize, usize, bool)>], e: usize) -> bool {
+    let [a, b] = uses[e].as_slice() else {
+        return false;
+    };
+    let edge = &body.edges[e];
+    // Not right at the ends, where a face can come to a point. As fine as what the blends themselves refuse, so that this
+    // takes in no edge that one could go on.
+    (0..9).all(|i| {
+        let p = edge.curve.eval(edge.t0 + (edge.t1 - edge.t0) * (i as f64 + 0.5) / 9.0);
+        body.faces[a.0].outward_normal(p).dist(body.faces[b.0].outward_normal(p)) < 1e-6
+    })
+}
+
 /// At each vertex where three selected edges meet that aren't all convex or all concave, the one that's different. The same
 /// goes for one too short to be a wall for the others, as on a thin plate: rounded first, the others run around it.
 /// Whether the ball touching the three faces round a corner where `edges` meet keeps clear of the faces at the other end of

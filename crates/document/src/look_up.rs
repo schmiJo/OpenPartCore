@@ -8,7 +8,7 @@
 
 use super::*;
 use crate::measure::{shown_areas, Facets};
-use crate::query::{edge_query_value, face_query_value, Needs};
+use crate::query::{edge_query_value, face_query_value, EdgeQuery, Needs};
 use coreshape::blend::{edge_is_convex, propagate_tangents};
 use std::cell::{OnceCell, RefCell};
 
@@ -829,6 +829,26 @@ impl Document {
         self.finder(whole, all, env, Some(self.sight(feature, all, env, false))).select(select)
     }
 
+    /// The edges a fillet or chamfer goes on. Asked for every edge, it leaves out those that are smooth all along, where
+    /// there's no corner to blend. One that's picked in any other way stays, for the blend to say so.
+    pub(crate) fn blended_edges(&self, select: &EdgeSelect, feature: &Feature, whole: &Body, all: &[Held], env: &Env) -> Result<Vec<usize>> {
+        let picked = self.picked_edges(select, feature, whole, all, env)?;
+        let every = match select {
+            EdgeSelect::All => true,
+            EdgeSelect::Query(ask) => matches!(ask.query, EdgeQuery::Select(EdgeSelect::All)),
+            _ => false,
+        };
+        if !every {
+            return Ok(picked);
+        }
+        let uses = whole.edge_uses();
+        let left: Vec<usize> = picked.into_iter().filter(|&e| !coreshape::edge_is_smooth(whole, &uses, e)).collect();
+        if left.is_empty() {
+            return Err(Error::InvalidInput("every edge here is smooth, with its two faces tangent along it, so there's nothing to blend".into()));
+        }
+        Ok(left)
+    }
+
     /// The same among the edges of one body.
     pub(crate) fn picked_edges_on(&self, select: &EdgeSelect, body: BodyId, whole: &Body, all: &[Held], env: &Env) -> Result<Vec<usize>> {
         if !select.is_asking() {
@@ -899,7 +919,7 @@ impl Document {
         let op = Op::ChamferTwo { edges: edges.clone(), distance: 1.0.into(), second: 1.0.into(), flip, flipped: flipped.cloned(), propagate };
         let as_chamfer = Feature { id, name: String::new(), suppressed: false, scope, app: None, op };
         let uses = whole.edge_uses();
-        let picks_of = |select: &EdgeSelect| -> Result<Vec<usize>> { Ok(self.picked_edges(select, &as_chamfer, &whole, &all, &env)?.into_iter().filter(|e| uses[*e].len() == 2).collect()) };
+        let picks_of = |select: &EdgeSelect| -> Result<Vec<usize>> { Ok(self.blended_edges(select, &as_chamfer, &whole, &all, &env)?.into_iter().filter(|e| uses[*e].len() == 2).collect()) };
         let picked = picks_of(edges)?;
         let turned = flipped.map(picks_of).transpose()?.unwrap_or_default();
         let firsts = coreshape::first_faces(&whole, &picked, &turned)?;
