@@ -652,6 +652,12 @@ impl<'a> Solver<'a> {
         let reach = 4.0 * self.kind.size();
         let mut within: Vec<(usize, f64)> = Vec::with_capacity(list.len());
         for &f in list {
+            // Most of those are ruled out by the box round them, without looking for a foot.
+            if let Surface::Free { frame, patch } = &faces[f].surface {
+                if patch.is_beyond(frame.to_local(p), reach) {
+                    continue;
+                }
+            }
             if faces[f].surface.foot_within(p) {
                 let off = faces[f].surface.sdf(p).abs();
                 if off <= reach {

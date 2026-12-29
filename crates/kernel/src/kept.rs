@@ -65,6 +65,51 @@ impl<K: Copy + Eq + Hash, V: Copy> Halves<K, V> {
     }
 }
 
+/// The most places a [`Recent`] makes.
+pub(crate) const RECENT_AT_MOST: usize = 1 << 14;
+
+/// One thread's own answers about points near a curve or a surface, which it can look at without waiting for another. Each
+/// is in the one place its curve's or surface's number and its point come to, where it stays until another takes it.
+pub(crate) struct Recent<const N: usize, V> {
+    places: Vec<Option<(u64, [u64; N], V)>>,
+    /// How many were put in since there were last made more places.
+    put: usize,
+}
+
+impl<const N: usize, V: Copy> Recent<N, V> {
+    /// How many places there are to begin with. Most threads only ask a little.
+    const FEW: usize = 64;
+
+    pub const fn new() -> Recent<N, V> {
+        Recent { places: Vec::new(), put: 0 }
+    }
+
+    fn place(&self, id: u64, at: [u64; N]) -> usize {
+        let mixed = at.iter().fold(id, |h, x| (h.rotate_left(23) ^ x).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        (mixed ^ mixed >> 32) as usize & self.places.len().wrapping_sub(1)
+    }
+
+    pub fn get(&self, id: u64, at: [u64; N]) -> Option<V> {
+        let (i, p, found) = self.places.get(self.place(id, at))?.as_ref()?;
+        (*i == id && *p == at).then_some(*found)
+    }
+
+    pub fn put(&mut self, id: u64, at: [u64; N], found: V) {
+        if self.places.is_empty() || self.put > self.places.len() && self.places.len() < RECENT_AT_MOST {
+            let more = (self.places.len() * 4).clamp(Self::FEW, RECENT_AT_MOST);
+            let old = std::mem::replace(&mut self.places, vec![None; more]);
+            self.put = 0;
+            for x in old.into_iter().flatten() {
+                let k = self.place(x.0, x.1);
+                self.places[k] = Some(x);
+            }
+        }
+        self.put += 1;
+        let k = self.place(id, at);
+        self.places[k] = Some((id, at, found));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

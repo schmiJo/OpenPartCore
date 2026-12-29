@@ -205,6 +205,10 @@ impl Vec3 {
     pub fn normalized(self) -> Vec3 {
         self / self.norm()
     }
+    /// The square of `dist`, whose root is `dist` to the last bit.
+    pub(crate) fn dist2(self, o: Vec3) -> f64 {
+        (self - o).norm2()
+    }
     pub fn dist(self, o: Vec3) -> f64 {
         (self - o).norm()
     }

@@ -16,6 +16,7 @@
 //! guarantee still holds for every point of the patch, which is where faces are.
 
 use crate::error::{Error, Result};
+use crate::kept::Recent;
 use crate::math::*;
 use crate::measuring::Measuring;
 use crate::spline::{basis_functions, box_distance, find_knot_span, Hom, Spline, MAX_DEGREE};
@@ -511,6 +512,7 @@ struct Stationary {
 type Basis = [f64; MAX_DEGREE + 1];
 
 /// Bernstein basis values of one degree.
+#[inline(always)]
 fn bernstein_values(degree: usize, s: f64) -> Basis {
     let mut b = [0.0; MAX_DEGREE + 1];
     b[0] = 1.0;
@@ -521,6 +523,7 @@ fn bernstein_values(degree: usize, s: f64) -> Basis {
 }
 
 /// One degree's Bernstein basis values, made into the next degree's.
+#[inline(always)]
 fn raise_bernstein(b: &mut Basis, degree: usize, s: f64) {
     let r = 1.0 - s;
     let mut carried = 0.0;
@@ -533,6 +536,7 @@ fn raise_bernstein(b: &mut Basis, degree: usize, s: f64) {
 }
 
 /// The first derivatives of a degree's basis, from the values of the degree below.
+#[inline(always)]
 fn first_from(degree: usize, l: &Basis) -> Basis {
     let mut d = [0.0; MAX_DEGREE + 1];
     let n = degree as f64;
@@ -544,8 +548,26 @@ fn first_from(degree: usize, l: &Basis) -> Basis {
     d
 }
 
+/// Calls one of the functions below for a degree. Those that nearly every surface has are told apart here, so that the compiler
+/// knows how many steps each takes, which makes them far quicker. The steps are the same, and so are the numbers.
+macro_rules! by_degree {
+    ($of:ident($degree:expr, $s:expr)) => {
+        match $degree {
+            1 => $of(1, $s),
+            2 => $of(2, $s),
+            3 => $of(3, $s),
+            degree => $of(degree, $s),
+        }
+    };
+}
+
 /// Bernstein basis values and their first derivatives.
 fn bernstein_first(degree: usize, s: f64) -> (Basis, Basis) {
+    by_degree!(first_of(degree, s))
+}
+
+#[inline(always)]
+fn first_of(degree: usize, s: f64) -> (Basis, Basis) {
     let mut b = bernstein_values(degree - 1, s);
     let d = first_from(degree, &b);
     raise_bernstein(&mut b, degree, s);
@@ -554,9 +576,14 @@ fn bernstein_first(degree: usize, s: f64) -> (Basis, Basis) {
 
 /// Bernstein basis values and their first two derivatives.
 fn bernstein(degree: usize, s: f64) -> (Basis, Basis, Basis) {
+    by_degree!(second_of(degree, s))
+}
+
+#[inline(always)]
+fn second_of(degree: usize, s: f64) -> (Basis, Basis, Basis) {
     let mut d2 = [0.0; MAX_DEGREE + 1];
     if degree < 2 {
-        let (b, d1) = bernstein_first(degree, s);
+        let (b, d1) = first_of(degree, s);
         return (b, d1, d2);
     }
     let mut l = bernstein_values(degree - 2, s);
@@ -650,6 +677,26 @@ impl Leaves {
 
     fn bytes(&self) -> usize {
         size_of_val(&self.all[..]) + size_of_val(&self.groups[..]) + (self.whole[0].len() + self.whole[1].len()) * 32
+    }
+
+    /// The one whose center is nearest to a point, the first of them if several are.
+    fn nearest(&self, p: Vec3) -> Option<&Leaf> {
+        let first = self.all.first()?;
+        let mut best = (first, first.center.dist2(p), first.center.dist(p));
+        for (k, (lo, hi)) in self.groups.iter().enumerate() {
+            // Each center is in its group's box, give or take rounding.
+            if box_distance(p, *lo, *hi) > best.2 * (1.0 + 1e-9) + 1e-6 {
+                continue;
+            }
+            for leaf in &self.all[k * IN_A_GROUP..((k + 1) * IN_A_GROUP).min(self.all.len())] {
+                // No root is needed where the square is no less already.
+                let square = leaf.center.dist2(p);
+                if square < best.1 && square.sqrt() < best.2 {
+                    best = (leaf, square, square.sqrt());
+                }
+            }
+        }
+        Some(best.0)
     }
 
     /// Those that could matter, in order, a group at a time: none of a group is nearer than the box round it.
@@ -1123,54 +1170,16 @@ thread_local! {
     static LAST: ThreadCell<Option<(u64, [u64; 3], PatchFoot)>> = const { ThreadCell::new(None) };
     /// The last answer for each of a patch's sides.
     static BESIDE: [ThreadCell<Option<OnSide>>; 4] = const { [const { ThreadCell::new(None) }; 4] };
-    static FEET: RefCell<Feet> = const { RefCell::new(Feet { places: Vec::new(), put: 0 }) };
+    /// What searches have found. Building asks about the same points many times over: a step toward two surfaces asks each
+    /// for a distance and then for a normal, and a check of what was built asks about the points it was built from. They
+    /// take about 2 MB at most.
+    static FEET: RefCell<Recent<3, PatchFoot>> = const { RefCell::new(Recent::new()) };
 }
 
 /// A patch and a point, and the parameter and distance of the nearest point on one of the patch's sides.
 type OnSide = ((u64, [u64; 3]), (f64, f64));
 
-/// What searches have found, each in the one place its patch and point come to, where it stays until another takes it. A
-/// search goes by nothing but the patch and the point, so an old answer is the same as a new one, to the last bit. Building
-/// asks about the same points many times over: a step toward two surfaces asks each for a distance and then for a normal,
-/// and a check of what was built asks about the points it was built from.
-struct Feet {
-    places: Vec<Option<(u64, [u64; 3], PatchFoot)>>,
-    /// How many were put in since there were last made more places.
-    put: usize,
-}
-
-impl Feet {
-    /// How many places there are to begin with, and at most, which takes about 2 MB. Most threads only ask a little.
-    const FEW: usize = 64;
-    const MANY: usize = 1 << 14;
-
-    fn place(&self, id: u64, at: [u64; 3]) -> usize {
-        let mixed = at.iter().fold(id, |h, x| (h.rotate_left(23) ^ x).wrapping_mul(0x9e37_79b9_7f4a_7c15));
-        (mixed ^ mixed >> 32) as usize & self.places.len().wrapping_sub(1)
-    }
-
-    fn get(&self, id: u64, at: [u64; 3]) -> Option<PatchFoot> {
-        let (i, p, foot) = self.places.get(self.place(id, at))?.as_ref()?;
-        (*i == id && *p == at).then_some(*foot)
-    }
-
-    fn put(&mut self, id: u64, at: [u64; 3], foot: PatchFoot) {
-        if self.places.is_empty() || self.put > self.places.len() && self.places.len() < Feet::MANY {
-            let more = (self.places.len() * 4).clamp(Feet::FEW, Feet::MANY);
-            let old = std::mem::replace(&mut self.places, vec![None; more]);
-            self.put = 0;
-            for x in old.into_iter().flatten() {
-                let k = self.place(x.0, x.1);
-                self.places[k] = Some(x);
-            }
-        }
-        self.put += 1;
-        let k = self.place(id, at);
-        self.places[k] = Some((id, at, foot));
-    }
-}
-
-/// What searches have found, for all threads and for longer than `Feet` has room for: a change to a large part asks about
+/// What searches have found, for all threads and for longer than `FEET` has room for: a change to a large part asks about
 /// more points than that, and about most of them again in the next step. They take 60 MB at
 /// most, and half of that in a browser.
 static FOUND: crate::kept::Kept<(u64, [u64; 3]), PatchFoot> = crate::kept::Kept::new(crate::kept::ROOM * 16 * 7_168);
@@ -1956,6 +1965,11 @@ impl Patch {
         PatchFoot { at, distance: p.dist(at), ..foot }
     }
 
+    /// Whether the whole patch is further than `reach` from a point, going by nothing but the box round it. No means it may be.
+    pub(crate) fn is_beyond(&self, p: Vec3, reach: f64) -> bool {
+        box_distance(p, self.lo, self.hi) > reach * (1.0 + 1e-9) + TOL
+    }
+
     /// Whether a foot is on the patch itself, with the point straight off it, and not off to one side past its boundary. Where
     /// two pieces of a fitted patch meet at an angle of a few millionths, a point straight off that line isn't quite straight
     /// off either piece, but it isn't past anything either.
@@ -2139,7 +2153,7 @@ impl Patch {
             // A close first answer rules most of the patch out straight away: the nearest cell's nearest leaf, by
             // its center, and Newton from there.
             if let Some((cell, _)) = first {
-                if let Some(leaf) = cell.leaves().iter().min_by(|a, b| a.center.dist(p).total_cmp(&b.center.dist(p))) {
+                if let Some(leaf) = cell.leaves().nearest(p) {
                     let (s, t) = ((leaf.s.0 + leaf.s.1) / 2.0, (leaf.t.0 + leaf.t.1) / 2.0);
                     consider_at(cell, leaf.middle, s, t, p, &mut best);
                     if let Some((s, t)) = cell.newton(s, t, p) {
@@ -3495,6 +3509,30 @@ mod tests {
         }
     }
 
+    /// The nearest leaf is the one that looking at every leaf gives, and a point said to be beyond a patch's reach is.
+    #[test]
+    fn the_nearest_leaf_is_found_without_looking_at_all_of_them() {
+        let mut rng = Rng::new(23);
+        let mut beyond = 0;
+        for p in [wavy(), wavy_rational()] {
+            for k in 0..2000 {
+                let q = v3(rng.range(-30.0, 70.0), rng.range(-30.0, 70.0), rng.range(-40.0, 40.0));
+                // Some of them right on a center, where several boxes touch.
+                let q = if k % 4 == 0 { p.cells[k % p.cells.len()].leaves()[k % 7].center } else { q };
+                for cell in &p.cells {
+                    let leaves = cell.leaves();
+                    let plainly = leaves.iter().min_by(|a, b| a.center.dist(q).total_cmp(&b.center.dist(q)));
+                    assert!(std::ptr::eq(plainly.unwrap(), leaves.nearest(q).unwrap()));
+                }
+                if p.is_beyond(q, 8.0) {
+                    beyond += 1;
+                    assert!(p.foot(q).distance > 8.0);
+                }
+            }
+        }
+        assert!(beyond > 500, "{beyond}");
+    }
+
     /// What makes a search quicker can be let go of at any time, by one thread while others search, and the answers are the
     /// same to the last bit.
     #[test]
@@ -3532,7 +3570,7 @@ mod tests {
         let bits = |f: PatchFoot| [f.u, f.v, f.at.x, f.at.y, f.at.z, f.distance].map(f64::to_bits);
         let patches = [wavy(), wavy_rational(), wavy().moved_by(0.7).unwrap()];
         // More than there's room for, so that some push others out.
-        let points: Vec<Vec3> = (0..Feet::MANY / 2).map(|k| k as f64).map(|k| v3((k * 7.3) % 44.0 - 2.0, (k * 3.7) % 36.0 - 2.0, (k * 1.9) % 24.0 - 12.0)).collect();
+        let points: Vec<Vec3> = (0..crate::kept::RECENT_AT_MOST / 2).map(|k| k as f64).map(|k| v3((k * 7.3) % 44.0 - 2.0, (k * 3.7) % 36.0 - 2.0, (k * 1.9) % 24.0 - 12.0)).collect();
         let found: Vec<_> = patches.iter().flat_map(|p| points.iter().map(|&q| bits(p.foot(q)))).collect();
         let mut kept = 0;
         for (i, p) in patches.iter().enumerate() {

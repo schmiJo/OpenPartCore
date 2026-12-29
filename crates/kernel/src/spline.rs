@@ -15,7 +15,9 @@
 
 use crate::curve::CurveId;
 use crate::error::{Error, Result};
+use crate::kept::Recent;
 use crate::math::*;
+use std::cell::RefCell;
 
 /// The highest degree allowed, which keeps evaluation free of allocation.
 pub const MAX_DEGREE: usize = 16;
@@ -246,8 +248,31 @@ fn bernstein_at(g: &[f64], s: f64) -> f64 {
     work[0]
 }
 
+/// `bernstein_at` for a number of coefficients known beforehand, which takes half the time. The steps are the same, and so
+/// is the answer, to the last bit.
+fn bernstein_of<const N: usize>(g: &[f64; N], s: f64) -> f64 {
+    let mut work = *g;
+    for level in (1..N).rev() {
+        for i in 0..level {
+            work[i] += (work[i + 1] - work[i]) * s;
+        }
+    }
+    work[0]
+}
+
 /// The one root of a polynomial whose coefficients change sign once, by the Illinois method.
 fn single_root(g: &[f64]) -> f64 {
+    // Arcs and splines of degree two and three, which are nearly all there are.
+    if let Ok(g) = <&[f64; 6]>::try_from(g) {
+        return root_by(g, |s| bernstein_of(g, s));
+    }
+    if let Ok(g) = <&[f64; 9]>::try_from(g) {
+        return root_by(g, |s| bernstein_of(g, s));
+    }
+    root_by(g, |s| bernstein_at(g, s))
+}
+
+fn root_by(g: &[f64], at: impl Fn(f64) -> f64) -> f64 {
     let (mut a, mut b) = (0.0, 1.0);
     let (mut fa, mut fb) = (g[0], g[g.len() - 1]);
     if fa == 0.0 {
@@ -259,7 +284,7 @@ fn single_root(g: &[f64]) -> f64 {
     for _ in 0..64 {
         let s = (a * fb - b * fa) / (fb - fa);
         let s = if s > a && s < b { s } else { (a + b) / 2.0 };
-        let fs = bernstein_at(g, s);
+        let fs = at(s);
         if fs == 0.0 {
             return s;
         }
@@ -966,6 +991,13 @@ pub struct Foot {
     pub signed: f64,
 }
 
+thread_local! {
+    /// What searches have found. A search goes by nothing but the curve and the point, and about nine in ten ask about a
+    /// point asked about before: a step toward two surfaces wants the distance and then the normal, and an edge is boxed,
+    /// checked and integrated at the same places. They take about 1 MB at most.
+    static FEET: RefCell<Recent<2, Foot>> = const { RefCell::new(Recent::new()) };
+}
+
 /// One face's worth of curve in the XY plane, carried on along its end tangents. Its tangents all lie
 /// within 90 degrees of one direction, so the plane has two clear sides of it. See [`Spline::face_pieces`].
 #[derive(Clone, Debug)]
@@ -1020,6 +1052,16 @@ impl PlaneCurve {
 
     /// The nearest point, over the curve and both its extensions.
     pub fn foot(&self, q: Vec2) -> Foot {
+        let (id, key) = (self.spline.number(), [q.x.to_bits(), q.y.to_bits()]);
+        if let Some(found) = FEET.with(|f| f.borrow().get(id, key)) {
+            return found;
+        }
+        let foot = self.search(q);
+        FEET.with(|f| f.borrow_mut().put(id, key, foot));
+        foot
+    }
+
+    fn search(&self, q: Vec2) -> Foot {
         let (t, _) = self.spline.closest(v3(q.x, q.y, 0.0), f64::NEG_INFINITY, f64::INFINITY);
         let (p, d, _) = self.spline.derivs(t);
         let (at, tangent) = (v2(p.x, p.y), v2(d.x, d.y).normalized());
@@ -1123,6 +1165,28 @@ mod tests {
                 assert!(d >= sampled - 0.02, "{p:?}: {d} vs sampled {sampled}");
                 assert!((s.eval(t).dist(p) - d).abs() < 1e-12);
             }
+        }
+    }
+
+    /// A remembered nearest point and a polynomial taken with its length known are the same as worked out plainly, to the last bit.
+    #[test]
+    fn what_makes_a_search_quicker_changes_no_answer() {
+        let bits = |f: Foot| [f.t, f.at.x, f.at.y, f.tangent.x, f.tangent.y, f.signed].map(f64::to_bits);
+        let mut rng = Rng::new(11);
+        let curves = [PlaneCurve::new(wavy()), PlaneCurve::new(rational())];
+        let points: Vec<Vec2> = (0..3000).map(|_| v2(rng.range(-10.0, 35.0), rng.range(-15.0, 15.0))).collect();
+        for _ in 0..2 {
+            for q in &points {
+                for c in &curves {
+                    assert_eq!(bits(c.foot(*q)), bits(c.search(*q)));
+                    assert_eq!(bits(c.foot(*q)), bits(c.search(*q)));
+                }
+            }
+        }
+        for _ in 0..2000 {
+            let g: [f64; 9] = std::array::from_fn(|_| rng.range(-1.0, 1.0));
+            let s = rng.range(0.0, 1.0);
+            assert_eq!(bernstein_of(&g, s).to_bits(), bernstein_at(&g, s).to_bits());
         }
     }
 
