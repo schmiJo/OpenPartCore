@@ -9,6 +9,7 @@
 
 use crate::curve::Curve;
 use crate::math::*;
+use crate::measuring::Measuring;
 use crate::patch::{ChartPlace, Patch};
 use crate::surface::{Chart, Surface};
 use crate::topo::{Body, Coedge, Face};
@@ -86,21 +87,59 @@ fn for_each_boundary_node_on(body: &Body, c: Coedge, rule: &[(f64, f64)], on: Op
     let mut breaks = quadrature_breaks(&e.curve, e.t0, e.t1);
     let few;
     let mut rule = rule;
+    let mut short = false;
     if ROUGHLY.with(|r| r.get()) && breaks.len() > ROUGH_PIECES {
         // A fitted edge can have a thousand pieces, joined so smoothly that a few do for all of them.
         breaks = by_turning(&e.curve, &breaks);
         few = gauss_legendre(4);
         rule = &few;
-    } else if let Some((surface, chart)) = on {
-        breaks_on(&e.curve, surface, chart, &mut breaks);
+    } else {
+        short = breaks.len() > MANY_PIECES && crate::measuring::now() == Measuring::Quick && has_room(body);
+        if let Some((surface, chart)) = on {
+            breaks_on(&e.curve, surface, chart, &mut breaks);
+        }
     }
     for w in breaks.windows(2) {
         let (mid, half) = ((w[0] + w[1]) / 2.0, (w[1] - w[0]) / 2.0);
+        let rule = if short && is_nearly_straight(&e.curve, w[0], w[1]) { short_rule(rule) } else { rule };
         for &(x, weight) in rule {
             let t = mid + half * x;
             f(e.curve.eval(t), e.curve.derivative(t) * (weight * half * sign));
         }
     }
+}
+
+/// How many knots an edge's curve is stopped at, its ends counted, for `Measuring::Quick` to take fewer points on each piece.
+/// A curve fitted along a blend has hundreds, and a drawn one a few.
+const MANY_PIECES: usize = 30;
+
+/// Whether a body's volume has room for fewer points. It doesn't on a moved free-form face, where a point is comes with an
+/// error of its own that more points even out, nor on a body with nothing integrated numerically, whose volume is said to be
+/// good to rounding.
+fn has_room(body: &Body) -> bool {
+    !body.faces.iter().any(|f| matches!(&f.surface, Surface::Free { patch, .. } if patch.offset() != 0.0)) && is_numeric(body)
+}
+
+/// Whether a body has an edge that `Measuring::Quick` may take fewer points on, by its number of pieces alone.
+pub(crate) fn has_short_pieces(body: &Body) -> bool {
+    let many = |e: &crate::topo::Edge| matches!(e.curve, Curve::Spline(_)) && quadrature_breaks(&e.curve, e.t0, e.t1).len() > MANY_PIECES;
+    body.edges.iter().any(many) && has_room(body)
+}
+
+/// The rule for a short piece of an edge in many, in place of the one for a piece of any length: 8 points for 24, and 6 for
+/// the 12 that say how far off those can be.
+fn short_rule(rule: &[(f64, f64)]) -> &'static [(f64, f64)] {
+    static RULES: std::sync::OnceLock<[Vec<(f64, f64)>; 2]> = std::sync::OnceLock::new();
+    let [fine, coarse] = RULES.get_or_init(|| [gauss_legendre(8), gauss_legendre(6)]);
+    if rule.len() == 24 { fine } else { coarse }
+}
+
+/// Whether a curve goes on nearly evenly from one parameter to another: its velocity at both ends is within a tenth of that
+/// in the middle, so it turns by less than about 6 degrees either way.
+fn is_nearly_straight(curve: &Curve, t0: f64, t1: f64) -> bool {
+    let mid = curve.derivative((t0 + t1) / 2.0);
+    let near = |t: f64| (curve.derivative(t) - mid).norm2() < 0.01 * mid.norm2();
+    near(t0) && near(t1)
 }
 
 /// Those of a curve's breaks that it turns by more than about 25 degrees between.
@@ -1247,6 +1286,30 @@ mod tests {
         assert!(longest > 4 * ROUGH_PIECES, "only {longest}");
         let (rough, exact) = (rough_shell_volume(&part, 0).0, shell_volume(&part, 0));
         assert!((rough - exact).abs() < 1e-3 * exact, "{rough} against {exact}");
+    }
+
+    /// A fitted fillet's edges are in many pieces, and fewer points on each move the volume by less than it's said to be good
+    /// to. Where that doesn't come in, the two ways are the same to the last bit.
+    #[test]
+    fn fewer_points_on_short_pieces_give_the_same_volume() {
+        use crate::measuring::depends_on_measuring;
+        let ways = |b: &Body| [Measuring::AsBefore, Measuring::Quick].map(|w| crate::measuring::measured(w, || mass_properties(b)));
+        let up = crate::build::cylinder(&Frame::WORLD, 10.0, 40.0, 1).unwrap();
+        let across = crate::build::cylinder(&Frame::new(v3(0.0, -30.0, 0.0), Vec3::Y, Vec3::X), 14.0, 60.0, 2).unwrap();
+        let plain = crate::boolean::union(&up, &across).unwrap();
+        assert!(!depends_on_measuring(&plain));
+        let [before, quick] = ways(&plain);
+        assert_eq!(before, quick);
+        let uses = plain.edge_uses();
+        let joint: Vec<usize> = (0..plain.edges.len()).filter(|&e| plain.faces[uses[e][0].0].tag.feature != plain.faces[uses[e][1].0].tag.feature).collect();
+        let round = crate::blend::fillet(&plain, &joint, 4.0, 3).unwrap();
+        assert!(depends_on_measuring(&round));
+        let [before, quick] = ways(&round);
+        assert!(before != quick, "the quick way isn't taken");
+        assert!((before.volume - quick.volume).abs() <= quick.volume_error.min(before.volume_error), "{before:?} {quick:?}");
+        assert!((before.area - quick.area).abs() <= 1e-12 * before.area);
+        // Building goes by the one from before.
+        assert_eq!(mass_properties(&round), before);
     }
 
     #[test]

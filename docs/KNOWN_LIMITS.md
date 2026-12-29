@@ -658,7 +658,7 @@ and 5404.3606), and all the results read as valid solids.
 ## Two ways of measuring
 
 Volumes, areas and meshes of parts with moved free-form faces, such as hollowed lofts, can be worked out quickly or as before
-2026-12-26. Building a part always goes as before. See [the switch](MCP.md#two-ways-of-measuring). On one core:
+2026-12-26, and so can volumes and areas of parts with fillets on free-form faces. Building a part always goes as before. See [the switch](MCP.md#two-ways-of-measuring). On one core:
 
 | Hollowed part | Volume before, natively | Quick | Before, in WebAssembly | Quick | Volumes apart by |
 |---|---|---|---|---|---|
@@ -673,6 +673,12 @@ triangles are split along their other diagonal. Meshing takes about as long eith
   8e-10, and within 6e-14 of each other. On the whole handle the difference comes from narrow blends that meet. There the
   search from before stops 2e-6 mm short of points on a face's side, and the quick way finds them to within 1e-7. So the quick
   way is the closer one there, but that part's true volume isn't known.
+- **Edges fitted in many pieces, since 2026-12-29:** the edges of a fillet on a free-form face are in hundreds of short pieces. On
+  those that are nearly straight, on an edge with more than 30, the quick way takes 8 points instead of 24, and 6 instead of
+  12 for the estimate of the volume's error. A loft with two round rims takes 120 ms to measure instead of 270 on one core. Of
+  916 test and random parts, some tiny, huge, thin or strongly curved, no volume moved by more than 7e-12 of it, and no area by more
+  than 4e-13. That's mostly within what a volume is said to be good to, but not always: of 744 parts one was off by three times that, 1e-11 mm³
+  on 8 mm³. Parts with a moved free-form face, and those with nothing integrated numerically, keep all points.
 - **What else differs:** areas, by up to 7e-10, the estimate of a volume's error, and STL files, as they're meshes. An
   assembly's parts list has the same volumes and areas as its parts.
 - **What doesn't:** the parts themselves, whether features work, bounding boxes, names, STEP files, drawings and pictures.

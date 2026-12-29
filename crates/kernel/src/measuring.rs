@@ -1,8 +1,11 @@
-//! Two ways of working out volumes and meshes of parts with moved free-form faces, such as hollowed lofts.
+//! Two ways of working out volumes and meshes of parts with moved free-form faces, such as hollowed lofts, and volumes of
+//! parts with edges fitted in many pieces, such as rounded ones.
 //!
-//! Both find where a point of an edge is on such a face, for many points one after another. `AsBefore` searches the whole
+//! On a moved face, both find where a point of an edge is on such a face, for many points one after another. `AsBefore` searches the whole
 //! face each time. `Quick` follows the face from the last point by Newton's method, which takes a fraction of the time and
-//! ends at the same place but for the last few digits. So volumes, areas and meshes differ there too, and nowhere else.
+//! ends at the same place but for the last few digits. Along an edge in many pieces, `AsBefore` takes as many points on each
+//! as if it were the only one, and `Quick` a third of them where the piece is nearly straight. So volumes and areas differ in
+//! their last few digits on both kinds of part, meshes on the first, and nothing else.
 //!
 //! Building a part always goes as before, whatever is chosen here for looking at it: nothing in a part, nor whether a
 //! feature works, depends on this.
@@ -44,8 +47,9 @@ pub(crate) fn now() -> Measuring {
     NOW.with(|n| n.get())
 }
 
-/// Whether the two ways can differ on a body: whether it has a moved free-form face, or an edge traced along one.
+/// Whether the two ways can differ on a body: whether it has a moved free-form face, or an edge traced along one or fitted in
+/// many pieces.
 pub fn depends_on_measuring(body: &Body) -> bool {
     let moved = |s: &Surface| matches!(s, Surface::Free { patch, .. } if patch.offset() != 0.0);
-    body.faces.iter().any(|f| moved(&f.surface)) || body.edges.iter().any(|e| matches!(&e.curve, Curve::Sampled(c) if moved(&c.surfaces.0) || moved(&c.surfaces.1)))
+    body.faces.iter().any(|f| moved(&f.surface)) || body.edges.iter().any(|e| matches!(&e.curve, Curve::Sampled(c) if moved(&c.surfaces.0) || moved(&c.surfaces.1))) || crate::mass::has_short_pieces(body)
 }

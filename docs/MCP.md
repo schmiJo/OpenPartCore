@@ -258,7 +258,7 @@ gives `Err(BrokenOff)` if it was broken off.
 
 ## Two ways of measuring
 
-A part with moved free-form faces, such as a hollowed loft, takes long to measure. `Session::set_measuring(way)` says how its
+A part with moved free-form faces, such as a hollowed loft, or with fillets on free-form faces takes long to measure. `Session::set_measuring(way)` says how its
 volume, area, meshes from `part_mesh` and the like, and STL file are worked out, and what an assembly's parts list says: `Measuring::Quick`, until it's called, or
 `Measuring::AsBefore`, bit for bit as before there was a choice. Switching builds nothing again. What was measured or meshed
 the other way is let go of, for the parts where it can differ, and worked out when it's next asked for.
