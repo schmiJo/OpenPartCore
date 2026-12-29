@@ -88,7 +88,10 @@ impl DragSession {
     pub fn begin_with(sketch: &Sketch, grab: Grab, env: &Env) -> Result<DragSession, SketchError> {
         let solved = sketch.solve_with(env)?;
         let base = solved.sketch;
-        let sys = System::build(&base, env)?;
+        let mut sys = System::build(&base, env)?;
+        if sys.ends_are_apart() {
+            sys = System::build_with(&base, env, false)?;
+        }
         let bad = |reason: Reason, id: EntityId, message: String| crate::fault::bad(reason, &[id], message).error(ErrorKind::Invalid);
         let base_var = |id: EntityId| sys.base.get(&id).copied().ok_or_else(|| bad(Reason::NoSuchEntity, id, format!("there is no entity {}", id.whole().name())));
         let mut soft_vars: Vec<u32> = Vec::new();

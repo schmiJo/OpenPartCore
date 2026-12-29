@@ -1065,8 +1065,16 @@ impl Sketch {
     /// unchanged, whatever happens.
     pub fn solve_with(&self, env: &Env) -> Result<Solved, SketchError> {
         let sys = System::build(self, env)?;
+        if !sys.touching.is_empty() {
+            // Where that finds nothing, the constraints get their own equations, and those say what's wrong.
+            return self.solve_system(&sys).or_else(|_| self.solve_system(&System::build_with(self, env, false)?));
+        }
+        self.solve_system(&sys)
+    }
+
+    fn solve_system(&self, sys: &System) -> Result<Solved, SketchError> {
         let comps = sys.components();
-        let tol = tolerance_for(&sys);
+        let tol = tolerance_for(sys);
         let mut g = sys.gradient();
         for &ri in &sys.constant_rows() {
             let v = sys.eval(ri, &sys.x0, &mut g);
@@ -1087,27 +1095,27 @@ impl Sketch {
         let mut iterations = 0;
         let mut out = Vec::new();
         for (index, comp) in comps.iter().enumerate() {
-            let (_, largest) = cost_at(&sys, &comp.rows, &x);
+            let (_, largest) = cost_at(sys, &comp.rows, &x);
             if largest <= tol {
                 continue;
             }
             let turned = sys.turned_to_tangents(&comp.rows, &x);
             let from = turned.as_ref().unwrap_or(&x);
-            match solve_rows(&sys, &comp.vars, &comp.rows, from, &mut out, index as u64) {
+            match solve_rows(sys, &comp.vars, &comp.rows, from, &mut out, index as u64) {
                 Ok(i) => {
                     iterations += i;
-                    if comp.vars.iter().any(|v| sys.follow.binary_search(v).is_ok()) && !has_collapsed(&sys, &comp.vars, &out) {
-                        iterations += nearest(&sys, &comp.vars, &comp.rows, from, &mut out);
+                    if comp.vars.iter().any(|v| sys.follow.binary_search(v).is_ok()) && !has_collapsed(sys, &comp.vars, &out) {
+                        iterations += nearest(sys, &comp.vars, &comp.rows, from, &mut out);
                     }
                     for &v in &comp.vars {
                         x[v as usize] = out[v as usize];
                     }
                 }
-                Err(_) => return Err(explain(self, &sys, comp, &out, &[])),
+                Err(_) => return Err(explain(self, sys, comp, &out, &[])),
             }
-            if has_collapsed(&sys, &comp.vars, &x) {
+            if has_collapsed(sys, &comp.vars, &x) {
                 let gone = collapsed(&sys.write_back(self, &x));
-                return Err(explain(self, &sys, comp, &x, &gone));
+                return Err(explain(self, sys, comp, &x, &gone));
             }
         }
         let sketch = sys.write_back(self, &x);
@@ -1122,7 +1130,7 @@ impl Sketch {
                 entities: gone,
             });
         }
-        let analysis = analyze_at(self, &sys, &comps, &x);
+        let analysis = analyze_at(self, sys, &comps, &x);
         Ok(Solved { sketch, analysis, iterations })
     }
 
@@ -1132,7 +1140,10 @@ impl Sketch {
     }
 
     pub fn analyze_with(&self, env: &Env) -> Result<Analysis, SketchError> {
-        let sys = System::build(self, env)?;
+        let mut sys = System::build(self, env)?;
+        if sys.ends_are_apart() {
+            sys = System::build_with(self, env, false)?;
+        }
         let comps = sys.components();
         Ok(analyze_at(self, &sys, &comps, &sys.x0))
     }

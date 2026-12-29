@@ -502,6 +502,8 @@ pub(crate) struct System {
     pub costs_together: Vec<(u32, u32, f64)>,
     /// The control points of the splines that have an end with room to turn, which costs next to nothing.
     pub light: Vec<std::ops::Range<u32>>,
+    /// Ends held in one place because two curves touch there, which their constraints only say between them.
+    pub touching: Vec<[[u32; 2]; 2]>,
 }
 
 /// A fault of an entity, found before any constraint is looked at.
@@ -515,6 +517,15 @@ fn invalid_in(c: &Constraint, why: Bad) -> SketchError {
     SketchError { constraints: vec![c.id], ..error }
 }
 
+/// An end of each of two curves that are tangent, with each end held on the other curve. Such curves touch in one place, so both
+/// ends are there. Next to it, though, an end that's off by some distance is off the other curve by only the square of that, so
+/// equations for being on the curves leave the ends up to 1e-4 mm apart. The two are held in one place directly instead.
+struct Touching {
+    /// The two constraints that hold an end on a curve, by their index. Each gets one coordinate's equation in place of its own.
+    held_by: [usize; 2],
+    ends: [[u32; 2]; 2],
+}
+
 struct Builder<'a> {
     sketch: &'a Sketch,
     env: &'a Env,
@@ -523,6 +534,8 @@ struct Builder<'a> {
     same: HashMap<u32, u32>,
     /// Pairs of (point's x variable, curve) from point-on-curve constraints.
     on_curve: Vec<(u32, EntityId)>,
+    /// Pairs of ends that the constraints hold in one place, as `ends_that_touch` finds them.
+    touching: Vec<Touching>,
     /// The variables as they were when the sketch was drawn, if something projected has been put elsewhere since, and empty
     /// otherwise. Which side things are on goes by these.
     drawn: Vec<f64>,
@@ -530,6 +543,12 @@ struct Builder<'a> {
 
 impl System {
     pub fn build(sketch: &Sketch, env: &Env) -> Result<System, SketchError> {
+        System::build_with(sketch, env, true)
+    }
+
+    /// With `touching`, ends that can only be where two curves touch are held in one place. Without, each constraint gets
+    /// just the equation that it stands for.
+    pub fn build_with(sketch: &Sketch, env: &Env, touching: bool) -> Result<System, SketchError> {
         let mut sys = System {
             x0: Vec::new(),
             frozen: Vec::new(),
@@ -547,6 +566,7 @@ impl System {
             costs: Vec::new(),
             costs_together: Vec::new(),
             light: Vec::new(),
+            touching: Vec::new(),
         };
         let mut seen = std::collections::HashSet::new();
         for e in &sketch.entities {
@@ -726,7 +746,7 @@ impl System {
             }
         }
         let drawn = as_drawn(sketch, &sys);
-        let mut builder = Builder { sketch, env, sys, same: HashMap::new(), on_curve: Vec::new(), drawn };
+        let mut builder = Builder { sketch, env, sys, same: HashMap::new(), on_curve: Vec::new(), touching: Vec::new(), drawn };
         for e in &sketch.entities {
             if let Geometry::Spline(ref shape) = e.geometry {
                 if shape.closed {
@@ -737,6 +757,9 @@ impl System {
         }
         for c in &sketch.constraints {
             builder.note_contacts(c)?;
+        }
+        if touching {
+            builder.ends_that_touch();
         }
         builder.sys.turning = builder.turning_ends();
         let from = builder.sys.rows.len();
@@ -971,6 +994,12 @@ impl System {
             c.vars.sort_unstable();
         }
         out
+    }
+
+    /// Whether ends that are held in one place are nowhere near it. The sketch may have been solved without that then.
+    pub fn ends_are_apart(&self) -> bool {
+        let x = |v: u32| self.x0[v as usize];
+        self.touching.iter().any(|[p, q]| (x(p[0]) - x(q[0])).hypot(x(p[1]) - x(q[1])) > 0.01 * self.size)
     }
 
     /// Rows that touch only reference geometry, such as a constraint between two axes.
@@ -1271,6 +1300,58 @@ impl Builder<'_> {
         Ok(())
     }
 
+    /// Finds the ends that `Touching` is about, and notes them as joined.
+    fn ends_that_touch(&mut self) {
+        let sketch = self.sketch;
+        let round = |id: EntityId| match self.geometry(id) {
+            Ok(Some(Geometry::Arc { center, radius, .. })) => Some((center, radius)),
+            _ => None,
+        };
+        // Lines and arcs only, as others can touch in several places. So can two arcs of the same circle.
+        let touch_once = |a: EntityId, b: EntityId| match (round(a), round(b)) {
+            (Some((c, r)), Some((d, q))) => a != b && (c[0] - d[0]).hypot(c[1] - d[1]) > 0.01 * r.max(q),
+            (Some(_), None) => self.is_line(b),
+            (None, Some(_)) => self.is_line(a),
+            (None, None) => false,
+        };
+        let tangent: Vec<(EntityId, EntityId)> = sketch
+            .constraints
+            .iter()
+            .filter(|c| !c.reference)
+            .filter_map(|c| match c.rule {
+                Rule::Tangent { a, b } if touch_once(a, b) => Some((a, b)),
+                _ => None,
+            })
+            .collect();
+        if tangent.is_empty() {
+            return;
+        }
+        let mut held: Vec<(usize, [u32; 2], EntityId)> = Vec::new();
+        for (i, c) in sketch.constraints.iter().enumerate().filter(|(_, c)| !c.reference) {
+            let Rule::Coincident { a, b } = c.rule else { continue };
+            let (point, on) = if self.is_point(a) { (a, b) } else { (b, a) };
+            if let (Ok(p), Part::Whole, false) = (self.point(point), on.part, self.is_point(on)) {
+                held.push((i, p, on.entity));
+            }
+        }
+        for (a, b) in tangent {
+            let end_on = |of: EntityId, on: EntityId| {
+                let ends: Vec<u32> = self.endpoints(of).iter().map(|p| self.root(p[0])).collect();
+                let mut found = held.iter().filter(|(i, p, curve)| *curve == on && ends.contains(&self.root(p[0])) && !self.touching.iter().any(|t| t.held_by.contains(i)));
+                // Two that are held there aren't both where the curves touch, unless they're one already.
+                let first = found.next()?;
+                found.next().is_none().then_some((first.0, first.1))
+            };
+            let (Some((i, p)), Some((j, q))) = (end_on(a, b), end_on(b, a)) else { continue };
+            let (from, to) = (self.root(p[0]), self.root(q[0]));
+            if from != to {
+                self.same.insert(from, to);
+                self.touching.push(Touching { held_by: [i, j], ends: [p, q] });
+                self.sys.touching.push([p, q]);
+            }
+        }
+    }
+
     /// The ends of splines that have room to turn. With one through-point fewer than control points it's the end with a tangent,
     /// if only one has.
     fn turning_ends(&self) -> Vec<Turning> {
@@ -1445,6 +1526,10 @@ impl Builder<'_> {
     }
 
     fn add(&mut self, i: usize, c: &Constraint) -> Result<(), Bad> {
+        if let Some((axis, [p, q])) = self.touching.iter().find_map(|t| t.held_by.iter().position(|&h| h == i).map(|axis| (axis, t.ends))) {
+            self.push(linear(i, 0.0, &[(p[axis], 1.0), (q[axis], -1.0)]));
+            return Ok(());
+        }
         match &c.rule {
             Rule::Coincident { a, b } => {
                 let (a, b) = if self.is_point(*a) { (*a, *b) } else { (*b, *a) };

@@ -165,6 +165,10 @@ made one, if every arc and spline through them still goes by it to within half t
 leave to another curve is still 1e-7 mm. A region whose outline had such a piece can get a new id from this, and so can one
 beside it that has other corners a few 1e-6 mm long. `crates/document/tests/tangent_regions.rs` extrudes regions made this way.
 
+**Ends that can only be where two curves touch.** With `coincident` of `4.end` and `1`, of `1.end` and `4`, and `tangent` of 4 and 1, for a line 4 and an arc 1, both ends are in the one place where the two touch.
+The equations for lying on the curves hardly say so: an end 1e-4 mm along from there is off the other curve by only 1e-9 mm. So the two `coincident` constraints get the equations of `4.end` and `1.end` being one point instead, one coordinate each.
+That's for lines with arcs and for arcs with arcs. If no solution is found that way, the constraints are solved, and a conflict is told, by their own equations. `crates/sketch/tests/ends_that_touch.rs` holds the ends to 1e-8 mm.
+
 **Picking.** `region_at(point)` finds what was clicked. `pick_regions(&[id])` stores the choice in the sketch, and it's saved
 as `picked_regions`. `pick_regions_by` takes points as well as ids, each point picking whichever region it's in once solved. If a picked region stops existing, `regions` refuses and lists what's there, so a part can't silently
 turn into something else. Regions sharing an edge and both in use merge into one solid when extruded.
