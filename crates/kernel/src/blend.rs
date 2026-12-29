@@ -240,18 +240,17 @@ fn over_a_narrow_gap(body: &Body, edges: &[usize], radius: f64, options: BlendOp
     if across.is_empty() {
         return None;
     }
-    let volume = |b: &Body| crate::mass::mass_properties(b).volume;
-    let slack = 1e-9 * volume(body).abs().max(1.0);
     // Where the ear's rim was rounded first, the gap is among faces that meet smoothly, which takes more to close.
     let (filled, among_rounds) = match crate::delete::delete_faces(body, &across) {
         Ok(filled) => (filled, false),
         Err(_) => (crate::delete::delete_among_rounds(body, &across).ok()?, true),
     };
-    let gap = crate::boolean::subtract(&filled, body).ok()?;
     // Taking the faces off may only have added something, or opening the gap again wouldn't give back what was there.
-    if (volume(&filled) - volume(body) - volume(&gap)).abs() > slack {
-        return None;
-    }
+    let adds_up = |gap: &Body| crate::mass::volumes_agree(&[&filled], &[body, gap], body);
+    let gap = match crate::boolean::subtract_alike(&filled, body) {
+        Ok(gap) if adds_up(&gap) => gap,
+        _ => crate::boolean::subtract(&filled, body).ok().filter(|gap| adds_up(gap))?,
+    };
     let filled_uses = filled.edge_uses();
     let mut picked = Vec::new();
     for &e in &selected {
@@ -291,7 +290,7 @@ fn over_a_narrow_gap(body: &Body, edges: &[usize], radius: f64, options: BlendOp
         }
     }
     let mut out = crate::boolean::subtract(&rounded, &gap).ok()?;
-    if out.solid_count() != body.solid_count() || (volume(&out) - volume(body) - (volume(&rounded) - volume(&filled))).abs() > slack {
+    if out.solid_count() != body.solid_count() || !crate::mass::volumes_agree(&[&out, &filled], &[body, &rounded], body) {
         return None;
     }
     // A fillet that goes all the way round the gap shuts it in. The ball can't get in there from any side, so it's filled, like
@@ -490,8 +489,7 @@ impl Earlier {
     /// the body as it is, so that it isn't known what they were.
     fn joined(&self, body: &Body, radius: f64, options: BlendOptions, feature: u32) -> Option<Body> {
         let bare = &self.bare;
-        let volume = |b: &Body| crate::mass::mass_properties(b).volume;
-        let as_it_is = |again: &Body| again.faces.len() == body.faces.len() && (volume(again) - volume(body)).abs() <= 1e-9 * volume(body).abs().max(1.0);
+        let as_it_is = |again: &Body| again.faces.len() == body.faces.len() && crate::mass::volumes_agree(&[again], &[body], body);
         if ![false, true].iter().any(|&propagate| fillet_alone(bare, &self.edges, radius, BlendOptions { propagate }, false, feature).is_ok_and(|again| as_it_is(&again))) {
             return None;
         }

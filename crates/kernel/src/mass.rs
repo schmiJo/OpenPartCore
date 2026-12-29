@@ -875,13 +875,105 @@ pub fn volume_changed(before: &Body, after: &Body, share: f64) -> bool {
     changed(mass_properties(before).volume, mass_properties(after).volume)
 }
 
+/// Whether some bodies' volumes add up to the same as others', to a billionth of the volume of `whole`, or of 1 where it's
+/// less: what comparing the sums of what `mass_properties` gives says, and far quicker. A face that's there on both sides
+/// adds the same to both, so only the others are integrated, and of some of those only the edges that aren't on both sides.
+/// Where that doesn't settle it, the whole volumes do.
+pub(crate) fn volumes_agree(some: &[&Body], others: &[&Body], whole: &Body) -> bool {
+    let bodies: Vec<(&Body, f64)> = some.iter().map(|b| (*b, 1.0)).chain(others.iter().map(|b| (*b, -1.0))).collect();
+    if bodies.iter().all(|(b, _)| !b.sheet) && !whole.sheet {
+        // Every integral is from this one point, so that what's on both sides adds the same to both.
+        let from = whole.aabb().center();
+        let off: f64 = left_over(&bodies).iter().map(|(rest, faces, sign)| sign * sum_from(from, rest, faces, gauss_24()).0).sum();
+        // What `whole` holds at the very least, with its traced edges taken roughly.
+        let least = {
+            let _roughly = Roughly::start();
+            let all: Vec<usize> = (0..whole.faces.len()).collect();
+            let (volume, parts) = sum_from(from, whole, &all, gauss_12());
+            volume.abs() - CLEARLY * parts
+        };
+        if off.abs() <= 1e-9 * least.max(1.0) {
+            return true;
+        }
+    }
+    let sum = |list: &[&Body]| -> f64 { list.iter().map(|b| mass_properties(b).volume).sum() };
+    (sum(some) - sum(others)).abs() <= 1e-9 * mass_properties(whole).volume.abs().max(1.0)
+}
+
+/// Each body with what's left of its faces once those that a body of the other sign has as well are gone, one of theirs for
+/// each, which faces those are, and its sign.
+fn left_over(bodies: &[(&Body, f64)]) -> Vec<(Body, Vec<usize>, f64)> {
+    let mut left: Vec<Vec<bool>> = bodies.iter().map(|(b, _)| vec![true; b.faces.len()]).collect();
+    let mut rest: Vec<Body> = bodies.iter().map(|(b, _)| (*b).clone()).collect();
+    let mut by_tag: crate::hash::HashMap<crate::topo::FaceTag, Vec<(usize, usize)>> = Default::default();
+    for (i, (body, _)) in bodies.iter().enumerate() {
+        for (f, face) in body.faces.iter().enumerate() {
+            by_tag.entry(face.tag).or_default().push((i, f));
+        }
+    }
+    for by_edge in [false, true] {
+        for (i, (body, sign)) in bodies.iter().enumerate() {
+            for (f, face) in body.faces.iter().enumerate() {
+                for &(j, g) in by_tag.get(&face.tag).into_iter().flatten().filter(|(j, _)| *j < i && bodies[*j].1 != *sign) {
+                    let (other, there) = (bodies[j].0, &bodies[j].0.faces[g]);
+                    if !(left[i][f] && left[j][g]) {
+                        continue;
+                    }
+                    if !by_edge && same_region((other, there), (body, face)) {
+                        left[j][g] = false;
+                        left[i][f] = false;
+                    }
+                    // The integral over one of these is a sum over its edges, with nothing in it but the surface and the edge.
+                    if by_edge && matches!(face.surface, Surface::Extruded { .. } | Surface::Revolved { .. } | Surface::Plane(_)) && same_place(there, face) {
+                        let mut mine: Vec<Coedge> = rest[i].faces[f].loops.concat();
+                        let mut theirs: Vec<Coedge> = rest[j].faces[g].loops.concat();
+                        mine.retain(|c| match theirs.iter().position(|d| same_coedge((other, d), (body, c))) {
+                            Some(k) => {
+                                theirs.swap_remove(k);
+                                false
+                            }
+                            None => true,
+                        });
+                        rest[i].faces[f].loops = vec![mine];
+                        rest[j].faces[g].loops = vec![theirs];
+                    }
+                }
+            }
+        }
+    }
+    let faces = left.iter().map(|l| (0..l.len()).filter(|&f| l[f]).collect::<Vec<usize>>());
+    rest.into_iter().zip(faces).zip(bodies).map(|((body, faces), (_, sign))| (body, faces, *sign)).collect()
+}
+
+/// What these faces of a body add to its volume, measured from `from`, and the sum of their parts regardless of sign.
+fn sum_from(from: Vec3, body: &Body, faces: &[usize], rule: &'static [(f64, f64)]) -> (f64, f64) {
+    // A body at this address before may have been a different body.
+    forget_traced_nodes();
+    let parts = integrals_of(body, from, faces, &[rule]);
+    forget_traced_nodes();
+    (parts.iter().map(|x| x.0).sum(), parts.iter().map(|x| x.0.abs()).sum())
+}
+
 /// Whether two faces are the same to the last bit in all that their integrals depend on. A surface or a curve too long to
 /// compare counts as the same only if it's the very same one in memory, as it is on a face that an operation left alone.
 fn same_face((a, f): (&Body, &Face), (b, g): (&Body, &Face)) -> bool {
-    let same = |x: f64, y: f64| x.to_bits() == y.to_bits();
-    let same_vec = |p: Vec3, q: Vec3| same(p.x, q.x) && same(p.y, q.y) && same(p.z, q.z);
-    let same_frame = |p: &Frame, q: &Frame| same_vec(p.origin, q.origin) && same_vec(p.x, q.x) && same_vec(p.y, q.y) && same_vec(p.z, q.z);
-    let same_surface = match (&f.surface, &g.surface) {
+    same_place(f, g) && f.loops.len() == g.loops.len() && f.loops.iter().zip(&g.loops).all(|(l, m)| l.len() == m.len() && l.iter().zip(m).all(|(c, d)| same_coedge((a, c), (b, d))))
+}
+
+fn same(x: f64, y: f64) -> bool {
+    x.to_bits() == y.to_bits()
+}
+
+fn same_vec(p: Vec3, q: Vec3) -> bool {
+    same(p.x, q.x) && same(p.y, q.y) && same(p.z, q.z)
+}
+
+fn same_frame(p: &Frame, q: &Frame) -> bool {
+    same_vec(p.origin, q.origin) && same_vec(p.x, q.x) && same_vec(p.y, q.y) && same_vec(p.z, q.z)
+}
+
+fn same_surface(a: &Surface, b: &Surface) -> bool {
+    let same_kind = match (a, b) {
         (Surface::Plane(_), Surface::Plane(_)) => true,
         (Surface::Cylinder { radius: r, .. }, Surface::Cylinder { radius: s, .. }) | (Surface::Sphere { radius: r, .. }, Surface::Sphere { radius: s, .. }) => same(*r, *s),
         (Surface::Cone { radius: r, half_angle: x, .. }, Surface::Cone { radius: s, half_angle: y, .. }) => same(*r, *s) && same(*x, *y),
@@ -890,26 +982,38 @@ fn same_face((a, f): (&Body, &Face), (b, g): (&Body, &Face)) -> bool {
         (Surface::Free { patch: p, .. }, Surface::Free { patch: q, .. }) => std::sync::Arc::ptr_eq(p, q),
         _ => false,
     };
-    let same_edge = |c: &Coedge, d: &Coedge| {
-        let (x, y) = (&a.edges[c.edge], &b.edges[d.edge]);
-        let same_curve = match (&x.curve, &y.curve) {
-            (Curve::Line { origin: o, dir: d }, Curve::Line { origin: p, dir: e }) => same_vec(*o, *p) && same_vec(*d, *e),
-            (Curve::Circle { frame: o, radius: r }, Curve::Circle { frame: p, radius: s }) => same_frame(o, p) && same(*r, *s),
-            (Curve::Ellipse { frame: o, major: m, minor: r }, Curve::Ellipse { frame: p, major: n, minor: s }) => same_frame(o, p) && same(*m, *n) && same(*r, *s),
-            (Curve::Sampled(o), Curve::Sampled(p)) => std::sync::Arc::ptr_eq(o, p),
-            (Curve::Spline(o), Curve::Spline(p)) => std::sync::Arc::ptr_eq(o, p),
-            _ => false,
-        };
-        c.reversed == d.reversed && same(x.t0, y.t0) && same(x.t1, y.t1) && same_curve
-    };
+    same_kind && same_frame(a.frame(), b.frame())
+}
+
+/// Whether two faces cover the same part of the same surface, to the last bit, wherever their loops start and their charts
+/// are centered.
+pub(crate) fn same_region((a, f): (&Body, &Face), (b, g): (&Body, &Face)) -> bool {
+    let (mine, mut theirs): (Vec<&Coedge>, Vec<&Coedge>) = (f.loops.iter().flatten().collect(), g.loops.iter().flatten().collect());
+    let taken = |c: &&Coedge| theirs.iter().position(|d| same_coedge((a, c), (b, d))).map(|k| theirs.swap_remove(k)).is_some();
+    f.flipped == g.flipped && same_surface(&f.surface, &g.surface) && mine.len() == g.loops.iter().map(Vec::len).sum::<usize>() && mine.iter().all(taken)
+}
+
+/// The same for two faces' surfaces and charts, whatever their edges.
+fn same_place(f: &Face, g: &Face) -> bool {
     f.flipped == g.flipped
-        && same_surface
-        && same_frame(f.surface.frame(), g.surface.frame())
+        && same_surface(&f.surface, &g.surface)
         && same(f.chart.u0, g.chart.u0)
         && same(f.chart.v0, g.chart.v0)
         && same_frame(&f.chart.frame, &g.chart.frame)
-        && f.loops.len() == g.loops.len()
-        && f.loops.iter().zip(&g.loops).all(|(l, m)| l.len() == m.len() && l.iter().zip(m).all(|(c, d)| same_edge(c, d)))
+}
+
+/// The same for an edge and the way it's gone along.
+pub(crate) fn same_coedge((a, c): (&Body, &Coedge), (b, d): (&Body, &Coedge)) -> bool {
+    let (x, y) = (&a.edges[c.edge], &b.edges[d.edge]);
+    let same_curve = match (&x.curve, &y.curve) {
+        (Curve::Line { origin: o, dir: d }, Curve::Line { origin: p, dir: e }) => same_vec(*o, *p) && same_vec(*d, *e),
+        (Curve::Circle { frame: o, radius: r }, Curve::Circle { frame: p, radius: s }) => same_frame(o, p) && same(*r, *s),
+        (Curve::Ellipse { frame: o, major: m, minor: r }, Curve::Ellipse { frame: p, major: n, minor: s }) => same_frame(o, p) && same(*m, *n) && same(*r, *s),
+        (Curve::Sampled(o), Curve::Sampled(p)) => std::sync::Arc::ptr_eq(o, p),
+        (Curve::Spline(o), Curve::Spline(p)) => std::sync::Arc::ptr_eq(o, p),
+        _ => false,
+    };
+    c.reversed == d.reversed && same(x.t0, y.t0) && same(x.t1, y.t1) && same_curve
 }
 
 /// A sheet's area, and the volume of whichever of its shells do close.
@@ -1053,6 +1157,36 @@ mod tests {
         assert!(!volume_changed(&tee, &turned, 1e-9));
         let tip = crate::build::cylinder(&Frame::new(v3(0.0, 0.0, 39.9), Vec3::Z, Vec3::X), 20.0, 5.0, 3).unwrap();
         assert!(volume_changed(&tee, &crate::boolean::subtract(&tee, &tip).unwrap(), 1e-9));
+    }
+
+    /// Taking a piece off and measuring the two adds up, also where most of the bodies is the same, and any small thing missing
+    /// is noticed, on a traced edge or not.
+    #[test]
+    fn volumes_only_agree_when_they_add_up() {
+        let up = crate::build::cylinder(&Frame::WORLD, 10.0, 40.0, 1).unwrap();
+        let across = crate::build::cylinder(&Frame::new(v3(0.0, -30.0, 0.0), Vec3::Y, Vec3::X), 14.0, 60.0, 2).unwrap();
+        let tee = crate::boolean::union(&up, &across).unwrap();
+        let tip = |size: f64| crate::build::box_solid(&Frame { origin: v3(-1.0, -1.0, 40.0 - size), ..Frame::WORLD }, 2.0, 2.0, 5.0, 3).unwrap();
+        let cut = crate::boolean::subtract(&tee, &tip(1.0)).unwrap();
+        let piece = crate::boolean::intersect(&tee, &tip(1.0)).unwrap();
+        assert!(volumes_agree(&[&tee], &[&cut, &piece], &tee));
+        assert!(volumes_agree(&[&cut, &piece], &[&tee], &tee));
+        assert!(!volumes_agree(&[&tee], &[&cut], &tee));
+        // A ten thousandth of a cubic millimetre in some 37000 is more than a billionth of them.
+        let other = crate::boolean::intersect(&tee, &tip(1.0 - 2.5e-5)).unwrap();
+        assert!(!volumes_agree(&[&tee], &[&cut, &other], &tee));
+        // An edge that ends a hair sooner is another one, and so is one gone along the other way.
+        let c = tee.faces[0].loops[0][0];
+        let mut shorter = tee.clone();
+        shorter.edges[c.edge].t1 -= 1e-12;
+        assert!(same_coedge((&tee, &c), (&tee, &c)) && !same_coedge((&tee, &c), (&shorter, &c)) && !same_coedge((&tee, &c), (&tee, &c.flipped())));
+        assert!(same_region((&tee, &tee.faces[0]), (&tee, &tee.faces[0])) && !same_region((&tee, &tee.faces[0]), (&shorter, &shorter.faces[0])));
+        // The edges left over between two faces of one turned surface, which have to be those that differ.
+        let slot = |deep: f64| crate::build::box_solid(&Frame { origin: v3(-30.0, -29.0, 14.0 - deep), ..Frame::WORLD }, 60.0, 4.0, 5.0, 4).unwrap();
+        let (slotted, less) = (crate::boolean::subtract(&tee, &slot(3.0)).unwrap(), crate::boolean::subtract(&tee, &slot(3.0 - 1e-4)).unwrap());
+        let out = crate::boolean::intersect(&tee, &slot(3.0)).unwrap();
+        assert!(volumes_agree(&[&tee], &[&slotted, &out], &tee));
+        assert!(!volumes_agree(&[&tee], &[&less, &out], &tee));
     }
 
     /// A body with every face turned over.

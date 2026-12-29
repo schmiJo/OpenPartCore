@@ -95,7 +95,7 @@ pub fn union_if_one(a: &Body, b: &Body) -> Result<Option<Body>> {
     a.needs_solid("a Boolean")?;
     b.needs_solid("a Boolean")?;
     let mut touched = true;
-    let made = run_from(a, b, Plan::Solids(BoolOp::Union, Checks::Full), false, &mut touched).map_err(|why| explained(a, b, why))?;
+    let made = run_from(a, b, Plan::Solids(BoolOp::Union, Checks::Full), Meeting::Anywhere, &mut touched).map_err(|why| explained(a, b, why))?;
     Ok((touched && made.solid_count() <= 1).then_some(made))
 }
 
@@ -112,7 +112,7 @@ pub fn intersect(a: &Body, b: &Body) -> Result<Body> {
 pub fn common(a: &Body, b: &Body) -> Result<Body> {
     a.needs_solid("a Boolean")?;
     b.needs_solid("a Boolean")?;
-    run_through(a, b, Plan::Solids(BoolOp::Intersect, Checks::Full), false, true, &mut true).map_err(|why| explained(a, b, why))
+    run_through(a, b, Plan::Solids(BoolOp::Intersect, Checks::Full), Meeting::Anywhere, true, &mut true).map_err(|why| explained(a, b, why))
 }
 
 /// Points this close are one vertex.
@@ -221,7 +221,45 @@ fn explained(a: &Body, b: &Body, why: Error) -> Error {
 pub(crate) fn subtract_apart(a: &Body, b: &Body) -> Result<Body> {
     a.needs_solid("a Boolean")?;
     b.needs_solid("a Boolean")?;
-    run_from(a, b, Plan::Solids(BoolOp::Subtract, Checks::Full), true, &mut true)
+    run_from(a, b, Plan::Solids(BoolOp::Subtract, Checks::Full), Meeting::Nowhere, &mut true)
+}
+
+/// Subtracts what a body was before from what one operation on it made of it, or the other way round, where most faces and
+/// edges are in both to the last bit. An edge or a face that's in both meets the faces of the other body where it meets those
+/// of its own, which is along its own ends and sides, so that isn't looked for. Everything after that is the same.
+pub(crate) fn subtract_alike(a: &Body, b: &Body) -> Result<Body> {
+    a.needs_solid("a Boolean")?;
+    b.needs_solid("a Boolean")?;
+    run_from(a, b, Plan::Solids(BoolOp::Subtract, Checks::Full), Meeting::WhereTheyDiffer, &mut true)
+}
+
+/// Where two bodies' surfaces are looked at for whether they meet.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Meeting {
+    Anywhere,
+    /// Everywhere but at an edge or a face that both have.
+    WhereTheyDiffer,
+    /// They're known not to meet.
+    Nowhere,
+}
+
+/// Which edges and which faces of each body the other has as well.
+fn in_both(bodies: [&Body; 2]) -> [(Vec<bool>, Vec<bool>); 2] {
+    [0, 1].map(|s| {
+        let (own, other) = (bodies[s], bodies[1 - s]);
+        let mut edges: HashMap<u64, Vec<usize>> = HashMap::default();
+        for e in 0..other.edges.len() {
+            edges.entry(edge_signature(other, e)).or_default().push(e);
+        }
+        let mut faces: HashMap<FaceTag, Vec<usize>> = HashMap::default();
+        for (f, face) in other.faces.iter().enumerate() {
+            faces.entry(face.tag).or_default().push(f);
+        }
+        let forward = |edge: usize| Coedge { edge, reversed: false };
+        let same_edge = |e: usize| edges.get(&edge_signature(own, e)).into_iter().flatten().any(|&g| crate::mass::same_coedge((own, &forward(e)), (other, &forward(g))));
+        let same_face = |f: &Face| faces.get(&f.tag).into_iter().flatten().any(|&g| crate::mass::same_region((own, f), (other, &other.faces[g])));
+        ((0..own.edges.len()).map(same_edge).collect(), own.faces.iter().map(same_face).collect())
+    })
 }
 
 /// Which part of a sheet a trim keeps.
@@ -365,16 +403,15 @@ enum Plan {
 }
 
 fn run(a: &Body, b: &Body, plan: Plan) -> Result<Body> {
-    run_from(a, b, plan, false, &mut true)
+    run_from(a, b, plan, Meeting::Anywhere, &mut true)
 }
 
-/// `apart` says that the two surfaces are known not to meet.
-fn run_from(a: &Body, b: &Body, plan: Plan, apart: bool, touched: &mut bool) -> Result<Body> {
-    run_through(a, b, plan, apart, false, touched)
+fn run_from(a: &Body, b: &Body, plan: Plan, meeting: Meeting, touched: &mut bool) -> Result<Body> {
+    run_through(a, b, plan, meeting, false, touched)
 }
 
 /// `crossings` as in `ssi::contour`.
-fn run_through(a: &Body, b: &Body, plan: Plan, apart: bool, crossings: bool, touched: &mut bool) -> Result<Body> {
+fn run_through(a: &Body, b: &Body, plan: Plan, meeting: Meeting, crossings: bool, touched: &mut bool) -> Result<Body> {
     for p in a.vertices.iter().chain(&b.vertices) {
         // Written so that a NaN fails too.
         if !(p.x.abs().max(p.y.abs()).max(p.z.abs()) <= MAX_COORD) {
@@ -383,6 +420,8 @@ fn run_through(a: &Body, b: &Body, plan: Plan, apart: bool, crossings: bool, tou
     }
     let index = [Index::new(a), Index::new(b)];
     let bodies = [a, b];
+    let shared = if meeting == Meeting::WhereTheyDiffer { in_both(bodies) } else { Default::default() };
+    let is_shared = |list: &[bool], i: usize| list.get(i) == Some(&true);
 
     let mut arr = Arrangement::default();
 
@@ -399,9 +438,9 @@ fn run_through(a: &Body, b: &Body, plan: Plan, apart: bool, crossings: bool, tou
             bodies[s].edges.iter().map(|e| vec![(e.t0, vertex_map[s][e.v0]), (e.t1, vertex_map[s][e.v1])]).collect();
     }
     let mut pairs: Vec<(usize, usize, usize)> = Vec::new(); // (body, edge, face of the other)
-    for s in if apart { 0..0 } else { 0..2 } {
+    for s in if meeting == Meeting::Nowhere { 0..0 } else { 0..2 } {
         let other = 1 - s;
-        for i in 0..bodies[s].edges.len() {
+        for i in (0..bodies[s].edges.len()).filter(|&i| !is_shared(&shared[s].0, i)) {
             let bx = index[s].edge_boxes[i].inflated(2.0 * TOL);
             pairs.extend((0..bodies[other].faces.len()).filter(|&g| index[other].face_box_overlaps(g, &bx)).map(|g| (s, i, g)));
         }
@@ -524,13 +563,13 @@ fn run_through(a: &Body, b: &Body, plan: Plan, apart: bool, crossings: bool, tou
     for fa in 0..a.faces.len() {
         crate::breaking::look();
         // Each face's quick box first, so a face far from the other body is never bounded closely.
-        if apart || !index[0].face_box_overlaps(fa, &near_b) {
+        if meeting == Meeting::Nowhere || is_shared(&shared[0].1, fa) || !index[0].face_box_overlaps(fa, &near_b) {
             continue;
         }
         let ba = index[0].face_box(fa).inflated(4.0 * TOL);
         for fb in 0..b.faces.len() {
             crate::breaking::look();
-            if !index[1].face_box_overlaps(fb, &ba) {
+            if is_shared(&shared[1].1, fb) || !index[1].face_box_overlaps(fb, &ba) {
                 continue;
             }
             pairs.push((fa, fb));
@@ -1534,4 +1573,28 @@ fn assemble(pieces: &[Piece], selected: &[(usize, bool)], bodies: [&Body; 2], ar
     }
     body.compute_shells();
     Ok(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Where most of two bodies is the same, not looking there leaves the result as it is, to the last bit.
+    #[test]
+    fn subtracting_what_is_alike_gives_what_subtracting_does() {
+        let up = crate::build::cylinder(&Frame::WORLD, 10.0, 40.0, 1).unwrap();
+        let across = crate::build::cylinder(&Frame::new(v3(0.0, -30.0, 0.0), Vec3::Y, Vec3::X), 14.0, 60.0, 2).unwrap();
+        let tee = union(&up, &across).unwrap();
+        let at = |x: f64, y: f64, z: f64| crate::build::box_solid(&Frame { origin: v3(x, y, z), ..Frame::WORLD }, 4.0, 4.0, 4.0, 3).unwrap();
+        // On an edge, on the traced one where the two meet, and on two at once.
+        let tools = [at(8.0, -2.0, 38.0), at(8.0, -2.0, 8.0), union(&at(-2.0, -31.0, 11.0), &at(-2.0, 27.0, 11.0)).unwrap()];
+        for tool in &tools {
+            let cut = subtract(&tee, tool).unwrap();
+            let shared = in_both([&tee, &cut]);
+            assert!(shared[0].0.iter().any(|s| *s) && shared[0].1.iter().any(|s| *s) && shared[1].1.iter().any(|s| !*s));
+            let (piece, quick) = (subtract(&tee, &cut).unwrap(), subtract_alike(&tee, &cut).unwrap());
+            assert!(!piece.faces.is_empty());
+            assert_eq!(format!("{quick:?}"), format!("{piece:?}"));
+        }
+    }
 }
