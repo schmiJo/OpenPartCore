@@ -633,7 +633,7 @@ pub(crate) fn point_along(c: &Curve, start: Vec3, others: &[Surface]) -> Vec3 {
 
 /// A spline from `a` to `b` along another one, carrying on straight past its ends if they're further. Those straight pieces
 /// are joined at a knot and not smoothed in, since that's the shape of the surface there, which carries on along its tangent.
-fn spliced(c: &Curve, a: Vec3, b: Vec3) -> Option<(Curve, f64, f64)> {
+pub(crate) fn spliced(c: &Curve, a: Vec3, b: Vec3) -> Option<(Curve, f64, f64)> {
     let Curve::Spline(old) = c else { return None };
     if old.degree() != 3 || !old.is_polynomial() {
         return None;

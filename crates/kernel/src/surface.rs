@@ -200,7 +200,7 @@ impl Surface {
         match self {
             Surface::Extruded { curve, .. } => within(curve, v2(l.x, l.y)),
             Surface::Revolved { curve, .. } => within(curve, v2(l.x.hypotenuse(l.y), l.z)),
-            Surface::Free { patch, .. } => !patch.foot(l).boundary,
+            Surface::Free { patch, .. } => patch.holds_foot(&patch.foot(l)),
             _ => true,
         }
     }

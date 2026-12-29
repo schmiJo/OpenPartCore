@@ -1956,6 +1956,14 @@ impl Patch {
         PatchFoot { at, distance: p.dist(at), ..foot }
     }
 
+    /// Whether a foot is on the patch itself, with the point straight off it, and not off to one side past its boundary. Where
+    /// two pieces of a fitted patch meet at an angle of a few millionths, a point straight off that line isn't quite straight
+    /// off either piece, but it isn't past anything either.
+    pub(crate) fn holds_foot(&self, foot: &PatchFoot) -> bool {
+        let ((u0, u1), (v0, v1)) = self.domain();
+        !foot.boundary || (foot.u > u0 && foot.u < u1 && foot.v > v0 && foot.v < v1)
+    }
+
     /// Has `foot` answer for this point at once, for a point whose foot is known from before.
     pub(crate) fn remember(&self, p: Vec3, foot: PatchFoot) {
         LAST.with(|c| c.set(Some((self.id, [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()], foot))));
@@ -3113,6 +3121,24 @@ mod tests {
             let (ga, gb) = (p.signed_distance(a), p.signed_distance(b));
             assert!((ga - gb).abs() <= a.dist(b) * 1.001 + 1e-9, "{a:?} {b:?}: {ga} {gb}");
         }
+    }
+
+    #[test]
+    fn a_point_over_a_slight_crease_is_over_the_patch() {
+        // Two flat pieces that meet at y = 1, the second going down by 4 millionths, as pieces of a fitted patch can.
+        let rows = [(0.0, 0.0), (1.0, 0.0), (2.0, -4e-6)];
+        let points = rows.iter().flat_map(|&(y, z)| [v3(0.0, y, z), v3(1.0, y, z)]).collect::<Vec<_>>();
+        let by_v = Patch::new((1, 1), (vec![0.0, 0.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 2.0, 2.0]), (2, 3), {
+            // They're listed along v first.
+            (0..2).flat_map(|i| (0..3).map(move |j| i + 2 * j)).map(|k| points[k]).collect()
+        }, vec![1.0; 6]).unwrap();
+        // Straight off the line where they meet, and so past the end of both pieces.
+        let over = v3(0.5, 1.0 + 3e-6, 1.5);
+        let foot = by_v.foot(over);
+        assert!(foot.boundary && by_v.holds_foot(&foot), "{foot:?}");
+        // Off to the side it isn't over the patch.
+        let beside = by_v.foot(v3(0.5, 2.5, 1.5));
+        assert!(!by_v.holds_foot(&beside), "{beside:?}");
     }
 
     #[test]

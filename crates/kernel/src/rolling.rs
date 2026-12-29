@@ -1449,6 +1449,39 @@ fn traced_on(original: &Body, edge: usize, e: &Edge, at_start: bool, p: Vec3) ->
     sampled_from_points(points, sa, sb).ok()
 }
 
+/// Has a closed chain start where the two places its patches join, in its first element and the one halfway through them, are
+/// on elements as long as can be. On a short one that bends, a fit that ends there can swing so far that it folds over.
+/// `choice` is 0 for the best such place, 1 for leaving it as it is, 2 for the next best, and so on.
+fn join_on_long_ones(body: &Body, chain: &mut Chain, choice: usize) {
+    let n = chain.elements.len();
+    let lengths = chain_lengths(body, chain);
+    let shorter = |k: usize| lengths[k].min(lengths[(k + n / 2) % n]);
+    let mut places: Vec<usize> = (0..n).collect();
+    places.sort_by(|a, b| shorter(*b).total_cmp(&shorter(*a)));
+    if choice != 1 {
+        chain.elements.rotate_left(places[choice.saturating_sub(1) % n]);
+    }
+}
+
+/// The edges of a chain along one of its faces, where that's in several places only those of the place nearest `p`.
+fn stretch_beside(body: &Body, chain: &Chain, on: &dyn Fn(&Element) -> bool, p: Vec3) -> Vec<usize> {
+    let els = &chain.elements;
+    let mut stretches: Vec<Vec<usize>> = Vec::new();
+    for (i, e) in els.iter().enumerate().filter(|(_, e)| on(e)) {
+        match stretches.last_mut() {
+            Some(list) if i > 0 && on(&els[i - 1]) => list.push(e.edge),
+            _ => stretches.push(vec![e.edge]),
+        }
+    }
+    // Round a closed chain, the last can go on in the first.
+    if chain.closed && stretches.len() > 1 && on(&els[0]) && on(&els[els.len() - 1]) {
+        let last = stretches.pop().unwrap_or_default();
+        stretches[0].extend(last);
+    }
+    let off = |list: &[usize]| list.iter().map(|&e| body.edges[e].curve.closest(p, body.edges[e].t0, body.edges[e].t1).1).fold(f64::INFINITY, f64::min);
+    stretches.into_iter().min_by(|a, b| off(a).total_cmp(&off(b))).unwrap_or_default()
+}
+
 /// Puts `pieces` in a face's loop in place of the coedges of `gone`, which have to run consecutively in it.
 fn replace_in_loop(face: &mut Face, gone: &[usize], pieces: &[Coedge]) -> Result<()> {
     for lp in &mut face.loops {
@@ -2124,7 +2157,7 @@ pub(crate) fn blend(body: &Body, edges: &[usize], kind: Kind, firsts: &Firsts, f
 /// it's on. Past an edge a face's surface carries on only along its tangents, so there the ball's path has a kink in it that
 /// one smooth cubic can't follow. That's for where nothing else worked, so that what's built without it stays as it is.
 pub(crate) fn blend_afresh(body: &Body, edges: &[usize], kind: Kind, firsts: &Firsts, feature: u32) -> Result<Body> {
-    blend_chains(body, edges, kind, firsts, None, feature, Tries { slight: false, afresh: true })
+    blend_chains(body, edges, kind, firsts, None, feature, Tries { afresh: true, ..Tries::default() })
 }
 
 /// What's only tried once a blend was refused without it.
@@ -2134,13 +2167,22 @@ struct Tries {
     slight: bool,
     /// Starting the fit afresh past open ends.
     afresh: bool,
+    /// Touching one face in more than one place, with a closed chain's patches joined where `join_on_long_ones` says.
+    twice: Option<usize>,
+}
+
+/// The same, for a chain that touches one face in more than one place, as one round an ear does whose rim is one round from
+/// the top of its foot to the bottom.
+pub(crate) fn blend_touching_twice(body: &Body, edges: &[usize], radius: f64, feature: u32) -> Result<Body> {
+    let from = |k: usize| blend_chains(body, edges, Kind::Fillet(radius), &Firsts::default(), None, feature, Tries { twice: Some(k), ..Tries::default() });
+    from(0).or_else(|why| (1..3).find_map(|k| from(k).ok()).ok_or(why))
 }
 
 /// The same as `blend`, also where two chains meet at a corner that hardly bends, inwards, as where a line leaves a circle it nearly
 /// touches. That's for where nothing else worked: this route goes on round such a corner to the next edge, where stopping
 /// square at it, as the exact one does, is what a part may have been built with.
 pub(crate) fn blend_round_slight_corners(body: &Body, edges: &[usize], kind: Kind, firsts: &Firsts, feature: u32) -> Result<Body> {
-    blend_chains(body, edges, kind, firsts, None, feature, Tries { slight: true, afresh: false })
+    blend_chains(body, edges, kind, firsts, None, feature, Tries { slight: true, ..Tries::default() })
 }
 
 fn blend_with(body: &Body, edges: &[usize], kind: Kind, firsts: &Firsts, varying: Option<&Varying>, feature: u32) -> Result<Body> {
@@ -2179,6 +2221,11 @@ fn blend_chains(body: &Body, edges: &[usize], kind: Kind, firsts: &Firsts, varyi
         chains = chains.into_iter().flat_map(|c| without_nothing(c, laws)).collect();
     }
     chains = split_at_creases(body, chains, &uses, &at_vertex, kind.size());
+    if let Some(choice) = tries.twice {
+        for chain in chains.iter_mut().filter(|c| c.closed) {
+            join_on_long_ones(body, chain, choice);
+        }
+    }
     let index = Index::new(body);
     let mut resting = Vec::new();
     if let (Kind::Fillet(r), None) = (kind, varying) {
@@ -2236,7 +2283,7 @@ fn blend_chains(body: &Body, edges: &[usize], kind: Kind, firsts: &Firsts, varyi
     for (chain_index, (chain, f)) in chains.iter().zip(fitted).enumerate() {
         let shape = Shape { surfaces: &f.surfaces, params: &f.params, cuts: &f.cuts, joints: &f.joints, lead: f.lead, side: f.side, rides: &f.rides };
         let inserted = (chain_index >= real).then_some(&mut inserts);
-        assemble(body, &mut work, &index, chain, kind, feature, &uses, &at_vertex, &mut new_faces, &mut placed, &shape, f.start, f.finish, &mut balls, &mut mitres, &mut pyramids, chain_index, &mut ridden, inserted).map_err(|e| e.at(chain.middle(body)))?;
+        assemble(body, &mut work, &index, chain, kind, feature, &uses, &at_vertex, &mut new_faces, &mut placed, &shape, f.start, f.finish, &mut balls, &mut mitres, &mut pyramids, chain_index, &mut ridden, inserted, tries.twice.is_some()).map_err(|e| e.at(chain.middle(body)))?;
     }
     // Each short blend's sides go into its faces' loops, across the gap between the balls at either end.
     for (f, pieces) in &inserts {
@@ -4251,6 +4298,7 @@ fn assemble(
     chain_index: usize,
     ridden: &mut Vec<Ridden>,
     mut inserted: Option<&mut Vec<(usize, Vec<Coedge>)>>,
+    twice: bool,
 ) -> Result<()> {
     let els = &chain.elements;
     let Shape { surfaces, params, cuts, joints, lead, side, rides } = *shape;
@@ -4615,7 +4663,11 @@ fn assemble(
                 out.push((f, list));
                 continue;
             }
-            let gone: Vec<usize> = els.iter().filter(|e| face_of(e) == f).map(|e| e.edge).collect();
+            let gone: Vec<usize> = if twice {
+                stretch_beside(body, chain, &|e| face_of(e) == f, work.edges[list[0].edge].eval_mid())
+            } else {
+                els.iter().filter(|e| face_of(e) == f).map(|e| e.edge).collect()
+            };
             replace_in_loop(&mut work.faces[f], &gone, &list)?;
         }
     }

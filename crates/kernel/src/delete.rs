@@ -22,12 +22,14 @@ use crate::boolean::ssi;
 use crate::curve::Curve;
 use crate::error::{Error, Result};
 use crate::math::*;
+use crate::spline::Spline;
 use crate::surface::Surface;
 use crate::tess::{open_only_at_boundary, tessellate, TessParams};
 use crate::topo::{Body, Coedge, Edge};
-use crate::tweak::{curve_between, fitted, point_along, point_on_surfaces};
+use crate::tweak::{curve_between, fitted, point_along, point_on_surfaces, spliced};
 use crate::validate::validate;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 type Uses = Vec<Vec<(usize, usize, usize, bool)>>;
 
@@ -112,6 +114,8 @@ struct Plan {
     /// A long side on one face, and the other long side, which can be on several in turn, going the way the face being
     /// deleted runs. There's one new edge for each of those.
     long: Vec<(Run, Vec<Run>)>,
+    /// Two long sides that are both on several faces in turn, each going along the way its faces run: see `woven`.
+    woven: Vec<[Vec<Run>; 2]>,
     /// Vertices that become one, beyond those on the runs that collapse.
     join: Vec<usize>,
     /// Inner loops that go.
@@ -129,10 +133,23 @@ fn find(parent: &mut [usize], x: usize) -> usize {
     r
 }
 
+/// A spline whose weights are all the same but for rounding, as along a round's side, with none.
+fn even(c: &Curve) -> Option<Curve> {
+    let Curve::Spline(s) = c else { return None };
+    let first = s.weights()[0];
+    let same = s.weights().iter().all(|w| (w - first).abs() <= 1e-12 * first.abs());
+    let plain = same.then(|| Spline::new(s.degree(), s.knots().to_vec(), s.points().to_vec(), vec![1.0; s.points().len()]).ok())??;
+    Some(Curve::Spline(Arc::new(plain)))
+}
+
 /// The new curve for an edge whose ends have moved along it, keeping the curve if it reaches them.
-fn extended(edge: &Edge, s: &Surface, t: &Surface, a: Vec3, b: Vec3) -> Result<(Curve, f64, f64)> {
+fn extended(edge: &Edge, s: &Surface, t: &Surface, a: Vec3, b: Vec3, smooth: bool) -> Result<(Curve, f64, f64)> {
     let middle = edge.eval_mid();
     if let Some(found) = fitted(&edge.curve, a, b, middle) {
+        return Ok(found);
+    }
+    // Two surfaces that touch along a spline can't be followed from one to the other. The spline itself goes on straight.
+    if let Some(found) = even(&edge.curve).and_then(|c| spliced(&c, a, b)).filter(|_| smooth) {
         return Ok(found);
     }
     // It doesn't reach, so what's there gets followed, and carried on to the new ends.
@@ -176,8 +193,70 @@ fn seam_across(body: &Body, a: &Run, b: &Run) -> Option<(Curve, f64, f64)> {
     (whole && goes_on && clear && between.dist(middle) < near).then_some((curve, t0, t1))
 }
 
-/// Carries out a plan. Gives the new body, and for each of its faces the face it came from.
-fn apply(body: &Body, gone: &[bool], plan: &Plan) -> Result<(Body, Vec<usize>)> {
+/// Where along a chain of runs a point is nearest, from 0 at its start to the number of runs at its end.
+fn nearest_along(body: &Body, chain: &[Run], p: Vec3) -> f64 {
+    let mut best = (f64::INFINITY, 0.0);
+    for (i, run) in chain.iter().enumerate() {
+        for k in 0..=64 {
+            let t = k as f64 / 64.0;
+            let off = run.point(body, t).dist(p);
+            if off < best.0 {
+                best = (off, i as f64 + t);
+            }
+        }
+    }
+    best.1
+}
+
+/// A new edge between two long sides: which run it's on of each, and from where to where along each side it stands in for,
+/// counted as `nearest_along` does.
+struct Woven {
+    runs: [usize; 2],
+    from: [f64; 2],
+    to: [f64; 2],
+    /// The vertices it runs between, as they were.
+    ends: [usize; 2],
+}
+
+/// Which faces of two long sides come to meet, in turn, where both sides are on several. A place where one side goes from a
+/// face to the next is a new vertex, on whichever face of the other side is across from it. The second side's runs go the
+/// other way from the first's, and are given in the first's order.
+fn woven(body: &Body, [a, b]: &[Vec<Run>; 2]) -> Option<Vec<Woven>> {
+    // Along the second side, places count from its start in the first side's direction, against its runs' own.
+    let along_b = |p: Vec3| {
+        let at = nearest_along(body, b, p);
+        let i = (at.floor() as usize).min(b.len() - 1);
+        i as f64 + 1.0 - (at - i as f64)
+    };
+    let mut joints: Vec<([f64; 2], usize, usize)> = Vec::new();
+    for (i, run) in a[..a.len() - 1].iter().enumerate() {
+        (run.to == a[i + 1].from).then_some(())?;
+        joints.push(([i as f64 + 1.0, along_b(body.vertices[run.to])], 0, run.to));
+    }
+    for (k, run) in b[..b.len() - 1].iter().enumerate() {
+        (run.from == b[k + 1].to).then_some(())?;
+        joints.push(([nearest_along(body, a, body.vertices[run.from]), k as f64 + 1.0], 1, run.from));
+    }
+    joints.sort_by(|x, y| x.0[0].total_cmp(&y.0[0]).then(x.0[1].total_cmp(&y.0[1])));
+    let mut out = Vec::new();
+    let (mut runs, mut from, mut start) = ([0, 0], [0.0, 0.0], a[0].from);
+    for (at, side, v) in joints {
+        // The two sides have to agree on the order. A corner straight across from an end counts as the end there.
+        if at[0] < from[0] || at[1] < from[1] {
+            return None;
+        }
+        out.push(Woven { runs, from, to: at, ends: [start, v] });
+        runs[side] += 1;
+        (from, start) = (at, v);
+    }
+    let end = [a.len() as f64, b.len() as f64];
+    out.push(Woven { runs, from, to: end, ends: [start, a[a.len() - 1].to] });
+    Some(out)
+}
+
+/// Carries out a plan. With `smooth`, corners and edges can also go on along a spline where two faces touch. Gives the new
+/// body, and for each of its faces the face it came from.
+fn apply(body: &Body, gone: &[bool], plan: &Plan, smooth: bool) -> Result<(Body, Vec<usize>)> {
     let size = body.rough_size();
     let mut parent: Vec<usize> = (0..body.vertices.len()).collect();
     for run in &plan.collapse {
@@ -213,6 +292,8 @@ fn apply(body: &Body, gone: &[bool], plan: &Plan) -> Result<(Body, Vec<usize>)> 
         t: Surface,
         hints: Vec<Vec3>,
         chord: Vec3,
+        /// Where it was to start and end, if the hints are to be moved along with its ends.
+        ends: Option<(Vec3, Vec3)>,
         /// The curve itself, where it's a seam going on, which the two surfaces don't say, being one.
         seam: Option<(Curve, f64, f64)>,
     }
@@ -264,12 +345,51 @@ fn apply(body: &Body, gone: &[bool], plan: &Plan) -> Result<(Body, Vec<usize>)> 
             let chord = a.point(body, along_a(1.0)) - a.point(body, along_a(0.0));
             edges.push(Edge { curve: Curve::line_through(body.vertices[a.from], body.vertices[a.from] + Vec3::X), t0: 0.0, t1: 1.0, v0: stops[k], v1: stops[k + 1] });
             let id = edges.len() - 1;
-            fresh.push(Fresh { s: sa.clone(), t: sb.clone(), hints, chord, seam });
+            fresh.push(Fresh { s: sa.clone(), t: sb.clone(), hints, chord, ends: None, seam });
             pieces.push(Coedge { edge: id, reversed: false });
             replaced.insert((b.owner, b.lp, b.start), vec![Coedge { edge: id, reversed: true }]);
             done += lengths[k];
         }
         replaced.insert((a.owner, a.lp, a.start), pieces);
+    }
+    for sides in &plan.woven {
+        let [a, b] = sides;
+        let pieces = woven(body, sides).ok_or_else(|| refuse("its long sides don't line up".into()))?;
+        for run in a.iter().chain(b) {
+            note(run, &mut dropped);
+        }
+        let place = |side: &[Run], i: usize, at: f64, back: bool| {
+            let t = (at - i as f64).clamp(0.0, 1.0);
+            side[i].point(body, if back { 1.0 - t } else { t })
+        };
+        let (mut on_a, mut on_b) = (vec![Vec::new(); a.len()], vec![Vec::new(); b.len()]);
+        for piece in &pieces {
+            let (ra, rb) = (&a[piece.runs[0]], &b[piece.runs[1]]);
+            let (sa, sb) = (&body.faces[ra.owner].surface, &body.faces[rb.owner].surface);
+            let (v0, v1) = (find(&mut parent, piece.ends[0]), find(&mut parent, piece.ends[1]));
+            if v0 == v1 {
+                return Err(refuse("a face's two long sides would make an edge with no length".into()));
+            }
+            if ssi::coincident(sa, sb, size).is_some() {
+                return Err(refuse("both long sides lie on one surface, so nothing would grow to close the gap".into()));
+            }
+            let on = |t: f64| {
+                let at = |k: usize| piece.from[k] + (piece.to[k] - piece.from[k]) * t;
+                (place(a, piece.runs[0], at(0), false), place(b, piece.runs[1], at(1), true))
+            };
+            let between = |t: f64| (on(t).0 + on(t).1) * 0.5;
+            let hints: Vec<Vec3> = (1..24).map(|i| between(i as f64 / 24.0)).collect();
+            let ends = (between(0.0), between(1.0));
+            edges.push(Edge { curve: Curve::line_through(body.vertices[ra.from], body.vertices[ra.from] + Vec3::X), t0: 0.0, t1: 1.0, v0, v1 });
+            let id = edges.len() - 1;
+            fresh.push(Fresh { s: sa.clone(), t: sb.clone(), hints, chord: ends.1 - ends.0, ends: Some(ends), seam: None });
+            forced.extend([v0, v1]);
+            on_a[piece.runs[0]].push(Coedge { edge: id, reversed: false });
+            on_b[piece.runs[1]].insert(0, Coedge { edge: id, reversed: true });
+        }
+        for (run, list) in a.iter().zip(on_a).chain(b.iter().zip(on_b)) {
+            replaced.insert((run.owner, run.lp, run.start), list);
+        }
     }
     let mut merged_away = None;
     if let Some([ra, rc, rb, rd]) = &plan.slot {
@@ -281,7 +401,7 @@ fn apply(body: &Body, gone: &[bool], plan: &Plan) -> Result<(Body, Vec<usize>)> 
             edges.push(Edge { curve: Curve::line_through(body.vertices[run.from], body.vertices[run.from] + Vec3::X), t0: 0.0, t1: 1.0, v0, v1 });
             let (from, to) = (body.vertices[run.from], body.vertices[run.to]);
             let hints = (1..24).map(|i| from + (to - from) * (i as f64 / 24.0)).collect();
-            fresh.push(Fresh { s: body.faces[run.owner].surface.clone(), t: onto.clone(), hints, chord: to - from, seam: None });
+            fresh.push(Fresh { s: body.faces[run.owner].surface.clone(), t: onto.clone(), hints, chord: to - from, ends: None, seam: None });
             edges.len() - 1
         };
         let plane = body.faces[ra.owner].surface.clone();
@@ -393,6 +513,7 @@ fn apply(body: &Body, gone: &[bool], plan: &Plan) -> Result<(Body, Vec<usize>)> 
         let surfaces: Vec<Surface> = faces.iter().map(|f| body.faces[*f].surface.clone()).collect();
         // A smooth edge or a seam fixes the vertex to its curve. Surfaces that are tangent to each other can't.
         let along = at_vertex[&v].iter().copied().find(|e| tangent_edge(*e, &edges) && matches!(edges[*e].curve, Curve::Line { .. } | Curve::Circle { .. }));
+        let along = along.or_else(|| at_vertex[&v].iter().copied().filter(|e| smooth && tangent_edge(*e, &edges) && matches!(edges[*e].curve, Curve::Spline(_))).min());
         let p = match along {
             Some(e) => {
                 let pair = &edge_faces[&e];
@@ -421,10 +542,14 @@ fn apply(body: &Body, gone: &[bool], plan: &Plan) -> Result<(Body, Vec<usize>)> 
         let (a, b) = (vertices[v0], vertices[v1]);
         if e >= old_edges {
             let f = &fresh[e - old_edges];
-            let middle = f.hints[f.hints.len() / 2];
+            let hints: Vec<Vec3> = match f.ends {
+                Some((from, to)) => (1..=f.hints.len()).map(|i| i as f64 / (f.hints.len() as f64 + 1.0)).zip(&f.hints).map(|(t, p)| *p + (a - from) * (1.0 - t) + (b - to) * t).collect(),
+                None => f.hints.clone(),
+            };
+            let middle = hints[hints.len() / 2];
             let (curve, t0, t1) = match &f.seam {
                 Some(seam) => seam.clone(),
-                None => curve_between(&f.s, &f.t, a, b, middle, true, &f.hints)?,
+                None => curve_between(&f.s, &f.t, a, b, middle, true, &hints)?,
             };
             if (curve.eval(t1) - curve.eval(t0)).dot(f.chord) <= 0.0 {
                 return Err(refuse("the faces meet on the wrong side of it, so the part would turn inside out".into()));
@@ -434,7 +559,7 @@ fn apply(body: &Body, gone: &[bool], plan: &Plan) -> Result<(Body, Vec<usize>)> 
             let list = &edge_faces[&e];
             let (s, t) = (&body.faces[list[0]].surface, &body.faces[list[1]].surface);
             let old = &body.edges[e];
-            let (curve, t0, t1) = extended(old, s, t, a, b)?;
+            let (curve, t0, t1) = extended(old, s, t, a, b, smooth)?;
             if matches!(old.curve, Curve::Line { .. }) && (old.curve.eval(old.t1) - old.curve.eval(old.t0)).dot(curve.eval(t1) - curve.eval(t0)) <= 0.0 {
                 return Err(refuse("a neighbouring edge would turn round, so the part would turn inside out".into()));
             }
@@ -480,7 +605,7 @@ fn one_plane(body: &Body, a: &Run, b: &Run, size: f64) -> bool {
 }
 
 /// Plans for a connected group of faces, in the order to try them.
-fn plans_for(body: &Body, uses: &Uses, group: &[usize]) -> Result<Vec<Plan>> {
+fn plans_for(body: &Body, uses: &Uses, group: &[usize], smooth: bool) -> Result<Vec<Plan>> {
     let size = body.rough_size();
     let mut in_group = vec![None; body.faces.len()];
     for &f in group {
@@ -500,7 +625,7 @@ fn plans_for(body: &Body, uses: &Uses, group: &[usize]) -> Result<Vec<Plan>> {
     }
 
     // Strips, face by face, for a fillet or chamfer chain whose sides may have several neighbours.
-    if let Some(list) = strips_of(body, uses, group) {
+    if let Some(list) = strips_of(body, uses, group, smooth) {
         plans.extend(list);
     }
 
@@ -558,7 +683,7 @@ fn plans_for(body: &Body, uses: &Uses, group: &[usize]) -> Result<Vec<Plan>> {
 
 /// A plan for a chain of strips, read off each face. Each has its short sides across it, either shared with the next
 /// face in the chain or on a third face at the chain's end, and its long sides on the two faces that have to meet.
-fn strips_of(body: &Body, uses: &Uses, group: &[usize]) -> Option<Vec<Plan>> {
+fn strips_of(body: &Body, uses: &Uses, group: &[usize], smooth: bool) -> Option<Vec<Plan>> {
     let mut by_face = vec![None; body.faces.len()];
     for &f in group {
         by_face[f] = Some(f);
@@ -634,7 +759,7 @@ fn strips_of(body: &Body, uses: &Uses, group: &[usize]) -> Option<Vec<Plan>> {
                 }
                 let one: Vec<usize> = (a + 1..b).collect();
                 let two: Vec<usize> = (b + 1..m).chain(0..a).collect();
-                if one.len() != 1 && two.len() != 1 {
+                if one.len() != 1 && two.len() != 1 && !smooth {
                     continue;
                 }
                 let long: f64 = one.iter().chain(&two).map(|i| length(&sides[*i])).sum();
@@ -663,9 +788,16 @@ fn strips_of(body: &Body, uses: &Uses, group: &[usize]) -> Option<Vec<Plan>> {
             let (single, chain) = if one.len() == 1 { (one, two) } else { (two, one) };
             for plan in &plans {
                 let mut with = plan.clone();
-                let Some(first) = find_run(sides[single[0]].owner, f) else { continue };
-                let Some(list) = chain.iter().map(|i| find_run(sides[*i].owner, f).cloned()).collect::<Option<Vec<_>>>() else { continue };
-                with.long.push((first.clone(), list));
+                let runs_on = |list: &[usize]| list.iter().map(|i| find_run(sides[*i].owner, f).cloned()).collect::<Option<Vec<_>>>();
+                let Some(list) = runs_on(chain) else { continue };
+                if single.len() == 1 {
+                    let Some(first) = find_run(sides[single[0]].owner, f) else { continue };
+                    with.long.push((first.clone(), list));
+                } else {
+                    let Some(mut other) = runs_on(single) else { continue };
+                    other.reverse();
+                    with.woven.push([other, list]);
+                }
                 let mut fine = true;
                 for &c in cross {
                     if sides[c].interior {
@@ -686,7 +818,7 @@ fn strips_of(body: &Body, uses: &Uses, group: &[usize]) -> Option<Vec<Plan>> {
         if grown.is_empty() {
             return None;
         }
-        grown.truncate(8);
+        grown.truncate(if smooth { 64 } else { 8 });
         plans = grown;
     }
     Some(plans)
@@ -704,6 +836,19 @@ pub fn delete_faces(body: &Body, faces: &[usize]) -> Result<Body> {
 
 /// The same, before tidying up, with the face each new face was for those that need to keep track.
 pub(crate) fn delete_faces_mapped(body: &Body, faces: &[usize]) -> Result<(Body, Vec<usize>)> {
+    delete_mapped(body, faces, false)
+}
+
+/// Like `delete_faces`, but it also closes a gap with several faces along both of its long sides, and one beside a free-form
+/// round, along which its neighbours go on. `delete_faces` refuses those, and there are tries that count on that.
+pub(crate) fn delete_among_rounds(body: &Body, faces: &[usize]) -> Result<Body> {
+    let (current, _) = delete_mapped(body, faces, true)?;
+    let tidy = simplify(current)?;
+    validate(&tidy).map_err(|why| refuse(format!("the result wouldn't be a valid solid: {}", why.join("; "))))?;
+    Ok(tidy)
+}
+
+fn delete_mapped(body: &Body, faces: &[usize], smooth: bool) -> Result<(Body, Vec<usize>)> {
     if faces.is_empty() {
         return Err(Error::InvalidInput("deleting faces takes at least one face".into()));
     }
@@ -746,11 +891,11 @@ pub(crate) fn delete_faces_mapped(body: &Body, faces: &[usize]) -> Result<(Body,
         for &f in &group {
             only[f] = true;
         }
-        let plans = plans_for(&current, &uses, &group)?;
+        let plans = plans_for(&current, &uses, &group, smooth)?;
         let mut last = None;
         let mut done = None;
         for plan in &plans {
-            match apply(&current, &only, plan) {
+            match apply(&current, &only, plan, smooth) {
                 Ok(result) => {
                     done = Some(result);
                     break;

@@ -193,23 +193,20 @@ fn fillet_again(body: &Body, edges: &[usize], radius: f64, options: BlendOptions
         return None;
     }
     let afresh = beside_free_form(body, edges).then(|| fillet_alone(body, edges, radius, options, true, feature).ok()).flatten();
-    afresh.or_else(|| inside_first(body, edges, radius, options, feature)).or_else(|| over_a_narrow_gap(body, edges, radius, options, feature))
+    afresh.or_else(|| inside_first(body, edges, radius, options, feature)).or_else(|| over_a_narrow_gap(body, edges, radius, options, feature)).or_else(|| outside_first(body, edges, radius, options, feature))
 }
 
 /// The widest gap `over_a_narrow_gap` goes over, as the angle between the faces either side of it. A wider one is a place of
 /// its own, and closing it off at the side isn't something to do unasked.
 const NARROW_GAP: f64 = PI / 18.0;
 
-/// Rounds edges that end where a face starts that leans back along one of theirs, such as an ear's slanted underside against
-/// the round part it's on. The gap between the two is so narrow there that the ball never gets into it: it touches the ear's
-/// side further out than the gap reaches, and rolls on past it. So the gap is filled first, by taking that face off, and
-/// opened again under the fillet once that's made. What closes the gap at the side then is the fillet's own back.
-fn over_a_narrow_gap(body: &Body, edges: &[usize], radius: f64, options: BlendOptions, feature: u32) -> Option<Body> {
-    let selected = if options.propagate { propagate_tangents(body, edges).ok()? } else { edges.to_vec() };
+/// The faces that start at an end of one of these edges that goes in, and lean back along one of the edge's own, all but
+/// touching it: those `over_a_narrow_gap` is about.
+fn leaning_back(body: &Body, selected: &[usize]) -> Vec<usize> {
     let uses = body.edge_uses();
     let walls: Vec<usize> = selected.iter().flat_map(|&e| uses[e].iter().map(|u| u.0)).collect();
     let mut across: Vec<usize> = Vec::new();
-    for &e in &selected {
+    for &e in selected {
         if edge_is_convex(body, &uses, e) != Some(false) {
             continue;
         }
@@ -228,12 +225,28 @@ fn over_a_narrow_gap(body: &Body, edges: &[usize], radius: f64, options: BlendOp
             }
         }
     }
+    across
+}
+
+/// Rounds edges that end where a face starts that leans back along one of theirs, such as an ear's slanted underside against
+/// the round part it's on. The gap between the two is so narrow there that the ball never gets into it: it touches the ear's
+/// side further out than the gap reaches, and rolls on past it. So the gap is filled first, by taking that face off, and
+/// opened again under the fillet once that's made. What closes the gap at the side then is the fillet's own back.
+fn over_a_narrow_gap(body: &Body, edges: &[usize], radius: f64, options: BlendOptions, feature: u32) -> Option<Body> {
+    let selected = if options.propagate { propagate_tangents(body, edges).ok()? } else { edges.to_vec() };
+    let uses = body.edge_uses();
+    let walls: Vec<usize> = selected.iter().flat_map(|&e| uses[e].iter().map(|u| u.0)).collect();
+    let across = leaning_back(body, &selected);
     if across.is_empty() {
         return None;
     }
     let volume = |b: &Body| crate::mass::mass_properties(b).volume;
     let slack = 1e-9 * volume(body).abs().max(1.0);
-    let filled = crate::delete::delete_faces(body, &across).ok()?;
+    // Where the ear's rim was rounded first, the gap is among faces that meet smoothly, which takes more to close.
+    let (filled, among_rounds) = match crate::delete::delete_faces(body, &across) {
+        Ok(filled) => (filled, false),
+        Err(_) => (crate::delete::delete_among_rounds(body, &across).ok()?, true),
+    };
     let gap = crate::boolean::subtract(&filled, body).ok()?;
     // Taking the faces off may only have added something, or opening the gap again wouldn't give back what was there.
     if (volume(&filled) - volume(body) - volume(&gap)).abs() > slack {
@@ -252,10 +265,21 @@ fn over_a_narrow_gap(body: &Body, edges: &[usize], radius: f64, options: BlendOp
     }
     picked.sort_unstable();
     picked.dedup();
-    let rounded = fillet_alone(&filled, &picked, radius, options, false, feature).ok()?;
+    // Without the gap in its way, the edge can go on smoothly round a rounded rim, and all the way round the ear.
+    if among_rounds && options.propagate {
+        picked = propagate_tangents(&filled, &picked).ok()?;
+    }
+    let rounded = match fillet_alone(&filled, &picked, radius, options, false, feature) {
+        Ok(rounded) => rounded,
+        Err(_) if among_rounds => crate::rolling::blend_touching_twice(&filled, &picked, radius, feature).ok()?,
+        Err(_) => return None,
+    };
     let index = Index::new(body);
     // The ball has to touch the part itself all the way, and not what the gap was filled with.
-    let own: Vec<FaceTag> = walls.iter().map(|&f| body.faces[f].tag).collect();
+    let mut own: Vec<FaceTag> = walls.iter().map(|&f| body.faces[f].tag).collect();
+    if among_rounds {
+        own.extend(picked.iter().flat_map(|&e| filled_uses[e].iter().map(|u| filled.faces[u.0].tag)));
+    }
     for (g, list) in rounded.edge_uses().iter().enumerate() {
         let is_new = |f: usize| rounded.faces[f].tag.feature == feature;
         if !(list.iter().any(|u| is_new(u.0)) && list.iter().any(|u| !is_new(u.0) && own.contains(&rounded.faces[u.0].tag))) {
@@ -269,6 +293,19 @@ fn over_a_narrow_gap(body: &Body, edges: &[usize], radius: f64, options: BlendOp
     let mut out = crate::boolean::subtract(&rounded, &gap).ok()?;
     if out.solid_count() != body.solid_count() || (volume(&out) - volume(body) - (volume(&rounded) - volume(&filled))).abs() > slack {
         return None;
+    }
+    // A fillet that goes all the way round the gap shuts it in. The ball can't get in there from any side, so it's filled, like
+    // everything else the ball can't get to, and not left as a hollow that nothing leads to.
+    let shells = |b: &Body| {
+        let mut b = b.clone();
+        b.compute_shells();
+        b.shells.len()
+    };
+    if among_rounds && shells(&out) > shells(body) {
+        if shells(&out) != shells(&rounded) + shells(&gap) {
+            return None;
+        }
+        out = rounded;
     }
     // Where the fillet covers the gap its back is in line with the wall it touches, and has that wall's name from the filling.
     // It isn't part of the wall, so it's named as the fillet's.
@@ -316,6 +353,26 @@ fn inside_first(body: &Body, edges: &[usize], radius: f64, options: BlendOptions
     }
     let out = fillet_alone(&done, &left, radius, follow_on, false, feature).ok()?;
     // Each step was checked against what it started from. All of it against the part itself, too, as if done at once.
+    let along: Vec<(Vec3, bool, bool)> = selected.iter().map(|&e| (body.edges[e].eval_mid(), !inside.contains(&e), true)).collect();
+    check_blend(body, &out, &along, "fillet").ok()?;
+    Some(out)
+}
+
+/// Rounds an ear's rim and then its foot, where the foot ends at a gap that `over_a_narrow_gap` goes over. With the gap closed
+/// the foot goes on round the ear, and it can only do that smoothly once the rim is round.
+fn outside_first(body: &Body, edges: &[usize], radius: f64, options: BlendOptions, feature: u32) -> Option<Body> {
+    let selected = propagate_tangents(body, edges).ok()?;
+    if !options.propagate || leaning_back(body, &selected).is_empty() {
+        return None;
+    }
+    let uses = body.edge_uses();
+    let (inside, rest): (Vec<usize>, Vec<usize>) = selected.iter().partition(|&&e| edge_is_convex(body, &uses, e) == Some(false));
+    if inside.is_empty() || rest.is_empty() {
+        return None;
+    }
+    let done = fillet_alone(body, &rest, radius, options, false, feature).ok()?;
+    let left = edges_left_in(body, &inside, &done, radius).ok()?;
+    let out = over_a_narrow_gap(&done, &left, radius, options, feature)?;
     let along: Vec<(Vec3, bool, bool)> = selected.iter().map(|&e| (body.edges[e].eval_mid(), !inside.contains(&e), true)).collect();
     check_blend(body, &out, &along, "fillet").ok()?;
     Some(out)
