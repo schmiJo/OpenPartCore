@@ -78,8 +78,8 @@ println!("{} mm3", mass_properties(&body).volume);
 std::fs::write("block.step", export::step::write_step(&body, "block"))?;
 
 // A document is plain data.
-std::fs::write("block.coreshape", doc.save_text())?;
-let again = Document::load_text(&std::fs::read_to_string("block.coreshape")?)?;
+std::fs::write("block.cshape", doc.save_text())?;
+let again = Document::load_text(&std::fs::read_to_string("block.cshape")?)?;
 ```
 
 The file format is described in [docs/FILE_FORMAT.md](docs/FILE_FORMAT.md).

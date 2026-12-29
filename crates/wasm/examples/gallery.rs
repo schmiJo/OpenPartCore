@@ -344,7 +344,7 @@ fn main() {
         );
     }
     for m in models::catalog() {
-        std::fs::write(format!("{dir}/{}.coreshape", m.id), m.document(0).save_text()).unwrap();
+        std::fs::write(format!("{dir}/{}.cshape", m.id), m.document(0).save_text()).unwrap();
     }
     std::fs::write(format!("{dir}/manifest.csv"), manifest).unwrap();
     println!("wrote {} models to {dir}", bodies.len());

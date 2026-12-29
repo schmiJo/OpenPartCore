@@ -1,6 +1,6 @@
 # The CoreShape document format
 
-A `.coreshape` file is UTF-8 JSON. It holds what the model *is*: parameters and an ordered list of
+A `.cshape` file is UTF-8 JSON. Files named `.coreshape`, as they were until 2026-12-29, are the same and open as before. It holds what the model *is*: parameters and an ordered list of
 features. Results are never stored, because a rebuild recreates them exactly.
 
 ```json
