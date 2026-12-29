@@ -132,3 +132,9 @@ None at runtime or for testing. Each crate depends only on others in this reposi
 sketch solver on nothing at all. The triangulator, random numbers, JSON, PNG encoding and the MCP protocol are all
 written here, and the browser layer is a hand-written C ABI with no binding generator. Development uses only the Rust toolchain. The browser self test needs Chrome, and
 the STEP check uses an existing FreeCAD build.
+
+## License
+
+Copyright 2026 schmiJo. Under the [MIT license](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE), whichever you prefer.
+The letters for text in sketches come from Noto Sans, which has a license of its own, the
+[SIL Open Font License](crates/sketch/fonts/OFL.txt).
