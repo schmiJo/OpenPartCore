@@ -4692,6 +4692,16 @@ fn assemble(
         };
         let (left, right) = (side_vertex(0), side_vertex(1));
         let (pl, pr) = (work.vertices[left], work.vertices[right]);
+        // Where a side ends past a neighbouring edge's far end, there's nothing left of that edge. Making it longer the wrong way
+        // would only give a face whose outline crosses itself, and slowly.
+        for (e, p) in [(end.left_edge, pl), (end.right_edge, pr)] {
+            let edge = &work.edges[e];
+            let far = if edge.v0 == end.vertex { edge.t1 } else { edge.t0 };
+            let (t, off) = edge.curve.closest(p, edge.t0, edge.t1);
+            if off > 4e-7 && (t - far).abs() <= 1e-9 * (edge.t1 - edge.t0) {
+                return Err(Error::InvalidInput("a blend of this size uses up the whole of a neighbouring edge".into()).at(body.vertices[end.vertex]));
+            }
+        }
         trim_edge(work, body, end.left_edge, end.vertex, left, pl)?;
         trim_edge(work, body, end.right_edge, end.vertex, right, pr)?;
         // The cut runs left to right at the start of the chain, and right to left at its end, as the patch's loop has it.

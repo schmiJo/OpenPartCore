@@ -147,6 +147,15 @@ enum End {
     Clip { plane: Frame, keep: Vec3, reach: f64, back: f64 },
 }
 
+/// What stands on a wall, for blending its edges that end at the wall: the tools run on past it, and what they take out of the
+/// wall is put back.
+struct Standing {
+    /// The body without it.
+    base: Body,
+    /// The room it takes up.
+    room: Aabb,
+}
+
 /// How a blend treats the edges it was given.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlendOptions {
@@ -691,7 +700,7 @@ pub fn fillet_overflow(body: &Body, edges: &[usize], radius: f64, overflow: Over
             if !odd_ones_at_corners(body, &selected, radius).is_empty() {
                 return Err(refused("convex and concave edges meet at a corner".into()));
             }
-            blend_told(body, build_runs(body, &selected)?, Kind::Fillet(radius), &Firsts::default(), feature, false, true).map_err(|why| if plain.is_err() { why } else { refused(why.to_string()) })
+            blend_told(body, build_runs(body, &selected)?, Kind::Fillet(radius), &Firsts::default(), feature, false, true, None, &Cell::new(false)).map_err(|why| if plain.is_err() { why } else { refused(why.to_string()) })
         }
     }
 }
@@ -826,27 +835,41 @@ fn route(body: &Body, selected: &[usize], asked: &[usize], radius: f64, afresh: 
 }
 
 /// The exact route, and the fitted one where that can't. An end on a curved wall goes to the fitted route, which cuts the
-/// blend by the wall; where that can't either, the exact route stops square there, as it always did.
+/// blend by the wall; where that can't either, the exact tools run on past the wall, and where that's no wall something
+/// stands on, the exact route stops square there, as it always did.
 fn exact_then_fitted(body: &Body, selected: &[usize], asked: &[usize], kind: Kind, firsts: &Firsts, afresh: bool, feature: u32) -> Result<Body> {
     let fitted = if afresh { crate::rolling::blend_afresh } else { crate::rolling::blend };
     let mut in_line = false;
-    let why = match blend(body, selected, kind, firsts, feature, false) {
+    let kept = Cell::new(false);
+    let exact = build_runs(body, selected).and_then(|runs| blend_told(body, runs, kind, firsts, feature, false, false, None, &kept));
+    let why = match exact {
+        // Kept to what's over a face that ends at a curved wall, it leaves a cliff along the foot there.
+        // Where it left none, it stays as it is, as its faces come in another order from the other way.
+        Ok(done) if kept.get() => return Ok(past_the_wall(body, selected, kind, firsts, feature).filter(|past| !as_large(past, &done)).unwrap_or(done)),
         Ok(done) => return Ok(done),
         // Neither of the two ways after this one has an end for that. What does comes last, below.
         Err(why @ Error::Unsupported(_)) if ends_in_line(&why) => {
             in_line = true;
             why
         }
+        // The fitted route follows edges that carry on smoothly, and here there are some that weren't picked.
+        Err(Error::Unsupported(_)) if propagate_tangents(body, selected)?.len() > selected.len() => match past_the_wall(body, selected, kind, firsts, feature).map_or_else(|| fitted(body, asked, kind, firsts, feature), Ok).or_else(|why| blend(body, selected, kind, firsts, feature, true).map_err(|_| why)) {
+            Ok(done) => return Ok(done),
+            Err(why) => why,
+        },
         Err(Error::Unsupported(_)) => match fitted(body, asked, kind, firsts, feature) {
             Ok(done) => return Ok(done),
-            Err(why) => match blend(body, selected, kind, firsts, feature, true) {
+            Err(why) => match past_the_wall(body, selected, kind, firsts, feature).map_or_else(|| blend(body, selected, kind, firsts, feature, true), Ok) {
                 Ok(done) => return Ok(done),
                 Err(_) => why,
             },
         },
         Err(why @ (Error::NearDegenerate(_) | Error::Internal(_))) => match fitted(body, asked, kind, firsts, feature) {
             Ok(done) => return Ok(done),
-            Err(_) => why,
+            Err(_) => match past_the_wall(body, selected, kind, firsts, feature) {
+                Some(done) => return Ok(done),
+                None => why,
+            },
         },
         Err(why) => why,
     };
@@ -864,6 +887,67 @@ fn exact_then_fitted(body: &Body, selected: &[usize], asked: &[usize], kind: Kin
         return blend(body, selected, kind, firsts, feature, true).map_err(|_| why);
     }
     Err(why)
+}
+
+/// Blends edges that stick out and end at a curved wall that what they're on stands on, such as an ear's on a bell. The exact
+/// tools run on past the wall, and what they take out of it is put back, which leaves just what they'd leave of the ear had it
+/// been blended before it was put there. That works too where the blend is so wide, or the wall leans over the edge so closely,
+/// that the blend takes the foot of a whole side with it and comes out at the far one, which the fitted route can't follow.
+fn past_the_wall(body: &Body, selected: &[usize], kind: Kind, firsts: &Firsts, feature: u32) -> Option<Body> {
+    let uses = body.edge_uses();
+    if selected.iter().any(|&e| edge_is_convex(body, &uses, e) != Some(true)) {
+        return None;
+    }
+    let mut own: Vec<usize> = selected.iter().flat_map(|&e| uses[e].iter().map(|u| u.0)).collect();
+    own.sort_unstable();
+    own.dedup();
+    // What they stand on meets the faces beside them at an edge that goes in.
+    let goes_in = |c: &Coedge| edge_is_convex(body, &uses, c.edge) == Some(false) && uses[c.edge].iter().any(|u| own.contains(&u.0));
+    let curved = |f: &usize| !own.contains(f) && !matches!(body.faces[*f].surface, Surface::Plane(_)) && body.faces[*f].loops.iter().flatten().any(goes_in);
+    let walls: Vec<usize> = (0..body.faces.len()).filter(curved).collect();
+    if walls.is_empty() {
+        return None;
+    }
+    let size = body.aabb().diagonal();
+    let same = |f: usize| walls.iter().any(|&w| w == f || coincident(&body.faces[w].surface, &body.faces[f].surface, size).is_some());
+    // All that's joined to these faces without going over the wall, which can be in pieces, as the halves of something turned are.
+    let mut k = 0;
+    while k < own.len() {
+        for c in body.faces[own[k]].loops.iter().flatten() {
+            for u in &uses[c.edge] {
+                if !own.contains(&u.0) && !same(u.0) {
+                    own.push(u.0);
+                }
+            }
+        }
+        k += 1;
+    }
+    let base = crate::delete::delete_faces(body, &own).or_else(|_| crate::delete::delete_among_rounds(body, &own)).ok()?;
+    let room = own.iter().map(|&f| body.face_aabb(f)).reduce(|mut a, b| {
+        a.union(&b);
+        a
+    })?;
+    let standing = Standing { base, room };
+    let out = blend_told(body, build_runs(body, selected).ok()?, kind, firsts, feature, false, false, Some(&standing), &Cell::new(false)).ok()?;
+    // A tool that runs on could come to something else standing there. What's gone is next to one of the edges.
+    let gone = crate::boolean::subtract(body, &out).ok()?;
+    if gone.solid_count() > selected.len() {
+        return None;
+    }
+    // And nothing has been added. The part's own foot can be traced half a millionth beside where it's traced now, which is as
+    // much as its volume can be out by, over the skin of what's gone.
+    let volume = |b: &Body| crate::mass::mass_properties(b).volume;
+    let adds_up = || (volume(&out) + volume(&gone) - volume(body)).abs() <= 2e-6 * crate::mass::mass_properties(&gone).area;
+    (crate::mass::volumes_agree(&[&out, &gone], &[body], body) || adds_up()).then_some(out)
+}
+
+/// Whether two bodies have as many faces, edges and vertices as each other, and the same volume, as near as each is known.
+fn as_large(a: &Body, b: &Body) -> bool {
+    if [a.faces.len(), a.edges.len(), a.vertices.len()] != [b.faces.len(), b.edges.len(), b.vertices.len()] {
+        return false;
+    }
+    let (a, b) = (crate::mass::mass_properties(a), crate::mass::mass_properties(b));
+    (a.volume - b.volume).abs() <= a.volume_error + b.volume_error
 }
 
 /// Whether a refusal is for a wall at the edge's end too nearly in line with it to end on.
@@ -2077,6 +2161,7 @@ fn end_condition(
     dir: Vec3,
     station: f64,
     square_on_curves: bool,
+    standing: Option<&Standing>,
 ) -> Result<End> {
     if v == NO_VERTEX {
         return Ok(End::Flush);
@@ -2143,6 +2228,14 @@ fn end_condition(
         Surface::Plane(frame) => Some(frame),
         _ => None,
     };
+    if let (Some(standing), [only]) = (standing, blockers.as_slice()) {
+        if plane_of(*only).is_none() && !carries_on && !section.circular {
+            // Past all that stands there.
+            let (a, b) = (standing.room.min, standing.room.max);
+            let past = (0..8).map(|i| (v3(if i & 1 == 0 { a.x } else { b.x }, if i & 2 == 0 { a.y } else { b.y }, if i & 4 == 0 { a.z } else { b.z }) - vertex).dot(dir)).fold(0.0, f64::max);
+            return Ok(End::Extend(past + reach_section + margin));
+        }
+    }
     if harmless {
         // Far enough to clear the end face across the whole section.
         let mut ext = reach_section * 1.5;
@@ -2387,26 +2480,27 @@ fn blend(body: &Body, edges: &[usize], kind: Kind, firsts: &Firsts, feature: u32
 }
 
 fn blend_along(body: &Body, runs: Vec<Run>, kind: Kind, firsts: &Firsts, feature: u32, square_on_curves: bool) -> Result<Body> {
-    blend_told(body, runs, kind, firsts, feature, square_on_curves, false)
+    blend_told(body, runs, kind, firsts, feature, square_on_curves, false, None, &Cell::new(false))
 }
 
-/// The same, told whether a wall too short for the ball gives way: see [`Overflow::Move`].
-fn blend_told(body: &Body, runs: Vec<Run>, kind: Kind, firsts: &Firsts, feature: u32, square_on_curves: bool, gives_way: bool) -> Result<Body> {
+/// The same, told whether a wall too short for the ball gives way: see [`Overflow::Move`]. `kept` is as for `blend_runs`.
+fn blend_told(body: &Body, runs: Vec<Run>, kind: Kind, firsts: &Firsts, feature: u32, square_on_curves: bool, gives_way: bool, standing: Option<&Standing>, kept: &Cell<bool>) -> Result<Body> {
     let working = Cell::new(None);
-    blend_runs(body, runs, kind, firsts, feature, square_on_curves, gives_way, &working).map_err(|why| match working.get() {
+    blend_runs(body, runs, kind, firsts, feature, square_on_curves, gives_way, standing, kept, &working).map_err(|why| match working.get() {
         Some(p) => why.at(p),
         None => why,
     })
 }
 
 /// `working` is a point on the edge being worked on, or the corner, while it's one of them alone, for a refusal to say
-/// where it is.
-fn blend_runs(body: &Body, runs: Vec<Run>, kind: Kind, firsts: &Firsts, feature: u32, square_on_curves: bool, gives_way: bool, working: &Cell<Option<Vec3>>) -> Result<Body> {
+/// where it is. `kept` is set where a blend that takes material off is kept to what's over a face it runs off.
+fn blend_runs(body: &Body, runs: Vec<Run>, kind: Kind, firsts: &Firsts, feature: u32, square_on_curves: bool, gives_way: bool, standing: Option<&Standing>, kept: &Cell<bool>, working: &Cell<Option<Vec3>>) -> Result<Body> {
     if runs.is_empty() {
         return Ok(body.clone());
     }
     let index = Index::new(body);
     let size = index.bounds.diagonal();
+    let wall_index = standing.map(|s| Index::new(&s.base));
 
     let mut cuts = Vec::new();
     let mut adds = Vec::new();
@@ -2478,8 +2572,8 @@ fn blend_runs(body: &Body, runs: Vec<Run>, kind: Kind, firsts: &Firsts, feature:
                 let d = section.frame.z;
                 (-d, d, 0.0, run.t1 - run.t0)
             };
-            end_condition(body, &index, run, &runs, &section, &points, corner.convex, run.v0, d0, s0, square_on_curves)
-                .and_then(|e0| Ok([e0, end_condition(body, &index, run, &runs, &section, &points, corner.convex, run.v1, d1, s1, square_on_curves)?]))
+            end_condition(body, &index, run, &runs, &section, &points, corner.convex, run.v0, d0, s0, square_on_curves, standing)
+                .and_then(|e0| Ok([e0, end_condition(body, &index, run, &runs, &section, &points, corner.convex, run.v1, d1, s1, square_on_curves, standing)?]))
         };
         // An end the fitted route has to take, as one on a curved wall: all of this goes there.
         if let Err(Error::Unsupported(why)) = &ends {
@@ -2504,7 +2598,9 @@ fn blend_runs(body: &Body, runs: Vec<Run>, kind: Kind, firsts: &Firsts, feature:
                 }
                 let at = section.lift(q, *st);
                 let n = body.faces[corner.sides[s].face].outward_normal(at);
-                let damage = if corner.convex { index.locate_in_body(at) == BodyLoc::Inside } else { index.locate_in_body(at - n * (1e-3 * size.min(1.0))) == BodyLoc::Outside };
+                // What's taken out of the wall it stands on is put back.
+                let put_back = wall_index.as_ref().is_some_and(|wall| wall.locate_in_body(at) == BodyLoc::Inside);
+                let damage = if corner.convex { !put_back && index.locate_in_body(at) == BodyLoc::Inside } else { index.locate_in_body(at - n * (1e-3 * size.min(1.0))) == BodyLoc::Outside };
                 if damage {
                     if !hold_to.contains(&s) {
                         hold_to.push(s);
@@ -2575,6 +2671,7 @@ fn blend_runs(body: &Body, runs: Vec<Run>, kind: Kind, firsts: &Firsts, feature:
             }
             hold_to.clear();
         }
+        kept.set(kept.get() || corner.convex && !hold_to.is_empty());
         for s in hold_to {
             let thickness = 2.0 * reach_section * if corner.convex { -1.0 } else { 1.0 };
             let kept = crate::thicken::thicken(body, &along[s], thickness, feature).and_then(|over| boolean_with(&tool, &over, BoolOp::Intersect, Checks::Interim));
@@ -2712,7 +2809,7 @@ fn blend_runs(body: &Body, runs: Vec<Run>, kind: Kind, firsts: &Firsts, feature:
     // for each. A blend's tools can meet each other at corners, so if that refuses, one at a time still
     // gets its chance.
     let at_once = (|| -> Result<Body> {
-        let then = if adds.is_empty() { Checks::Full } else { Checks::Interim };
+        let then = if adds.is_empty() && standing.is_none() { Checks::Full } else { Checks::Interim };
         let cut = boolean_many_with(body, &cuts, BoolOp::Subtract, then)?;
         boolean_many_with(&cut, &adds, BoolOp::Union, Checks::Full)
     })();
@@ -2725,13 +2822,17 @@ fn blend_runs(body: &Body, runs: Vec<Run>, kind: Kind, firsts: &Firsts, feature:
             let steps = cuts.iter().map(|t| (t, BoolOp::Subtract)).chain(adds.iter().map(|t| (t, BoolOp::Union)));
             for ((i, (tool, op)), at) in steps.enumerate().zip(cut_at.iter().chain(&add_at)) {
                 working.set(Some(*at));
-                let checks = if i + 1 == total { Checks::Full } else { Checks::Interim };
+                let checks = if i + 1 == total && standing.is_none() { Checks::Full } else { Checks::Interim };
                 out = boolean_with(&out, tool, op, checks)?;
             }
             out
         }
     };
     working.set(alone);
+    let out = match standing {
+        Some(standing) => boolean_with(&out, &standing.base, BoolOp::Union, Checks::Full)?,
+        None => out,
+    };
     let mut along = Vec::new();
     for ((run, (_, _, corner, section)), sure) in runs.iter().zip(&corners).zip(&certain) {
         for (st, sure) in stations_of(run, section).into_iter().zip(sure) {
@@ -2938,6 +3039,35 @@ mod tests {
 
     fn block() -> Body {
         box_solid(&Frame::WORLD, 20.0, 10.0, 6.0, 1).unwrap()
+    }
+
+    /// Where a tool kept to what's over an ear's underside leaves no step, the body is the exact way's own to the last bit. Going
+    /// past the wall gives the same shape with its faces in another order, and a saved document can go by their order.
+    #[test]
+    fn a_kept_tool_that_leaves_no_step_gives_the_same_body() {
+        let points = [(44.9, 0.0), (43.8, 15.0), (24.9, 30.0), (11.3, 45.0), (12.0, 60.0)].map(|(x, z)| v3(x, z, 0.0));
+        let side = crate::spline::Spline::new(3, vec![0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0], points.to_vec(), vec![1.0; 5]).unwrap();
+        let bell = PathBuilder::new(v2(44.9, 0.0)).spline_to(side).line_to(v2(0.0, 60.0)).line_to(v2(0.0, 0.0)).close();
+        let bell = crate::build::revolve(&Profile::new(bell), &Frame::WORLD, TAU, 1).unwrap();
+        let ear = PathBuilder::new(v2(26.076, 30.1)).line_to(v2(39.9, 17.3)).line_to(v2(52.5, 17.3)).arc_to(v2(52.5, 30.1), v2(52.5, 23.7), true).close();
+        let ear = extrude(&Profile::new(ear), &Frame::new(v3(0.0, 5.5, 0.0), -Vec3::Y, Vec3::X), 11.0, 2).unwrap();
+        let part = union(&bell, &ear).unwrap();
+        let uses = part.edge_uses();
+        let on_the_side = |e: &usize| {
+            let edge = &part.edges[*e];
+            edge_is_convex(&part, &uses, *e) == Some(true) && (0..=4).all(|k| (edge.curve.eval(edge.t0 + (edge.t1 - edge.t0) * k as f64 / 4.0).y - 5.5).abs() < 1e-7)
+        };
+        let edges: Vec<usize> = (0..part.edges.len()).filter(on_the_side).collect();
+        assert_eq!(edges.len(), 4);
+        let bits = crate::saved::body_bits;
+        for kind in [Kind::Fillet(2.3), Kind::Chamfer(2.3)] {
+            let kept = Cell::new(false);
+            let exact = blend_told(&part, build_runs(&part, &edges).unwrap(), kind, &Firsts::default(), 9, false, false, None, &kept).unwrap();
+            let past = past_the_wall(&part, &edges, kind, &Firsts::default(), 9).unwrap();
+            assert!(kept.get() && as_large(&past, &exact) && bits(&past) != bits(&exact), "this no longer comes out two ways");
+            let done = exact_then_fitted(&part, &edges, &edges, kind, &Firsts::default(), false, 9).unwrap();
+            assert!(bits(&done) == bits(&exact), "the body has changed");
+        }
     }
 
     /// A circle of radius 10, cut by planes 6 above its centre in y and 8 beside it in x, and touched by one 10 above it.

@@ -171,8 +171,8 @@ fn extended(edge: &Edge, s: &Surface, t: &Surface, a: Vec3, b: Vec3, smooth: boo
 }
 
 /// The seam between two faces of one surface, carried on across a gap in it with one of them along each side, if it's one
-/// curve on both sides of the gap.
-fn seam_across(body: &Body, a: &Run, b: &Run) -> Option<(Curve, f64, f64)> {
+/// curve on both sides of the gap. `free_form` ones are left to `delete_among_rounds`.
+fn seam_across(body: &Body, a: &Run, b: &Run, free_form: bool) -> Option<(Curve, f64, f64)> {
     let (from, to) = (body.vertices[a.from], body.vertices[a.to]);
     let surface = &body.faces[a.owner].surface;
     let middle = surface.project((a.point(body, 0.5) + b.point(body, 0.5)) * 0.5);
@@ -181,11 +181,18 @@ fn seam_across(body: &Body, a: &Run, b: &Run) -> Option<(Curve, f64, f64)> {
     let ends_at = |v: usize| mine.intersection(&theirs).copied().filter(|&e| body.edges[e].v0 == v || body.edges[e].v1 == v).min();
     let (e, g) = (ends_at(a.from)?, ends_at(a.to)?);
     // Both sides' seams are on it, so it's one curve, and it's across the gap that it goes, not back along the seam there is.
-    let (curve, t0, t1) = fitted(&body.edges[e].curve, from, to, middle)?;
-    let whole = matches!(curve, Curve::Line { .. } | Curve::Circle { .. });
+    let (curve, t0, t1) = match &body.edges[e].curve {
+        Curve::Spline(s) if free_form => fitted(&body.edges[e].curve, from, to, middle).or_else(|| fitted(&Curve::Spline(Arc::new(s.reversed())), from, to, middle))?,
+        other => fitted(other, from, to, middle)?,
+    };
+    let whole = matches!(curve, Curve::Line { .. } | Curve::Circle { .. }) || free_form && matches!(curve, Curve::Spline(_));
     let far = body.edges[g].eval_mid();
     let reach = 4.0 * (1.0 + body.rough_size());
-    let (lo, hi) = if matches!(curve, Curve::Line { .. }) { (-reach + t0, reach + t1) } else { (0.0, TAU) };
+    let (lo, hi) = match &curve {
+        Curve::Line { .. } => (-reach + t0, reach + t1),
+        Curve::Spline(s) => s.domain(),
+        _ => (0.0, TAU),
+    };
     let goes_on = curve.closest(far, lo, hi).1 < 10.0 * TOL;
     let between = curve.eval((t0 + t1) / 2.0);
     let near = from.dist(to).max(a.length(body)).max(b.length(body));
@@ -328,7 +335,7 @@ fn apply(body: &Body, gone: &[bool], plan: &Plan, smooth: bool) -> Result<(Body,
             let mut seam = None;
             if a.owner == b.owner || ssi::coincident(sa, sb, size).is_some() {
                 if a.owner != b.owner && others.len() == 1 && body.faces[a.owner].flipped == body.faces[b.owner].flipped {
-                    seam = seam_across(body, a, b);
+                    seam = seam_across(body, a, b, smooth);
                 }
                 if seam.is_none() {
                     return Err(refuse("both long sides lie on one surface, so nothing would grow to close the gap".into()));
@@ -840,7 +847,8 @@ pub(crate) fn delete_faces_mapped(body: &Body, faces: &[usize]) -> Result<(Body,
 }
 
 /// Like `delete_faces`, but it also closes a gap with several faces along both of its long sides, and one beside a free-form
-/// round, along which its neighbours go on. `delete_faces` refuses those, and there are tries that count on that.
+/// round, along which its neighbours go on, and what stands on the seam of something turned with a free-form outline.
+/// `delete_faces` refuses those, and there are tries that count on that.
 pub(crate) fn delete_among_rounds(body: &Body, faces: &[usize]) -> Result<Body> {
     let (current, _) = delete_mapped(body, faces, true)?;
     let tidy = simplify(current)?;

@@ -165,8 +165,8 @@ fn faces_keep_their_names() {
 }
 
 #[test]
-fn over_a_wider_gap_its_refused_as_before() {
-    for (gap, told) in [(1.2, "it runs off a neighbouring face, at (28.4741, 3.0000, 23.4452)"), (2.0, "boundary crosses itself at tessellation resolution")] {
+fn over_a_wider_gap_its_refused_with_the_place() {
+    for (gap, told) in [(1.2, "it runs off a neighbouring face, at (28.4741, 3.0000, 23.4452)"), (2.0, "a blend of this size uses up the whole of a neighbouring edge, at (28.6391, 3.0000, 23.2516)")] {
         let part = with_ear(gap);
         let why = fillet(&part, &side_edges(&part)[..1], 2.0, 9).unwrap_err().to_string();
         assert!(why.contains(told), "{gap}: {why}");
