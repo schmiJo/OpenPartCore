@@ -88,6 +88,7 @@ pub fn curve_surface_contact(curve: &Curve, t0: f64, t1: f64, surf: &Surface, to
     let floor = ((t1 - t0) * speed / 4096.0).max(1e-6);
 
     let mut found: Vec<(f64, bool)> = Vec::new(); // (parameter, is a touching extremum)
+    let mut level: Vec<f64> = Vec::new(); // where the slope is nothing at the very place it was asked for
     let mut stack = vec![(t0, t1, dist(t0), dist(t1))];
     let mut budget = 200_000usize;
     while let Some((a, b, sa, sb)) = stack.pop() {
@@ -122,6 +123,7 @@ pub fn curve_surface_contact(curve: &Curve, t0: f64, t1: f64, surf: &Surface, to
             let (dx, dy) = (slopes[i], slopes[i + 1]);
             if dx == 0.0 {
                 breaks.push(x);
+                level.push(x);
             } else if dx * dy < 0.0 {
                 let e = bisect(&slope, x, y, dx, speed);
                 breaks.push(e);
@@ -132,6 +134,7 @@ pub fn curve_surface_contact(curve: &Curve, t0: f64, t1: f64, surf: &Surface, to
         }
         if slopes[2] == 0.0 {
             breaks.push(b);
+            level.push(b);
         }
         breaks.push(b);
         breaks.dedup();
@@ -166,6 +169,15 @@ pub fn curve_surface_contact(curve: &Curve, t0: f64, t1: f64, surf: &Surface, to
         }
         merged.push((t, touch));
     }
+    // One of those can be a touching point as well, a rounding error off the surface, with no change of slope or side by it for
+    // the search above to go by. The ones already found stay where they were.
+    for t in level {
+        let same = |r: f64| (r - t).abs() * speed <= 2.0 * tol || dist((r + t) / 2.0).abs() <= tol && dist(r).abs() <= tol;
+        if dist(t).abs() <= tol && !merged.iter().any(|r| same(r.0)) {
+            merged.push((t, true));
+        }
+    }
+    merged.sort_by(|a, b| a.0.total_cmp(&b.0));
     Contact::Roots(merged.into_iter().map(|r| r.0).collect())
 }
 
@@ -217,6 +229,21 @@ mod tests {
 
         let miss = Curve::line_through(v3(-5.0, 2.1, 0.0), v3(5.0, 2.1, 0.0));
         assert!(roots(curve_surface_contact(&miss, 0.0, 10.0, &cyl, TOL)).is_empty());
+    }
+
+    /// A line up a cylinder touches the torus that rounds its rim, halfway along or at a quarter, where the search looks anyway.
+    /// The slope is nothing there and the distance a rounding error, of either sign or none.
+    #[test]
+    fn a_touching_point_right_where_the_search_looks_is_found() {
+        for k in 0..400 {
+            let (s, c) = (k as f64 * 0.0157 + 0.003).sine_cosine();
+            for (z, minor) in [(7.5, 0.5), (4.0, 1.0), (6.0, 2.0), (7.3, 0.7)] {
+                let torus = Surface::Torus { frame: Frame::translation(v3(0.0, 0.0, z)), major: 5.0 - minor, minor };
+                let line = Curve::Line { origin: v3(5.0 * c, 5.0 * s, 0.0), dir: Vec3::Z };
+                let r = roots(curve_surface_contact(&line, 0.0, 8.0, &torus, TOL));
+                assert!(r.len() == 1 && (r[0] - z).abs() < 1e-7, "{k} {z}: {r:?}");
+            }
+        }
     }
 
     #[test]

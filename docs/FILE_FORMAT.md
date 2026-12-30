@@ -220,6 +220,9 @@ up from the edge, by z, then y, then x, and a changed dimension can swap the two
 way round from the rest, each with all of its smooth chain. An edge there that the chamfer isn't on is refused. Neither can be
 there without `distance2`. The `chamfer_sides` tool says which face each distance is along, edge by edge.
 
+**Where an edge that goes in meets one that sticks out,** the ones that go in are done first, and the others run on to what they
+leave there. It's the same as two chamfers one after the other.
+
 **Refused:** a distance longer than its face is wide, where a chamfer with one distance goes through the face's far edge, and
 what [KNOWN_LIMITS.md](KNOWN_LIMITS.md#fillets-and-chamfers) lists.
 
@@ -488,7 +491,7 @@ Repeats make copies, each of which counts as its own region:
 
 | Form | Meaning |
 |---|---|
-| `"all"` | Every edge. A fillet or chamfer leaves out those that are smooth all along, such as a loft's seams, and is refused if there's no other |
+| `"all"` | Every edge. A fillet or chamfer leaves out those that are smooth all along, such as a loft's seams, and is refused if there's no other. Picked in any other way they're left out too, and the step's notes say so |
 | `{"between": ["f2:end", "f2:side.0"]}` | Edges between two named faces, or faces two keys pick |
 | `{"between": [a, b], "ends": [c]}` | Where faces `a` and `b` meet more than once: the place whose ends touch `c` |
 | `{"between": [a, b], "nth": 1}` | Where nothing at the ends tells them apart: place 1 by where it is, as for `~1` above |

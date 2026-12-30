@@ -5489,7 +5489,8 @@ impl Document {
             }
             Op::Fillet { edges, radius, propagate } => {
                 let everything = whole().ok_or_else(|| Error::InvalidInput("a fillet needs a body to work on".into()))?;
-                let picked = self.blended_edges(edges, feature, &everything, all, env)?;
+                let mut notes = Vec::new();
+                let picked = self.blended_edges(edges, feature, &everything, all, env, &mut notes)?;
                 let scope = &reached(feature, scope, all, &picked, |b| b.edges.len());
                 let options = BlendOptions { propagate: *propagate };
                 let r = num(radius, env)?;
@@ -5505,11 +5506,12 @@ impl Document {
                     let list = blendable(&scope[at].1, list, "a fillet")?;
                     out.settle(scope[at].0, work(&scope[at].1, &list, r, options, tag).map_err(|e| on_body(on_edge(e, &scope[at].1, &list), scope[at].0, scope.len() > 1))?, tag);
                 }
-                Ok(out.done(None))
+                Ok(RunResult { notes, ..out.done(None) })
             }
             Op::FilletOverflow { edges, radius, overflow, propagate } => {
                 let everything = whole().ok_or_else(|| Error::InvalidInput("a fillet needs a body to work on".into()))?;
-                let picked = self.blended_edges(edges, feature, &everything, all, env)?;
+                let mut notes = Vec::new();
+                let picked = self.blended_edges(edges, feature, &everything, all, env, &mut notes)?;
                 let scope = &reached(feature, scope, all, &picked, |b| b.edges.len());
                 let r = num(radius, env)?;
                 let lists = by_body(all, scope, &picked, |b| b.edges.len());
@@ -5524,11 +5526,12 @@ impl Document {
                     let list = blendable(&scope[at].1, list, "a fillet")?;
                     out.settle(scope[at].0, coreshape::fillet_overflow(&scope[at].1, &list, r, *overflow, BlendOptions { propagate: *propagate }, tag).map_err(|e| on_body(on_edge(e, &scope[at].1, &list), scope[at].0, scope.len() > 1))?, tag);
                 }
-                Ok(out.done(None))
+                Ok(RunResult { notes, ..out.done(None) })
             }
             Op::FilletWidth { edges, width, propagate } => {
                 let everything = whole().ok_or_else(|| Error::InvalidInput("a fillet needs a body to work on".into()))?;
-                let picked = self.blended_edges(edges, feature, &everything, all, env)?;
+                let mut notes = Vec::new();
+                let picked = self.blended_edges(edges, feature, &everything, all, env, &mut notes)?;
                 let scope = &reached(feature, scope, all, &picked, |b| b.edges.len());
                 let w = num(width, env)?;
                 let lists = by_body(all, scope, &picked, |b| b.edges.len());
@@ -5541,11 +5544,12 @@ impl Document {
                     let list = blendable(&scope[at].1, list, "a fillet")?;
                     out.settle(scope[at].0, work(&scope[at].1, &list, w, BlendOptions { propagate: *propagate }, tag).map_err(|e| on_body(on_edge(e, &scope[at].1, &list), scope[at].0, scope.len() > 1))?, tag);
                 }
-                Ok(out.done(None))
+                Ok(RunResult { notes, ..out.done(None) })
             }
             Op::FilletPart { edges, radius, from, to, start } => {
                 let everything = whole().ok_or_else(|| Error::InvalidInput("a fillet needs a body to work on".into()))?;
-                let picked = self.blended_edges(edges, feature, &everything, all, env)?;
+                let mut notes = Vec::new();
+                let picked = self.blended_edges(edges, feature, &everything, all, env, &mut notes)?;
                 let scope = &reached(feature, scope, all, &picked, |b| b.edges.len());
                 let part = coreshape::Part { from: from.at(env)?, to: to.at(env)?, start: start.as_ref().map(at_point).transpose()? };
                 let r = num(radius, env)?;
@@ -5560,13 +5564,14 @@ impl Document {
                     }
                     out.settle(scope[at].0, coreshape::fillet_part(&scope[at].1, &list, r, &part, tag).map_err(|e| on_body(on_edge(e, &scope[at].1, &list), scope[at].0, scope.len() > 1))?, tag);
                 }
-                Ok(out.done(None))
+                Ok(RunResult { notes, ..out.done(None) })
             }
             Op::FilletRadii { sets } => {
                 let everything = whole().ok_or_else(|| Error::InvalidInput("a fillet needs a body to work on".into()))?;
                 // Each body's edges from each set, with the set's radius.
                 let mut for_body: Vec<(usize, Vec<(Vec<usize>, coreshape::Radius)>)> = Vec::new();
-                let picks = sets.iter().map(|set| self.blended_edges(&set.edges, feature, &everything, all, env)).collect::<Result<Vec<_>>>()?;
+                let mut notes = Vec::new();
+                let picks = sets.iter().map(|set| self.blended_edges(&set.edges, feature, &everything, all, env, &mut notes)).collect::<Result<Vec<_>>>()?;
                 let scope = &reached(feature, scope, all, &picks.concat(), |b| b.edges.len());
                 for (set, picked) in sets.iter().zip(picks) {
                     if picked.is_empty() {
@@ -5600,11 +5605,12 @@ impl Document {
                     let picked: Vec<usize> = list.iter().flat_map(|x| x.0.iter().copied()).collect();
                     out.settle(scope[at].0, work(&scope[at].1, &list, tag).map_err(|e| on_body(on_edge(e, &scope[at].1, &picked), scope[at].0, scope.len() > 1))?, tag);
                 }
-                Ok(out.done(None))
+                Ok(RunResult { notes, ..out.done(None) })
             }
             Op::Chamfer { edges, distance, propagate } => {
                 let everything = whole().ok_or_else(|| Error::InvalidInput("a chamfer needs a body to work on".into()))?;
-                let picked = self.blended_edges(edges, feature, &everything, all, env)?;
+                let mut notes = Vec::new();
+                let picked = self.blended_edges(edges, feature, &everything, all, env, &mut notes)?;
                 let scope = &reached(feature, scope, all, &picked, |b| b.edges.len());
                 let options = BlendOptions { propagate: *propagate };
                 let d = num(distance, env)?;
@@ -5619,12 +5625,13 @@ impl Document {
                     let list = blendable(&scope[at].1, list, "a chamfer")?;
                     out.settle(scope[at].0, work(&scope[at].1, &list, d, options, tag).map_err(|e| on_body(on_edge(e, &scope[at].1, &list), scope[at].0, scope.len() > 1))?, tag);
                 }
-                Ok(out.done(None))
+                Ok(RunResult { notes, ..out.done(None) })
             }
             Op::ChamferTwo { edges, flipped, propagate, .. } | Op::FilletShaped { edges, flipped, propagate, .. } | Op::FilletCurved { edges, flipped, propagate, .. } => {
                 let what = if let Op::ChamferTwo { .. } = feature.op.plain() { "chamfer" } else { "fillet" };
                 let everything = whole().ok_or_else(|| Error::InvalidInput(format!("a {what} needs a body to work on")))?;
-                let picked = self.blended_edges(edges, feature, &everything, all, env)?;
+                let mut notes = Vec::new();
+                let picked = self.blended_edges(edges, feature, &everything, all, env, &mut notes)?;
                 let scope = &reached(feature, scope, all, &picked, |b| b.edges.len());
                 let options = BlendOptions { propagate: *propagate };
                 let lists = by_body(all, scope, &picked, |b| b.edges.len());
@@ -5632,7 +5639,13 @@ impl Document {
                     return Err(Error::InvalidInput(format!("this {what}'s edges aren't on a body it works on")));
                 }
                 let turned = match flipped {
-                    Some(edges) => self.blended_edges(edges, feature, &everything, all, env)?,
+                    // One that's smooth has been left out already, whichever way round it was to be.
+                    Some(edges) => {
+                        let uses = everything.edge_uses();
+                        let mut turned = self.picked_edges(edges, feature, &everything, all, env)?;
+                        turned.retain(|e| picked.contains(e) || !coreshape::edge_is_smooth(&everything, &uses, *e));
+                        turned
+                    }
                     None => Vec::new(),
                 };
                 let mut turned = by_body(all, scope, &turned, |b| b.edges.len());
@@ -5664,7 +5677,7 @@ impl Document {
                     let list = blendable(&scope[at].1, list, &format!("a {what}"))?;
                     out.settle(scope[at].0, work(&scope[at].1, &list, turned).map_err(|e| on_body(on_edge(e, &scope[at].1, &list), scope[at].0, scope.len() > 1))?, tag);
                 }
-                Ok(out.done(None))
+                Ok(RunResult { notes, ..out.done(None) })
             }
             Op::Transform { motion, copy } => {
                 if scope.is_empty() {

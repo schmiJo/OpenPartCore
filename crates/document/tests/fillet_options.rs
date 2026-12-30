@@ -211,7 +211,7 @@ fn an_edge_it_runs_into() {
 }
 
 /// Asked for every edge, a blend leaves out the ones where two faces are tangent all along, and makes just what it does with
-/// the others picked by hand. A smooth edge that's picked is still refused, and so is a part that has no others.
+/// the others picked by hand. A smooth edge that's picked alone is still refused, and so is a part that has no others.
 #[test]
 fn every_edge_leaves_out_the_smooth_ones() {
     let with = |last: &str| {

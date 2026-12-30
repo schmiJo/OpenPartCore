@@ -249,13 +249,27 @@ fn what_it_refuses_says_why() {
     let why = refused(&b, &edge, &TwoDistances { first: 3.0, second: 2.0, turned: other });
     assert!(why.contains("the other way round"), "{why}");
     assert!(refused(&b, &edge, &two(3.0, 0.0)).contains("too small"));
+}
 
-    // A step: its inside edge and the upright one of the block on it meet at one corner.
+/// A step's inside edge and the upright one of the block on it meet at one corner. The inside one goes first, and the other
+/// runs on to it, as it does one after the other, in whatever order they're picked.
+#[test]
+fn an_inside_edge_meets_an_outside_one() {
     let step = box_solid(&Frame { origin: v3(0.0, 0.0, 20.0), ..Frame::WORLD }, 15.0, 30.0, 10.0, 2).unwrap();
-    let part = boolean(&b, &step, BoolOp::Union).unwrap();
-    let at = |p: Vec3| (0..part.edges.len()).find(|e| part.edges[*e].curve.closest(p, part.edges[*e].t0, part.edges[*e].t1).1 < 1e-9).unwrap();
-    let why = refused(&part, &[at(v3(15.0, 15.0, 20.0)), at(v3(15.0, 0.0, 25.0))], &two(3.0, 2.0));
-    assert!(why.contains("goes in"), "{why}");
+    let part = boolean(&block(), &step, BoolOp::Union).unwrap();
+    let at = |b: &Body, p: Vec3| (0..b.edges.len()).find(|e| b.edges[*e].curve.closest(p, b.edges[*e].t0, b.edges[*e].t1).1 < 1e-9).unwrap();
+    let (inside, upright) = (v3(15.0, 15.0, 20.0), v3(15.0, 0.0, 28.0));
+    let by = two(3.0, 2.0);
+    let first = made("inside", &part, &[at(&part, inside)], &by);
+    let both = made("one after the other", &first, &[at(&first, upright)], &by);
+    let volume = |b: &Body| mass_properties(b).volume;
+    assert!((volume(&first) - volume(&part) - 0.5 * 3.0 * 2.0 * 30.0).abs() < 1e-8);
+    assert!(volume(&both) < volume(&first) - 0.5 * 3.0 * 2.0 * 7.0);
+    for edges in [[inside, upright], [upright, inside]] {
+        let once = made("at once", &part, &edges.map(|p| at(&part, p)), &by);
+        assert_eq!(once.faces.len(), both.faces.len());
+        assert!((volume(&once) - volume(&both)).abs() < 1e-9);
+    }
 }
 
 /// Half an ellipse, extruded: the curved rim is fitted, and it meets the straight one at two corners.

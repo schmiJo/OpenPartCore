@@ -829,23 +829,33 @@ impl Document {
         self.finder(whole, all, env, Some(self.sight(feature, all, env, false))).select(select)
     }
 
-    /// The edges a fillet or chamfer goes on. Asked for every edge, it leaves out those that are smooth all along, where
-    /// there's no corner to blend. One that's picked in any other way stays, for the blend to say so.
-    pub(crate) fn blended_edges(&self, select: &EdgeSelect, feature: &Feature, whole: &Body, all: &[Held], env: &Env) -> Result<Vec<usize>> {
+    /// The edges a fillet or chamfer goes on. It leaves out those that are smooth all along, where there's no corner to blend, and
+    /// `notes` says so where they were picked by more than asking for every edge. If all it picks are smooth, there's nothing
+    /// for it to do: the blend itself says so of the first, and here it's said of every edge.
+    pub(crate) fn blended_edges(&self, select: &EdgeSelect, feature: &Feature, whole: &Body, all: &[Held], env: &Env, notes: &mut Vec<String>) -> Result<Vec<usize>> {
         let picked = self.picked_edges(select, feature, whole, all, env)?;
         let every = match select {
             EdgeSelect::All => true,
             EdgeSelect::Query(ask) => matches!(ask.query, EdgeQuery::Select(EdgeSelect::All)),
             _ => false,
         };
-        if !every {
+        let uses = whole.edge_uses();
+        let (smooth, left): (Vec<usize>, Vec<usize>) = picked.iter().partition(|&&e| coreshape::edge_is_smooth(whole, &uses, e));
+        if every {
+            if left.is_empty() {
+                return Err(Error::InvalidInput("every edge here is smooth, with its two faces tangent along it, so there's nothing to blend".into()));
+            }
+            return Ok(left);
+        }
+        if smooth.is_empty() || left.is_empty() {
             return Ok(picked);
         }
-        let uses = whole.edge_uses();
-        let left: Vec<usize> = picked.into_iter().filter(|&e| !coreshape::edge_is_smooth(whole, &uses, e)).collect();
-        if left.is_empty() {
-            return Err(Error::InvalidInput("every edge here is smooth, with its two faces tangent along it, so there's nothing to blend".into()));
-        }
+        let p = whole.edges[smooth[0]].eval_mid();
+        let at = format!("({:.4}, {:.4}, {:.4})", p.x, p.y, p.z);
+        notes.push(match smooth.len() {
+            1 => format!("one of the edges it picks is smooth, with its two faces tangent along it, so there's no corner to blend and it's left out: the one at {at}"),
+            n => format!("{n} of the edges it picks are smooth, with their two faces tangent along them, so there's no corner to blend and they're left out: the first is at {at}"),
+        });
         Ok(left)
     }
 
@@ -919,7 +929,7 @@ impl Document {
         let op = Op::ChamferTwo { edges: edges.clone(), distance: 1.0.into(), second: 1.0.into(), flip, flipped: flipped.cloned(), propagate };
         let as_chamfer = Feature { id, name: String::new(), suppressed: false, scope, app: None, op };
         let uses = whole.edge_uses();
-        let picks_of = |select: &EdgeSelect| -> Result<Vec<usize>> { Ok(self.blended_edges(select, &as_chamfer, &whole, &all, &env)?.into_iter().filter(|e| uses[*e].len() == 2).collect()) };
+        let picks_of = |select: &EdgeSelect| -> Result<Vec<usize>> { Ok(self.blended_edges(select, &as_chamfer, &whole, &all, &env, &mut Vec::new())?.into_iter().filter(|e| uses[*e].len() == 2).collect()) };
         let picked = picks_of(edges)?;
         let turned = flipped.map(picks_of).transpose()?.unwrap_or_default();
         let firsts = coreshape::first_faces(&whole, &picked, &turned)?;

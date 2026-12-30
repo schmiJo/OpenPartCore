@@ -154,6 +154,8 @@ struct Standing {
     base: Body,
     /// The room it takes up.
     room: Aabb,
+    /// How far past the wall the edges ending at these vertices meet each other, where they do.
+    meets: Vec<(usize, f64)>,
 }
 
 /// How a blend treats the edges it was given.
@@ -886,7 +888,119 @@ fn exact_then_fitted(body: &Body, selected: &[usize], asked: &[usize], kind: Kin
     if in_line {
         return blend(body, selected, kind, firsts, feature, true).map_err(|_| why);
     }
-    Err(why)
+    joined_behind_a_wall(body, selected, kind, firsts, feature).ok_or(why)
+}
+
+/// Blends a chain of edges that sticks out of a flat wall and goes back into it, where its two ends, carried on, run smoothly
+/// into each other a little way behind the wall, as where a belt's outline is partly buried in a block. Each of the tools
+/// stops at the wall on its own otherwise, and what one leaves there the other touches. Here they go on to where they meet,
+/// as if all of the outline had been blended before the block was put there, and what they take out of the block is put back.
+fn joined_behind_a_wall(body: &Body, selected: &[usize], kind: Kind, firsts: &Firsts, feature: u32) -> Option<Body> {
+    let uses = body.edge_uses();
+    if selected.iter().any(|&e| edge_is_convex(body, &uses, e) != Some(true)) {
+        return None;
+    }
+    let runs = build_runs(body, selected).ok()?;
+    // The chain's two loose ends: the run, whether it's its far end, and the vertex.
+    let all: Vec<(usize, bool, usize)> = runs.iter().enumerate().filter(|(_, r)| !r.closed).flat_map(|(i, r)| [(i, false, r.v0), (i, true, r.v1)]).collect();
+    let loose: Vec<_> = all.iter().filter(|x| all.iter().filter(|y| y.2 == x.2).count() == 1).copied().collect();
+    let [a, b] = loose.as_slice() else { return None };
+    if a.2 == NO_VERTEX || b.2 == NO_VERTEX {
+        return None;
+    }
+    // The wall is a flat face at both of them.
+    let ends = [body.vertices[a.2], body.vertices[b.2]];
+    let has = |f: usize, v: usize| body.faces[f].loops.iter().flatten().any(|c| body.start_vertex(*c) == v);
+    let beside = |f: usize| runs.iter().any(|r| r.faces.contains(&f));
+    let plane = (0..body.faces.len()).filter(|&f| !beside(f) && has(f, a.2)).find_map(|f| match body.faces[f].surface {
+        Surface::Plane(frame) if ends.iter().all(|p| (*p - frame.origin).dot(frame.z).abs() < TOL) => Some(frame),
+        _ => None,
+    })?;
+    let size = body.aabb().diagonal();
+    let height = |p: Vec3| (p - plane.origin).dot(plane.z);
+    let middle = runs[a.0].curve.eval((runs[a.0].t0 + runs[a.0].t1) / 2.0);
+    let side = height(middle).signum();
+    // All of what's blended is on this side of the wall, further from it than the blend is wide but for next to the two ends.
+    let wide = match kind {
+        Kind::Fillet(r) | Kind::Chamfer(r) => r,
+        Kind::Bevel(r, q) | Kind::Shaped(r, q, ..) => r.max(q),
+    };
+    let clear = runs.iter().all(|r| {
+        (0..=64).all(|i| {
+            let p = r.curve.eval(r.t0 + (r.t1 - r.t0) * i as f64 / 64.0);
+            let far = if ends.iter().any(|e| e.dist(p) < 4.0 * wide) { -TOL } else { wide };
+            height(p) * side >= far
+        })
+    });
+    if !clear {
+        return None;
+    }
+    let (at, on) = meeting_past(&runs[a.0], a.1, &runs[b.0], b.1)?;
+    // The way there is all behind the wall, and it's the same two sides that are beside it.
+    let behind = |run: &Run, far: bool, on: f64| {
+        let per = if let Curve::Circle { radius, .. } = run.curve { on / radius } else { on };
+        (1..=16).all(|i| height(run.curve.eval(if far { run.t1 + per * i as f64 / 16.0 } else { run.t0 - per * i as f64 / 16.0 })) * side < 0.0)
+    };
+    if !behind(&runs[a.0], a.1, on[0]) || !behind(&runs[b.0], b.1, on[1]) {
+        return None;
+    }
+    let normals = |r: usize| runs[r].faces.map(|f| body.faces[f].outward_normal(at));
+    let ([p, q], [s, t]) = (normals(a.0), normals(b.0));
+    let same = |x: Vec3, y: Vec3| x.dist(y) < 1e-6;
+    if !(same(p, s) && same(q, t) || same(p, t) && same(q, s)) {
+        return None;
+    }
+    let beyond = half_space(&plane, plane.origin - plane.z * side, middle, 4.0 * size, feature).ok()?;
+    let base = boolean_with(body, &beyond, BoolOp::Intersect, Checks::Interim).ok()?;
+    let standing = Standing { base, room: body.aabb(), meets: vec![(a.2, on[0]), (b.2, on[1])] };
+    let out = blend_told(body, runs, kind, firsts, feature, false, false, Some(&standing), &Cell::new(false)).ok()?;
+    // One piece is gone, and nothing has been added.
+    let gone = crate::boolean::subtract(body, &out).ok()?;
+    (gone.solid_count() == 1 && crate::mass::volumes_agree(&[&out, &gone], &[body], body)).then_some(out)
+}
+
+/// Where two runs, each carried on past one of its ends, come to each other going the same way, and how far that is from
+/// each. `far` is whether it's the run's far end that's carried on.
+fn meeting_past(a: &Run, a_far: bool, b: &Run, b_far: bool) -> Option<(Vec3, [f64; 2])> {
+    // Along which way, and how far, each gets to a point on it.
+    let way = |run: &Run, far: bool, p: Vec3| -> Option<(f64, Vec3)> {
+        let (end, sign) = if far { (run.t1, 1.0) } else { (run.t0, -1.0) };
+        let (t, on) = match &run.curve {
+            Curve::Line { origin, dir } => {
+                let t = (p - *origin).dot(*dir);
+                (t, (t - end) * sign)
+            }
+            Curve::Circle { frame, radius } => {
+                let l = frame.to_local(p);
+                let t = l.y.atan2(l.x);
+                (t, ((t - end) * sign).rem_euclid(TAU) * radius)
+            }
+            _ => return None,
+        };
+        (run.curve.eval(t).dist(p) < TOL && on > TOL).then(|| (on, run.curve.derivative(t).normalized() * sign))
+    };
+    let candidates: Vec<Vec3> = match (&a.curve, &b.curve) {
+        (Curve::Line { origin, dir }, Curve::Circle { frame, .. }) | (Curve::Circle { frame, .. }, Curve::Line { origin, dir }) => vec![*origin + *dir * (frame.origin - *origin).dot(*dir)],
+        (Curve::Circle { frame: f, radius: r }, Curve::Circle { frame: g, .. }) => {
+            let between = g.origin - f.origin;
+            if between.norm() < TOL {
+                // One circle: halfway round what's left of it.
+                let (end, sign) = if a_far { (a.t1, 1.0) } else { (a.t0, -1.0) };
+                let other = b.curve.eval(if b_far { b.t1 } else { b.t0 });
+                let l = f.to_local(other);
+                let left = ((l.y.atan2(l.x) - end) * sign).rem_euclid(TAU);
+                vec![a.curve.eval(end + sign * left / 2.0)]
+            } else {
+                let to = between.normalized() * *r;
+                vec![f.origin + to, f.origin - to]
+            }
+        }
+        _ => return None,
+    };
+    candidates.into_iter().find_map(|p| {
+        let ((x, u), (y, w)) = (way(a, a_far, p)?, way(b, b_far, p)?);
+        (u.dist(-w) < 1e-6).then_some((p, [x, y]))
+    })
 }
 
 /// Blends edges that stick out and end at a curved wall that what they're on stands on, such as an ear's on a bell. The exact
@@ -927,7 +1041,7 @@ fn past_the_wall(body: &Body, selected: &[usize], kind: Kind, firsts: &Firsts, f
         a.union(&b);
         a
     })?;
-    let standing = Standing { base, room };
+    let standing = Standing { base, room, meets: Vec::new() };
     let out = blend_told(body, build_runs(body, selected).ok()?, kind, firsts, feature, false, false, Some(&standing), &Cell::new(false)).ok()?;
     // A tool that runs on could come to something else standing there. What's gone is next to one of the edges.
     let gone = crate::boolean::subtract(body, &out).ok()?;
@@ -1335,11 +1449,43 @@ pub fn chamfer_two(body: &Body, edges: &[usize], by: &TwoDistances, options: Ble
     }
     let kind = Kind::Bevel(by.first, by.second);
     let made = |selected: &[usize], asked: &[usize]| -> Result<Body> {
-        opposites_apart(body, selected, "a chamfer with two distances")?;
-        match stopping_there(body, selected, kind, &firsts, options, feature) {
+        let go = |body: &Body, selected: &[usize], asked: &[usize], firsts: &Firsts| match stopping_there(body, selected, kind, firsts, options, feature) {
             Some(done) => Ok(done),
-            None => exact_then_fitted(body, selected, asked, kind, &firsts, false, feature),
+            None => exact_then_fitted(body, selected, asked, kind, firsts, false, feature),
+        };
+        let inward = going_in_at_opposites(body, selected);
+        if inward.is_empty() {
+            return go(body, selected, asked, &firsts);
         }
+        // Where one that goes in meets one that sticks out, those that go in come first, and the others run on to what that
+        // leaves there, each the way round it was to go.
+        let first: Vec<usize> = propagate_tangents(body, &inward)?.into_iter().filter(|e| selected.contains(e)).collect();
+        let done = go(body, &first, &first, &firsts)?;
+        let (uses, new_uses) = (body.edge_uses(), done.edge_uses());
+        let (mut rest, mut firsts_left) = (Vec::new(), Firsts::default());
+        for &e in selected.iter().filter(|e| !first.contains(e)) {
+            let pieces = same_edges_in(body, &[e], &done);
+            let side = firsts.get(&e).map(|f| body.faces[*f].tag).ok_or_else(|| Error::Internal("a chamfer's edge without a first side".into()))?;
+            if pieces.is_empty() {
+                return Err(Error::InvalidInput("a chamfer of these distances doesn't fit: the ones on the edges that go in come first, and leave nothing of this edge".into()).at(body.edges[e].eval_mid()));
+            }
+            // Two faces of one name can't say which is which.
+            if uses[e].iter().filter(|u| body.faces[u.0].tag == side).count() != 1 {
+                return Err(Error::Unsupported("a chamfer with two distances can't tell this edge's sides apart once the edges that go in are done. Do them one after the other".into()).at(body.edges[e].eval_mid()));
+            }
+            for g in pieces {
+                let face = new_uses[g].iter().map(|u| u.0).find(|f| done.faces[*f].tag == side).ok_or_else(|| Error::Internal("an edge found again without its first side".into()))?;
+                if firsts_left.insert(g, face).is_none() {
+                    rest.push(g);
+                }
+            }
+        }
+        if rest.is_empty() {
+            return Ok(done);
+        }
+        rest.sort_unstable();
+        opposites_apart(&done, &rest, "a chamfer with two distances")?;
+        go(&done, &rest, &rest, &firsts_left)
     };
     if let Some(all) = over_slight_kinks(body, edges, options) {
         if let Ok(done) = made(&propagate_tangents(body, &all)?, &all) {
@@ -1426,6 +1572,14 @@ fn shaped(body: &Body, edges: &[usize], shape: &FilletShape, options: BlendOptio
         }
         crate::rolling::blend_afresh(body, edges, kind, &firsts, feature).map_err(|_| why)
     })
+}
+
+/// The concave ones of these edges that meet a convex one of them at a vertex.
+fn going_in_at_opposites(body: &Body, selected: &[usize]) -> Vec<usize> {
+    let uses = body.edge_uses();
+    let ends = |e: usize| [body.edges[e].v0, body.edges[e].v1];
+    let way: Vec<(usize, bool)> = selected.iter().filter_map(|&e| Some((e, edge_is_convex(body, &uses, e)?))).collect();
+    way.iter().filter(|(e, convex)| !convex && way.iter().any(|(g, out)| *out && ends(*g).iter().any(|v| ends(*e).contains(v)))).map(|x| x.0).collect()
 }
 
 /// Refuses a convex edge and a concave one that meet at a vertex, for what this is.
@@ -2165,6 +2319,9 @@ fn end_condition(
 ) -> Result<End> {
     if v == NO_VERTEX {
         return Ok(End::Flush);
+    }
+    if let Some((_, on)) = standing.and_then(|s| s.meets.iter().find(|m| m.0 == v)) {
+        return Ok(End::Extend(*on));
     }
     let reach_section = points.iter().flat_map(|a| points.iter().map(move |b| a.dist(*b))).fold(0.0, f64::max);
     let margin = (reach_section * 0.05).max(1e-3);
