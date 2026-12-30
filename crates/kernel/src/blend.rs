@@ -727,7 +727,11 @@ fn overflowing(body: &Body, edges: &[usize], kind: Kind, plain: Result<Body>, ov
             if !odd_ones_at_corners(body, &selected, size).is_empty() {
                 return Err(refused("convex and concave edges meet at a corner".into()));
             }
-            blend_told(body, build_runs(body, &selected)?, kind, &Firsts::default(), feature, false, true, None, &Cell::new(false)).map_err(|why| if plain.is_err() { why } else { refused(why.to_string()) })
+            let with = |runs: Vec<Run>| blend_told(body, runs, kind, &Firsts::default(), feature, false, true, None, &Cell::new(false));
+            let runs = build_runs(body, &selected)?;
+            // Where a line ends a hair off square to its arc, as in `exact_then_fitted`.
+            let capped = ending_on_arcs(&runs);
+            with(runs).or_else(|why| capped.and_then(|runs| with(runs).ok()).ok_or(why)).map_err(|why| if plain.is_err() { why } else { refused(why.to_string()) })
         }
     }
 }
@@ -3545,7 +3549,8 @@ mod tests {
             let on = |c: f64, r: f64, a: f64| v2(c + r * a.cos(), r * a.sin());
             let path = PathBuilder::new(on(0.0, r, off - turn)).line_to(on(l, q, -turn)).arc_to(on(l, q, turn), v2(l, 0.0), true);
             let path = path.line_to(on(0.0, r, turn)).arc_to(on(0.0, r, off - turn), v2(0.0, 0.0), true);
-            let part = crate::build::extrude(&Profile::new(path.close()), &Frame::WORLD, 5.0, 1).unwrap();
+            let outline = path.close();
+            let part = crate::build::extrude(&Profile::new(outline.clone()), &Frame::WORLD, 5.0, 1).unwrap();
             let rim = part.edges_where(|i, _| (part.edge_midpoint(i).z - 5.0).abs() < 1e-9);
             // What the round takes off: along the lines, and round the ends by its area at each height.
             let bent = |r: f64, angle: f64| (0..2000).map(|k| {
@@ -3562,6 +3567,21 @@ mod tests {
             crate::validate::validate(&out).unwrap();
             let volume = |b: &Body| crate::mass::mass_properties(b).volume;
             assert!((volume(&part) - volume(&out) - want).abs() < 1e-4);
+
+            // The same where the wall is lower than the ball, and its far edge is to give way.
+            let low = crate::build::extrude(&Profile::new(outline.clone()), &Frame::WORLD, 0.9, 1).unwrap();
+            let rim = low.edges_where(|i, _| (low.edge_midpoint(i).z - 0.9).abs() < 1e-9);
+            let giving = |runs: Vec<Run>| blend_told(&low, runs, Kind::Fillet(1.0), &Firsts::default(), 9, false, true, None, &Cell::new(false));
+            assert!(giving(build_runs(&low, &rim).unwrap()).is_err(), "{r} {q} {l}: no need for this here");
+            let out = fillet_overflow(&low, &rim, 1.0, Overflow::Move, BlendOptions { propagate: false }, 9).unwrap();
+            crate::validate::validate(&out).unwrap();
+            // How far the ball's section is back from the wall, a height of z above its middle, from 0.1 up.
+            let back = |z: f64| 1.0 - (1.0 - z * z).sqrt();
+            let straight = 2.0 * (l * l - (r - q) * (r - q)).sqrt();
+            let want = (0..4000).map(|k| back(0.1 + 0.9 * (k as f64 + 0.5) / 4000.0)).map(|x| {
+                (straight * x + (PI - turn) * (r * r - (r - x) * (r - x)) + turn * (q * q - (q - x) * (q - x))) * 0.9 / 4000.0
+            }).sum::<f64>();
+            assert!((volume(&low) - volume(&out) - want).abs() < 1e-3, "{} {want}", volume(&low) - volume(&out));
         }
     }
 
