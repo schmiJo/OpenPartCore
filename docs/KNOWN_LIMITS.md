@@ -549,13 +549,20 @@ These move a body's surfaces, so they are exact.
   | Out | 8,000 | 43 | 42 | 0 | 1 |
 
   Places are sampled, so a sheet that's only a thousandth of the walls' thickness wide could still get by.
-- **Overlapping bosses and pockets that are round or lean can still come out wrong this way, without a word.** Near such faces
-  nothing is refused yet, as a wall can rightly carry on where a round boss or pocket no longer reaches it, and there's no
-  proven measure for that. Of 1,886 random shells that built, of plates with boxes, cylinders, cones or fillets, 27 are refused
-  now: each has a wall among flat, square faces where a cube fits on both sides of it. In 31 more the same check, let loose on
-  round and leaning faces too, would refuse a wall, and whether it's right to isn't known. Of the 17 of them that were measured, 8
-  are solid 1.9 to 2.8 times the walls' thickness away from every wall. That's too far among square faces, but can be right where
-  two sides meet at a narrow angle. Cut such a part open to look, or shell it before adding the second boss or pocket.
+- **Overlapping bosses and pockets that are round or lean are refused too since 2026-12-30,** where it's proven that a wall
+  doesn't belong. All that's outside a part can be put together from pieces, each bounded by some of its faces' surfaces, and a
+  wall belongs to one of those. Where the surfaces that reach a place bound no piece of the outside, there's nothing for a wall
+  to belong to. It's done where every face is flat, a cylinder, a cone or a ball. The measure behind it doesn't use the
+  kernel's offsets or Booleans: it holds a mesh of the shell to the plates, cylinders and cones the part was drawn from. Of
+  2,586 random shells with one or two sides open that built before, 40 are refused now. The measure finds solid where no
+  wall belongs in every one of them, up to 3.7 times the walls' thickness from the outside. All the others are the same to
+  the last bit.
+  With nothing open it's 10 of 807, all ten wrong as well.
+- **What can still come out wrong there, without a word:** beside rounded edges, where a round's piece also ends with the
+  round and this proof doesn't hold, nothing is refused. One of the 2,546 shells that still build has such a wall, 1.4 times the
+  thickness from the outside. A few more have slivers up to 6 % of the thickness too much. In one there's a bit of wall right
+  beside an opening that can be read either way, as an edge's corner or as too much. Parts with free-form faces or
+  tori aren't checked this way, nor are faces that move out. Shell such a part before rounding it or adding the second boss.
 - **Two corners that only just move past each other can still come out wrong.** The plate moved out that's left in the table has
   two bosses whose corners end up 0.04 mm by 0.4 mm inside each other. The result crosses itself there, and its volume counts
   that bit twice. Whether walls cross is found by sampling them, which misses a crossing as small as that.

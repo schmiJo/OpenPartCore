@@ -1939,6 +1939,7 @@ fn no_farther(base: &Body, result: &Body, distances: &[f64]) -> Result<()> {
         let gone: Vec<usize> = others.iter().filter(|h| h.1.is_none() && normal(f).cross(normal(g)).dot(normal(h.0)).abs() > TANGENT).map(|h| h.0).collect();
         !gone.is_empty() && gone.iter().all(|&h| (q - met).dot(ahead(h, f)) > -near) && at_corner[v].iter().all(|&h| sdf(h, q) <= distances[h].abs() + near)
     };
+    let mut pieces: Option<Option<Pieces>> = None;
     for (m, face) in result.faces.iter().enumerate() {
         // One can be no more than a strip along another's edge, which points across the whole of it miss.
         for q in samples_across(result, &moved, m).into_iter().chain(just_inside(result, m, farthest)).chain(just_inside(result, m, 0.05 * farthest)) {
@@ -1956,7 +1957,11 @@ fn no_farther(base: &Body, result: &Body, distances: &[f64]) -> Result<()> {
                 continue;
             }
             let straight_out = |f: usize| distances[f] != 0.0 && sdf(f, q) <= distances[f].abs() + near && index.locate_on_face(f, base.faces[f].surface.project(q), 1e-6) != FaceLoc::Outside;
-            if !(0..base.faces.len()).any(straight_out) && !edges.iter().any(|&e| by_an_edge(q, e)) && square_around(&[(base, &index), (result, &moved)], q, farthest) {
+            if (0..base.faces.len()).any(straight_out) || edges.iter().any(|&e| by_an_edge(q, e)) {
+                continue;
+            }
+            let mut in_no_piece = || pieces.get_or_insert_with(|| Pieces::of(base, &index, farthest)).as_mut().is_some_and(|p| p.none_reaches(base, &index, distances, q));
+            if square_around(&[(base, &index), (result, &moved)], q, farthest) || distances[own[0]] < 0.0 && in_no_piece() {
                 return Err(refuse(format!("taking the part apart to move it left a wall where the part has no face {}", at(q))));
             }
         }
@@ -1964,9 +1969,10 @@ fn no_farther(base: &Body, result: &Body, distances: &[f64]) -> Result<()> {
     Ok(())
 }
 
-/// Whether every face near this place is flat, and parallel or square to the others there. Only there is it proven which walls
-/// belong to a part whose faces have moved by up to `farthest`: on round and leaning ones a wall can rightly carry on where a
-/// bite, a pocket or a boss no longer reaches it. What's near takes in the closest of the first body's faces, however far off.
+/// Whether every face near this place is flat, and parallel or square to the others there. There every wall that's too far off is
+/// wrong, in a part whose faces have moved by up to `farthest`: on round and leaning ones a wall can rightly carry on where a
+/// bite, a pocket or a boss no longer reaches it, so `Pieces` has to rule it out. What's near takes in the closest of the first
+/// body's faces, however far off.
 fn square_around(bodies: &[(&Body, &Index)], q: Vec3, farthest: f64) -> bool {
     let reach = distance_to_surface(bodies[0].0, bodies[0].1, q) + 3.0 * farthest;
     let mut normals: Vec<Vec3> = Vec::new();
@@ -1979,6 +1985,87 @@ fn square_around(bodies: &[(&Body, &Index)], q: Vec3, farthest: f64) -> bool {
         }
     }
     normals.iter().enumerate().all(|(i, a)| normals[..i].iter().all(|b| a.dot(*b).abs() < TANGENT || a.cross(*b).norm() < TANGENT))
+}
+
+/// Places in and around a part whose faces move in, for proving where no wall belongs. All that's outside the part can be put
+/// together from pieces, each of them bounded by some of the faces' surfaces, and a wall is where a place is within all of one
+/// piece's surfaces once they've moved.
+struct Pieces {
+    /// How far out from each face's surface each place is.
+    outside: Vec<Vec<f64>>,
+    inside: Vec<Vec<f64>>,
+    /// Faces beside a rounded edge. A round's piece also ends where the round does, and there's no surface there.
+    round: Vec<usize>,
+    /// What came out for each set of surfaces that reach a place, as many places share one.
+    known: std::collections::BTreeMap<Vec<usize>, bool>,
+}
+
+impl Pieces {
+    /// None if some face isn't flat, a cylinder, a cone or a ball, as others can't be followed far from themselves.
+    fn of(base: &Body, index: &Index, thickness: f64) -> Option<Pieces> {
+        if !base.faces.iter().all(|f| matches!(f.surface, Surface::Plane(_) | Surface::Cylinder { .. } | Surface::Cone { .. } | Surface::Sphere { .. })) {
+            return None;
+        }
+        let uses = base.edge_uses();
+        let round = |e: &usize| crate::blend::edge_is_smooth(base, &uses, *e) && ssi::coincident(&base.faces[uses[*e][0].0].surface, &base.faces[uses[*e][1].0].surface, 1.0).is_none();
+        let mut pieces = Pieces { outside: Vec::new(), inside: Vec::new(), known: Default::default(), round: (0..base.edges.len()).filter(round).flat_map(|e| uses[e].iter().map(|u| u.0).collect::<Vec<_>>()).collect() };
+        let mut places: Vec<Vec3> = Vec::new();
+        // Just off every face, and all around the ends and middles of the edges, for the thin ones.
+        for f in 0..base.faces.len() {
+            for p in samples_across(base, index, f) {
+                let out = base.faces[f].outward_normal(p) * (0.01 * thickness);
+                places.extend([p + out, p - out]);
+            }
+        }
+        let corners = [-1.0, 1.0].iter().flat_map(|x| [-1.0, 1.0].iter().flat_map(move |y| [-1.0, 1.0].map(|z| v3(*x, y * 0.83, z * 0.71))));
+        for e in &base.edges {
+            for p in [e.curve.eval(e.t0), e.eval_mid(), e.curve.eval(e.t1)] {
+                places.extend(corners.clone().map(|c| p + c * (0.01 * thickness)));
+            }
+        }
+        let around = base.aabb().inflated(3.0 * thickness);
+        let size = around.max - around.min;
+        let steps = [size.x, size.y, size.z].map(|s| (s / thickness).ceil().clamp(4.0, 24.0));
+        for i in 0..(steps[0] * steps[1] * steps[2]) as usize {
+            let (x, y, z) = (i % steps[0] as usize, i / steps[0] as usize % steps[1] as usize, i / (steps[0] * steps[1]) as usize);
+            places.push(around.min + v3(size.x * (x as f64 + 0.5) / steps[0], size.y * (y as f64 + 0.5) / steps[1], size.z * (z as f64 + 0.5) / steps[2]));
+        }
+        for p in places {
+            let all = match index.locate_in_body(p) {
+                BodyLoc::Inside => &mut pieces.inside,
+                BodyLoc::Outside => &mut pieces.outside,
+                _ => continue,
+            };
+            all.push((0..base.faces.len()).map(|f| out_of(base, f, p)).collect());
+        }
+        Some(pieces)
+    }
+
+    /// Whether no wall belongs at a place in the part. The piece it would belong to is bounded only by surfaces that reach the
+    /// place, and has something in it. Whatever that is, all that's on the outer side of the same ones of those surfaces is in
+    /// the piece as well, so where that takes in some of the part's material, it's no piece of the outside.
+    fn none_reaches(&mut self, base: &Body, index: &Index, distances: &[f64], q: Vec3) -> bool {
+        let farthest = distances.iter().fold(0.0f64, |m, d| m.max(-d));
+        let near = distance_to_surface(base, index, q) + 3.0 * farthest;
+        if self.round.iter().any(|&f| index.face_box(f).inflated(near).contains(q)) {
+            return false;
+        }
+        let reaching: Vec<usize> = (0..base.faces.len()).filter(|&f| out_of(base, f, q) >= distances[f] - 1e-5).collect();
+        if let Some(known) = self.known.get(&reaching) {
+            return *known;
+        }
+        let sides = |places: &[Vec<f64>], clear: f64| -> std::collections::BTreeSet<Vec<bool>> { places.iter().map(|p| reaching.iter().map(|&f| p[f] > clear).collect()).collect() };
+        let (outside, inside) = (sides(&self.outside, 0.0), sides(&self.inside, 1e-3 * farthest));
+        let none = outside.iter().all(|x| inside.iter().any(|y| x.iter().zip(y).all(|(x, y)| *y || !*x)));
+        self.known.insert(reaching, none);
+        none
+    }
+}
+
+/// How far a place is out from a face's surface, less than nothing on the material's side.
+fn out_of(body: &Body, f: usize, p: Vec3) -> f64 {
+    let face = &body.faces[f];
+    face.surface.sdf(p) * if face.flipped { -1.0 } else { 1.0 }
 }
 
 /// Where the two faces of an edge meet once they've moved, straight across it from this place, if they do.
@@ -3177,6 +3264,49 @@ mod tests {
         let before = part(0.0);
         let (moved, wanted) = (volume(&offset_faces(&before, &vec![1.03; before.faces.len()]).unwrap()), volume(&part(1.03)));
         assert!((moved - wanted).abs() < 1e-7 * wanted, "{moved} for {wanted}");
+    }
+
+    /// A plate with a round or leaning boss that starts inside it and sticks out past one side. What's outside is what's past one
+    /// of the plate's sides and one of the boss's, and there's nothing both over the plate and under the boss. So no wall belongs
+    /// between those two. With the side open and thick walls one used to be left there.
+    #[test]
+    fn a_round_boss_that_overlaps_a_plate_leaves_no_wall_between_them() {
+        for (top, thickness, opened) in [(5.3, 1.5, false), (5.3, 2.04, false), (4.2, 1.5, false), (4.2, 2.04, false), (5.3, 1.5, true), (5.3, 2.04, true), (4.2, 1.5, true), (4.2, 2.04, true)] {
+            let b = crate::build::box_solid(&Frame::WORLD, 60.0, 40.0, 8.0, 1).unwrap();
+            let at = Frame { origin: v3(-1.4, 15.2, 4.4), ..Frame::WORLD };
+            let boss = if top == 5.3 { crate::build::cylinder(&at, 5.3, 16.0, 2) } else { crate::build::cone_frustum(&at, 5.3, top, 16.0, 2) };
+            let b = union(&b, &boss.unwrap()).unwrap();
+            let lean = (top - 5.3) / 16.0;
+            // How deep a place is below each of the sides.
+            let plate = |p: Vec3| [8.0 - p.z, p.z, p.x, 60.0 - p.x, p.y, 40.0 - p.y];
+            let round = |p: Vec3| [p.z - 4.4, 20.4 - p.z, (5.3 + lean * (p.z - 4.4) - (p.x + 1.4).hypot(p.y - 15.2)) / 1.0f64.hypot(lean)];
+            let room = |p: Vec3| {
+                let (plate, round) = (plate(p), round(p));
+                (0..6).all(|i| (0..3).all(|j| (i, j) == (0, 0) || plate[i] > if opened && i == 2 { 0.0 } else { thickness } || round[j] > thickness))
+            };
+            let side: Vec<usize> = (0..b.faces.len()).filter(|&f| opened && b.faces[f].outward_normal(Vec3::ZERO).x < -0.99 && b.faces[f].surface.sdf(Vec3::ZERO).abs() < 1e-9).collect();
+            assert_eq!(side.len(), opened as usize);
+            let made = shell(&b, &side, thickness, 9);
+            // With thick walls and the side open they can't be made right yet. Whatever comes out is held to the drawing.
+            assert!(made.is_ok() || thickness == 2.04 && opened, "{top} at the top, walls of {thickness}, open {opened}: {:?}", made.err());
+            let Ok(made) = made else { continue };
+            let index = Index::new(&made);
+            let mut rng = Rng::new(3);
+            for k in 0..8000 {
+                // Half of them all over, and half where the plate's and the boss's rooms run into each other.
+                let p = if k % 2 == 0 { v3(rng.range(-7.0, 12.0), rng.range(8.0, 24.0), rng.range(0.0, 21.0)) } else { v3(rng.range(0.0, 3.0), rng.range(10.0, 20.0), rng.range(5.8, 6.6)) };
+                // The wall's end at the open side is as near as this to what's under the boss.
+                if opened && p.x > 0.0 && p.x.hypot((p.z - 4.4).max(0.0)) < thickness {
+                    continue;
+                }
+                if plate(p).iter().all(|d| *d > 0.01) || round(p).iter().all(|d| *d > 0.01) {
+                    let near = |d: &f64| (d - thickness).abs() < 1e-3;
+                    if !plate(p).iter().any(near) && !round(p).iter().any(near) {
+                        assert_eq!(index.locate_in_body(p) == BodyLoc::Outside, room(p), "{top} at the top, walls of {thickness}, open {opened}, at {p:?}");
+                    }
+                }
+            }
+        }
     }
 
     /// A block with a boss on it that sticks out a little past one side, and that side open. The hollow goes on level with the
