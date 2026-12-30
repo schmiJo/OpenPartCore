@@ -634,7 +634,40 @@ pub fn refine_on_two(a: &Surface, b: &Surface, p: Vec3) -> Option<Vec3> {
         p -= na * ca + nb * cb;
     }
     let ok = a.sdf(p).abs() < TOL * 0.1 && b.sdf(p).abs() < TOL * 0.1;
-    ok.then_some(p)
+    if ok { Some(p) } else { refine_at_a_side(a, b, p) }
+}
+
+/// The same for where the surfaces cross right at a side of a free-form one, as at the edge of a fitted chamfer on its wall. A
+/// point up to 1e-8 past the side counts as straight off it, and then its distance is how far past it is, though it's on the
+/// surface as that carries on, so the steps go to and fro and end nowhere. Here it's the height over the tangent plane.
+fn refine_at_a_side(a: &Surface, b: &Surface, p: Vec3) -> Option<Vec3> {
+    if !matches!(a, Surface::Free { .. }) && !matches!(b, Surface::Free { .. }) {
+        return None;
+    }
+    let height = |s: &Surface, p: Vec3| match s {
+        Surface::Free { frame, patch } => {
+            let foot = patch.foot(frame.to_local(p));
+            let off = frame.to_local(p) - foot.at;
+            let up = off.dot(foot.normal);
+            // Further past a side, it's the height that's measured anyway.
+            (foot.boundary || (off - foot.normal * up).norm() < TOL).then(|| (up, frame.dir_to_world(foot.normal)))
+        }
+        _ => Some((s.sdf(p), s.normal(p))),
+    };
+    let mut p = p;
+    for _ in 0..8 {
+        let ((da, na), (db, nb)) = (height(a, p)?, height(b, p)?);
+        if da.abs() < 1e-12 && db.abs() < 1e-12 {
+            return Some(p);
+        }
+        let g = na.dot(nb);
+        let det = 1.0 - g * g;
+        if det < 1e-14 {
+            return None;
+        }
+        p -= na * ((da - db * g) / det) + nb * ((db - da * g) / det);
+    }
+    None
 }
 
 /// Where on a free-form surface to start looking for the foot of points near `seed`, which is on it: its parameters there.
@@ -760,6 +793,25 @@ fn refine_hinted(a: &Surface, b: &Surface, p: Vec3, hints: &mut Hints) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn surfaces_that_cross_right_at_a_side_are_found_to_cross() {
+        // A flat patch from x = 0, and a plane that crosses it a few billionths before its side or past it, at many angles.
+        let points = vec![v3(0.0, 0.0, 0.0), v3(0.0, 4.0, 0.0), v3(3.0, 0.0, 0.0), v3(3.0, 4.0, 0.0)];
+        let knots = || vec![0.0, 0.0, 1.0, 1.0];
+        let patch = crate::patch::Patch::new((1, 1), (knots(), knots()), (2, 2), points, vec![1.0; 4]).unwrap();
+        let free = Surface::Free { frame: Frame::WORLD, patch: patch.into() };
+        for k in -30..=30 {
+            for degrees in [15.0f64, 30.0, 40.0, 60.0, 90.0, 130.0, 160.0] {
+                let (x, (s, c)) = (k as f64 * 1e-9, degrees.to_radians().sin_cos());
+                let plane = Surface::Plane(Frame::new(v3(x, 0.0, 0.0), v3(s, 0.0, c), v3(0.0, 1.0, 0.0)));
+                for start in [v3(x + 1e-4, 1.3, 2e-4), v3(x - 1e-4, 1.3, -1e-4), v3(x, 1.3, 1e-8)] {
+                    let p = refine_on_two(&free, &plane, start).unwrap_or_else(|| panic!("{x} {degrees} {start:?}"));
+                    assert!(p.z.abs() < 1.1e-8 && plane.sdf(p).abs() < 1.1e-8, "{x} {degrees}: {p:?}");
+                }
+            }
+        }
+    }
 
     fn all_surfaces() -> Vec<Surface> {
         let f = Frame::new(v3(1.0, -2.0, 3.0), v3(0.3, 0.5, 1.0), v3(1.0, 0.0, 0.0));
