@@ -996,7 +996,7 @@ pub(super) fn drill(
     if let Some((n, ..)) = points.iter().find(|(n, ..)| *n >= MAX_HOLE_NUMBER) {
         return Err(Error::InvalidInput(format!("holes are numbered below {MAX_HOLE_NUMBER}, and point {n} isn't")));
     }
-    if let HoleEnd::UpTo(ExtrudeEnd::Blind | ExtrudeEnd::ThroughAll | ExtrudeEnd::UpToNext) = end {
+    if let HoleEnd::UpTo(ExtrudeEnd::Blind | ExtrudeEnd::ThroughAll | ExtrudeEnd::UpToNext | ExtrudeEnd::UpToNextOfAll) = end {
         return Err(Error::InvalidInput("a hole goes up to a face, a plane, a part or a vertex".into()));
     }
     let reach_of = up_to::Reach {

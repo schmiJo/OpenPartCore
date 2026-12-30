@@ -696,7 +696,8 @@ A wall swept from another sketch's curve is named by it: `f36:sketch_wall.0[f19:
 |---|---|
 | `"blind"` | At `length`. This is the default |
 | `"through_all"` | Past every part it acts on. A new solid stops flush with the furthest |
-| `"up_to_next"` | At what's in the way among the parts it acts on, on every face it meets. Where that's one surface, it's followed past its edges and over a hole through it. A cut goes on through the material to the nearest surface of its far side |
+| `"up_to_next"` | At what's in the way among the parts it acts on, on every face it meets. Where that's one surface, it's followed past its edges and over a hole through it. A cut goes on through the material to the nearest surface of its far side. If it goes through a part it doesn't act on, the step's notes say so |
+| `{"type": "up_to_next", "among": "all"}` | The same among all the parts there are, whichever it acts on. Not for a cut, or a hole. `"scope"` is the default |
 | `{"type": "up_to_face", "face": "f1:end"}` | At that face's surface, extended as far as it needs to be, if it's a plane, cylinder, cone, sphere or torus. A spline or free-form face of a solid isn't extended: the whole outline has to meet that face, and nothing else of its part before it. `face` can also be a [plane](#planes): `"top"`, `"front"`, `"right"`, a plane feature's id, like `4`, or `{"point": [x, y, z], "normal": [x, y, z]}` |
 | `{"type": "up_to_part", "part": "f3"}` | At that part, on every face of it that's in the way, going on past anything else |
 | `{"type": "up_to_vertex", "vertex": {"faces": [...], "near": [x, y, z]}}` | At a plane through the vertex those faces share, square to the direction. `near` says which if they share several. `edges_list` gives these for each edge's ends as `start_vertex` and `end_vertex` |

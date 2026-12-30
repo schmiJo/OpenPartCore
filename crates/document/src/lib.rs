@@ -1307,6 +1307,8 @@ pub enum ExtrudeEnd {
     ThroughAll,
     /// At the next surface in the way: what it would run into, or for a cut, the far side of the material.
     UpToNext,
+    /// The same, among all the parts there are, whichever it acts on. Not for a cut.
+    UpToNextOfAll,
     /// At a face's surface, extended as far as it needs to be.
     UpToFace(FaceKey),
     /// At the first surface of this part in the way.
@@ -2409,6 +2411,18 @@ fn did_nothing(op: &Op, feature: FeatureId, held: &[Held], result: &RunResult) -
         _ => false,
     };
     (result.added.is_empty() && result.changed.iter().all(same)).then(|| format!("it changed nothing: {why}"))
+}
+
+/// What to say about an extrude up to the next thing that went through a part it doesn't act on, and so didn't stop at.
+fn went_past(feature: &Feature, held: &[Held], result: &RunResult) -> Option<String> {
+    let Op::Extrude { end: ExtrudeEnd::UpToNext, mode: Mode::Add | Mode::NewBody, .. } = feature.op.plain() else { return None };
+    if feature.scope.is_empty() {
+        return None;
+    }
+    let (tools, _) = result.tools.as_ref()?;
+    let through = |h: &&Held| !h.body.sheet && !feature.scope.contains(&h.id) && tools.iter().any(|t| coreshape::boolean::clearly_overlap(t, &h.body));
+    let past: Vec<String> = held.iter().filter(through).map(|h| h.id.text()).collect();
+    (!past.is_empty()).then(|| format!("on its way to the next face it goes through {}, which it doesn't act on and so doesn't stop at. With \"among\": \"all\" it stops at any part", past.join(", ")))
 }
 
 /// A feature's results, applied to the bodies so far. A body keeps its place in the list however it changes.
@@ -4503,6 +4517,7 @@ impl Document {
                     self.failures.remove(&feature.id);
                     let nothing = did_nothing(&feature.op, feature.id, &held, &result);
                     result.notes.extend(nothing);
+                    result.notes.extend(went_past(&feature, &held, &result));
                     if result.sketch.is_none() {
                         take_result(&mut held, feature.id, keyed, &result.changed, &result.added, &result.names, &result.copies);
                     }
@@ -6899,6 +6914,7 @@ fn extrude_end_value(end: &ExtrudeEnd) -> Value {
         ExtrudeEnd::Blind => Value::str("blind"),
         ExtrudeEnd::ThroughAll => Value::str("through_all"),
         ExtrudeEnd::UpToNext => Value::str("up_to_next"),
+        ExtrudeEnd::UpToNextOfAll => Value::obj(vec![("type", Value::str("up_to_next")), ("among", Value::str("all"))]),
         ExtrudeEnd::UpToFace(key) => Value::obj(vec![("type", Value::str("up_to_face")), ("face", Value::str(key.text()))]),
         ExtrudeEnd::UpToPlane(plane) => Value::obj(vec![("type", Value::str("up_to_face")), ("face", plane_ref_value(plane))]),
         ExtrudeEnd::UpToPart(part) => Value::obj(vec![("type", Value::str("up_to_part")), ("part", Value::str(part.text()))]),
@@ -6930,7 +6946,11 @@ fn read_extrude_end(v: &Value) -> Result<ExtrudeEnd> {
     Ok(match kind {
         "blind" => ExtrudeEnd::Blind,
         "through_all" => ExtrudeEnd::ThroughAll,
-        "up_to_next" => ExtrudeEnd::UpToNext,
+        "up_to_next" => match end.get("among").map(|a| a.as_str()) {
+            None | Some(Some("scope")) => ExtrudeEnd::UpToNext,
+            Some(Some("all")) => ExtrudeEnd::UpToNextOfAll,
+            Some(_) => return Err(Error::InvalidInput("an up_to_next end's \"among\" is \"scope\", the parts the feature acts on, or \"all\", every part".into())),
+        },
         // A face's name or key, or a plane: Top, Front, Right, a plane feature's id, or one given.
         "up_to_face" => {
             let face = end.get("face").ok_or_else(|| Error::InvalidInput("an extrude's or a hole's up_to_face end needs \"face\"".into()))?;
@@ -8558,6 +8578,9 @@ fn read_plain_op(v: &Value, extra: &[&str], asked: bool) -> Result<Op> {
                 Some("up_to_face" | "up_to_part" | "up_to_vertex") => HoleEnd::UpTo(read_extrude_end(v)?),
                 None | Some("blind") => HoleEnd::Blind(expr_field(v, "depth", "a blind hole")?),
                 Some("through_all") => HoleEnd::ThroughAll,
+                Some("up_to_next") if v.get("end").is_some_and(|e| e.get("among").is_some_and(|a| a.as_str() != Some("scope"))) => {
+                    return Err(Error::InvalidInput("a hole up to the next goes through the first wall of the parts it acts on: \"among\": \"all\" is for an extrude that adds or makes a part".into()))
+                }
                 Some("up_to_next") => HoleEnd::UpToNext,
                 Some(other) => return Err(Error::InvalidInput(format!("unknown hole end \"{other}\"; expected blind, through_all, up_to_next, up_to_face, up_to_part or up_to_vertex"))),
             };

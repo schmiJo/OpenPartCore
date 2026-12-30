@@ -55,8 +55,14 @@ pub(super) fn tools_to(profile: &Profile, frame: &Frame, opposite: bool, end: &E
             let part = reach.all.iter().find(|h| h.id == *id).ok_or_else(|| Error::InvalidInput(format!("it goes up to part {}, which isn't there at this point", id.text())))?;
             way.to_nearest(profile, &[part.body.clone()], false, &format!("part {}", id.text()))
         }
-        ExtrudeEnd::UpToNext => {
-            let bodies: Vec<Arc<Body>> = reach.scope.iter().map(|(_, b)| b.clone()).collect();
+        ExtrudeEnd::UpToNextOfAll if matches!(reach.mode, Mode::Remove | Mode::Intersect) => {
+            Err(Error::InvalidInput("up to the next of all parts is for what's added or a new part: a cut goes to the far side of the parts it acts on".into()))
+        }
+        ExtrudeEnd::UpToNext | ExtrudeEnd::UpToNextOfAll => {
+            let bodies: Vec<Arc<Body>> = match end {
+                ExtrudeEnd::UpToNextOfAll => reach.all.iter().filter(|h| !h.body.sheet).map(|h| h.body.clone()).collect(),
+                _ => reach.scope.iter().map(|(_, b)| b.clone()).collect(),
+            };
             // A cut goes on through the material to the far side of it. Anything else stops at the first thing it runs into.
             let leaving = matches!(reach.mode, Mode::Remove | Mode::Intersect);
             way.to_nearest(profile, &bodies, leaving, "the next face")
@@ -133,7 +139,7 @@ pub(super) fn hole_stop(radius: f64, frame: &Frame, end: &ExtrudeEnd, reach: &Re
             part = Some((what, held.body.clone()));
             (held.body.faces[near.face].surface.clone(), format!("the face {}", face_keys(&held.body)[near.face].text()))
         }
-        ExtrudeEnd::Blind | ExtrudeEnd::ThroughAll | ExtrudeEnd::UpToNext => return Err(Error::InvalidInput("that isn't something for a hole to go up to".into())),
+        ExtrudeEnd::Blind | ExtrudeEnd::ThroughAll | ExtrudeEnd::UpToNext | ExtrudeEnd::UpToNextOfAll => return Err(Error::InvalidInput("that isn't something for a hole to go up to".into())),
     };
     let behind = |h: f64| {
         let where_ = if h.abs() <= MIN_FEATURE { "right where it starts".to_string() } else { format!("{} behind where it starts", short(-h)) };

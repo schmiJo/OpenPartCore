@@ -2,6 +2,7 @@
 //! does. Each result is held against a closed formula, so nothing here is the kernel marking its own work.
 
 use coreshape::*;
+use coreshape_document::json::parse;
 use coreshape_document::*;
 use coreshape_sketch::{RegionId, Rule, Sketch};
 use std::f64::consts::PI;
@@ -521,6 +522,48 @@ fn up_to_next_stops_at_the_first_thing_in_the_way() {
     doc.add(extrude_to(s, ExtrudeEnd::UpToNext, Mode::NewBody)).unwrap();
     let o = ok(&mut doc);
     near(vol(&o.bodies[2].body), PI * 25.0 * 30.0, 1e-6, "to the nearer plate");
+}
+
+/// A plate, a thinner one under it, and a peg from below that acts on the upper one alone.
+#[test]
+fn up_to_next_goes_past_a_part_it_does_not_act_on_and_says_so() {
+    let with = |end: &str, mode: &str, bodies: &str| {
+        let text = format!(
+            r#"{{"format":"coreshape-document","version":1,"next_id":9,"features":[
+            {{"id":5,"name":"S","type":"sketch","plane":{{"origin":[0,0,30],"z":[0,0,1],"x":[1,0,0]}},"regions":[{{"outer":{{"type":"rect","w":40,"h":40,"x":-20,"y":-20}}}}]}},
+            {{"id":1,"name":"Upper","type":"extrude","sketch":5,"length":4,"mode":"new_body"}},
+            {{"id":6,"name":"S","type":"sketch","plane":{{"origin":[0,0,15],"z":[0,0,1],"x":[1,0,0]}},"regions":[{{"outer":{{"type":"rect","w":20,"h":20,"x":-10,"y":-10}}}}]}},
+            {{"id":2,"name":"Under","type":"extrude","sketch":6,"length":3,"mode":"new_body"}},
+            {{"id":3,"name":"Peg","type":"sketch","plane":{{"origin":[0,0,0],"z":[0,0,1],"x":[1,0,0]}},"regions":[{{"outer":{{"type":"rect","w":6,"h":6,"x":-3,"y":-3}}}}]}},
+            {{"id":4,"name":"Up","type":"extrude","sketch":3,"end":{end},"mode":"{mode}"{bodies}}}]}}"#
+        );
+        Document::from_json(&parse(&text).unwrap())
+    };
+    let (next, all) = (r#""up_to_next""#, r#"{"type":"up_to_next","among":"all"}"#);
+    let only = r#","bodies":["f1"]"#;
+    let said = |o: &Outcome| o.steps.last().unwrap().notes.join("; ");
+    let mut doc = with(next, "add", only).unwrap();
+    let o = ok(&mut doc);
+    near(total(&o), 6400.0 + 1200.0 + 36.0 * 30.0, 1e-9, "past the one under it");
+    assert!(said(&o).contains("f2") && said(&o).contains("doesn't act on"), "{}", said(&o));
+    // Kept, and gone once the part's out of the way.
+    assert!(said(&ok(&mut doc)).contains("f2"));
+    doc.suppress(FeatureId(2), true).unwrap();
+    assert_eq!(said(&ok(&mut doc)), "");
+    let mut doc = with(all, "add", only).unwrap();
+    assert_eq!(Document::from_json(&parse(&doc.to_json().to_text()).unwrap()).unwrap().to_json().to_text(), doc.to_json().to_text());
+    assert!(doc.to_json().to_text().contains("among"));
+    let o = ok(&mut doc);
+    near(total(&o), 6400.0 + 1200.0 + 36.0 * 15.0, 1e-9, "to the one under it");
+    assert_eq!(said(&o), "");
+    // With nothing named, or for a new part, all of them count anyway.
+    for (end, mode) in [(next, "add"), (all, "add"), (next, "new_body"), (all, "new_body")] {
+        let o = ok(&mut with(end, mode, "").unwrap());
+        near(total(&o), 6400.0 + 1200.0 + 36.0 * 15.0, 1e-9, "to the first");
+        assert_eq!(said(&o), "");
+    }
+    assert!(failure(&mut with(all, "remove", "").unwrap()).contains("a cut goes to the far side"));
+    assert!(with(r#"{"type":"up_to_next","among":"some"}"#, "add", "").err().unwrap().to_string().contains("among"));
 }
 
 #[test]
