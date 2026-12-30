@@ -979,7 +979,8 @@ pub(super) fn drill(
             if from_sketch {
                 return Err(Error::InvalidInput("from_sketch is for holes at a sketch's or a plane's points, and these are on a face".into()));
             }
-            let body = all.iter().map(|h| &h.body).find(|b| !find_faces(b, face).is_empty()).ok_or_else(|| face.gone())?;
+            let on = |find: fn(&Body, &FaceKey) -> Vec<usize>| all.iter().map(|h| &h.body).find(|b| !find(b, face).is_empty());
+            let body = on(find_faces).or_else(|| on(crate::keys::find_or_merged)).ok_or_else(|| face.gone())?;
             let round = Round::of(body, face)?;
             let at = |(k, p): (usize, &Point2)| -> Result<(u32, Vec3, Vec3)> {
                 let (along, degrees) = (num(&p[0], env)?, num(&p[1], env)?);

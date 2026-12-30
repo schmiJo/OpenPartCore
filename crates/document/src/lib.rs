@@ -894,6 +894,27 @@ impl EdgeSelect {
         }
     }
 
+    /// The same pick with each name that nothing has any more as the face it's part of by now, if there is one: see
+    /// `keys::merged_into`. None if that changes nothing, or if it's an edge between two faces that are one now.
+    fn where_merged(&self, body: &Body) -> Option<EdgeSelect> {
+        let now = |k: &FaceKey| keys::merged_into(body, k);
+        let pair = |a: &FaceKey, b: &FaceKey| {
+            let (x, y) = (now(a), now(b));
+            if x.is_none() && y.is_none() {
+                return None;
+            }
+            let (x, y) = (x.unwrap_or_else(|| a.clone()), y.unwrap_or_else(|| b.clone()));
+            (keys::find_faces(body, &x) != keys::find_faces(body, &y)).then_some(EdgeSelect::BetweenKeys(x, y))
+        };
+        match self {
+            EdgeSelect::Between(a, b) => pair(&FaceKey::plain(*a), &FaceKey::plain(*b)),
+            EdgeSelect::BetweenKeys(a, b) => pair(a, b),
+            EdgeSelect::OnFace(f) => now(&FaceKey::plain(*f)).map(EdgeSelect::OnFaceKey),
+            EdgeSelect::OnFaceKey(k) => now(k).map(EdgeSelect::OnFaceKey),
+            _ => None,
+        }
+    }
+
     /// The face keys in it.
     fn keys<'a>(&'a self, out: &mut Vec<&'a FaceKey>) {
         match self {
@@ -6800,6 +6821,9 @@ fn named_faces(body: &Body, names: &[FaceRef]) -> Result<Vec<usize>> {
         let before = out.len();
         out.extend(body.faces.iter().enumerate().filter(|(_, f)| f.tag == name.tag()).map(|(i, _)| i));
         if out.len() == before {
+            out.extend(keys::find_or_merged(body, &FaceKey::plain(*name)));
+        }
+        if out.len() == before {
             return Err(Error::InvalidInput(format!("{} no longer exists in the model: pick it again", name.in_words())));
         }
     }
@@ -6869,6 +6893,15 @@ fn select_with(query: &EdgeSelect, body: &Body, env: &Env, answers: &Answers) ->
         for e in 0..body.edges.len() {
             if q.matches(body, e, &uses, env, &keys, answers)? {
                 found.push(e);
+            }
+        }
+        if found.is_empty() {
+            if let Some(now) = q.where_merged(body) {
+                for e in 0..body.edges.len() {
+                    if now.matches(body, e, &uses, env, &keys, answers)? {
+                        found.push(e);
+                    }
+                }
             }
         }
         // What a query finds is meant to change with the model, so it isn't a pick to follow.

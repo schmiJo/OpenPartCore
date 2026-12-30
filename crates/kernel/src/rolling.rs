@@ -3253,7 +3253,7 @@ fn ball_face(work: &Body, ball: &Ball, feature: u32) -> Result<Face> {
     let surface = Surface::Sphere { frame, radius: ball.radius };
     let flipped = ball.side > 0.0;
     let chart = work.fit_face_chart(&surface, flipped, std::slice::from_ref(&lp));
-    let origin = FaceOrigin { copies: ball.copies.clone(), between: ball.between.clone() };
+    let origin = FaceOrigin { copies: ball.copies.clone(), between: ball.between.clone(), also: Vec::new() };
     Ok(Face { surface, flipped, chart, loops: vec![lp], tag: FaceTag { feature, slot: SLOT_SEG_BASE + 1 }, origin })
 }
 
@@ -4894,7 +4894,7 @@ fn assemble(
     between.sort_unstable();
     between.dedup();
     let copies = [first.left, first.right].iter().map(|&f| &body.faces[f].origin.copies).max().cloned().unwrap_or_default();
-    let origin = FaceOrigin { copies, between };
+    let origin = FaceOrigin { copies, between, also: Vec::new() };
     let tag = FaceTag { feature, slot: SLOT_SEG_BASE + 1 };
     // Between a closed chain's patches, one edge across, which both of them have since it's the same station.
     let mut arcs: Vec<Coedge> = Vec::new();

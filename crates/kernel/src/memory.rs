@@ -28,7 +28,7 @@ pub fn body_memory(b: &Body, seen: &mut HashSet<usize>) -> usize {
     }
     for f in &b.faces {
         sum += size_of::<Face>() + f.loops.iter().map(|l| 24 + l.len() * size_of::<Coedge>()).sum::<usize>();
-        sum += (f.origin.copies.len() + f.origin.between.len()) * 8 + surface_memory(&f.surface, seen);
+        sum += (f.origin.copies.len() + f.origin.between.len() + f.origin.also.len()) * 8 + surface_memory(&f.surface, seen);
     }
     sum
 }

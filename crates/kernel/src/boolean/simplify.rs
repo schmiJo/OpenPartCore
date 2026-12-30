@@ -169,6 +169,16 @@ fn merge_faces(body: Body) -> Result<Body> {
         let lead = &body.faces[group[0]];
         // The smallest tag names the merged face, so names stay stable, and its origin goes with it.
         let (tag, origin) = group.iter().map(|&f| (body.faces[f].tag, &body.faces[f].origin)).min().unwrap_or((lead.tag, &lead.origin));
+        let mut origin = origin.clone();
+        origin.also = group
+            .iter()
+            .map(|&f| &body.faces[f])
+            .filter(|f| f.origin.between.is_empty() && f.origin.copies == origin.copies)
+            .flat_map(|f| f.origin.also.iter().copied().chain([f.tag]))
+            .filter(|t| *t != tag)
+            .collect();
+        origin.also.sort_unstable();
+        origin.also.dedup();
         // A chart centred on the whole group, not on any one of its faces.
         let all_loops: Vec<Vec<Coedge>> = group.iter().flat_map(|&f| body.faces[f].loops.iter().cloned()).collect();
         let chart = body.fit_face_chart(&lead.surface, lead.flipped, &all_loops);

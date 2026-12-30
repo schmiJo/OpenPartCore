@@ -2627,7 +2627,7 @@ fn mark_source(tool: &mut Body, body: &Body, faces: &[usize]) {
     between.dedup();
     let copies = faces.iter().map(|&f| &body.faces[f].origin.copies).max().cloned().unwrap_or_default();
     for f in &mut tool.faces {
-        f.origin = FaceOrigin { copies: copies.clone(), between: between.clone() };
+        f.origin = FaceOrigin { copies: copies.clone(), between: between.clone(), also: Vec::new() };
     }
 }
 

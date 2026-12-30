@@ -313,6 +313,12 @@ fn base_matches(body: &Body, f: usize, key: &FaceKey) -> bool {
     if !key.between.is_empty() && !key.between.iter().map(|r| r.tag()).eq(face.origin.between.iter().copied()) {
         return false;
     }
+    copies_match(body, f, key)
+}
+
+/// Whether a face is the copy a key asks for.
+fn copies_match(body: &Body, f: usize, key: &FaceKey) -> bool {
+    let face = &body.faces[f];
     key.copies.iter().all(|step| face.origin.copies.iter().rev().find(|s| s.feature == step.feature).map_or(0, |s| s.index) == step.index)
 }
 
@@ -382,10 +388,37 @@ pub fn find_faces(body: &Body, key: &FaceKey) -> Vec<usize> {
     found
 }
 
+/// The key of the face that the one a name was given for has become part of, where a Boolean made one face of several and
+/// it goes by another's name. Only for a name nothing has any more, and none if that face has since come apart.
+pub(crate) fn merged_into(body: &Body, key: &FaceKey) -> Option<FaceKey> {
+    let tag = key.face.tag();
+    if !key.between.is_empty() || key.is_narrowed() || body.faces.iter().any(|f| f.tag == tag) {
+        return None;
+    }
+    let held: Vec<usize> = (0..body.faces.len())
+        .filter(|&f| {
+            let origin = &body.faces[f].origin;
+            origin.between.is_empty() && origin.also.contains(&tag) && copies_match(body, f, key)
+        })
+        .collect();
+    let first = *held.first()?;
+    let pieces = Pieces::of(body);
+    held.iter().all(|&f| pieces.piece_of[f] == pieces.piece_of[first]).then(|| keys_of(body, &pieces)[first].clone())
+}
+
+/// The faces a key picks, or the one that what it names is part of by now: see `merged_into`.
+pub(crate) fn find_or_merged(body: &Body, key: &FaceKey) -> Vec<usize> {
+    let found = find_faces(body, key);
+    match found.is_empty() {
+        true => merged_into(body, key).map_or(found, |k| find_faces(body, &k)),
+        false => found,
+    }
+}
+
 /// The faces a key picks, which have to be there, and, for a key made to pick one piece, be one piece. Picking two
 /// would be guessing that both were meant.
 pub fn find_one(body: &Body, key: &FaceKey) -> Result<Vec<usize>> {
-    let found = find_faces(body, key);
+    let found = find_or_merged(body, key);
     if found.is_empty() {
         return Err(key.gone());
     }

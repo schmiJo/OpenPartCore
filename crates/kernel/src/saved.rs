@@ -442,6 +442,7 @@ fn bits_in_parts(b: &Body, each: &mut dyn FnMut(&mut Vec<u64>)) {
         f.origin.copies.iter().for_each(|c| out.extend([c.feature as u64, c.index as u64]));
         out.push(f.origin.between.len() as u64);
         f.origin.between.iter().for_each(|t| out.extend([t.feature as u64, t.slot as u64]));
+        f.origin.also.iter().for_each(|t| out.extend([t.feature as u64, t.slot as u64]));
         each(&mut out);
     }
     out.push(b.shells.len() as u64);

@@ -303,7 +303,7 @@ pub fn thicken(body: &Body, faces: &[usize], thickness: f64, feature: u32) -> Re
         let mut between = tags;
         between.sort();
         between.dedup();
-        FaceOrigin { copies: Vec::new(), between }
+        FaceOrigin { copies: Vec::new(), between, also: Vec::new() }
     };
     let tag = |slot| FaceTag { feature, slot };
     let reversed = |lp: &[Coedge], map: &HashMap<usize, usize>| -> Vec<Coedge> { lp.iter().rev().map(|c| Coedge { edge: map[&c.edge], reversed: !c.reversed }).collect() };
@@ -381,7 +381,7 @@ fn folded(body: &Body, faces: &[usize], d: f64, feature: u32) -> Result<Body> {
         } else {
             SLOT_SEG_BASE + face.tag.slot - count
         };
-        face.origin = FaceOrigin { copies: Vec::new(), between };
+        face.origin = FaceOrigin { copies: Vec::new(), between, also: Vec::new() };
         face.tag = FaceTag { feature, slot };
     }
     Ok(out)

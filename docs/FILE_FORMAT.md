@@ -466,6 +466,9 @@ fillet can round one copy. `shell` and `draft` still take plain names, and refus
   first coordinate, then second, then third, to 10 nanometres. It goes wrong if a dimension moves them past each other along the coordinate
   that decides.
 - **A face merged across a mirror plane** keeps the original's key, since it's now both.
+- **Faces that became one,** as walls drawn as several lines in a row do at the next Boolean, go by the first one's name. A pick by another's
+  name finds the whole face, as long as no face has that name itself. A [query](#queries) doesn't, and nor does a pick once a later cut has
+  left the face in pieces.
 
 ## Sketch regions
 

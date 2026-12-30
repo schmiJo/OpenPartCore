@@ -82,11 +82,14 @@ fn surface_of(key: &FaceKey, all: &[Held]) -> Result<Surface> {
 
 /// A face, and the body it's on.
 fn face_of<'a>(key: &FaceKey, all: &'a [Held]) -> Result<(&'a Body, usize)> {
-    for h in all {
-        let found = find_faces(&h.body, key);
-        if let Some(f) = found.first() {
-            crate::keys::Keys::default().one_piece(&h.body, key, &found)?;
-            return Ok((&h.body, *f));
+    // The name itself on any of them comes before a face it's part of by now.
+    for find in [find_faces, crate::keys::find_or_merged] {
+        for h in all {
+            let found = find(&h.body, key);
+            if let Some(f) = found.first() {
+                crate::keys::Keys::default().one_piece(&h.body, key, &found)?;
+                return Ok((&h.body, *f));
+            }
         }
     }
     Err(key.gone())
@@ -288,22 +291,29 @@ pub(super) fn vertex_at(vertex: &VertexRef, all: &[Held], env: &Env) -> Result<V
         VertexRef::Point(p) => return at(p),
         VertexRef::Faces { faces, near } => (faces, near),
     };
-    let mut found: Vec<Vec3> = Vec::new();
-    for held in all {
-        let body = &held.body;
-        let mut common: Option<Vec<usize>> = None;
-        for key in faces {
-            let found = find_faces(body, key);
-            crate::keys::Keys::default().one_piece(body, key, &found)?;
-            let mut here: Vec<usize> = found.iter().flat_map(|f| body.faces[*f].loops.iter().flatten().map(|c| body.start_vertex(*c))).collect();
-            here.sort_unstable();
-            here.dedup();
-            common = Some(match common {
-                Some(list) => list.into_iter().filter(|v| here.contains(v)).collect(),
-                None => here,
-            });
+    let corners = |find: fn(&Body, &FaceKey) -> Vec<usize>| -> Result<Vec<Vec3>> {
+        let mut found: Vec<Vec3> = Vec::new();
+        for held in all {
+            let body = &held.body;
+            let mut common: Option<Vec<usize>> = None;
+            for key in faces {
+                let found = find(body, key);
+                crate::keys::Keys::default().one_piece(body, key, &found)?;
+                let mut here: Vec<usize> = found.iter().flat_map(|f| body.faces[*f].loops.iter().flatten().map(|c| body.start_vertex(*c))).collect();
+                here.sort_unstable();
+                here.dedup();
+                common = Some(match common {
+                    Some(list) => list.into_iter().filter(|v| here.contains(v)).collect(),
+                    None => here,
+                });
+            }
+            found.extend(common.unwrap_or_default().into_iter().map(|v| body.vertices[v]));
         }
-        found.extend(common.unwrap_or_default().into_iter().map(|v| body.vertices[v]));
+        Ok(found)
+    };
+    let mut found = corners(find_faces)?;
+    if found.is_empty() {
+        found = corners(crate::keys::find_or_merged)?;
     }
     let names: Vec<String> = faces.iter().map(FaceKey::text).collect();
     let chosen = match (found.as_slice(), near) {

@@ -2392,7 +2392,7 @@ fn opening(body: &Body, uses: &[Vec<(usize, usize, usize, bool)>], open: &[usize
     for face in &mut cut.faces {
         let (tag, between) = names[face.tag.slot as usize].clone();
         face.tag = tag;
-        face.origin = FaceOrigin { copies: Vec::new(), between };
+        face.origin = FaceOrigin { copies: Vec::new(), between, also: Vec::new() };
     }
     // Straight down can come too near a face that isn't beside this one, as the far side of thin material is. A wall that
     // stands on the open face is meant to be cut under, so its distance is only what it is straight out from it.

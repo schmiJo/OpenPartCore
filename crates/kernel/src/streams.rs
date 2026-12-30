@@ -320,7 +320,8 @@ impl Writer {
         self.int(b.faces.len());
         for f in &b.faces {
             self.surface(&f.surface);
-            self.int(f.flipped as usize);
+            // Few faces have other names, so only those that do say so.
+            self.int(f.flipped as usize | (!f.origin.also.is_empty() as usize) << 1);
             // Most kinds of face leave most of the chart as it comes.
             let plain = Chart::default();
             let same_frame = frame_bits(&f.chart.frame) == frame_bits(&plain.frame);
@@ -351,6 +352,13 @@ impl Writer {
             for t in &f.origin.between {
                 self.int(t.feature as usize);
                 self.int(t.slot as usize);
+            }
+            if !f.origin.also.is_empty() {
+                self.int(f.origin.also.len());
+                for t in &f.origin.also {
+                    self.int(t.feature as usize);
+                    self.int(t.slot as usize);
+                }
             }
         }
         self.int(b.shells.len());
@@ -624,7 +632,8 @@ impl Reader<'_> {
         let mut faces = Vec::with_capacity(n);
         for _ in 0..n {
             let surface = self.surface()?;
-            let flipped = self.int()? != 0;
+            let bits = self.int()?;
+            let (flipped, others) = (bits & 1 != 0, bits & 2 != 0);
             let left = self.int()?;
             let mut chart = Chart::default();
             if left & 1 == 0 {
@@ -654,6 +663,11 @@ impl Reader<'_> {
             }
             for _ in 0..self.count()? {
                 origin.between.push(FaceTag { feature: self.small()?, slot: self.small()? });
+            }
+            if others {
+                for _ in 0..self.count()? {
+                    origin.also.push(FaceTag { feature: self.small()?, slot: self.small()? });
+                }
             }
             faces.push(Face { surface, flipped, chart, loops, tag, origin });
         }

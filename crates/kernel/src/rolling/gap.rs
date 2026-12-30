@@ -245,7 +245,7 @@ impl Gap {
             });
         }
         let tag = FaceTag { feature, slot: SLOT_SEG_BASE + 1 };
-        let origin = FaceOrigin { copies: ball.copies.clone(), between: ball.between.clone() };
+        let origin = FaceOrigin { copies: ball.copies.clone(), between: ball.between.clone(), also: Vec::new() };
         let place = |work: &mut Body, surface: Surface, lp: Vec<Coedge>| -> Face {
             let chart = work.fit_face_chart(&surface, false, std::slice::from_ref(&lp));
             Face { surface, flipped: false, chart, loops: vec![lp], tag, origin: origin.clone() }

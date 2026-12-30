@@ -432,7 +432,7 @@ fn roll_out(
     let alike = |h: usize| {
         let f = &body.faces[h];
         f.tag == body.faces[g].tag
-            && f.origin == body.faces[g].origin
+            && (&f.origin.copies, &f.origin.between) == (&body.faces[g].origin.copies, &body.faces[g].origin.between)
             && matches!(f.surface, Surface::Cylinder { frame: ax, radius: rr } if (rr - radius).abs() <= tol && ax.z.cross(a).norm() < 1e-9 && (ax.origin - o).cross(a).norm() <= tol)
     };
     // How far round each vertex is, from where the bend is entered.

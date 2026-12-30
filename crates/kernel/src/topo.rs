@@ -70,6 +70,9 @@ pub struct FaceOrigin {
     /// For a fillet or chamfer, the sorted tags of the faces whose shared edge or corner it replaced. For
     /// a shell's inner wall, the tag of the face it follows, unless that face already has these.
     pub between: Vec<FaceTag>,
+    /// The other names of a face that several became, where a Boolean left them side by side on one surface: sorted, and
+    /// never its own. Nothing goes by them while a face still has the name itself.
+    pub also: Vec<FaceTag>,
 }
 
 /// A trimmed piece of a surface.

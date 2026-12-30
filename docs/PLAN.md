@@ -64,6 +64,7 @@ progress happens on the `next` branch in `.worktrees/next`, so the main working 
 
 | Commit | Change | What to do |
 |---|---|---|
+| Names of walls that became one | Where a Boolean makes one face of several, it still goes by the first one's name, and a pick by another's name now finds it, where it was refused as no longer there. Nothing that was found before is found differently, and queries are as they were | In Rust, `FaceOrigin` has a new field, `also` |
 | Points along edges | A point can be a place along an edge, `{"edge": selection, "fraction": 0.5}`, for everything that takes a point: planes, a sketch's origin on a plane, a loft's tip, a scaling's center | A client that matches on every `PointRef` has `OnEdge` to add |
 | An origin on a plane | A placement with `on_plane` can have an `origin`, any point, such as a part's corner or another sketch's point, dropped square onto the plane, and an `x` of its own. A `z` there is still refused | A client that writes `Placement` out field by field has `plane_origin` and `plane_x` to add |
 | Midpoints of arcs, distances of 0 | In a sketch, a `midpoint` takes an arc in `line`, for the point halfway along it. A `distance` between two things can be 0, and they touch; a line's own length still can't, nor can a distance be negative | A client can offer both |
