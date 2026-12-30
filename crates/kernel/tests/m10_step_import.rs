@@ -2,7 +2,7 @@
 //! be refused by name. Files from another system are checked by `scripts/check_step_import.sh`.
 
 use coreshape::export::step::write_step;
-use coreshape::import::step::read_step;
+use coreshape::import::step::{read_step, read_step_each};
 use coreshape::*;
 use std::sync::Arc;
 
@@ -262,6 +262,13 @@ fn an_edges_sense_flag_that_contradicts_its_ends_is_ignored_on_a_line() {
     assert!((mass_properties(&back[0]).volume - mass_properties(&b).volume).abs() < 1e-9);
 }
 
+/// A file that says its shapes are only good to this.
+fn stating_accuracy(text: &str, accuracy: &str) -> String {
+    let at = text.find("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(").unwrap() + "UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(".len();
+    let end = at + text[at..].find(')').unwrap();
+    format!("{}{accuracy}{}", &text[..at], &text[end..])
+}
+
 #[test]
 fn a_gap_within_reason_gets_read_and_stated() {
     // A file whose cylinder is a little off from where its edges are, as a loose tolerance leaves it.
@@ -299,6 +306,46 @@ fn a_gap_within_reason_gets_read_and_stated() {
     assert!((mass_properties(&back[0]).volume - mass_properties(&b).volume).abs() < 0.1);
     // Far past what a file's error could be, it's refused.
     assert!(read_step(&with_radius("4.9"), 1).is_err());
+
+    // Past a thousandth of the part it's refused too, unless the file says that it's no better than that.
+    let stating = |r: &str, accuracy: &str| {
+        stating_accuracy(&with_radius(r), accuracy)
+    };
+    let usual = 1e-3 * v3(30.0, 20.0, 6.0).norm();
+    assert!(0.06 > usual && read_step(&with_radius("4.06"), 1).is_err() && read_step(&stating("4.06", "0.05"), 1).is_err());
+    let read = read_step_each(&stating("4.06", "0.07"), 1).unwrap();
+    let healed = read.parts[0].as_ref().unwrap();
+    validate(healed).unwrap();
+    assert!(healed.tolerance > 0.059 && healed.tolerance < 0.061, "{}", healed.tolerance);
+    let gone = mass_properties(&b).volume - mass_properties(healed).volume;
+    assert!(gone.abs() < 0.07 * std::f64::consts::TAU * 4.1 * 6.0, "{gone}");
+    let notes = read.notes().join(" ");
+    assert!(notes.contains("0.0600 mm apart") && notes.contains("only good to 0.0700 mm"), "{notes}");
+    // Not by just anything it says.
+    assert!(read_step(&stating("4.9", "2."), 1).is_err());
+}
+
+#[test]
+fn healing_by_what_a_file_states_leaves_no_edge_another() {
+    // A step 0.05 wide along a plate's end, and a file that has the step's wall somewhere else than its edges.
+    let b = subtract(&box_solid(&Frame::WORLD, 30.0, 20.0, 6.0, 1).unwrap(), &box_solid(&Frame::translation(v3(29.95, -1.0, 3.0)), 5.0, 30.0, 9.0, 2).unwrap()).unwrap();
+    let text = stating_accuracy(&write_step(&b, "stepped"), "0.2");
+    let line = |id: &str| text.lines().find(|l| l.starts_with(&format!("{id}="))).unwrap();
+    let inside = |l: &str, k: usize| l.split(['(', ')', ',']).filter(|x| x.starts_with('#') && !x.contains('=')).nth(k).unwrap().to_string();
+    let coordinates = |l: &str| l.split("('',(").nth(1).unwrap().trim_end_matches("));").split(',').map(|x| x.parse::<f64>().unwrap()).collect::<Vec<_>>();
+    let walls: Vec<String> = text.lines().filter(|l| l.contains("=PLANE(")).map(|l| inside(line(&inside(l, 0)), 0)).filter(|p| (coordinates(line(p))[0] - 29.95).abs() < 1e-9).collect();
+    let with_wall = |x: f64| {
+        walls.iter().fold(text.clone(), |text, p| {
+            let at = coordinates(line(p));
+            text.replace(&format!("{}\n", line(p)), &format!("{p}=CARTESIAN_POINT('',({x:.6},{:.6},{:.6}));\n", at[1], at[2]))
+        })
+    };
+    assert!(!walls.is_empty());
+    // At 29.93 it's a wider step, and at 30.02 there'd be none, and its floor would be inside out.
+    let wider = read_step(&with_wall(29.93), 1).unwrap();
+    assert!((mass_properties(&wider[0]).volume - (3600.0 - 0.07 * 20.0 * 3.0)).abs() < 1e-6);
+    let why = read_step(&with_wall(30.02), 1).unwrap_err().to_string();
+    assert!(why.contains("can be healed by"), "{why}");
 }
 
 #[test]

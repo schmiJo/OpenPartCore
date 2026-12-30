@@ -321,6 +321,15 @@ struct File {
 }
 
 impl File {
+    /// How far off the file says its shapes can be, in millimetres: the least it says, where it says it of several.
+    fn stated_accuracy(&self) -> Option<f64> {
+        let of = |(name, args): &(String, Vec<Val>)| match args.first() {
+            Some(Val::Typed(kind, value)) if name == "UNCERTAINTY_MEASURE_WITH_UNIT" && kind.ends_with("LENGTH_MEASURE") => File::number(value.first()).ok(),
+            _ => None,
+        };
+        self.items.values().flatten().filter_map(of).filter(|x| x.is_finite() && *x > 0.0).reduce(f64::min).map(|x| x * self.length)
+    }
+
     fn part(&self, id: usize, name: &str) -> Result<&[Val]> {
         self.items
             .get(&id)
@@ -2209,16 +2218,20 @@ fn nearest_to_all(surfaces: &[Surface], start: Vec3, limit: f64) -> Vec3 {
     p
 }
 
-/// Moves each vertex onto the surfaces around it, which a file's rounding or its tolerance can leave it off. Straight
-/// edges then get rebuilt between their vertices, and B-spline edges go onto both surfaces where those cross. Where
-/// they're tangent, as around a fillet, nothing can bring them together, so the file's curve stays. Whatever gap is
-/// left over is measured, and the body is held to that.
 /// How many points a file's spline edge is taken at in each of its knot spans, to put it onto both its surfaces. A span is
 /// one cubic or so, and the curve made from them takes more points where it bends, so a few do. Everything done with the
 /// edge afterwards goes point by point, so more would cost every measurement and cut of the part.
 const SAMPLES_PER_SPAN: usize = 4;
 
-fn settle(b: &mut Builder, faces: &[RawFace]) -> Result<()> {
+/// Moves each vertex onto the surfaces around it, which a file's rounding or its tolerance can leave it off. Straight
+/// edges then get rebuilt between their vertices, and B-spline edges go onto both surfaces where those cross. Where
+/// they're tangent, as around a fillet, nothing can bring them together, so the file's curve stays. Whatever gap is
+/// left over is measured, and the body is held to that.
+///
+/// With `stated`, how far off the file says it can be, that's how far anything may be moved, up to a hundredth of the part,
+/// as long as no edge comes out much longer or shorter than it was, or going another way. Then it gives the usual limit, and
+/// how far the furthest vertex went.
+fn settle(b: &mut Builder, faces: &[RawFace], stated: Option<f64>) -> Result<Option<(f64, f64)>> {
     let mut around: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     let mut beside: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (f, face) in faces.iter().enumerate() {
@@ -2250,7 +2263,9 @@ fn settle(b: &mut Builder, faces: &[RawFace]) -> Result<()> {
         lo = lo.min(b.vertices[v]);
         hi = hi.max(b.vertices[v]);
     }
-    let limit = (lo.dist(hi) * 1e-3).clamp(1e-3, 0.25);
+    let usual = (lo.dist(hi) * 1e-3).clamp(1e-3, 0.25);
+    let limit = stated.map_or(usual, |s| s.min(lo.dist(hi) * 1e-2).min(0.25).max(usual));
+    let before = stated.map(|_| b.vertices.clone());
     for (&v, list) in &around {
         crate::breaking::look();
         let surfaces: Vec<Surface> = list.iter().map(|&f| faces[f].surface.clone()).collect();
@@ -2272,6 +2287,20 @@ fn settle(b: &mut Builder, faces: &[RawFace]) -> Result<()> {
             )));
         }
         b.vertices[v] = moved;
+    }
+    let mut furthest = 0.0f64;
+    if let Some(before) = &before {
+        for (&v, _) in &around {
+            furthest = furthest.max(b.vertices[v].dist(before[v]));
+        }
+        for &e in beside.keys() {
+            let (v0, v1) = (b.edges[e].v0, b.edges[e].v1);
+            let (was, is) = (before[v1] - before[v0], b.vertices[v1] - b.vertices[v0]);
+            if (is - was).norm() > 0.5 * was.norm() {
+                let p = before[v0];
+                return Err(Error::NearDegenerate(format!("healing this part would leave the edge at ({:.5}, {:.5}, {:.5}), {:.2e} mm long, another edge altogether", p.x, p.y, p.z, was.norm())));
+            }
+        }
     }
     for e in 0..b.edges.len() {
         crate::breaking::look();
@@ -2353,7 +2382,7 @@ fn settle(b: &mut Builder, faces: &[RawFace]) -> Result<()> {
     }
     // Inside the kernel's own tolerance, there's nothing to state.
     b.gap = if gap > TOL { gap } else { 0.0 };
-    Ok(())
+    Ok(stated.map(|_| (usual, furthest)))
 }
 
 /// A loop's signed area in a chart, counter-clockwise being positive. A polygon's corners cut off what's outside them, and
@@ -2485,22 +2514,23 @@ fn orient_shell(b: &Builder, faces: &mut [RawFace]) {
 
 /// One solid: its outer shell, and any voids.
 fn solid(file: &File, feature: u32, outer: usize, voids: &[(usize, bool)]) -> Result<Body> {
-    built_shell(file, feature, outer, voids, false, &mut Vec::new())
+    built_shell(file, feature, outer, voids, false, None, &mut Vec::new())
 }
 
 /// One solid, with what had to be put right in it said in `fixes`.
 fn repaired_solid(file: &File, feature: u32, outer: usize, voids: &[(usize, bool)], fixes: &mut Vec<String>) -> Result<Body> {
-    built_shell(file, feature, outer, voids, false, fixes)
+    built_shell(file, feature, outer, voids, false, None, fixes)
 }
 
 /// A shell as a sheet, whether the file has it open or closed. A sheet's faces only have to agree with each other, and which
 /// way the whole faces is the file's to say.
 fn sheet(file: &File, feature: u32, shell: usize) -> Result<Body> {
-    built_shell(file, feature, shell, &[], true, &mut Vec::new())
+    built_shell(file, feature, shell, &[], true, None, &mut Vec::new())
 }
 
-/// A shell as a body. What had to be put right in it goes in `fixes`.
-fn built_shell(file: &File, feature: u32, outer: usize, voids: &[(usize, bool)], open: bool, fixes: &mut Vec<String>) -> Result<Body> {
+/// A shell as a body. What had to be put right in it goes in `fixes`. `stated` is how far off the file says it can be, given
+/// only once healing it by the usual limit hasn't done.
+fn built_shell(file: &File, feature: u32, outer: usize, voids: &[(usize, bool)], open: bool, stated: Option<f64>, fixes: &mut Vec<String>) -> Result<Body> {
     if !open && std::iter::once(outer).chain(voids.iter().map(|v| v.0)).any(|s| file.has(s, "OPEN_SHELL")) {
         return Err(Error::Unsupported("a solid in this file is bounded by an open shell, which has gaps in it".into()));
     }
@@ -2591,7 +2621,22 @@ fn built_shell(file: &File, feature: u32, outer: usize, voids: &[(usize, bool)],
         }
     }
     b.cut(&mut faces, &cuts);
-    settle(&mut b, &faces)?;
+    match settle(&mut b, &faces, stated) {
+        Ok(None) => {}
+        Ok(Some((usual, moved))) => fixes.push(format!(
+            "its faces and edges are up to {:.4} mm apart in the file, which says itself that it's only good to {:.4} mm. That's more than the {usual:.4} mm usually healed in a part of this size. Its corners were moved by up to {moved:.4} mm",
+            b.gap.max(moved),
+            stated.unwrap_or(0.0)
+        )),
+        Err(why) => {
+            // From the start again, as some of it has been moved by now.
+            let Some(stated) = file.stated_accuracy().filter(|_| stated.is_none() && !open) else { return Err(why) };
+            let mut told = Vec::new();
+            let made = built_shell(file, feature, outer, voids, open, Some(stated), &mut told).map_err(|_| why)?;
+            fixes.append(&mut told);
+            return Ok(made);
+        }
+    }
 
     // A face's outer loop comes first here, and a file can list a hole first. It's the largest one in the face's chart.
     for face in &mut faces {
@@ -3098,7 +3143,7 @@ pub struct StepRead {
     pub other_solids: Vec<(String, usize)>,
     /// Whether the parts are sheets, the file having no solids.
     pub sheets: bool,
-    /// What the pinched corners repaired in each part were, if any.
+    /// What was put right in each part, if anything: corners where faces met only at a point, and gaps wider than usual.
     pub repaired: Vec<Vec<String>>,
 }
 
