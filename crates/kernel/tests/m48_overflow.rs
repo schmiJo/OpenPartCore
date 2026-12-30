@@ -203,6 +203,57 @@ fn a_chamfer_wider_than_its_wall() {
     }
 }
 
+/// The same with two distances, one along the low wall and one across: as told by the slope they give, whichever is first.
+#[test]
+fn a_chamfer_with_two_distances_past_its_wall() {
+    let h = 4.0;
+    // `up` along the wall that has the point `on`, and `across` along the other.
+    let two = |b: &Body, p: Vec3, on: Vec3, up: f64, across: f64| -> Result<Body> {
+        let e = edge_at(b, p);
+        let first = first_faces(b, &[e], &[]).unwrap().iter().find(|f| f.0 == e).unwrap().1;
+        let walls_first = {
+            let n = b.faces[first].outward_normal(p);
+            n.dot(on - p).abs() < 1e-9
+        };
+        let (first, second) = if walls_first { (up, across) } else { (across, up) };
+        let options = BlendOptions { propagate: true };
+        let out = chamfer_two_moving(b, &[e], &TwoDistances { first, second, turned: vec![] }, options, 9)?;
+        validate(&out).unwrap();
+        // Turned round with its distances the other way it's the same.
+        let again = chamfer_two_moving(b, &[e], &TwoDistances { first: second, second: first, turned: vec![e] }, options, 9)?;
+        close(volume(&again), volume(&out), 1e-9, "turned round");
+        assert!(chamfer_two(b, &[e], &TwoDistances { first, second, turned: vec![] }, options, 9).is_err());
+        Ok(out)
+    };
+    let step = union(&block(v3(0.0, 0.0, 0.0), v3(40.0, 30.0, 10.0), 1), &block(v3(0.0, 0.0, 10.0), v3(40.0, 15.0, h), 2)).unwrap();
+    let plate = block(v3(0.0, 0.0, 0.0), v3(40.0, 30.0, h), 1);
+    let ledge = union(&block(v3(0.0, 0.0, 0.0), v3(40.0, 5.0, 20.0), 1), &block(v3(0.0, 5.0, 0.0), v3(40.0, h, 10.0), 2)).unwrap();
+    let boss = union(&block(v3(-30.0, -30.0, 0.0), v3(60.0, 60.0, 10.0), 1), &cylinder(&at(0.0, 0.0, 10.0), 8.0, h, 2).unwrap()).unwrap();
+    let disc = cylinder(&at(0.0, 0.0, 0.0), 20.0, h, 1).unwrap();
+    for (up, across) in [(4.5, 9.0), (6.0, 2.0), (9.0, 5.0), (12.0, 12.5)] {
+        // How far across the bevel still is, `z` along the low wall.
+        let back = |z: f64| across * (1.0 - z / up);
+        let area = across * h * (2.0 - h / up) / 2.0;
+        close(volume(&two(&step, v3(20.0, 15.0, 10.0), v3(20.0, 15.0, 12.0), up, across).unwrap()) - volume(&step), 40.0 * area, 1e-8, "foot of a step");
+        close(volume(&plate) - volume(&two(&plate, v3(20.0, 30.0, h), v3(20.0, 30.0, 1.0), up, across).unwrap()), 40.0 * area, 1e-8, "edge of a plate");
+        if across < 10.0 {
+            close(volume(&two(&ledge, v3(20.0, 5.0, 10.0), v3(20.0, 7.0, 10.0), up, across).unwrap()) - volume(&ledge), 40.0 * area, 1e-8, "along a ledge");
+        }
+        let want = integral(0.0, h, |z| PI * ((8.0 + back(z)).powi(2) - 64.0));
+        close(volume(&two(&boss, v3(0.0, 8.0, 10.0), v3(0.0, 8.0, 12.0), up, across).unwrap()) - volume(&boss), want, 1e-5, "foot of a boss");
+        let want = integral(0.0, h, |z| PI * (400.0 - (20.0 - back(z)).powi(2)));
+        close(volume(&disc) - volume(&two(&disc, v3(0.0, 20.0, h), v3(0.0, 20.0, 1.0), up, across).unwrap()), want, 1e-5, "rim of a disc");
+    }
+    // Round a plate's whole top, with its corners: smaller by as much on every side at each height.
+    let rim = plate.edges_where(|e, _| (plate.edge_midpoint(e).z - h).abs() < 1e-9);
+    let top = first_faces(&plate, &rim, &[]).unwrap().iter().all(|f| plate.faces[f.1].outward_normal(v3(20.0, 15.0, h)).z > 0.5);
+    assert!(top);
+    let out = chamfer_two_moving(&plate, &rim, &TwoDistances { first: 5.0, second: 7.0, turned: vec![] }, BlendOptions { propagate: true }, 9).unwrap();
+    validate(&out).unwrap();
+    let want = integral(0.0, h, |z| (40.0 - 10.0 * (1.0 - z / 7.0)) * (30.0 - 10.0 * (1.0 - z / 7.0)));
+    close(volume(&out), want, 1e-5, "a plate's whole top");
+}
+
 /// An ear whose flat sides run smoothly into its round tip, lower than the round at its foot. The ball rolls on and touches the
 /// tip's round.
 #[test]

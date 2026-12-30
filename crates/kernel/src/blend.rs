@@ -671,7 +671,7 @@ pub enum Overflow {
 /// done, it's refused.
 pub fn fillet_overflow(body: &Body, edges: &[usize], radius: f64, overflow: Overflow, options: BlendOptions, feature: u32) -> Result<Body> {
     let plain = fillet_once(body, edges, radius, options, feature);
-    overflowing(body, edges, Kind::Fillet(radius), plain, overflow, options, feature)
+    overflowing(body, edges, Kind::Fillet(radius), &Firsts::default(), plain, overflow, options, feature)
 }
 
 /// Bevels edges with one distance, with neighbouring edges kept or giving way all over, as [`fillet_overflow`] rounds them.
@@ -682,13 +682,33 @@ pub fn chamfer_overflow(body: &Body, edges: &[usize], distance: f64, overflow: O
         Overflow::Keep => Kind::Ramp(distance),
         Overflow::Move => Kind::Chamfer(distance),
     };
-    overflowing(body, edges, kind, chamfer_as(body, edges, kind, options, feature), overflow, options, feature)
+    overflowing(body, edges, kind, &Firsts::default(), chamfer_as(body, edges, kind, options, feature), overflow, options, feature)
 }
 
-fn overflowing(body: &Body, edges: &[usize], kind: Kind, plain: Result<Body>, overflow: Overflow, options: BlendOptions, feature: u32) -> Result<Body> {
+/// Bevels edges with a distance along the face on either side, as [`chamfer_two`] does, with neighbouring edges giving way. Where
+/// a wall is lower than its distance, the two distances still say how the bevel leans, and the face past the wall is carried on to
+/// meet it.
+pub fn chamfer_two_moving(body: &Body, edges: &[usize], by: &TwoDistances, options: BlendOptions, feature: u32) -> Result<Body> {
+    if by.first == by.second {
+        first_faces(body, edges, &by.turned)?;
+        return chamfer_overflow(body, edges, by.first, Overflow::Move, options, feature);
+    }
+    let plain = chamfer_two(body, edges, by, options, feature);
+    for d in [by.first, by.second] {
+        if !(d.is_finite() && d >= MIN_FEATURE) {
+            return plain;
+        }
+    }
+    let firsts: Firsts = first_faces(body, edges, &by.turned)?.into_iter().collect();
+    overflowing(body, edges, Kind::Bevel(by.first, by.second), &firsts, plain, Overflow::Move, options, feature)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn overflowing(body: &Body, edges: &[usize], kind: Kind, firsts: &Firsts, plain: Result<Body>, overflow: Overflow, options: BlendOptions, feature: u32) -> Result<Body> {
     let (what, size) = match kind {
         Kind::Fillet(r) => (format!("a fillet of radius {r}"), r),
         Kind::Chamfer(d) | Kind::Ramp(d) => (format!("a chamfer of {d}"), d),
+        Kind::Bevel(a, b) if overflow == Overflow::Move => (format!("a chamfer of {a} by {b}"), a.max(b)),
         _ => return Err(Error::Internal("only a fillet or a chamfer of one size can be told what to do with edges in its way".into())),
     };
     let selected = if options.propagate { propagate_tangents(body, edges)? } else { edges.to_vec() };
@@ -727,7 +747,10 @@ fn overflowing(body: &Body, edges: &[usize], kind: Kind, plain: Result<Body>, ov
             if !odd_ones_at_corners(body, &selected, size).is_empty() {
                 return Err(refused("convex and concave edges meet at a corner".into()));
             }
-            let with = |runs: Vec<Run>| blend_told(body, runs, kind, &Firsts::default(), feature, false, true, None, &Cell::new(false));
+            if matches!(kind, Kind::Bevel(..)) && !going_in_at_opposites(body, &selected).is_empty() {
+                return Err(if plain.is_err() { Error::Unsupported("a chamfer with two distances can't have edges give way where one that goes in meets one that sticks out. Do them one after the other".into()) } else { refused("convex and concave edges meet at a corner".into()) });
+            }
+            let with = |runs: Vec<Run>| blend_told(body, runs, kind, firsts, feature, false, true, None, &Cell::new(false));
             let runs = build_runs(body, &selected)?;
             // Where a line ends a hair off square to its arc, as in `exact_then_fitted`.
             let capped = ending_on_arcs(&runs);
@@ -3019,11 +3042,11 @@ fn blend_runs(body: &Body, runs: Vec<Run>, kind: Kind, firsts: &Firsts, feature:
             return Err(Error::InvalidInput(format!("a {name} of this size doesn't fit: both of the faces beside this edge are too short for it")));
         }
         let through_edge = far != [None, None];
-        if let (true, Kind::Bevel(..)) = (through_edge, kind) {
+        if let (true, false, Kind::Bevel(..)) = (through_edge, gives_way, kind) {
             let s = usize::from(far[1].is_some());
             return Err(Error::InvalidInput(format!("a chamfer goes {} along a {} beside this edge that isn't that wide. With two distances both are kept, so it doesn't fit", corner.sides[s].cut, body.faces[corner.sides[s].face].surface.name())));
         }
-        if let (true, true, Kind::Fillet(_) | Kind::Chamfer(_)) = (through_edge, gives_way || matches!(kind, Kind::Chamfer(_)), kind) {
+        if let (true, true, Kind::Fillet(_) | Kind::Chamfer(_) | Kind::Bevel(..)) = (through_edge, gives_way || matches!(kind, Kind::Chamfer(_)), kind) {
             let s = usize::from(far[1].is_some());
             let e = far[s].unwrap_or(corner.p);
             let next = || next_face_trace(body, run, &section, &along[s], e, &stations, size);
@@ -3048,7 +3071,8 @@ fn blend_runs(body: &Body, runs: Vec<Run>, kind: Kind, firsts: &Firsts, feature:
                             Error::Unsupported(why) | Error::InvalidInput(why) => why,
                             other => return other,
                         };
-                        Error::InvalidInput(format!("a chamfer wider than the wall beside it is high can't keep its angle here: {why}. One told to keep the wall's far edge is flatter and ends there"))
+                        let instead = if matches!(kind, Kind::Bevel(..)) { "" } else { ". One told to keep the wall's far edge is flatter and ends there" };
+                        Error::InvalidInput(format!("a chamfer wider than the wall beside it is high can't keep its angle here: {why}{instead}"))
                     })?
                 }
             };

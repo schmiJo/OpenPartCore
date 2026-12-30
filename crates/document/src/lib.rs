@@ -1285,6 +1285,9 @@ pub enum Op {
     /// it's the plain feature with `"mode": "new_body"`. The parts it adds go copy by copy: with two parts copied, the first
     /// two are the first copy of each, so more copies leave the names of those before them.
     CopiesApart { op: Box<Op> },
+    /// A `ChamferTwo` where the edges of faces beside it give way, as with `Overflow::Move`: where a wall is lower than its distance,
+    /// the face past it is carried on to the chamfer. In a file it's the plain feature with `"overflow": "move"`.
+    TwoMoving { op: Box<Op> },
     /// Holes at points of a sketch or a plane, cut from the parts it acts on: see `HoleSpec` for what each is like, and
     /// `HoleEnd` for how deep. Each goes in against the sketch's normal, or along it with `opposite`, and starts where
     /// its axis first meets the parts, or at the sketch's plane with `from_sketch`. Its faces are named for its hole:
@@ -1627,7 +1630,7 @@ impl Op {
     /// The feature itself, without the choices a sheet metal one may have beside it, or the query in place of its faces.
     pub fn plain(&self) -> &Op {
         match self {
-            Op::SheetWith { op, .. } | Op::WithFaces { op, .. } | Op::CopiesApart { op } => op.plain(),
+            Op::SheetWith { op, .. } | Op::WithFaces { op, .. } | Op::CopiesApart { op } | Op::TwoMoving { op } => op.plain(),
             other => other,
         }
     }
@@ -1642,7 +1645,7 @@ impl Op {
 
     pub fn kind(&self) -> &'static str {
         match self.plain() {
-            Op::SheetWith { .. } | Op::WithFaces { .. } | Op::CopiesApart { .. } => unreachable!("its plain feature"),
+            Op::SheetWith { .. } | Op::WithFaces { .. } | Op::CopiesApart { .. } | Op::TwoMoving { .. } => unreachable!("its plain feature"),
             Op::Sketch { .. } => "sketch",
             Op::ConstrainedSketch { .. } => "constrained_sketch",
             Op::Extrude { .. } => "extrude",
@@ -1791,7 +1794,7 @@ impl Op {
 
     fn label(&self) -> &'static str {
         match self.plain() {
-            Op::SheetWith { .. } | Op::WithFaces { .. } | Op::CopiesApart { .. } => unreachable!("its plain feature"),
+            Op::SheetWith { .. } | Op::WithFaces { .. } | Op::CopiesApart { .. } | Op::TwoMoving { .. } => unreachable!("its plain feature"),
             Op::Sketch { .. } | Op::ConstrainedSketch { .. } => "Sketch",
             Op::Extrude { .. } => "Extrude",
             Op::Revolve { .. } => "Revolve",
@@ -2099,7 +2102,7 @@ impl Op {
                 with.exprs(&mut out);
                 return out;
             }
-            Op::CopiesApart { op } => return op.exprs(),
+            Op::CopiesApart { op } | Op::TwoMoving { op } => return op.exprs(),
             Op::WithFaces { op, faces } => {
                 out.extend(op.exprs());
                 faces.query.collect_exprs(&mut out);
@@ -4817,7 +4820,7 @@ impl Document {
             Ok(out)
         };
         match feature.op.plain() {
-            Op::SheetWith { .. } | Op::WithFaces { .. } | Op::CopiesApart { .. } => unreachable!("its plain feature"),
+            Op::SheetWith { .. } | Op::WithFaces { .. } | Op::CopiesApart { .. } | Op::TwoMoving { .. } => unreachable!("its plain feature"),
             Op::Sketch { plane, regions } => {
                 let list = resolve_regions(regions, env)?;
                 let open = resolve_open(regions, env)?;
@@ -5792,7 +5795,10 @@ impl Document {
                     _ => return Err(Error::Internal("a blend with two sides that isn't one".into())),
                 };
                 let (first, second) = if flip { (other, one) } else { (one, other) };
+                let moving = matches!(feature.op, Op::TwoMoving { .. });
                 let work = |body: &Body, list: &[usize], turned: Vec<usize>| match (what, body.sheet) {
+                    ("chamfer", false) if moving => coreshape::chamfer_two_moving(body, list, &TwoDistances { first, second, turned }, options, tag),
+                    ("chamfer", true) if moving => Err(Error::Unsupported("a chamfer on a sheet can't be told yet what to do where it runs into another edge".into())),
                     ("chamfer", false) => chamfer_two(body, list, &TwoDistances { first, second, turned }, options, tag),
                     ("chamfer", true) => coreshape::chamfer_sheet_two(body, list, &TwoDistances { first, second, turned }, options, tag),
                     (_, false) => coreshape::fillet_shaped(body, list, &coreshape::FilletShape { first, second, turned, rho, curvature, smooth_corners }, options, tag),
@@ -7753,6 +7759,13 @@ pub fn op_value(op: &Op) -> Value {
             }
             other => other,
         },
+        Op::TwoMoving { op } => match op_value(op) {
+            Value::Obj(mut items) => {
+                items.push(("overflow".to_string(), Value::str(overflow_word(coreshape::Overflow::Move))));
+                Value::Obj(items)
+            }
+            other => other,
+        },
         Op::WithFaces { op, faces } => match (op_value(op), op.faces_field()) {
             (Value::Obj(mut items), Some(field)) => {
                 let ask = face_ask_value(faces);
@@ -9237,10 +9250,12 @@ fn read_plain_op(v: &Value, extra: &[&str], asked: bool) -> Result<Op> {
                 }
                 return Ok(Op::Chamfer { edges, distance, propagate });
             }
-            if v.get("overflow").is_some() {
-                return Err(Error::InvalidInput("a chamfer can't have \"overflow\" together with \"distance2\" yet".into()));
+            let op = Op::ChamferTwo { edges, distance, second: expr_field(v, "distance2", "a chamfer")?, flip: read_flip(v)?, flipped: v.get("flipped").map(read_edge_select).transpose()?, propagate };
+            match v.get("overflow").map(|o| read_overflow(o, "a chamfer")).transpose()? {
+                None => Ok(op),
+                Some(coreshape::Overflow::Move) => Ok(Op::TwoMoving { op: Box::new(op) }),
+                Some(coreshape::Overflow::Keep) => Err(Error::InvalidInput("a chamfer can't have \"overflow\": \"keep\" together with \"distance2\" yet, only \"move\"".into())),
             }
-            Ok(Op::ChamferTwo { edges, distance, second: expr_field(v, "distance2", "a chamfer")?, flip: read_flip(v)?, flipped: v.get("flipped").map(read_edge_select).transpose()?, propagate })
         }
         "plane" => planes::read_plane(v, &with),
         other => Err(Error::InvalidInput(format!(

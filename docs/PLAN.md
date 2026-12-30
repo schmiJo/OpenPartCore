@@ -64,6 +64,7 @@ progress happens on the `next` branch in `.worktrees/next`, so the main working 
 
 | Commit | Change | What to do |
 |---|---|---|
+| Chamfers with two distances past a low wall | Nothing breaking. `Op::TwoMoving { op }`, a `ChamferTwo` with `"overflow": "move"`, and `chamfer_two_moving` in the kernel. It was refused when read. `"keep"` with `distance2` still is | An exhaustive match on `Op` gets one more. `Op::plain()` gives the chamfer inside |
 | Edges that give way beside a line a hair off its arc | Nothing breaking. With `Overflow::Move`, a fillet or chamfer along a line that meets an arc not quite square was refused as nearly in line, and is now built as it is without an overflow | Nothing |
 | STEP files that say they're loose | Nothing breaking. A part whose gaps are wider than a thousandth of its size was refused, and is now healed if the file itself states that it's only good to that, up to a hundredth of the part and 0.25 mm. A note says how far apart it was and how far its corners were moved, among those in `StepRead::repaired` | Show the import's notes, as before |
 | Crossings right at the side of a fitted face | Nothing breaking. Where a free-form face ends right on another surface, as a fitted chamfer does on its wall, a Boolean could be refused with "tangent along their intersection" though they cross plainly, and so could a chamfer round a slot whose walls run out. Those now build. What built before is the same | Nothing |

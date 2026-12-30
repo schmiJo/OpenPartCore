@@ -210,6 +210,15 @@ fn an_edge_it_runs_into() {
     assert!(with(r#","overflow":"keep","rho":0.5"#).err().unwrap().to_string().contains("together"));
 }
 
+/// The volume, or why the last step failed.
+fn built_or(doc: &mut Document) -> std::result::Result<f64, String> {
+    let out = doc.rebuild(None);
+    match (&out.failed, out.steps.last()) {
+        (None, _) => Ok(out.bodies.iter().map(|b| mass_properties(&b.body).volume).sum()),
+        (_, last) => Err(format!("{:?}", last.map(|s| &s.state))),
+    }
+}
+
 #[test]
 fn an_edge_a_chamfer_runs_into() {
     let with = |more: &str| {
@@ -233,7 +242,15 @@ fn an_edge_a_chamfer_runs_into() {
     doc.set_parameter("d", "3").unwrap();
     near(built(&mut doc), 4800.0 - 40.0 * 9.0 / 2.0);
     assert!(with(r#","overflow":"both""#).err().unwrap().to_string().contains("keep"));
-    assert!(with(r#","overflow":"move","distance2":3"#).err().unwrap().to_string().contains("together"));
+    assert!(with(r#","overflow":"keep","distance2":3"#).err().unwrap().to_string().contains("together"));
+    // With two distances too: one down the side, which is 4 high, and the other along the end, whichever way round.
+    for (more, down, back) in [(r#","distance2":9"#, 9.0, 6.0), (r#","distance2":9,"flip":true"#, 6.0, 9.0)] {
+        assert!(built_or(&mut with(more).unwrap()).unwrap_err().contains("both are kept"));
+        let more = format!(r#"{more},"overflow":"move""#);
+        near(volume(&more), 4800.0 - 40.0 * 4.0 * back * (2.0 - 4.0 / down) / 2.0);
+        let text = with(&more).unwrap().to_json().to_text();
+        assert!(text.contains(r#""overflow""#) && Document::from_json(&parse(&text).unwrap()).unwrap().to_json().to_text() == text);
+    }
 }
 
 /// Asked for every edge, a blend leaves out the ones where two faces are tangent all along, and makes just what it does with
