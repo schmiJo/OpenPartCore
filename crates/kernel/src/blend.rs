@@ -28,6 +28,8 @@ use std::cell::Cell;
 pub(crate) enum Kind {
     Fillet(f64),
     Chamfer(f64),
+    /// The same, but where a wall is lower than that, it's flatter and ends on the wall's far edge.
+    Ramp(f64),
     /// A chamfer with two distances: on the first side of each edge, which `Firsts` has, and on the second.
     Bevel(f64, f64),
     /// A fillet with a radius for either side, as with `Bevel`, how far its section bulges toward the edge, as `Bulge` has it, and
@@ -54,7 +56,7 @@ impl Kind {
     /// The radius, or the chamfer's distance, the larger of two.
     pub(crate) fn size(self) -> f64 {
         match self {
-            Kind::Fillet(r) | Kind::Chamfer(r) => r,
+            Kind::Fillet(r) | Kind::Chamfer(r) | Kind::Ramp(r) => r,
             Kind::Bevel(a, b) | Kind::Shaped(a, b, ..) => a.max(b),
         }
     }
@@ -64,6 +66,7 @@ impl Kind {
         match self {
             Kind::Fillet(_) => Kind::Fillet(size),
             Kind::Chamfer(_) => Kind::Chamfer(size),
+            Kind::Ramp(_) => Kind::Ramp(size),
             Kind::Bevel(a, b) => {
                 let k = size / a.max(b);
                 Kind::Bevel(a * k, b * k)
@@ -78,7 +81,7 @@ impl Kind {
     pub(crate) fn name(self) -> &'static str {
         match self {
             Kind::Fillet(_) | Kind::Shaped(..) => "fillet",
-            Kind::Chamfer(_) | Kind::Bevel(..) => "chamfer",
+            Kind::Chamfer(_) | Kind::Ramp(_) | Kind::Bevel(..) => "chamfer",
         }
     }
 
@@ -87,7 +90,7 @@ impl Kind {
         match self {
             Kind::Bevel(..) => true,
             Kind::Shaped(a, b, ..) => a != b,
-            Kind::Fillet(_) | Kind::Chamfer(_) => false,
+            Kind::Fillet(_) | Kind::Chamfer(_) | Kind::Ramp(_) => false,
         }
     }
 
@@ -672,17 +675,20 @@ pub fn fillet_overflow(body: &Body, edges: &[usize], radius: f64, overflow: Over
 }
 
 /// Bevels edges with one distance, with neighbouring edges kept or giving way all over, as [`fillet_overflow`] rounds them.
-/// Kept, a wall lower than the distance leaves a flatter or steeper bevel that ends on its far edge, as a plain chamfer
-/// does; giving way, the bevel keeps its angle, and the face past that edge is carried on to meet it.
+/// Kept, a wall lower than the distance leaves a flatter or steeper bevel that ends on its far edge; giving way, the bevel
+/// keeps its angle, and the face past that edge is carried on to meet it, as with a plain chamfer.
 pub fn chamfer_overflow(body: &Body, edges: &[usize], distance: f64, overflow: Overflow, options: BlendOptions, feature: u32) -> Result<Body> {
-    let plain = chamfer_with(body, edges, distance, options, feature);
-    overflowing(body, edges, Kind::Chamfer(distance), plain, overflow, options, feature)
+    let kind = match overflow {
+        Overflow::Keep => Kind::Ramp(distance),
+        Overflow::Move => Kind::Chamfer(distance),
+    };
+    overflowing(body, edges, kind, chamfer_as(body, edges, kind, options, feature), overflow, options, feature)
 }
 
 fn overflowing(body: &Body, edges: &[usize], kind: Kind, plain: Result<Body>, overflow: Overflow, options: BlendOptions, feature: u32) -> Result<Body> {
     let (what, size) = match kind {
         Kind::Fillet(r) => (format!("a fillet of radius {r}"), r),
-        Kind::Chamfer(d) => (format!("a chamfer of {d}"), d),
+        Kind::Chamfer(d) | Kind::Ramp(d) => (format!("a chamfer of {d}"), d),
         _ => return Err(Error::Internal("only a fillet or a chamfer of one size can be told what to do with edges in its way".into())),
     };
     let selected = if options.propagate { propagate_tangents(body, edges)? } else { edges.to_vec() };
@@ -921,7 +927,7 @@ fn exact_then_fitted(body: &Body, selected: &[usize], asked: &[usize], kind: Kin
 /// way to end a chamfer on the floor below a wall. So those edges are done on their own, each kept to what's behind its wall,
 /// and what the others lose is worked out on a copy with a block taken away where they join, for them to end at.
 fn running_out_with_a_wall(body: &Body, selected: &[usize], kind: Kind, feature: u32) -> Option<Body> {
-    let Kind::Chamfer(d) = kind else { return None };
+    let (Kind::Chamfer(d) | Kind::Ramp(d)) = kind else { return None };
     let (mut low, mut rest) = (Vec::new(), Vec::new());
     for &e in selected {
         match runs_off_a_wall(body, e, d) {
@@ -935,7 +941,7 @@ fn running_out_with_a_wall(body: &Body, selected: &[usize], kind: Kind, feature:
         return None;
     }
     let alone = BlendOptions { propagate: false };
-    let first = chamfer_with(body, &low, d, alone, feature).ok()?;
+    let first = chamfer_as(body, &low, kind, alone, feature).ok()?;
     let mut copy = body.clone();
     for &e in &low {
         let edge = &body.edges[e];
@@ -964,7 +970,7 @@ fn running_out_with_a_wall(body: &Body, selected: &[usize], kind: Kind, feature:
         })
     };
     let picked: Vec<usize> = rest.iter().map(|&e| there(&copy, e)).collect::<Option<_>>()?;
-    let done = chamfer_with(&copy, &picked, d, alone, feature).ok()?;
+    let done = chamfer_as(&copy, &picked, kind, alone, feature).ok()?;
     let gone = crate::boolean::subtract(&copy, &done).ok()?;
     let out = crate::boolean::subtract(&first, &gone).ok()?;
     // Each took off something of its own, and nothing was missed.
@@ -1043,7 +1049,7 @@ fn joined_behind_a_wall(body: &Body, selected: &[usize], kind: Kind, firsts: &Fi
     let side = height(middle).signum();
     // All of what's blended is on this side of the wall, further from it than the blend is wide but for next to the two ends.
     let wide = match kind {
-        Kind::Fillet(r) | Kind::Chamfer(r) => r,
+        Kind::Fillet(r) | Kind::Chamfer(r) | Kind::Ramp(r) => r,
         Kind::Bevel(r, q) | Kind::Shaped(r, q, ..) => r.max(q),
     };
     let clear = runs.iter().all(|r| {
@@ -1438,25 +1444,32 @@ pub fn chamfer(body: &Body, edges: &[usize], distance: f64, feature: u32) -> Res
     chamfer_with(body, edges, distance, BlendOptions { propagate: true }, feature)
 }
 
-/// Bevels edges, with control over tangent propagation.
+/// Bevels edges, with control over tangent propagation. Where a wall is lower than the distance, the bevel keeps its angle and
+/// the face past the wall is carried on to it: see [`chamfer_overflow`] for one that keeps the wall's far edge instead.
 pub fn chamfer_with(body: &Body, edges: &[usize], distance: f64, options: BlendOptions, feature: u32) -> Result<Body> {
+    chamfer_as(body, edges, Kind::Chamfer(distance), options, feature)
+}
+
+/// A chamfer with one distance: `Kind::Chamfer`, or `Kind::Ramp`.
+fn chamfer_as(body: &Body, edges: &[usize], kind: Kind, options: BlendOptions, feature: u32) -> Result<Body> {
+    let distance = kind.size();
     body.needs_solid("a chamfer")?;
     if !(distance.is_finite() && distance >= MIN_FEATURE) {
         return Err(Error::InvalidInput(format!("chamfer distance {distance} is too small")));
     }
     if let Some(all) = over_slight_kinks(body, edges, options) {
-        if let Ok(done) = chamfer_with(body, &all, distance, options, feature) {
+        if let Ok(done) = chamfer_as(body, &all, kind, options, feature) {
             return Ok(done);
         }
     }
     let selected = if options.propagate { propagate_tangents(body, edges)? } else { edges.to_vec() };
-    if let Some(done) = opposite_corners(body, &selected, Kind::Chamfer(distance), feature) {
+    if let Some(done) = opposite_corners(body, &selected, kind, feature) {
         return done;
     }
-    if let Some(done) = stopping_there(body, &selected, Kind::Chamfer(distance), &Firsts::default(), options, feature) {
+    if let Some(done) = stopping_there(body, &selected, kind, &Firsts::default(), options, feature) {
         return Ok(done);
     }
-    exact_then_fitted(body, &selected, edges, Kind::Chamfer(distance), &Firsts::default(), false, feature)
+    exact_then_fitted(body, &selected, edges, kind, &Firsts::default(), false, feature)
 }
 
 /// How a chamfer with two distances goes: `first` along the first side of each edge and `second` along the other. Which side
@@ -2028,7 +2041,7 @@ fn profile_of(corner: &Corner, kind: Kind, circular: bool, far: [Option<Vec2>; 2
             Ok((Profile::new(path.close()), vec![p, t1, t2, mid]))
         }
         Kind::Shaped(..) => Err(Error::Internal("a shaped fillet on the exact route".into())),
-        Kind::Chamfer(_) | Kind::Bevel(..) => {
+        Kind::Chamfer(_) | Kind::Ramp(_) | Kind::Bevel(..) => {
             let walk = |side: &Side| -> Vec2 {
                 let d = side.cut;
                 match side.trace {
@@ -2185,7 +2198,7 @@ fn next_face_trace(body: &Body, run: &Run, section: &Section, wall: &[usize], e:
         });
         let straight = next.filter(|(_, face)| matches!(trace_of(&face.surface, section, size), Ok(Trace::Line)));
         let Some((_, face)) = straight else {
-            return Err(Error::Unsupported("the edge past a wall too short for a fillet can only move where the next face runs straight out from it, all along the edge".into()).at(at));
+            return Err(Error::Unsupported("the edge past a wall lower than the blend can only move where the next face runs straight out from it, all along the edge".into()).at(at));
         };
         // Its normal at a station is in that station's own plane.
         let base = section.lift(e, *st);
@@ -2195,7 +2208,7 @@ fn next_face_trace(body: &Body, run: &Run, section: &Section, wall: &[usize], e:
         match found {
             None => found = Some(way),
             Some(w) if w.cross(way).abs() < 1e-9 => {}
-            Some(_) => return Err(Error::Unsupported("the edge past a wall too short for a fillet can only move where there's one face beyond it".into()).at(at)),
+            Some(_) => return Err(Error::Unsupported("the edge past a wall lower than the blend can only move where there's one face beyond it".into()).at(at)),
         }
     }
     found.ok_or_else(|| Error::Internal("a wall's far edge with no stations".into()))
@@ -2977,7 +2990,7 @@ fn blend_runs(body: &Body, runs: Vec<Run>, kind: Kind, firsts: &Firsts, feature:
         for side in &mut corner.sides {
             side.cut = match kind {
                 Kind::Fillet(_) | Kind::Shaped(..) => 0.0,
-                Kind::Chamfer(d) => d,
+                Kind::Chamfer(d) | Kind::Ramp(d) => d,
                 Kind::Bevel(first, second) => match firsts.get(&run.members[0]) {
                     Some(f) if *f == side.face => first,
                     Some(_) => second,
@@ -3006,7 +3019,7 @@ fn blend_runs(body: &Body, runs: Vec<Run>, kind: Kind, firsts: &Firsts, feature:
             let s = usize::from(far[1].is_some());
             return Err(Error::InvalidInput(format!("a chamfer goes {} along a {} beside this edge that isn't that wide. With two distances both are kept, so it doesn't fit", corner.sides[s].cut, body.faces[corner.sides[s].face].surface.name())));
         }
-        if let (true, true, Kind::Fillet(_) | Kind::Chamfer(_)) = (through_edge, gives_way, kind) {
+        if let (true, true, Kind::Fillet(_) | Kind::Chamfer(_)) = (through_edge, gives_way || matches!(kind, Kind::Chamfer(_)), kind) {
             let s = usize::from(far[1].is_some());
             let e = far[s].unwrap_or(corner.p);
             let next = || next_face_trace(body, run, &section, &along[s], e, &stations, size);
@@ -3026,7 +3039,13 @@ fn blend_runs(body: &Body, runs: Vec<Run>, kind: Kind, firsts: &Firsts, feature:
                     let within = |d: f64| stations.iter().all(|st| [0.1, 0.5, 0.9].iter().all(|k| index.locate_in_body(section.lift(corner.p + (e - corner.p) * *k + back * d, *st)) == BodyLoc::Inside));
                     let straight = matches!(corner.sides[s].trace, Trace::Line);
                     let behind = if corner.convex || !straight { 0.0 } else { [0.5, 0.2, 0.05].iter().map(|k| k * corner.p.dist(e)).find(|d| within(*d) && within(0.5 * d) && (!section.circular || (corner.p + back * *d).x > TOL)).unwrap_or(0.0) };
-                    bevel_past(&corner, points[1], points[2], s, e, next()?, behind)?
+                    next().and_then(|next| bevel_past(&corner, points[1], points[2], s, e, next, behind)).map_err(|why| {
+                        let why = match why {
+                            Error::Unsupported(why) | Error::InvalidInput(why) => why,
+                            other => return other,
+                        };
+                        Error::InvalidInput(format!("a chamfer wider than the wall beside it is high can't keep its angle here: {why}. One told to keep the wall's far edge is flatter and ends there"))
+                    })?
                 }
             };
         } else if through_edge {

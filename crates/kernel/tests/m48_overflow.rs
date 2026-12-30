@@ -175,7 +175,7 @@ fn chamfered(b: &Body, p: Vec3, d: f64, overflow: Overflow) -> Result<Body> {
 }
 
 /// A chamfer wider than the wall beside it is high. Giving way, it stays at 45 degrees and the face past the wall is carried on
-/// to it; kept, it goes to the wall's far edge, as without being told.
+/// to it; kept, it goes to the wall's far edge. Without being told, it stays at 45 degrees.
 #[test]
 fn a_chamfer_wider_than_its_wall() {
     let h = 4.0;
@@ -265,4 +265,38 @@ fn a_chamfer_runs_out_with_its_wall() {
         validate(&out).unwrap();
         close(volume(&part) - volume(&out), volume(&over), 1e-5, &format!("{lean} {bend} {wide} {d} {round}"));
     }
+}
+
+#[test]
+fn a_plain_chamfer_keeps_its_angle_or_is_refused() {
+    let (h, d) = (2.0, 5.0);
+    let options = BlendOptions { propagate: true };
+    let top = |b: &Body| b.edges_where(|i, _| (b.edge_midpoint(i).z - h).abs() < 1e-9);
+    // All round a thin plate, with its corners, and all round a disc and a hole's rim.
+    let plate = block(v3(0.0, 0.0, 0.0), v3(40.0, 30.0, h), 1);
+    let disc = cylinder(&at(0.0, 0.0, 0.0), 20.0, h, 1).unwrap();
+    let drilled = subtract(&block(v3(-20.0, -20.0, 0.0), v3(40.0, 40.0, h), 1), &cylinder(&at(0.0, 0.0, -1.0), 6.0, 10.0, 2).unwrap()).unwrap();
+    let rim = vec![edge_at(&drilled, v3(6.0, 0.0, h))];
+    // At each height, how far back it goes.
+    let back = |z: f64| d - (h - z);
+    let cases: [(&str, &Body, Vec<usize>, f64); 3] = [
+        ("plate", &plate, top(&plate), integral(0.0, h, |z| (40.0 - 2.0 * back(z)) * (30.0 - 2.0 * back(z)))),
+        ("disc", &disc, top(&disc), integral(0.0, h, |z| PI * (20.0 - back(z)).powi(2))),
+        ("hole", &drilled, rim, integral(0.0, h, |z| 1600.0 - PI * (6.0 + back(z)).powi(2))),
+    ];
+    for (what, b, edges, want) in cases {
+        let out = chamfer(b, &edges, d, 9).unwrap();
+        validate(&out).unwrap();
+        close(volume(&out), want, 1e-8, what);
+        // Kept, it's flatter and takes off less.
+        assert!(volume(&chamfer_overflow(b, &edges, d, Overflow::Keep, options, 9).unwrap()) > want + 1.0);
+    }
+    // Under the wall is a round face, which can't be carried on to it.
+    let under = Frame { origin: v3(0.0, 40.0, 0.0), x: v3(1.0, 0.0, 0.0), y: v3(0.0, 0.0, 1.0), z: v3(0.0, -1.0, 0.0) };
+    let bar = extrude(&Profile::new(PathBuilder::new(v2(-15.0, 0.0)).arc_to(v2(15.0, 0.0), v2(0.0, 20.0), true).line_to(v2(15.0, h)).line_to(v2(-15.0, h)).close()), &under, 40.0, 1).unwrap();
+    let e = edge_at(&bar, v3(15.0, 20.0, h));
+    let why = chamfer(&bar, &[e], d, 9).unwrap_err().to_string();
+    assert!(why.contains("can't keep its angle"), "{why}");
+    let kept = chamfer_overflow(&bar, &[e], d, Overflow::Keep, options, 9).unwrap();
+    close(volume(&bar) - volume(&kept), 40.0 * d * h / 2.0, 1e-8, "kept over a round face");
 }

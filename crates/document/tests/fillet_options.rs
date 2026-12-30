@@ -221,11 +221,11 @@ fn an_edge_a_chamfer_runs_into() {
         Document::from_json(&parse(&text).unwrap())
     };
     let volume = |more: &str| built(&mut with(more).unwrap());
-    let (plain, kept) = (volume(""), volume(r#","overflow":"keep""#));
-    assert_eq!(plain, kept);
-    near(kept, 4800.0 - 40.0 * 6.0 * 4.0 / 2.0);
-    // At 45 degrees, a triangle of 6 less the one of 2 that's under the plate.
-    near(volume(r#","overflow":"move""#), 4800.0 - 40.0 * (36.0 - 4.0) / 2.0);
+    near(volume(r#","overflow":"keep""#), 4800.0 - 40.0 * 6.0 * 4.0 / 2.0);
+    // At 45 degrees, a triangle of 6 less the one of 2 that's under the plate. That's what it does without being told.
+    let moved = volume(r#","overflow":"move""#);
+    near(moved, 4800.0 - 40.0 * (36.0 - 4.0) / 2.0);
+    assert_eq!(volume(""), moved);
     let mut doc = with(r#","overflow":"move""#).unwrap();
     let text = doc.to_json().to_text();
     assert!(text.contains(r#""overflow""#));

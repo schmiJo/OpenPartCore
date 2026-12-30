@@ -700,7 +700,7 @@ impl<'a> Solver<'a> {
     fn station_as(&self, kind: Kind, p: Vec3, n: Vec3, near: Option<Vec3>) -> Option<Station> {
         match kind {
             Kind::Fillet(r) => self.fillet_station(p, n, r, near),
-            Kind::Chamfer(d) => self.chamfer_station(p, n, d, d),
+            Kind::Chamfer(d) | Kind::Ramp(d) => self.chamfer_station(p, n, d, d),
             Kind::Bevel(left, right) => self.chamfer_station(p, n, left, right),
             Kind::Shaped(left, right, bulge, _) => self.shaped_station(p, n, left, right, bulge, near),
         }
@@ -1325,7 +1325,7 @@ fn end_at(body: &Body, at_vertex: &[Vec<usize>], uses: &[Vec<(usize, usize, usiz
 fn too_big(kind: Kind) -> String {
     match kind {
         Kind::Fillet(r) => format!("a fillet of radius {r} doesn't fit on this edge"),
-        Kind::Chamfer(d) => format!("a chamfer of {d} doesn't fit on this edge"),
+        Kind::Chamfer(d) | Kind::Ramp(d) => format!("a chamfer of {d} doesn't fit on this edge"),
         Kind::Bevel(a, b) => format!("a chamfer of {a} by {b} doesn't fit on this edge"),
         Kind::Shaped(a, b, Bulge::Curved(_), _) if a == b => format!("a curvature-continuous fillet of radius {a} doesn't fit on this edge"),
         Kind::Shaped(a, b, Bulge::Round, _) if a == b => format!("a fillet of radius {a} doesn't fit on this edge"),
@@ -2674,7 +2674,7 @@ fn corners_of(body: &Body, chains: &[Chain], kind: Kind, laws: Option<&Laws>, at
                 continue;
             }
         }
-        if let (Kind::Chamfer(_), [a, b, c]) = (kind, here.as_slice()) {
+        if let (Kind::Chamfer(_) | Kind::Ramp(_), [a, b, c]) = (kind, here.as_slice()) {
             if at_vertex[v].len() == 3 && here.iter().all(|x| here.iter().filter(|y| y.0 == x.0).count() == 1) {
                 let list = [*a, *b, *c];
                 let sides: Vec<f64> = list.iter().map(|x| side_of(body, &chains[x.0])).collect::<Result<_>>()?;
@@ -3844,7 +3844,7 @@ fn fit_chain(
                     let section = match kind_at(i, s) {
                         Kind::Shaped(_, _, Bulge::Curved(_), _) => vec![Hom::of(p, 1.0); 6],
                         Kind::Fillet(_) | Kind::Shaped(..) => vec![Hom::of(p, 1.0); 3],
-                        Kind::Chamfer(_) | Kind::Bevel(..) => vec![Hom::of(p, 1.0); 2],
+                        Kind::Chamfer(_) | Kind::Ramp(_) | Kind::Bevel(..) => vec![Hom::of(p, 1.0); 2],
                     };
                     let reach = kind_at(i, s).size();
                     let center = p + out_normal(&body.faces[e.left], p) * (side * reach);

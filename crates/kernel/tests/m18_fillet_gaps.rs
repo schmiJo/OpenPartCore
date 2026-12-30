@@ -111,12 +111,14 @@ fn a_plate_thinner_than_the_fillet_keeps_its_far_edge() {
 }
 
 #[test]
-fn a_chamfer_too_big_for_its_wall_runs_to_its_far_edge() {
+fn a_chamfer_too_big_for_its_wall_keeps_its_angle_or_the_edge() {
     let (d, h) = (5.0, 2.0);
     let plate = bx(0.0, 0.0, 0.0, 40.0, 30.0, h, 1);
     let e = edge_at(&plate, v3(20.0, 0.0, h));
     let f = chamfer(&plate, &[e], d, 2).unwrap();
-    close(sound(&f, "thin plate chamfer"), 2400.0 - 0.5 * d * h * 40.0, 1e-9, "thin plate chamfer");
+    close(sound(&f, "thin plate chamfer"), 2400.0 - (d * h - 0.5 * h * h) * 40.0, 1e-9, "thin plate chamfer");
+    let f = chamfer_overflow(&plate, &[e], d, Overflow::Keep, BlendOptions { propagate: true }, 2).unwrap();
+    close(sound(&f, "thin plate chamfer, kept"), 2400.0 - 0.5 * d * h * 40.0, 1e-9, "thin plate chamfer, kept");
 }
 
 #[test]

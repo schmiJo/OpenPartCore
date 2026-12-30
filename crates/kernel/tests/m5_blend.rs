@@ -320,8 +320,11 @@ fn a_blend_too_big_for_one_face_runs_to_its_far_edge() {
     close(vol(&f), 1200.0 - cut * 20.0, 1e-10, "fillet too big for the wall");
     mesh_ok(&f, "fillet too big for the wall");
     let f = chamfer(&b, &[e], 7.0, 9).unwrap();
-    close(vol(&f), 1200.0 - 0.5 * 7.0 * 6.0 * 20.0, 1e-10, "chamfer too big for the wall");
+    close(vol(&f), 1200.0 - (7.0 * 6.0 - 0.5 * 6.0 * 6.0) * 20.0, 1e-10, "chamfer too big for the wall");
     mesh_ok(&f, "chamfer too big for the wall");
+    let f = chamfer_overflow(&b, &[e], 7.0, Overflow::Keep, BlendOptions { propagate: true }, 9).unwrap();
+    close(vol(&f), 1200.0 - 0.5 * 7.0 * 6.0 * 20.0, 1e-10, "chamfer that ends on the wall's far edge");
+    mesh_ok(&f, "chamfer that ends on the wall's far edge");
 }
 
 #[test]
