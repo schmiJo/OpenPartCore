@@ -351,6 +351,9 @@ impl<'a> Geo<'a> {
                 if let Some(plane) = &p.on_plane {
                     plane.references(out);
                 }
+                if let Some(origin) = &p.plane_origin {
+                    origin.references(out);
+                }
             }
             Geo::Plane(p) => p.references(out),
             Geo::Line(l) => l.references(out),
@@ -373,7 +376,8 @@ impl<'a> Geo<'a> {
             Geo::Line(l) => l.sketches(out),
             Geo::Point(p) => p.sketches(out),
             Geo::Def(d, _) => d.sketches(out),
-            Geo::Place(_) | Geo::Plane(_) => {}
+            Geo::Place(p) => p.plane_origin.iter().for_each(|o| o.sketches(out)),
+            Geo::Plane(_) => {}
         }
     }
 
@@ -384,6 +388,10 @@ impl<'a> Geo<'a> {
                 if let Some(plane) = &p.on_plane {
                     plane.exprs(out);
                 }
+                if let Some(origin) = &p.plane_origin {
+                    origin.exprs(out);
+                }
+                out.extend(p.plane_x.iter().flatten());
             }
             Geo::Plane(p) => p.exprs(out),
             Geo::Line(l) => l.exprs(out),
@@ -531,7 +539,19 @@ impl<'a> Looker<'a> {
     /// Where a placement puts things: where its numbers say, or following a face or a plane.
     pub(crate) fn placement(&self, p: &Placement) -> Result<Frame> {
         if let Some(on) = &p.on_plane {
-            return self.plane(on);
+            let mut f = self.plane(on)?;
+            if let Some(point) = &p.plane_origin {
+                let at = self.point(point)?;
+                f.origin = at - f.z * (at - f.origin).dot(f.z);
+            }
+            if let Some(x) = &p.plane_x {
+                let x = self.direction(x, "a placement's x")?;
+                if f.z.cross(x).norm() < 1e-9 {
+                    return Err(bad("a placement's x runs straight out of its plane, so it gives no direction in it".into()));
+                }
+                f = Frame::new(f.origin, f.z, x);
+            }
+            return Ok(f);
         }
         let frame = p.resolve(self.env)?;
         let Some(key) = &p.on_face else { return Ok(frame) };

@@ -91,9 +91,39 @@ fn sketches_sit_on_the_standard_planes_as_onshape_has_them() {
         assert!(text.contains(&format!("\"on_plane\": \"{name}\"")), "{text}");
         assert_eq!(Document::load_text(&text).unwrap().features(), doc.features());
     }
-    // A placement on a plane takes everything from it.
-    let why = read_placement(&json::parse(r#"{"on_plane": "top", "origin": [0, 0, 5]}"#).unwrap()).unwrap_err().to_string();
+    // A placement on a plane takes its normal from it.
+    let why = read_placement(&json::parse(r#"{"on_plane": "top", "z": [0, 0, 5]}"#).unwrap()).unwrap_err().to_string();
     assert!(why.contains("on_plane"), "{why}");
+}
+
+#[test]
+fn a_sketch_on_a_plane_can_have_an_origin_and_an_x_of_its_own() {
+    let mut doc = block();
+    let regions = r#""regions": [{"outer": {"type": "circle", "cx": 0, "cy": 0, "r": 1}}]"#;
+    let on = |place: &str| format!(r#"{{"type": "sketch", "plane": {place}, {regions}}}"#);
+    // On the +X face: a point off it is dropped square onto it, and the normal and x are still the face's.
+    let s = feature(&mut doc, &on(r#"{"on_plane": "f2:side.1", "origin": [99, 3, 4]}"#));
+    is(&mut doc, s, [10.0, 3.0, 4.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    // A leaning x is laid flat into it.
+    let t = feature(&mut doc, &on(r#"{"on_plane": "f2:side.1", "origin": "origin", "x": [7, 0, 2]}"#));
+    is(&mut doc, t, [10.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    // At a corner of the part, or another sketch's point, which it follows.
+    let u = feature(&mut doc, &on(r#"{"on_plane": "top", "origin": {"faces": ["f2:side.1", "f2:side.2", "f2:end"]}}"#));
+    is(&mut doc, u, [10.0, 6.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let v = feature(&mut doc, &on(r#"{"on_plane": "front", "origin": "origin", "x": [0, 0, -2]}"#));
+    is(&mut doc, v, [0.0; 3], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]);
+    doc.set_parameter("w", 12.0).unwrap();
+    is(&mut doc, u, [12.0, 6.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    is(&mut doc, s, [12.0, 3.0, 4.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    // Saved as it was written.
+    let text = doc.save_text();
+    assert_eq!(Document::load_text(&text).unwrap().features(), doc.features());
+    // One that takes everything from its plane is keyed as it always was.
+    assert!(!format!("{:?}", Placement::on_plane(PlaneRef::Top)).contains("plane_origin"));
+    // Straight out of the plane there's no direction in it.
+    feature(&mut doc, &on(r#"{"on_plane": "top", "x": [0, 0, 1]}"#));
+    let said = failure(&mut doc);
+    assert!(said.contains("straight out of its plane"), "{said}");
 }
 
 #[test]

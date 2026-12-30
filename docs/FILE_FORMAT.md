@@ -126,9 +126,10 @@ of each text under its SHA-256 in hex. A text under a hash that isn't its own is
 itself.
 
 `mode` is `add`, `remove`, `intersect`, `new_body` or `surface`. A placement is `{"origin": [x, y, z], "z": [x, y, z], "x": [x, y, z]}`,
-where each part has a default: the origin, world Z, and world X (world Y if z runs along X). Or it's `{"on_plane": plane}`
-alone, any [plane](#planes) by name, which it then follows, taking its origin, normal and x from it: a sketch's, a solid's
-`at`, and a transform's `from` and `to` can be, so a transform by frames can carry a part from one plane onto another.
+where each part has a default: the origin, world Z, and world X (world Y if z runs along X). Or it's `{"on_plane": plane}`,
+any [plane](#planes) by name, which it then follows, taking its origin, normal and x from it. An `origin` beside it, any
+[point](#planes), is dropped square onto the plane and used instead, and an `x`, a direction, is laid flat into it. A sketch's placement can be one, a
+solid's `at`, and a transform's `from` and `to`, so a transform by frames can carry a part from one plane onto another.
 
 Solids: `box` (`dx dy dz`), `cylinder` (`radius height`), `cone` (`r0 r1 height`), `sphere` (`radius`),
 `torus` (`major minor`).

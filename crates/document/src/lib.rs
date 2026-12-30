@@ -397,7 +397,7 @@ pub fn point3(x: impl Into<Expr>, y: impl Into<Expr>, z: impl Into<Expr>) -> Poi
 }
 
 /// Where a sketch or solid sits in space.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Placement {
     pub origin: Point3,
     /// Normal of the sketch plane, or the axis of a solid.
@@ -411,21 +411,38 @@ pub struct Placement {
     /// A plane this sits on: at each rebuild its origin, normal and x are that plane's, wherever it's got to, and the
     /// numbers above aren't used.
     pub on_plane: Option<PlaneRef>,
+    /// With `on_plane`, an origin in that plane other than its own: this point, dropped square onto the plane.
+    pub plane_origin: Option<PointRef>,
+    /// With `on_plane`, an x direction other than the plane's own, laid flat into it.
+    pub plane_x: Option<Point3>,
+}
+
+/// What's built goes by this text, so one that takes everything from its plane reads as it did before it could do otherwise.
+impl std::fmt::Debug for Placement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Placement { origin, z, x, on_face, on_plane, plane_origin, plane_x } = self;
+        let mut out = f.debug_struct("Placement");
+        out.field("origin", origin).field("z", z).field("x", x).field("on_face", on_face).field("on_plane", on_plane);
+        if plane_origin.is_some() || plane_x.is_some() {
+            out.field("plane_origin", plane_origin).field("plane_x", plane_x);
+        }
+        out.finish()
+    }
 }
 
 impl Placement {
     /// The XY plane, offset along Z.
     pub fn xy(z: impl Into<Expr>) -> Placement {
-        Placement { origin: point3(0.0, 0.0, z), z: point3(0.0, 0.0, 1.0), x: point3(1.0, 0.0, 0.0), on_face: None, on_plane: None }
+        Placement { origin: point3(0.0, 0.0, z), z: point3(0.0, 0.0, 1.0), x: point3(1.0, 0.0, 0.0), on_face: None, on_plane: None, plane_origin: None, plane_x: None }
     }
 
     pub fn at(origin: Point3) -> Placement {
-        Placement { origin, z: point3(0.0, 0.0, 1.0), x: point3(1.0, 0.0, 0.0), on_face: None, on_plane: None }
+        Placement { origin, z: point3(0.0, 0.0, 1.0), x: point3(1.0, 0.0, 0.0), on_face: None, on_plane: None, plane_origin: None, plane_x: None }
     }
 
     /// Placed with the given axis and x direction.
     pub fn new(origin: Point3, z: Point3, x: Point3) -> Placement {
-        Placement { origin, z, x, on_face: None, on_plane: None }
+        Placement { origin, z, x, on_face: None, on_plane: None, plane_origin: None, plane_x: None }
     }
 
     /// The placement of a frame computed in code.
@@ -436,12 +453,19 @@ impl Placement {
             x: point3(f.x.x, f.x.y, f.x.z),
             on_face: None,
             on_plane: None,
+            plane_origin: None,
+            plane_x: None,
         }
     }
 
     /// On a plane, following it: Top, Front, Right, a plane feature or a flat face.
     pub fn on_plane(plane: PlaneRef) -> Placement {
         Placement { on_plane: Some(plane), ..Placement::xy(0.0) }
+    }
+
+    /// On a plane, following it, with an origin other than the plane's: a point, dropped square onto it.
+    pub fn on_plane_at(plane: PlaneRef, origin: PointRef) -> Placement {
+        Placement { plane_origin: Some(origin), ..Placement::on_plane(plane) }
     }
 
     /// This placement, following a flat face from here on.
@@ -7185,7 +7209,10 @@ fn read_axis(v: &Value, default: Option<Point3>, what: &str) -> Result<LineRef> 
 
 fn placement_value(p: &Placement) -> Value {
     if let Some(plane) = &p.on_plane {
-        return Value::obj(vec![("on_plane", plane_ref_value(plane))]);
+        let mut items = vec![("on_plane", plane_ref_value(plane))];
+        items.extend(p.plane_origin.as_ref().map(|o| ("origin", point_ref_value(o))));
+        items.extend(p.plane_x.as_ref().map(|x| ("x", point3_value(x))));
+        return Value::obj(items);
     }
     let mut items = vec![("origin", point3_value(&p.origin)), ("z", point3_value(&p.z)), ("x", point3_value(&p.x))];
     if let Some(key) = &p.on_face {
@@ -7220,8 +7247,13 @@ pub fn read_body_list(v: &Value, key: &str) -> Result<Vec<BodyId>> {
 /// A placement as files write it: `{"origin": [x, y, z], "z": [x, y, z], "x": [x, y, z]}`, each part with a default.
 pub fn read_placement(v: &Value) -> Result<Placement> {
     if let Some(plane) = v.get("on_plane") {
-        known_keys(v, &["on_plane"]).map_err(|_| Error::InvalidInput("a placement on a plane takes its origin, normal and x from the plane, so it has \"on_plane\" alone".into()))?;
-        return Ok(Placement::on_plane(read_plane_ref(plane)?));
+        known_keys(v, &["on_plane", "origin", "x"])
+            .map_err(|_| Error::InvalidInput("a placement on a plane takes its normal from the plane, so beside \"on_plane\" it can only have an \"origin\" and an \"x\" of its own".into()))?;
+        return Ok(Placement {
+            plane_origin: v.get("origin").map(read_point_ref).transpose()?,
+            plane_x: v.get("x").map(read_point3).transpose()?,
+            ..Placement::on_plane(read_plane_ref(plane)?)
+        });
     }
     known_keys(v, &["origin", "z", "x", "on_face", "on_plane"])?;
     let dir = |key: &str, fallback: [f64; 3]| -> Result<Point3> {
@@ -7240,7 +7272,7 @@ pub fn read_placement(v: &Value) -> Result<Placement> {
         None => None,
         Some(k) => Some(FaceKey::parse(k.as_str().ok_or_else(|| Error::InvalidInput("\"on_face\" must be the name of a face".into()))?)?),
     };
-    Ok(Placement { origin: dir("origin", [0.0, 0.0, 0.0])?, z, x: dir("x", x_default)?, on_face, on_plane: None })
+    Ok(Placement { origin: dir("origin", [0.0, 0.0, 0.0])?, z, x: dir("x", x_default)?, on_face, on_plane: None, plane_origin: None, plane_x: None })
 }
 
 fn shape_value(s: &Shape) -> Value {
