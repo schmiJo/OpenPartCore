@@ -2294,32 +2294,35 @@ fn thin_beside_a_step(body: &Body, open: &[usize], walled: &[usize], inner: &Bod
 /// Inner faces are named for feature `feature`, with the slot of the face they follow.
 pub fn shell(body: &Body, open: &[usize], thickness: f64, feature: u32) -> Result<Body> {
     // Only once it's refused, so that every shell that can be made at once is made the same way as ever.
-    shell_at_once(body, open, thickness, feature).or_else(|why| shell_cut_open(body, open, thickness, feature).map_err(|_| why))
+    shell_at_once(body, open, thickness, feature).or_else(|why| {
+        // Then each opening is cut, and if one of them can't be, only those that a round runs smoothly into.
+        let rounded: Vec<usize> = open.iter().copied().filter(|&f| rounded_into_open(body, &[f]).is_some()).collect();
+        let both = !rounded.is_empty() && rounded.len() < open.len();
+        let cut = |these: &[usize]| shell_cut_open(body, open, these, thickness, feature);
+        cut(open).or_else(|second| if both { cut(&rounded) } else { Err(second) }).map_err(|_| why)
+    })
 }
 
 /// A shell made in two goes: hollowed with no face open, and then each opening cut down into the hollow. That way no face has
 /// to move differently from one it meets smoothly, as the open face and a round at its rim would. The opening ends where the
 /// walls' inner sides come up to it. Along a rim where the open face runs smoothly into one that stays there's no such place,
 /// and it ends as far in from the rim as the walls are thick, which leaves all of the round as thick as that.
-fn shell_cut_open(body: &Body, open: &[usize], thickness: f64, feature: u32) -> Result<Body> {
+/// Only the faces in `cut` are opened that way. The hollow goes out through the other open ones from the start.
+fn shell_cut_open(body: &Body, open: &[usize], cut: &[usize], thickness: f64, feature: u32) -> Result<Body> {
     body.needs_solid("a shell")?;
     if !(thickness >= MIN_FEATURE) || open.is_empty() || open.iter().any(|&f| f >= body.faces.len()) {
         return Err(refuse("there's nothing to cut open".into()));
     }
     let uses = body.edge_uses();
-    let mut inner = offset_faces(body, &vec![-thickness; body.faces.len()])?;
-    let index = Index::new(body);
-    if let Some((_, p)) = corners(&inner).find(|(_, p)| index.locate_in_body(*p) != BodyLoc::Inside) {
-        return Err(refuse(format!("walls of {thickness} don't fit: the cavity would reach outside the part {}", near(p))));
-    }
+    let through: Vec<usize> = open.iter().copied().filter(|f| !cut.contains(f)).collect();
+    let mut inner = hollow(body, &through, thickness)?;
     for f in &mut inner.faces {
         if f.origin.between.is_empty() {
             f.origin.between = vec![f.tag];
         }
     }
-    for &f in open {
-        let cut = opening(body, &uses, open, f, thickness)?;
-        inner = union(&inner, &cut)?;
+    for &f in cut {
+        inner = union(&inner, &opening(body, &uses, open, f, thickness)?)?;
     }
     no_ledge_past(body, open, &inner, thickness)?;
     for f in &mut inner.faces {
@@ -2524,32 +2527,7 @@ fn shell_at_once(body: &Body, open: &[usize], thickness: f64, feature: u32) -> R
     if let Some(&bad) = open.iter().find(|&&f| f >= body.faces.len()) {
         return Err(refuse(format!("there is no face {bad}")));
     }
-    // Open faces move out, so that the cavity passes cleanly through them. One that a wall stands on stays where it is, or
-    // the cavity would go on up into the foot of that wall.
-    let walled = walled_open(body, open);
-    let distances: Vec<f64> = (0..body.faces.len()).map(|f| if walled.contains(&f) { 0.0 } else if open.contains(&f) { thickness } else { -thickness }).collect();
-    let mut inner = offset_faces(body, &distances).map_err(|why| match (why, rounded_into_open(body, open)) {
-        (Error::InvalidInput(why), Some(p)) => Error::InvalidInput(format!(
-            "{why}. The open face runs smoothly into a rounded one near ({:.3}, {:.3}, {:.3}), which leaves no edge for the wall to end at: shell the part first, and round that edge afterwards, by less than the wall's thickness",
-            p.x, p.y, p.z
-        )),
-        (why, _) => why,
-    })?;
-    // The cavity has to be inside the part wherever it's closed. Faces can have gone along the way, so it's by name.
-    let open_names: Vec<FaceTag> = open.iter().map(|&f| body.faces[f].tag).collect();
-    let index = Index::new(body);
-    for (v, p) in corners(&inner) {
-        let touches_open = inner.faces.iter().any(|face| open_names.contains(&face.tag) && face.loops.iter().flatten().any(|c| {
-            let e = &inner.edges[c.edge];
-            e.v0 == v || e.v1 == v
-        }));
-        if !touches_open && index.locate_in_body(p) != BodyLoc::Inside {
-            return Err(refuse(format!("walls of {thickness} don't fit: the cavity would reach outside the part {}", near(p))));
-        }
-    }
-    if let Some(p) = thin_beside_a_step(body, open, &walled, &inner, thickness) {
-        return Err(refuse(format!("walls of {thickness} don't fit round the opening: they'd be thinner behind the low step beside it, {}", near(p))));
-    }
+    let mut inner = hollow(body, open, thickness)?;
     for f in &mut inner.faces {
         // The slot alone can't say which face this follows, since two features can use the same slot.
         if f.origin.between.is_empty() {
@@ -2575,6 +2553,37 @@ fn shell_at_once(body: &Body, open: &[usize], thickness: f64, feature: u32) -> R
         }
     }
     Ok(result)
+}
+
+/// What a shell takes out: the body with every face moved in, and with the open ones moved out of the way.
+fn hollow(body: &Body, open: &[usize], thickness: f64) -> Result<Body> {
+    // Open faces move out, so that the cavity passes cleanly through them. One that a wall stands on stays where it is, or
+    // the cavity would go on up into the foot of that wall.
+    let walled = walled_open(body, open);
+    let distances: Vec<f64> = (0..body.faces.len()).map(|f| if walled.contains(&f) { 0.0 } else if open.contains(&f) { thickness } else { -thickness }).collect();
+    let inner = offset_faces(body, &distances).map_err(|why| match (why, rounded_into_open(body, open)) {
+        (Error::InvalidInput(why), Some(p)) => Error::InvalidInput(format!(
+            "{why}. The open face runs smoothly into a rounded one near ({:.3}, {:.3}, {:.3}), which leaves no edge for the wall to end at: shell the part first, and round that edge afterwards, by less than the wall's thickness",
+            p.x, p.y, p.z
+        )),
+        (why, _) => why,
+    })?;
+    // The cavity has to be inside the part wherever it's closed. Faces can have gone along the way, so it's by name.
+    let open_names: Vec<FaceTag> = open.iter().map(|&f| body.faces[f].tag).collect();
+    let index = Index::new(body);
+    for (v, p) in corners(&inner) {
+        let touches_open = inner.faces.iter().any(|face| open_names.contains(&face.tag) && face.loops.iter().flatten().any(|c| {
+            let e = &inner.edges[c.edge];
+            e.v0 == v || e.v1 == v
+        }));
+        if !touches_open && index.locate_in_body(p) != BodyLoc::Inside {
+            return Err(refuse(format!("walls of {thickness} don't fit: the cavity would reach outside the part {}", near(p))));
+        }
+    }
+    if let Some(p) = thin_beside_a_step(body, open, &walled, &inner, thickness) {
+        return Err(refuse(format!("walls of {thickness} don't fit round the opening: they'd be thinner behind the low step beside it, {}", near(p))));
+    }
+    Ok(inner)
 }
 
 /// Tapers faces along a pull direction: planes parallel to it tilt about their line on the neutral plane,
@@ -2946,7 +2955,7 @@ mod tests {
                 }
             }
             let t = rng.range(0.6, 2.2);
-            let (one, two) = (shell_at_once(&b, &open, t, 9), shell_cut_open(&b, &open, t, 9));
+            let (one, two) = (shell_at_once(&b, &open, t, 9), shell_cut_open(&b, &open, &open, t, 9));
             // A wrong wall that both ways share is only refused among flat faces square to each other, so other parts are held to
             // distances only where cutting open made something else. One made alike both ways only has to be looked at once.
             let square = b.faces.iter().all(|f| matches!(f.surface, Surface::Plane(_)));

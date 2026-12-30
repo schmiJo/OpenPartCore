@@ -590,7 +590,14 @@ These move a body's surfaces, so they are exact.
   come nearer than the walls' thickness to a face that stays, as over a pocket from the other side, where nothing's left of
   it, where its outline would have to be untangled, or where the hollow itself can't be made. Blocks, discs and leaning
   walls match sums worked out by hand to 1e-6 mm³ (`crates/kernel/tests/m53_shell_cut_open.rs`), and random parts match
-  the shell made in one go. A shell that's refused takes about twice as long to be.
+  the shell made in one go. A shell that's refused takes about twice as long to be, and up to about
+  three times where the third try below is made too.
+  With more than one opening there's a third try since 2026-12-30: only the openings that a round runs smoothly into are cut,
+  and the hollow goes out through the others from the start. So a bell with a free-form side and its top rounded can be open
+  at both ends. Its foot can't be cut, as its side leans there, and its top can't be opened at once
+  (`crates/kernel/tests/m54_shell_across_an_axis.rs` holds it to an integral of its outline). A rounded end of a free-form
+  side that can't be opened alone still can't be together with another. That happens with walls thinner than the round, where
+  the cut's edge isn't always found, and with thicker ones, where the round's inner side only partly goes away.
   With walls thicker than the round, the lip hangs over the hollow a little, as the round's own inner side starts further in.
   That's so on a block. A disc or a round boss with walls thicker than its round never needed the second try: its hollow goes
   straight up through the opening, as when it's shelled first and rounded after, and the flat strip beside the round is only as

@@ -5,7 +5,7 @@ use coreshape::math::{v2, v3, Frame};
 use coreshape::profile::{PathBuilder, Profile};
 use coreshape::spline::Spline;
 use coreshape::validate::validate;
-use coreshape::{build, mass_properties, tweak, Body};
+use coreshape::{blend, build, mass_properties, tweak, Body};
 use std::f64::consts::{PI, TAU};
 
 const HEIGHT: f64 = 60.0;
@@ -93,4 +93,50 @@ fn a_bell_from_a_spline() {
     }
     // The neck is about 11 from the axis at its narrowest.
     tweak::shell(&bell, &[foot], 13.0, 2).unwrap_err();
+}
+
+/// The same bell with a ball rolled round its top, and both ends open. At the foot the wall ends at the moved side. The flat top
+/// runs smoothly into the round, so there the opening is cut straight down, as far in from the round as the walls are thick.
+#[test]
+fn a_bell_with_its_top_rounded_and_both_ends_open() {
+    let bell = turned(PathBuilder::new(v2(40.0, 0.0)).spline_to(side()).line_to(v2(0.0, HEIGHT)).line_to(v2(0.0, 0.0)));
+    let rim: Vec<usize> = bell.faces[at(&bell, HEIGHT)].loops.iter().flatten().map(|c| c.edge).collect();
+    let ball = 4.0;
+    let bell = blend::fillet(&bell, &rim, ball, 2).unwrap();
+    let (foot, top) = (at(&bell, 0.0), at(&bell, HEIGHT));
+    // The ball's middle is its radius below the top and as far in from the side, and touches the side straight across from there.
+    let s = side();
+    let (mut lo, mut hi) = (0.5, 1.0);
+    let middle = |u: f64| {
+        let (p, way) = (s.eval(u), (s.eval((u + 1e-6).min(1.0)) - s.eval(u - 1e-6)).normalized());
+        (p.x - way.y * ball, p.y + way.x * ball, -way.x)
+    };
+    for _ in 0..60 {
+        let u = (lo + hi) / 2.0;
+        if middle(u).1 < HEIGHT - ball { lo = u } else { hi = u }
+    }
+    let (across, _, down) = middle(lo);
+    // What the outline moved in by `t` takes up between the foot and a height: the side up to where the round starts, and then
+    // the round, for as long as the ball is bigger than the walls are thick.
+    let turned_in = |t: f64, to: f64| {
+        let left = ball - t;
+        if left <= 0.0 {
+            return inside(t, 0.0, to);
+        }
+        let start = HEIGHT - ball + left * down;
+        let up = |h: f64| PI * ((across * across + left * left) * h - h.powi(3) / 3.0 + across * (h * (left * left - h * h).max(0.0).sqrt() + left * left * (h / left).clamp(-1.0, 1.0).asin()));
+        inside(t, 0.0, start) + up(to - (HEIGHT - ball)) - up(start - (HEIGHT - ball))
+    };
+    let whole = turned_in(0.0, HEIGHT);
+    assert!((volume(&bell) - whole).abs() < 1e-6 * whole, "{} instead of {whole}", volume(&bell));
+    for t in [0.5, 2.0, 3.5, 5.0] {
+        let shell = tweak::shell(&bell, &[foot, top], t, 3).unwrap();
+        validate(&shell).unwrap();
+        let expected = whole - turned_in(t, HEIGHT - t) - PI * (across - t).powi(2) * t;
+        println!("walls of {t}: {} and {expected}", volume(&shell));
+        assert!((volume(&shell) - expected).abs() < 1e-6 * whole, "{t}: {} instead of {expected}", volume(&shell));
+        assert_eq!(shell.solid_count(), 1);
+    }
+    // Walls as thick as the top is wide leave nothing to open there.
+    tweak::shell(&bell, &[foot, top], across + 0.5, 3).unwrap_err();
 }
