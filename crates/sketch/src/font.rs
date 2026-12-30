@@ -34,6 +34,8 @@ pub struct Font {
     pub glyphs: HashMap<char, Glyph>,
     /// Each glyph's pieces, worked out the first time it's set: see `outline_pieces`.
     pieces: std::sync::Mutex<HashMap<char, Arc<Vec<Vec<Piece>>>>>,
+    /// The outline that characters in a row fill together, or none if they don't touch: see `lay`.
+    joined: std::sync::Mutex<HashMap<String, Option<Arc<Vec<Vec<Piece>>>>>>,
 }
 
 impl Clone for Font {
@@ -62,6 +64,36 @@ pub enum Piece {
     Quadratic(Vec<FontPoint>),
 }
 
+impl Piece {
+    fn moved(&self, by: FontPoint) -> Piece {
+        let at = |p: &FontPoint| [p[0] + by[0], p[1] + by[1]];
+        match self {
+            Piece::Line(a, b) => Piece::Line(at(a), at(b)),
+            Piece::Quadratic(c) => Piece::Quadratic(c.iter().map(at).collect()),
+        }
+    }
+}
+
+/// Whether two glyphs, the second's pen `apart` from the first's, are near enough somewhere to reach into each other: whether
+/// a stretch between two of one's points shares a box with one of the other's.
+fn may_overlap(a: &Glyph, b: &Glyph, apart: f64) -> bool {
+    let boxes = |g: &Glyph, by: f64| -> Vec<[f64; 4]> {
+        let mut out = Vec::new();
+        for piece in g.contours.iter().flat_map(|c| pieces_of(c)) {
+            let of = |list: &[FontPoint]| list.iter().fold([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], |m, p| [m[0].min(p[0] + by), m[1].min(p[1]), m[2].max(p[0] + by), m[3].max(p[1])]);
+            match piece {
+                Piece::Line(p, q) => out.push(of(&[p, q])),
+                Piece::Quadratic(c) => out.push(of(&c)),
+            }
+        }
+        out
+    };
+    let meet = |x: &[f64; 4], y: &[f64; 4]| x[0] <= y[2] && y[0] <= x[2] && x[1] <= y[3] && y[1] <= x[3];
+    let around = |l: &[[f64; 4]]| l.iter().fold([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], |m, b| [m[0].min(b[0]), m[1].min(b[1]), m[2].max(b[2]), m[3].max(b[3])]);
+    let (a, b) = (boxes(a, 0.0), boxes(b, apart));
+    meet(&around(&a), &around(&b)) && a.iter().any(|x| b.iter().any(|y| meet(x, y)))
+}
+
 /// Text as set: each contour's pieces, end to end round it, in font units with the first character's pen at the origin. A
 /// glyph whose contours cross comes as the pieces of the outline they fill together, in no order: see `outline_pieces`.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -73,7 +105,7 @@ pub struct Set {
 
 impl Font {
     pub fn new(units_per_em: f64, cap_height: f64, line_spacing: f64, glyphs: HashMap<char, Glyph>) -> Font {
-        Font { units_per_em, cap_height, line_spacing, glyphs, pieces: Default::default() }
+        Font { units_per_em, cap_height, line_spacing, glyphs, pieces: Default::default(), joined: Default::default() }
     }
 
     /// A glyph's outline as pieces that don't cross each other: its contours' pieces as they are, unless some cross or
@@ -97,12 +129,20 @@ impl Font {
         FONT.get_or_init(|| Arc::new(Font::from_compact(include_bytes!("../fonts/noto_sans.font")).expect("the built-in font reads")))
     }
 
-    /// The names of the fonts there are: only the built-in one, for now.
+    /// The fonts there are, by name.
+    pub const NAMES: [&'static str; 4] = ["sans", "sans_bold", "sans_italic", "sans_bold_italic"];
+
+    /// A font by its name: `sans`, the built-in one, or Noto Sans's bold, italic and bold italic with the same characters.
     pub fn named(name: &str) -> Option<&'static Arc<Font>> {
-        match name {
-            "" | "sans" | "noto_sans" => Some(Font::builtin()),
-            _ => None,
-        }
+        static OTHERS: [OnceLock<Arc<Font>>; 3] = [const { OnceLock::new() }; 3];
+        let (at, bytes): (usize, &[u8]) = match name {
+            "" | "sans" | "noto_sans" => return Some(Font::builtin()),
+            "sans_bold" => (0, include_bytes!("../fonts/noto_sans_bold.font")),
+            "sans_italic" => (1, include_bytes!("../fonts/noto_sans_italic.font")),
+            "sans_bold_italic" => (2, include_bytes!("../fonts/noto_sans_bold_italic.font")),
+            _ => return None,
+        };
+        Some(OTHERS[at].get_or_init(|| Arc::new(Font::from_compact(bytes).expect("a font that comes with this reads"))))
     }
 
     /// How far the pen goes setting a text, in font units: its longest line's width, for placing it, such as centring it.
@@ -119,8 +159,11 @@ impl Font {
         let mut out = Set::default();
         let space = self.glyphs.get(&' ').map_or(self.units_per_em / 4.0, |g| g.advance);
         let (mut pen, mut line) = (0.0, 0.0);
+        // Characters next to each other whose shapes reach into each other, so far, and where the first one's pen was.
+        let mut run: Vec<(char, &Glyph, f64)> = Vec::new();
         for ch in text.chars() {
             if ch == '\n' {
+                self.lay(&mut run, line, &mut out);
                 pen = 0.0;
                 line -= self.line_spacing;
                 continue;
@@ -134,21 +177,41 @@ impl Font {
                 continue;
             };
             let shown = if self.glyphs.contains_key(&ch) { ch } else { '\u{D8}' };
-            let moved = |p: &FontPoint| [p[0] + pen, p[1] + line];
-            for contour in self.outline_pieces(shown, glyph).iter() {
-                out.contours.push(
-                    contour
-                        .iter()
-                        .map(|piece| match piece {
-                            Piece::Line(a, b) => Piece::Line(moved(a), moved(b)),
-                            Piece::Quadratic(c) => Piece::Quadratic(c.iter().map(moved).collect()),
-                        })
-                        .collect(),
-                );
+            if run.last().is_some_and(|(_, before, at)| !may_overlap(before, glyph, pen - at)) {
+                self.lay(&mut run, line, &mut out);
             }
+            run.push((shown, glyph, pen));
             pen += glyph.advance;
         }
+        self.lay(&mut run, line, &mut out);
         out
+    }
+
+    /// Puts down characters that may reach into each other, as the bar of an f does over the T after it: where they do, as the
+    /// one outline they fill together, as a character's own contours are.
+    fn lay(&self, run: &mut Vec<(char, &Glyph, f64)>, line: f64, out: &mut Set) {
+        let place = |contours: &[Vec<Piece>], at: f64| -> Vec<Vec<Piece>> { contours.iter().map(|c| c.iter().map(|p| p.moved([at, line])).collect()).collect() };
+        if let [(_, _, first), _, ..] = run.as_slice() {
+            let first = *first;
+            let name: String = run.iter().map(|(ch, ..)| *ch).collect();
+            let known = self.joined.lock().unwrap_or_else(|e| e.into_inner()).get(&name).cloned();
+            let joined = known.unwrap_or_else(|| {
+                let of = |(_, glyph, at): &(char, &Glyph, f64)| -> Vec<Vec<Piece>> {
+                    glyph.contours.iter().map(|c| pieces_of(c)).filter(|p| !p.is_empty()).map(|c| c.iter().map(|p| p.moved([at - first, 0.0])).collect()).collect()
+                };
+                let made = filled_outline(&run.iter().flat_map(of).collect::<Vec<_>>()).map(Arc::new);
+                self.joined.lock().unwrap_or_else(|e| e.into_inner()).insert(name, made.clone());
+                made
+            });
+            if let Some(pieces) = joined {
+                out.contours.extend(place(&pieces, first));
+                run.clear();
+                return;
+            }
+        }
+        for (ch, glyph, at) in run.drain(..) {
+            out.contours.extend(place(&self.outline_pieces(ch, glyph), at));
+        }
     }
 
     /// Reads a TrueType font, keeping the glyphs of the characters `wanted` picks out of those it maps.

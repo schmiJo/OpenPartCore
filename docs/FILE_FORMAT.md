@@ -1401,8 +1401,8 @@ hole, by the usual every other level of nesting, and text inside a closed outlin
 named by the text's id, `f3:side.9`, which is one of the sketch's entity ids. Lines after a `\n` are a line's spacing lower.
 Removing either point removes the text, and removing the text removes its points.
 
-The only font is `sans`, the default: 220 characters of Noto Sans Regular, printable ASCII, Latin-1 and a few more, under the
-SIL Open Font License that `crates/sketch/fonts/OFL.txt` holds. A character it hasn't got is left out with a space's room,
+The fonts are `sans`, the default, `sans_bold`, `sans_italic` and `sans_bold_italic`: 220 characters of Noto Sans each, printable
+ASCII, Latin-1 and a few more, under the SIL Open Font License that `crates/sketch/fonts/OFL.txt` holds. A character it hasn't got is left out with a space's room,
 and the sketch's feature notes it; `⌀`, which it hasn't got, is set as `Ø`. See
 [KNOWN_LIMITS.md](KNOWN_LIMITS.md#text-in-sketches).
 

@@ -651,7 +651,7 @@ impl Sketch {
             let text = item.get("text").and_then(Value::as_str).ok_or_else(|| bad(Reason::MissingField, &[id], format!("text {} needs \"text\", what it says", id.0)))?.to_string();
             let font = item.get("font").map(|f| f.as_str().map(str::to_string).ok_or_else(|| value("a text's \"font\" is a name").within(id))).transpose()?.unwrap_or_else(|| "sans".into());
             if crate::font::Font::named(&font).is_none() {
-                return Err(bad(Reason::UnknownFont, &[id], format!("text {}'s font \"{font}\" isn't one there is: \"sans\" is", id.0)));
+                return Err(bad(Reason::UnknownFont, &[id], format!("text {}'s font \"{font}\" isn't one there is: {} are", id.0, crate::font::Font::NAMES.join(", "))));
             }
             s.next_entity = s.next_entity.max(id.0 + 1);
             s.texts.push(Text { id, at, up, text, font });

@@ -450,6 +450,13 @@ impl Sketch {
         id
     }
 
+    /// `text` in a font by name, one of `Font::NAMES`.
+    pub fn text_in(&mut self, font: &str, text: &str, at: P2, height: f64) -> EntityId {
+        let id = self.text(text, at, height);
+        self.texts.last_mut().expect("just added").font = font.to_string();
+        id
+    }
+
     pub fn text_of(&self, id: EntityId) -> Option<&Text> {
         self.texts.iter().find(|t| t.id == id)
     }

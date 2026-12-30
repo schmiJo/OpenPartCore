@@ -847,8 +847,10 @@ comes out at the regions' area times its depth to 1e-8, and so does text sized b
 - **Not read:** kerning, so pairs such as AV are set at their plain advances; ligatures; OpenType fonts with PostScript
   outlines (`.otf` with a CFF table); hinting, which a solid doesn't want; and composite glyphs placed by matching points,
   which are rare.
-- **One font.** There's no way yet to give a document a font of its own, though the reader reads any TrueType font a program
-  hands it. No bold or italic, no alignment but from the left, and a line's spacing is the font's.
+- **Letters that reach into each other are one outline,** as `fT` in the built-in font, whose bars cross, or `AA` in italics. Every pair
+  of letters, digits and a few signs was tried in all four fonts, and each that touches raised.
+- **One family of fonts,** Noto Sans, with its bold, italic and bold italic, 60 kB each. There's no way yet to give a document a font
+  of its own, though the reader reads any TrueType font a program hands it. No alignment but from the left, and a line's spacing is the font's.
 - **Not in the font:** arrows, `√`, `∞`, `≈`, `≠`, `≤`, `≥`, `∅` and `⌀`, which Noto Sans keeps in its symbol and maths
   fonts. `⌀` is set as `Ø`, which drawings often use for it.
 - **Slow on lots of text.** Each curve of a letter is a spline extrusion, so a few words make some hundreds of faces of

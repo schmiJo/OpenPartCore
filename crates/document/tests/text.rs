@@ -99,3 +99,51 @@ fn accented_letters_that_overlap_close_up() {
         assert!((v - area(&sketch)).abs() < 1e-8 * v, "height {h}: {v} against {}", area(&sketch));
     }
 }
+
+/// Every character of the bold and italic fonts, raised: each a valid solid with its regions' area times its height.
+#[test]
+fn bold_and_italic_characters_can_be_raised() {
+    let fonts = &coreshape_sketch::font::Font::NAMES[1..];
+    let raise = |name: &str| {
+        let font = coreshape_sketch::font::Font::named(name).unwrap();
+        let mut chars: Vec<char> = font.glyphs.keys().copied().filter(|c| !c.is_whitespace()).collect();
+        chars.sort_unstable();
+        let mut wrong = Vec::new();
+        for line in chars.chunks(12) {
+            let mut sketch = Sketch::new();
+            sketch.text_in(name, &line.iter().collect::<String>(), [0.0, 0.0], 8.0);
+            let mut doc = Document::new();
+            let s = doc.add(Op::ConstrainedSketch { plane: Placement::xy(0.0), sketch: sketch.clone() }).unwrap();
+            doc.add(Op::extrude(s, 0.0, 1.0, Mode::Add)).unwrap();
+            let o = doc.rebuild(None);
+            let v = o.body.as_ref().map_or(0.0, |b| mass_properties(b).volume);
+            if o.failed.is_some() || (v - area(&sketch)).abs() > 1e-8 * v || o.body.as_ref().is_some_and(|b| validate(b).is_err()) {
+                wrong.push(format!("{line:?}: {v} against {}, {:?}", area(&sketch), o.steps.last().map(|s| &s.state)));
+            }
+        }
+        assert!(wrong.is_empty(), "{name}: {wrong:#?}");
+    };
+    std::thread::scope(|s| fonts.iter().for_each(|name| drop(s.spawn(|| raise(name)))));
+}
+
+/// Letters that reach into each other, as an f's bar does over a T, are one outline: they come to what the two fill, not
+/// the two together, and can be raised.
+#[test]
+fn letters_that_reach_into_each_other_are_one_outline() {
+    for (font, pairs) in [("sans", "fT fV fY (J"), ("sans_bold", "fT fV (J \u{ef}\u{ee}"), ("sans_italic", "fT fY (f (j AA"), ("sans_bold_italic", "gJ jJ (J vv WW")] {
+        for pair in pairs.split(' ') {
+            let set = |text: &str| {
+                let mut sketch = Sketch::new();
+                sketch.text_in(font, text, [0.0, 0.0], 8.0);
+                sketch
+            };
+            let (both, apart) = (area(&set(pair)), pair.chars().map(|c| area(&set(&c.to_string()))).sum::<f64>());
+            assert!(both < apart && both > 0.98 * apart, "{font} {pair}: {both} and {apart}");
+            let mut doc = Document::new();
+            let s = doc.add(Op::ConstrainedSketch { plane: Placement::xy(0.0), sketch: set(pair) }).unwrap();
+            doc.add(Op::extrude(s, 0.0, 1.0, Mode::Add)).unwrap();
+            let v = vol(&ok(&mut doc));
+            assert!((v - both).abs() < 1e-8 * v, "{font} {pair}: {v} against {both}");
+        }
+    }
+}

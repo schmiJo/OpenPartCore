@@ -111,8 +111,8 @@ fn text_saves_loads_and_goes_with_its_points() {
 
 /// What a glyph's own contours fill by TrueType's rule, wherever they wind round a point at all, by a raster: each cell's
 /// middle tested against the contours drawn as polylines of 64 lines a parabola. Nothing shared with how the kernel does it.
-fn raster_area(ch: char) -> f64 {
-    let glyph = &Font::builtin().glyphs[&ch];
+fn raster_area(font: &Font, ch: char) -> f64 {
+    let glyph = &font.glyphs[&ch];
     let mut lines: Vec<([f64; 2], [f64; 2])> = Vec::new();
     for contour in &glyph.contours {
         for piece in coreshape_sketch::font::pieces_of(contour) {
@@ -160,29 +160,36 @@ fn raster_area(ch: char) -> f64 {
 }
 
 #[test]
-fn every_character_of_the_font_makes_regions() {
+fn every_character_of_each_font_makes_regions() {
+    std::thread::scope(|s| Font::NAMES.iter().for_each(|name| drop(s.spawn(|| every_character_makes_regions(name)))));
+}
+
+fn every_character_makes_regions(name: &str) {
     // Each character on its own: where its contours don't cross, its regions' area is the font's to the last digits.
     // Where they do, as an accent laid over a letter can, its regions are what the contours fill together, and they're
     // held to a raster of that.
-    let font = Font::builtin();
+    let font = Font::named(name).unwrap();
+    assert_eq!(font.glyphs.len(), Font::builtin().glyphs.len(), "{name}");
     let mut chars: Vec<char> = font.glyphs.keys().copied().filter(|c| !c.is_whitespace()).collect();
     chars.sort();
     let mut bad = Vec::new();
     let mut crossing = Vec::new();
     for ch in chars {
         let mut s = Sketch::new();
-        s.text(&ch.to_string(), [0.0, 0.0], font.cap_height);
+        s.text_in(name, &ch.to_string(), [0.0, 0.0], font.cap_height);
         let got = s.regions().map(|r| r.iter().map(Region::area).sum::<f64>().abs()).unwrap_or(-1.0);
         let own: f64 = font.glyphs[&ch].contours.iter().map(|c| piece_area(&coreshape_sketch::font::pieces_of(c))).sum::<f64>().abs();
         if (got - own).abs() <= 1e-7 * own.max(1.0) {
             continue;
         }
         crossing.push(ch);
-        let raster = raster_area(ch);
+        let raster = raster_area(font, ch);
         if (got - raster).abs() > 0.004 * raster {
             bad.push(format!("{ch:?}: {got} against a raster's {raster}, and {own} by its contours"));
         }
     }
-    assert!(bad.is_empty(), "{} of them: {bad:?}", bad.len());
-    assert_eq!(crossing, vec!['Å', 'Ç', 'ç'], "the glyphs whose contours cross");
+    assert!(bad.is_empty(), "{name}, {} of them: {bad:?}", bad.len());
+    // The italics' A comes to a narrower top, which the lowered ring goes round without touching.
+    let want: &[char] = if name.ends_with("italic") { &['Ç', 'ç'] } else { &['Å', 'Ç', 'ç'] };
+    assert_eq!(crossing, want, "{name}: the glyphs whose contours cross");
 }

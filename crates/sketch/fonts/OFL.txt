@@ -1,7 +1,8 @@
 The font in noto_sans.font is made from Noto Sans Regular, as crates/sketch/examples/make_font.rs makes it: the glyphs of
 the characters it keeps, in this crate's own compact form. It's a Modified Version of the Font Software, as the license below
 says, and is under the same license. Its one change of shape: Å's ring is lowered 8 units, from touching the A at a point to
-overlapping it, so the two make one solid region.
+overlapping it, so the two make one solid region. noto_sans_bold.font, noto_sans_italic.font and noto_sans_bold_italic.font
+are made in the same way from Noto Sans Bold, Italic and Bold Italic, and all of this goes for them too.
 
 Copyright 2010, 2012-2020 Google Inc. and 2015-2020 Google LLC, as the Noto fonts' copyright says.
 This Font Software is licensed under the SIL Open Font License, Version 1.1.
