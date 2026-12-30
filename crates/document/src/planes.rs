@@ -39,6 +39,8 @@ pub enum PointRef {
     /// A point of a constrained sketch: a point entity, or the start, end or center of a curve, as constraints name
     /// them: `7`, `7.start`, `7.end`, `7.center`, `7.major` or `origin`.
     Sketch { sketch: FeatureId, point: Ref },
+    /// A place along an edge, which the selection has to pick alone: this fraction of its length from its start.
+    OnEdge { edge: EdgeSelect, fraction: Expr },
 }
 
 /// A line, as a feature names one: a point on it and a direction along it.
@@ -166,6 +168,7 @@ impl PointRef {
                 }
             }
             PointRef::Sketch { sketch, .. } => out.push(*sketch),
+            PointRef::OnEdge { edge, .. } => edge.references(out),
             PointRef::Origin | PointRef::At(_) => {}
         }
     }
@@ -180,6 +183,10 @@ impl PointRef {
     pub(crate) fn exprs<'a>(&'a self, out: &mut Vec<&'a Expr>) {
         match self {
             PointRef::At(p) | PointRef::Vertex { near: Some(p), .. } => out.extend(p.iter()),
+            PointRef::OnEdge { edge, fraction } => {
+                edge.collect_exprs(out);
+                out.push(fraction);
+            }
             _ => {}
         }
     }
@@ -596,7 +603,20 @@ impl<'a> Looker<'a> {
                 let q = sketch_point(&solved, *point).map_err(|(why, reason)| bad(noted(format!("sketch f{}'s point {}: {why}", sketch.0, point.name()), Some(*sketch), reason, &[point.entity])))?;
                 Ok(frame.point(q[0], q[1], 0.0))
             }
+            PointRef::OnEdge { edge, fraction } => {
+                let (body, e) = self.one_edge(edge, "a point along an edge")?;
+                Ok(body.edges[e].curve.eval(self.along(&body.edges[e], fraction)?))
+            }
         }
+    }
+
+    /// Where on an edge's curve a fraction of the edge's length from its start is.
+    fn along(&self, edge: &coreshape::Edge, fraction: &Expr) -> Result<f64> {
+        let f = num(fraction, self.env)?;
+        if !(0.0..=1.0).contains(&f) {
+            return Err(bad(format!("a fraction along an edge runs from 0 to 1, and this is {f}")));
+        }
+        Ok(at_length(&edge.curve, edge.t0, edge.t1, f))
     }
 
     /// A point on a line, and its direction.
@@ -716,13 +736,7 @@ impl<'a> Looker<'a> {
                 let edge = &body.edges[e];
                 let t = match at {
                     AlongEdge::Point(p) => edge.curve.closest(self.point(p)?, edge.t0, edge.t1).0,
-                    AlongEdge::Fraction(f) => {
-                        let f = num(f, self.env)?;
-                        if !(0.0..=1.0).contains(&f) {
-                            return Err(bad(format!("a fraction along an edge runs from 0 to 1, and this is {f}")));
-                        }
-                        at_length(&edge.curve, edge.t0, edge.t1, f)
-                    }
+                    AlongEdge::Fraction(f) => self.along(edge, f)?,
                 };
                 let d = edge.curve.derivative(t);
                 if !(d.norm() > 1e-12) {
@@ -892,10 +906,10 @@ pub fn plane_ref_value(r: &PlaneRef) -> Value {
     }
 }
 
-const POINT_FORMS: &str = "a point is \"origin\", [x, y, z], a corner {\"faces\": [...], \"near\": [x, y, z]} as vertices_list gives it, or a sketch's point {\"sketch\": 4, \"point\": \"7.start\"}";
+const POINT_FORMS: &str = "a point is \"origin\", [x, y, z], a corner {\"faces\": [...], \"near\": [x, y, z]} as vertices_list gives it, a sketch's point {\"sketch\": 4, \"point\": \"7.start\"}, or a place along an edge {\"edge\": selection, \"fraction\": 0.5}";
 
-/// A point: `"origin"`, `[x, y, z]`, a corner `{"faces": [...], "near": [x, y, z]}`, or a sketch's point
-/// `{"sketch": 4, "point": "7.start"}`.
+/// A point: `"origin"`, `[x, y, z]`, a corner `{"faces": [...], "near": [x, y, z]}`, a sketch's point
+/// `{"sketch": 4, "point": "7.start"}`, or a place along an edge, `{"edge": selection, "fraction": 0.5}`, halfway without one.
 pub fn read_point_ref(v: &Value) -> Result<PointRef> {
     match v {
         Value::Str(s) if s == "origin" => Ok(PointRef::Origin),
@@ -908,6 +922,11 @@ pub fn read_point_ref(v: &Value) -> Result<PointRef> {
                 return Err(bad(format!("\"{text}\" isn't a point of a sketch")));
             }
             Ok(PointRef::Sketch { sketch: feature_id(v.get("sketch").expect("checked"), "\"sketch\"")?, point })
+        }
+        Value::Obj(_) if v.get("edge").is_some() => {
+            known_keys(v, &["edge", "fraction"])?;
+            let fraction = v.get("fraction").map(read_expr).transpose()?.unwrap_or(Expr::from(0.5));
+            Ok(PointRef::OnEdge { edge: read_edge_select(v.get("edge").expect("checked"))?, fraction })
         }
         Value::Obj(_) if v.get("faces").is_some() => match read_vertex_ref(v)? {
             VertexRef::Faces { faces, near } => Ok(PointRef::Vertex { faces, near }),
@@ -933,6 +952,7 @@ pub fn point_ref_value(r: &PointRef) -> Value {
             Value::obj(items)
         }
         PointRef::Sketch { sketch, point } => Value::obj(vec![("sketch", Value::Num(sketch.0 as f64)), ("point", Value::str(point.name()))]),
+        PointRef::OnEdge { edge, fraction } => Value::obj(vec![("edge", edge_select_value(edge)), ("fraction", expr_value(fraction))]),
     }
 }
 

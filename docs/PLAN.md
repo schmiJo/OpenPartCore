@@ -64,6 +64,7 @@ progress happens on the `next` branch in `.worktrees/next`, so the main working 
 
 | Commit | Change | What to do |
 |---|---|---|
+| Points along edges | A point can be a place along an edge, `{"edge": selection, "fraction": 0.5}`, for everything that takes a point: planes, a sketch's origin on a plane, a loft's tip, a scaling's center | A client that matches on every `PointRef` has `OnEdge` to add |
 | An origin on a plane | A placement with `on_plane` can have an `origin`, any point, such as a part's corner or another sketch's point, dropped square onto the plane, and an `x` of its own. A `z` there is still refused | A client that writes `Placement` out field by field has `plane_origin` and `plane_x` to add |
 | Midpoints of arcs, distances of 0 | In a sketch, a `midpoint` takes an arc in `line`, for the point halfway along it. A `distance` between two things can be 0, and they touch; a line's own length still can't, nor can a distance be negative | A client can offer both |
 | Fillets past slivers | A chain of edges with a piece in it shorter than 0.00001 mm, as where two of a sketch's curves end a hair's breadth apart, is rounded or bevelled where its neighbours are slightly off tangent too. It was refused, as "nearly in line" or as not fitting | Nothing |

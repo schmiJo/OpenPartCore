@@ -127,6 +127,30 @@ fn a_sketch_on_a_plane_can_have_an_origin_and_an_x_of_its_own() {
 }
 
 #[test]
+fn a_point_partway_along_an_edge_follows_it() {
+    let mut doc = block();
+    // The top's edge on the -Y face runs along the block's width.
+    let edge = r#"{"between": ["f2:end", "f2:side.0"]}"#;
+    let half = feature(&mut doc, &format!(r#"{{"type": "plane", "plane_type": "plane_point", "plane": "right", "point": {{"edge": {edge}}}}}"#));
+    is(&mut doc, half, [5.0, 0.0, 4.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    let regions = r#""regions": [{"outer": {"type": "circle", "cx": 0, "cy": 0, "r": 1}}]"#;
+    let s = feature(&mut doc, &format!(r#"{{"type": "sketch", "plane": {{"on_plane": "f2:end", "origin": {{"edge": {edge}, "fraction": "1/2"}}}}, {regions}}}"#));
+    doc.set_parameter("w", 14.0).unwrap();
+    is(&mut doc, half, [7.0, 0.0, 4.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    is(&mut doc, s, [7.0, 0.0, 4.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let text = doc.save_text();
+    assert_eq!(Document::load_text(&text).unwrap().features(), doc.features());
+    // The feature it's from can't go from under it, and one edge has to be meant.
+    assert!(doc.delete(FeatureId(2)).is_err());
+    for (point, why) in [(format!(r#"{{"edge": {edge}, "fraction": 1.5}}"#), "from 0 to 1"), (r#"{"edge": {"on_face": "f2:end"}}"#.into(), "picks 4 edges")] {
+        let mut doc = block();
+        feature(&mut doc, &format!(r#"{{"type": "plane", "plane_type": "plane_point", "plane": "right", "point": {point}}}"#));
+        let said = failure(&mut doc);
+        assert!(said.contains(why), "{said}");
+    }
+}
+
+#[test]
 fn an_offset_plane_follows_the_face_it_comes_from_and_a_sketch_on_it_follows_it() {
     let mut doc = block();
     // From the +X face, 5 out: its origin is the world's origin seen along its normal, and its x is level.
