@@ -449,6 +449,11 @@ pub fn violation(s: &Sketch, rule: &Rule) -> Option<f64> {
         }
         Rule::Midpoint { point, line } => {
             let p = point_of(s, *point)?;
+            if let Some(Geometry::Arc { center, radius, start, end }) = s.entity(*line).map(|e| &e.geometry) {
+                let at = |q: &P2| (q[1] - center[1]).atan2(q[0] - center[0]);
+                let middle = at(start) + (at(end) - at(start)).rem_euclid(std::f64::consts::TAU) / 2.0;
+                return Some(dist(p, [center[0] + radius * middle.cos(), center[1] + radius * middle.sin()]));
+            }
             let (a, b) = line_of(s, *line)?;
             dist(p, [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0])
         }

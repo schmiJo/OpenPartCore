@@ -235,7 +235,7 @@ pub enum Rule {
     Tangent { a: EntityId, b: EntityId },
     /// Two lines of equal length, or two circles or arcs of equal radius.
     Equal { a: EntityId, b: EntityId },
-    /// A point at the middle of a line.
+    /// A point at the middle of a line, or halfway along an arc.
     Midpoint { point: Ref, line: EntityId },
     /// Two circles or arcs with one center.
     Concentric { a: EntityId, b: EntityId },
@@ -252,6 +252,7 @@ pub enum Rule {
     /// To a circle or arc, it's the gap to the curve, on whichever side things are now, with an arc
     /// counting as its full circle. Between two lines, it's from the middle of `a` to `b`, which is
     /// the distance between them when they're parallel. It doesn't make them parallel.
+    /// Between two things it can be 0: two points in one place, a point on a line, or a circle touching.
     Distance { a: Ref, b: Option<Ref>, value: Expr },
     /// `b.x - a.x`, which may be negative.
     HorizontalDistance { a: Ref, b: Ref, value: Expr },

@@ -44,6 +44,9 @@ pub(crate) enum Eq {
     Angle { theta: f64, scale: f64 },
     /// c, s, e: the angle from cs to ce minus `theta`, wrapped, at `scale`.
     ArcSpan { theta: f64, scale: f64 },
+    /// c, s, e, p: the angle from cs to cp minus half the arc's span from cs round to ce, wrapped, at `scale`. The place
+    /// across from the arc's middle is half a turn off, so it never passes for it.
+    ArcMiddle { scale: f64 },
     /// c0, c1, r0, r1: `|c1 - c0| - s0 r0 - s1 r1 - gap`.
     CircleTangent { s0: f64, s1: f64, gap: f64 },
     /// c0, c1, r0, r1: `|c1 - c0| - sqrt(r0^2 + r1^2)`.
@@ -259,6 +262,22 @@ impl Row {
                 set(g, 2, du);
                 set(g, 4, dv);
                 wrap(angle - theta) * scale
+            }
+            Eq::ArcMiddle { scale } => {
+                let spokes = [diff(p(0), p(2)), diff(p(0), p(4)), diff(p(0), p(6))];
+                *g = [0.0; MAX_VARS];
+                if spokes.iter().any(|u| norm2(*u) < TINY * TINY) {
+                    return 0.0;
+                }
+                let turn = |u: P2, w: P2| (u[0] * w[1] - u[1] * w[0]).atan2(u[0] * w[0] + u[1] * w[1]);
+                let span = turn(spokes[0], spokes[1]).rem_euclid(std::f64::consts::TAU);
+                for (k, (u, share)) in spokes.iter().zip([-0.5, -0.5, 1.0]).enumerate() {
+                    let d = [-u[1] / norm2(*u) * scale * share, u[0] / norm2(*u) * scale * share];
+                    set(g, 2 + 2 * k, d);
+                    g[0] -= d[0];
+                    g[1] -= d[1];
+                }
+                wrap(turn(spokes[0], spokes[2]) - span / 2.0) * scale
             }
             Eq::CircleTangent { s0, s1, gap } => {
                 let (n, u) = length_and_unit(p(0), p(2));
@@ -1603,6 +1622,12 @@ impl Builder<'_> {
                     return Err(bad(Reason::NotAlike, &[*a, *b], "equal needs two lines, two circles or arcs, or two ellipses"));
                 }
             }
+            Rule::Midpoint { point, line } if matches!(self.geometry(*line)?, Some(Geometry::Arc { .. })) => {
+                let (p, bv) = (self.point(*point)?, self.sys.base[line]);
+                let scale = self.at(bv + 2).max(1e-3);
+                self.push(row(Some(i), Eq::DistToRadius { gap: 0.0 }, &[bv, bv + 1, p[0], p[1], bv + 2]));
+                self.push(row(Some(i), Eq::ArcMiddle { scale }, &[bv, bv + 1, bv + 3, bv + 4, bv + 5, bv + 6, p[0], p[1]]));
+            }
             Rule::Midpoint { point, line } => {
                 let (p, l) = (self.point(*point)?, self.line(*line)?);
                 self.push(linear(i, 0.0, &[(p[0], 1.0), (l[0], -0.5), (l[2], -0.5)]));
@@ -1628,14 +1653,21 @@ impl Builder<'_> {
             Rule::Normal { a, b } => self.normal(i, *a, *b)?,
             Rule::Fix { what, at } => self.fix(i, *what, at)?,
             Rule::Distance { a, b, value } => {
-                let v = self.positive(value, "a distance")?;
                 let (first, second) = (*a, *b);
                 match second {
                     None => {
+                        let v = self.positive(value, "a distance")?;
                         let l = self.line(first.entity)?;
                         self.push(row(Some(i), Eq::Dist { value: v }, &[l[0], l[1], l[2], l[3]]));
                     }
-                    Some(s) => self.distance(i, first, s, v)?,
+                    Some(s) => {
+                        // Between two things it can be nothing at all, and then they touch.
+                        let v = self.value(value)?;
+                        if !(v >= 0.0) {
+                            return Err(bad(Reason::NotPositive, &[], format!("a distance between two things must be positive or 0, not {v}")));
+                        }
+                        self.distance(i, first, s, v)?
+                    }
                 }
             }
             Rule::HorizontalDistance { a, b, value } | Rule::VerticalDistance { a, b, value } => {
@@ -1718,6 +1750,18 @@ impl Builder<'_> {
         };
         let (ta, tb) = (thing(self, a)?, thing(self, b)?);
         match (ta, tb) {
+            // At 0 a length has no direction to change in, so these say it another way.
+            (Thing::Point(p), Thing::Point(q)) if v == 0.0 => {
+                self.push(linear(i, 0.0, &[(p[0], 1.0), (q[0], -1.0)]));
+                self.push(linear(i, 0.0, &[(p[1], 1.0), (q[1], -1.0)]));
+            }
+            (Thing::Point(p), Thing::Line(l)) | (Thing::Line(l), Thing::Point(p)) if v == 0.0 => {
+                self.push(row(Some(i), Eq::PointLine { value: 0.0, unsigned: false }, &[p[0], p[1], l[0], l[1], l[2], l[3]]));
+            }
+            (Thing::Line(la), Thing::Line(lb)) if v == 0.0 => {
+                let (from, to) = if a.entity.is_reference() { (lb, la) } else { (la, lb) };
+                self.push(row(Some(i), Eq::MidpointLine { value: 0.0, unsigned: false }, &[from[0], from[1], from[2], from[3], to[0], to[1], to[2], to[3]]));
+            }
             (Thing::Point(p), Thing::Point(q)) => {
                 self.start_beside(p, q);
                 self.push(row(Some(i), Eq::Dist { value: v }, &[p[0], p[1], q[0], q[1]]));
@@ -2021,6 +2065,7 @@ mod tests {
             (Eq::Perpendicular { scale: 12.0 }, 8),
             (Eq::Angle { theta: 0.7, scale: 9.0 }, 8),
             (Eq::ArcSpan { theta: 1.3, scale: 5.0 }, 6),
+            (Eq::ArcMiddle { scale: 5.0 }, 8),
             (Eq::CircleTangent { s0: 1.0, s1: -1.0, gap: 0.0 }, 6),
             (Eq::CircleTangent { s0: 1.0, s1: 1.0, gap: 2.0 }, 6),
             (Eq::CircleNormal, 6),
@@ -2051,7 +2096,7 @@ mod tests {
                     x[i] = keep;
                     let mut slope = (up - down) / (2.0 * h);
                     // An angle that wrapped between the two samples has jumped by a full turn.
-                    if matches!(eq, Eq::Angle { .. } | Eq::ArcSpan { .. }) && slope.abs() > 1e5 {
+                    if matches!(eq, Eq::Angle { .. } | Eq::ArcSpan { .. } | Eq::ArcMiddle { .. }) && slope.abs() > 1e5 {
                         continue;
                     }
                     // So has an unsigned distance that crossed zero.

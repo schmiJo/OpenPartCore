@@ -1453,12 +1453,12 @@ part in solving. Solving writes the measured value into it, and a file may leave
 | `parallel`, `perpendicular` | `a`, `b` | Two lines |
 | `tangent` | `a`, `b` | A line and a curve, or two curves. If they share an end through a coincident constraint, they are tangent there. |
 | `equal` | `a`, `b` | Two lines of one length, or two curves of one radius |
-| `midpoint` | `point`, `line` | A point at the middle of a line |
+| `midpoint` | `point`, `line` | A point at the middle of a line, or halfway along an arc, whose id goes in `line` too |
 | `concentric` | `a`, `b` | Two curves with one center |
 | `symmetric` | `a`, `b`, `about` | Two points mirrored about a whole line, or through a point |
 | `normal` | `a`, `b` | A line through a curve's center, or two curves crossing at right angles |
 | `fix` | `what`, `at` | Holds something at the values in `at`: x, y for a point; both ends for a line; x, y, radius for a circle; those then both ends for an arc |
-| `distance` | `a`, optional `b`, `value` | A line's length (`b` absent), or between any two of a point, a line and a circle or arc. To a circle or arc, it's the gap to the curve, with an arc counting as its full circle. Between two lines, it's from the middle of `a` to `b`, so add `parallel` for the usual meaning. |
+| `distance` | `a`, optional `b`, `value` | A line's length (`b` absent), or between any two of a point, a line and a circle or arc. To a circle or arc, it's the gap to the curve, with an arc counting as its full circle. Between two lines, it's from the middle of `a` to `b`, so add `parallel` for the usual meaning. With a `b`, the value can be 0: two points in one place, a point on the line or curve, or a line or circle touching a circle. |
 | `horizontal_distance`, `vertical_distance` | `a`, `b`, `value` | `b.x - a.x` or `b.y - a.y`, which may be negative |
 | `major_radius`, `minor_radius` | `of`, `value` | An ellipse's or elliptical arc's radii |
 | `radius`, `diameter` | `of`, `value` | A circle or arc. Positive. |
