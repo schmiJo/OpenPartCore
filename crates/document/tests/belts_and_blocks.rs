@@ -191,3 +191,50 @@ fn two_distances_where_inward_meets_outward() {
     // 14 along the wall and at the corner, and 10 where it ends on top.
     near(once(&format!("{up},{top}"), ""), 5004.0 + 9.0 - (14.0 + 14.0 + 10.0) / 3.0);
 }
+
+/// A belt round two circles, whose sides leave them a few ten-millionths of a radian off, as a solved sketch's do, and with a
+/// last bit of one arc that's hardly there. The two sides' tubes are too nearly in line for Booleans, and the sliver is
+/// shorter than its neighbours are out of line.
+#[test]
+fn a_belts_rim_is_rounded_past_a_sliver_at_a_slightly_kinked_joint() {
+    let belt = |sliver: f64, off: f64, disc: bool| {
+        let (big, small, apart) = (6.0f64, 5.0f64, 20.0f64);
+        let a = ((big - small) / apart).acos();
+        let at = |c: f64, r: f64, t: f64| format!("[{:?},{:?}]", c + r * t.cos(), r * t.sin());
+        let d = at(0.0, big, -a - 0.5 * off);
+        let outline = format!(
+            r#"{{"type":"path","start":{d},"moves":[{{"arc_to":{},"center":[0,0],"ccw":false}},{{"arc_to":{},"center":[0,0],"ccw":false}},{{"line_to":{}}},{{"arc_to":{},"center":[{apart},0],"ccw":false}},{{"line_to":{d}}}]}}"#,
+            at(0.0, big, a + off + sliver / big),
+            at(0.0, big, a + off),
+            at(apart, small, a - off),
+            at(apart, small, -a + off),
+        );
+        let under = if disc {
+            r#"{"id":3,"name":"Under","type":"sketch","plane":{"origin":[0,0,-3],"z":[0,0,1],"x":[1,0,0]},"regions":[{"outer":{"type":"circle","r":6}}]},
+               {"id":4,"name":"Disc","type":"extrude","sketch":3,"length":3,"mode":"add"},"#
+        } else {
+            ""
+        };
+        let text = format!(
+            r#"{{"format":"coreshape-document","version":1,"next_id":9,"features":[
+            {{"id":1,"name":"S","type":"sketch","plane":{{"origin":[0,0,0],"z":[0,0,1],"x":[1,0,0]}},"regions":[{{"outer":{outline}}}]}},
+            {{"id":2,"name":"Belt","type":"extrude","sketch":1,"length":4,"mode":"new_body"}},{under}
+            {{"id":5,"name":"Rim","type":"fillet","edges":{{"between":["f2:end","f2:side.0"]}},"radius":1,"propagate":true}}]}}"#
+        );
+        let mut doc = Document::from_json(&json::parse(&text).unwrap()).unwrap();
+        let o = doc.rebuild(None);
+        assert_eq!(o.failed, None, "sliver {sliver}, off {off}, disc {disc}: {:?}", o.steps);
+        validate(&o.bodies[0].body).unwrap_or_else(|e| panic!("{e:?}"));
+        mass_properties(&o.bodies[0].body).volume
+    };
+    for disc in [false, true] {
+        // Without a kink it's cylinders and tori, exactly.
+        let exact = belt(1e-3, 0.0, disc);
+        for sliver in [1.2e-6, 1.5e-6, 2e-6, 5e-6, 2e-5] {
+            for off in [2e-7, -2e-7, 1e-6] {
+                let v = belt(sliver, off, disc);
+                assert!((v - exact).abs() < 1e-4, "sliver {sliver}, off {off}, disc {disc}: {v} isn't {exact}");
+            }
+        }
+    }
+}

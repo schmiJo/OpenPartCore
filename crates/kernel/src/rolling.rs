@@ -61,6 +61,9 @@ const MAX_STATIONS: usize = 1024;
 /// How close stations go where more are put in one place, in the blend's radius or distance. Closer than this, what they're
 /// solved to starts to show in how a fit bends between them.
 const SHORTEST: f64 = 1e-4;
+/// A piece of a chain shorter than this, as where two of a sketch's curves end a hair's breadth apart, has no room for
+/// stations of its own: the pieces either side can be further out of line than that, and what goes through them folds over.
+const SLIVER: f64 = 1e-5;
 /// How far off the way its sides head may be where it ends at a corner that's filled, in radians.
 const TURN: f64 = 1e-5;
 
@@ -2445,7 +2448,9 @@ fn grooves_of(body: &Body, index: &Index, chains: Vec<Chain>, r: f64) -> Result<
                 (None, Some(b)) if prev.is_none() && on_ball(b, els[i].start) => Some(b),
                 _ => None,
             };
-            still[i] = c.filter(|c| touches(*c, els[i].left, i) && touches(*c, els[i].right, i));
+            // Along a sliver it hardly moves either, and that's no groove.
+            let sliver = els[i].point(body, 0.0).dist(els[i].point(body, 0.5)) < SLIVER / 2.0;
+            still[i] = c.filter(|_| !sliver).filter(|c| touches(*c, els[i].left, i) && touches(*c, els[i].right, i));
         }
         // Two in a row would leave nothing to say where the ball is between them.
         let flagged: Vec<bool> = (0..n).map(|i| still[i].is_some()).collect();
@@ -3664,6 +3669,9 @@ fn fit_chain(
         let mut stretches: Vec<(f64, f64)> = Vec::with_capacity(total);
         // Stations where a fit starts afresh: at joints, and where a side crosses a knot line.
         let mut stops: Vec<usize> = Vec::new();
+        // Pieces too short for stations of their own share the one before them. A chain keeps two that aren't, at least.
+        let roomy = |i: usize| lengths[i] >= SLIVER || (!chain.closed && (i == 0 || i + 1 == els.len()));
+        let enough = (0..els.len()).filter(|i| roomy(*i)).count() >= 2;
         for (i, e) in els.iter().enumerate() {
             let solver = solver_at(e);
             // Where on the edge something is that stops it.
@@ -3690,6 +3698,10 @@ fn fit_chain(
                     stop_at.push(to);
                 }
                 from = to;
+            }
+            if enough && !roomy(i) {
+                fractions.truncate(1);
+                stop_at.clear();
             }
             // Where a side runs off its face part of the way along, the ball rides on that face's edge instead. Where riding
             // starts and ends, the contact is just on the edge, and the fit starts afresh there.
@@ -3858,7 +3870,8 @@ fn fit_chain(
             // Exactly closed, and starting partway along an element, so that where the patches join is never at a
             // joint, which is where the sides cross seams and the two would land on one point.
             let last = stations.len() - 1;
-            let turn = (joints[1] - joints[0]) / 2;
+            let long = (0..els.len()).find(|k| joints[k + 1] > joints[*k]).unwrap_or(0);
+            let turn = joints[long] + (joints[long + 1] - joints[long]) / 2;
             stations = (0..=last).map(|k| stations[(k + turn) % last].clone()).collect();
             marks = (0..=last).map(|k| marks[(k + turn) % last]).collect();
             owner = (0..last).map(|k| owner[(k + turn) % last]).collect();
@@ -3947,8 +3960,9 @@ fn fit_chain(
         // A closed chain is two patches, since a face can't wrap all the way round on one.
         let cuts: Vec<(usize, usize)> = if chain.closed {
             // Partway along an element, for the same reason as the start.
-            let k = els.len() / 2;
-            let span = (joints[(k + 1) % els.len()] + all.len() - 1 - joints[k]) % (all.len() - 1);
+            let span_of = |k: usize| (joints[(k + 1) % els.len()] + all.len() - 1 - joints[k]) % (all.len() - 1);
+            let k = (0..els.len()).map(|x| (els.len() / 2 + x) % els.len()).find(|k| span_of(*k) > 0).unwrap_or(els.len() / 2);
+            let span = span_of(k);
             let m = (joints[k] + span / 2) % (all.len() - 1);
             vec![(0, m), (m, all.len() - 1)]
         } else {
