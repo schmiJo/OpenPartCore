@@ -10,8 +10,14 @@ license = "MIT OR Apache-2.0"
 
 # Free-form surfaces and fuzz-like tests do a lot of arithmetic, so a little optimisation takes minutes off a
 # test run. It keeps debug assertions and overflow checks.
+# Every test file is a program of its own, and nearly all of its size was debug information. File and line numbers are enough
+# for a backtrace. For a debugger, set CARGO_PROFILE_DEV_DEBUG=2 and CARGO_PROFILE_TEST_DEBUG=2.
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.test]
 opt-level = 1
+debug = "line-tables-only"
 
 [profile.release]
 opt-level = 3
