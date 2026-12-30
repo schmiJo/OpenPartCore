@@ -99,6 +99,8 @@ impl Kind {
     }
 }
 
+/// Why the usual route leaves a blend to [`blend_meeting`].
+const PAST_ITS_WALL: &str = "a blend is past the slanted wall its edge ends at, all along that edge";
 /// How a refusal starts where the wall at the end of a circular edge is too nearly in line with it to end on.
 const IN_LINE: &str = "the wall where this edge ends";
 
@@ -946,7 +948,7 @@ fn exact_then_fitted(body: &Body, selected: &[usize], asked: &[usize], kind: Kin
     if in_line {
         return blend(body, selected, kind, firsts, feature, true).map_err(|_| why);
     }
-    joined_behind_a_wall(body, selected, kind, firsts, feature).ok_or(why)
+    joined_behind_a_wall(body, selected, kind, firsts, feature).or_else(|| blend_meeting(body, selected, kind, firsts, feature)).ok_or(why)
 }
 
 /// Chamfers a chain where the wall beside some of its edges gets lower than the chamfer part of the way along, down to nothing
@@ -2178,6 +2180,54 @@ fn bevel_past(corner: &Corner, t1: Vec2, t2: Vec2, s: usize, e: Vec2, next: Vec2
     Ok((Profile::new(run(path, &b, last, p).close()), points))
 }
 
+/// What fills in along an edge, kept to what's over the flat face it stands on. Where it ends at a slant, on a wall it meets at a
+/// flat angle, its toe goes on far past the end of its edge, and the face can end before that: then it ends in the plane of the
+/// face past that one's rim. `foot` is on the edge.
+#[allow(clippy::too_many_arguments)]
+fn kept_over(body: &Body, index: &Index, mut tool: Body, stands_on: &[usize], foot: Vec3, height: f64, name: &str, feature: u32) -> Result<Body> {
+    const LOOKS: usize = 8;
+    let Some(&first) = stands_on.first() else { return Ok(tool) };
+    let Surface::Plane(floor) = body.faces[first].surface else { return Ok(tool) };
+    let up = body.faces[first].outward_normal(foot);
+    let size = index.bounds.diagonal();
+    // The furthest of it on the face's plane that has nothing under it.
+    let hangs = |tool: &Body| -> Option<Vec3> {
+        let points = tool.edges.iter().flat_map(|e| (0..=LOOKS).map(|k| e.curve.eval(e.t0 + (e.t1 - e.t0) * k as f64 / LOOKS as f64)));
+        points
+            .filter(|p| (*p - floor.origin).dot(floor.z).abs() < TOL)
+            .filter(|p| stands_on.iter().all(|f| index.locate_on_face(*f, *p, 2.0 * TOL) == FaceLoc::Outside))
+            .filter(|p| index.locate_in_body(*p - up * (1e-3 * size.min(1.0))) == BodyLoc::Outside)
+            .max_by(|a, b| a.dist(foot).total_cmp(&b.dist(foot)))
+    };
+    // A face has only so many sides to run off.
+    for _ in 0..4 {
+        let Some(at) = hangs(&tool) else { return Ok(tool) };
+        let uses = body.edge_uses();
+        let plane = stands_on.iter().flat_map(|f| body.faces[*f].loops.iter().flatten()).find_map(|c| {
+            let e = &body.edges[c.edge];
+            let other = uses[c.edge].iter().map(|u| u.0).find(|f| !stands_on.contains(f))?;
+            let Surface::Plane(plane) = body.faces[other].surface else { return None };
+            let out = body.faces[other].outward_normal(e.eval_mid());
+            let (from, to) = ((foot - plane.origin).dot(out), (at - plane.origin).dot(out));
+            if !(from < -TOL && to > TOL) || edge_is_convex(body, &uses, c.edge) != Some(true) {
+                return None;
+            }
+            // Where the way there goes over the rim.
+            let over = foot + (at - foot) * (from / (from - to));
+            (e.curve.closest(over, e.t0, e.t1).1 < 10.0 * TOL).then_some(plane)
+        });
+        let cut = match plane {
+            Some(plane) => half_space(&plane, foot, foot, 4.0 * size + 4.0 * tool.aabb().diagonal(), feature)?,
+            None => crate::thicken::thicken(body, stands_on, height, feature)?,
+        };
+        tool = boolean_with(&tool, &cut, BoolOp::Intersect, Checks::Interim)?;
+    }
+    match hangs(&tool) {
+        None => Ok(tool),
+        Some(at) => Err(Error::Unsupported(format!("a {name} that runs off the face it stands on past the end of its edge")).at(at)),
+    }
+}
+
 /// The planes past the edges where a face beside a run ends within `limit` of it, each with a point on the side of the face. The
 /// ball's contacts that are on the face, `standing`, have to be there too, all of them: past a slot, say, the round goes on.
 #[allow(clippy::too_many_arguments)]
@@ -2585,6 +2635,7 @@ fn end_condition(
     station: f64,
     square_on_curves: bool,
     standing: Option<&Standing>,
+    meeting: bool,
 ) -> Result<End> {
     if v == NO_VERTEX {
         return Ok(End::Flush);
@@ -2681,6 +2732,24 @@ fn end_condition(
     if let [only] = blockers.as_slice() {
         if let Some(plane) = plane_of(*only) {
             if plane.z.cross(dir).norm() > 1e-6 {
+                // The edge itself is all on one side of a wall it ends at. The section's middle isn't always: a blend that's wide
+                // for how long its edge is can have it past a slanted wall all along.
+                let on_edge = section.lift(points[0], section.station);
+                // Kept on the middle's side, it would go on past the wall without the edge. `blend_meeting` makes those.
+                let keeps = |on_edge: Vec3| {
+                    let side = |p: Vec3| (p - plane.origin).dot(plane.z);
+                    if !meeting && side(section.lift(c, section.station)) * side(on_edge) < 0.0 {
+                        return Err(Error::NearDegenerate(PAST_ITS_WALL.into()));
+                    }
+                    Ok(on_edge)
+                };
+                // At a flat angle it's a long way until all of it is past the wall.
+                let reach = {
+                    let usual = reach_section * 3.0 + margin;
+                    let wide = points.iter().map(|q| (*q - points[0]).norm()).fold(0.0, f64::max);
+                    let slant = plane.z.dot(dir).abs().max(1e-6);
+                    if meeting { usual.max((1.1 * wide / slant).min(4.0 * index.bounds.diagonal())) } else { usual }
+                };
                 // An oblique wall that another blend runs along from here: the two meet in a mitre, not on each other's walls,
                 // which would leave a notch between them. Two straight ones stop square, and what's between them is made of
                 // both going on. Where one goes round a circle, the fitted route cuts them by each other.
@@ -2692,10 +2761,10 @@ fn end_condition(
                         if matches!((&run.curve, &other.curve), (Curve::Line { .. }, Curve::Line { .. })) {
                             // Round a corner sharper than a right angle there's more of each past its square end, up to the
                             // other's wall, where only its own height counts.
-                            let inward = section.lift(c, section.station);
+                            let inward = keeps(on_edge)?;
                             let side = |p: Vec3| (p - plane.origin).dot(plane.z) * (inward - plane.origin).dot(plane.z).signum();
                             if points.iter().all(|&q| side(section.lift(q, station)) >= -TOL) {
-                                return Ok(End::Clip { plane, keep: inward, reach: reach_section * 3.0 + margin, back: 0.0 });
+                                return Ok(End::Clip { plane, keep: inward, reach, back: 0.0 });
                             }
                             return Ok(End::Flush);
                         }
@@ -2704,9 +2773,8 @@ fn end_condition(
                 }
                 // Otherwise the tool has to end along it, not square across. Which side of it to keep is the side the
                 // middle of the run is on. Right at the end, the section can already be on the other side of a slanted wall.
-                let reach = reach_section * 3.0 + margin;
                 let Curve::Circle { radius, .. } = run.curve else {
-                    let inward = section.lift(c, section.station);
+                    let inward = keeps(on_edge)?;
                     return Ok(End::Clip { plane, keep: inward, reach, back: 0.0 });
                 };
                 // Round a circle, though, the middle of a run that goes most of the way round, from one wall of a rib to the
@@ -2749,6 +2817,55 @@ fn end_condition(
         }
     }
     Ok(End::Flush)
+}
+
+/// Where what fills in along two straight edges meets, at a corner `v` where both go in and stand on one flat face, for the one along
+/// the first: the plane they meet in, and the plane square to the other edge past which nothing of the first is needed beyond that.
+/// Each is run on up to the other's wall. That's right as long as the other is there and thicker all the way, but where the other's
+/// edge is short, the first one's toe goes on past the end of that and stands alone. None where it isn't that long.
+///
+/// Two rounds of one radius over one plane have axes that cross, so they meet in the plane halfway between them. Where the walls don't
+/// lean alike they start up their walls at different heights, and beside the corner a little of the higher one shows past that plane.
+fn meeting_of(body: &Body, kind: Kind, v: usize, one: (&Run, &[Vec2], &Corner, &Section), other: (&Run, &[Vec2], &Corner, &Section)) -> Option<(Frame, Option<Frame>)> {
+    let shared = *one.0.faces.iter().find(|f| other.0.faces.contains(f))?;
+    let Surface::Plane(_) = body.faces[shared].surface else { return None };
+    let vertex = body.vertices[v];
+    let up = body.faces[shared].outward_normal(vertex);
+    // Which way the edge goes from here, which way over the face, how far that is, and how high up the wall.
+    let measured = |(run, points, corner, section): (&Run, &[Vec2], &Corner, &Section)| -> Option<(Vec3, Vec3, f64, f64)> {
+        let Curve::Line { dir, .. } = run.curve else { return None };
+        let s = corner.sides.iter().position(|side| side.face == shared)?;
+        if corner.through_edge || !matches!(body.faces[corner.sides[1 - s].face].surface, Surface::Plane(_)) {
+            return None;
+        }
+        let at = |q: Vec2| section.lift(q, section.station) - section.lift(corner.p, section.station);
+        let toe = at(points[s + 1]);
+        Some((if run.v0 == v { dir } else { -dir }, toe.normalized(), toe.norm(), at(points[2 - s]).dot(up)))
+    };
+    let ((a, over_a, width_a, high_a), (b, over_b, width_b, high_b)) = (measured(one)?, measured(other)?);
+    let sine = a.cross(b).norm();
+    let length = |run: &Run| run.t1 - run.t0;
+    if width_a.max(width_b) <= (length(one.0).min(length(other.0)) + TOL) * sine {
+        return None;
+    }
+    // Where their toes cross.
+    let on = a * ((width_b - width_a * over_a.dot(over_b)) / a.dot(over_b)) + over_a * width_a;
+    let normal = match kind {
+        Kind::Fillet(_) => (a - b).normalized(),
+        _ => {
+            let n = up.cross(on).normalized();
+            if n.dot(a) > n.dot(b) { n } else { -n }
+        }
+    };
+    let plane = Frame::new(vertex + on, normal, up);
+    // How far over the face the higher one is at the height where the lower one ends.
+    let (high, low, width) = if high_a > high_b { (high_a, high_b, width_a) } else { (high_b, high_a, width_b) };
+    let beside = match kind {
+        _ if high - low < TOL => return Some((plane, None)),
+        Kind::Fillet(r) => width - (r * r - (r - low) * (r - low)).max(0.0).sqrt(),
+        _ => width * (1.0 - low / high),
+    };
+    Some((plane, Some(Frame::new(vertex + b * (1.5 * beside / sine), b, up))))
 }
 
 /// How far back from angle `station`, going against `sense`, a circle meets a plane again that it meets at `station`: at a
@@ -2957,10 +3074,22 @@ fn blend_along(body: &Body, runs: Vec<Run>, kind: Kind, firsts: &Firsts, feature
 /// The same, told whether a wall too short for the ball gives way: see [`Overflow::Move`]. `kept` is as for `blend_runs`.
 fn blend_told(body: &Body, runs: Vec<Run>, kind: Kind, firsts: &Firsts, feature: u32, square_on_curves: bool, gives_way: bool, standing: Option<&Standing>, kept: &Cell<bool>) -> Result<Body> {
     let working = Cell::new(None);
-    blend_runs(body, runs, kind, firsts, feature, square_on_curves, gives_way, standing, kept, &working).map_err(|why| match working.get() {
+    blend_runs(body, runs, kind, firsts, feature, square_on_curves, gives_way, standing, false, kept, &working).map_err(|why| match working.get() {
         Some(p) => why.at(p),
         None => why,
     })
+}
+
+/// The exact route for what fills in along straight edges shorter than it's wide, where the usual one refuses: each ends on its own
+/// side of a slanted wall, meets the one it joins where they're equally thick, and is kept to what's over the face it stands on.
+fn blend_meeting(body: &Body, selected: &[usize], kind: Kind, firsts: &Firsts, feature: u32) -> Option<Body> {
+    let runs = build_runs(body, selected).ok()?;
+    let uses = body.edge_uses();
+    let fills_in = |e: &usize| matches!(body.edges[*e].curve, Curve::Line { .. }) && edge_is_convex(body, &uses, *e) == Some(false);
+    if !selected.iter().all(fills_in) {
+        return None;
+    }
+    blend_runs(body, runs, kind, firsts, feature, false, false, None, true, &Cell::new(false), &Cell::new(None)).ok()
 }
 
 /// The same runs with each straight one that carries on into an arc told to end in the plane the arc's tool ends in. Both
@@ -2990,7 +3119,7 @@ fn ending_on_arcs(runs: &[Run]) -> Option<Vec<Run>> {
 
 /// `working` is a point on the edge being worked on, or the corner, while it's one of them alone, for a refusal to say
 /// where it is. `kept` is set where a blend that takes material off is kept to what's over a face it runs off.
-fn blend_runs(body: &Body, runs: Vec<Run>, kind: Kind, firsts: &Firsts, feature: u32, square_on_curves: bool, gives_way: bool, standing: Option<&Standing>, kept: &Cell<bool>, working: &Cell<Option<Vec3>>) -> Result<Body> {
+fn blend_runs(body: &Body, runs: Vec<Run>, kind: Kind, firsts: &Firsts, feature: u32, square_on_curves: bool, gives_way: bool, standing: Option<&Standing>, meeting: bool, kept: &Cell<bool>, working: &Cell<Option<Vec3>>) -> Result<Body> {
     if runs.is_empty() {
         return Ok(body.clone());
     }
@@ -3093,12 +3222,16 @@ fn blend_runs(body: &Body, runs: Vec<Run>, kind: Kind, firsts: &Firsts, feature:
                 let d = section.frame.z;
                 (-d, d, 0.0, run.t1 - run.t0)
             };
-            end_condition(body, &index, run, &runs, &section, &points, corner.convex, run.v0, d0, s0, square_on_curves, standing)
-                .and_then(|e0| Ok([e0, end_condition(body, &index, run, &runs, &section, &points, corner.convex, run.v1, d1, s1, square_on_curves, standing)?]))
+            end_condition(body, &index, run, &runs, &section, &points, corner.convex, run.v0, d0, s0, square_on_curves, standing, meeting)
+                .and_then(|e0| Ok([e0, end_condition(body, &index, run, &runs, &section, &points, corner.convex, run.v1, d1, s1, square_on_curves, standing, meeting)?]))
         };
         // An end the fitted route has to take, as one on a curved wall: all of this goes there.
         if let Err(Error::Unsupported(why)) = &ends {
             return Err(Error::Unsupported(why.clone()));
+        }
+        // Stopping short wouldn't put this right.
+        if matches!(&ends, Err(Error::NearDegenerate(why)) if why == PAST_ITS_WALL) {
+            return Err(Error::NearDegenerate(PAST_ITS_WALL.into()));
         }
         // Where a contact has nothing to land on, part of the way along, it's only wrong if the tool would then do damage:
         // cut into material beyond the wall, or stick out with nothing under it. Otherwise there's a hole there, say, and
@@ -3192,6 +3325,10 @@ fn blend_runs(body: &Body, runs: Vec<Run>, kind: Kind, firsts: &Firsts, feature:
             }
             hold_to.clear();
         }
+        // `kept_over` does that below, along the rim of the face and not square to it.
+        if meeting && !corner.convex {
+            hold_to.clear();
+        }
         kept.set(kept.get() || corner.convex && !hold_to.is_empty());
         for s in hold_to {
             let thickness = 2.0 * reach_section * if corner.convex { -1.0 } else { 1.0 };
@@ -3207,6 +3344,11 @@ fn blend_runs(body: &Body, runs: Vec<Run>, kind: Kind, firsts: &Firsts, feature:
                 },
             };
         }
+        if meeting && !corner.convex {
+            for s in (0..2).filter(|s| far[*s].is_none()) {
+                tool = kept_over(body, &index, tool, &along[s], section.lift(corner.p, section.station), 2.0 * reach_section, name, feature)?;
+            }
+        }
         mark_source(&mut tool, body, &run.faces);
         if corner.convex {
             cuts.push(tool);
@@ -3218,6 +3360,35 @@ fn blend_runs(body: &Body, runs: Vec<Run>, kind: Kind, firsts: &Firsts, feature:
         certain.push(stations.iter().map(|st| !short && (0..2).all(|s| far[s].is_some() || landed(s, points[s + 1], *st))).collect());
         made.push((profile, ends, reach_section));
         corners.push((i, points, corner, section));
+    }
+
+    // Those that go in meet where they're equally thick. What's past that of each, to take off a piece at its other end too.
+    let mut pasts: Vec<(usize, usize, Body)> = Vec::new();
+    let going_in: Vec<usize> = (0..runs.len()).filter(|i| meeting && !corners[*i].2.convex).collect();
+    for (k, &i) in going_in.iter().enumerate() {
+        for v in [runs[i].v0, runs[i].v1] {
+            let others: Vec<usize> = (0..runs.len()).filter(|j| *j != i && !runs[*j].closed && (runs[*j].v0 == v || runs[*j].v1 == v)).collect();
+            let ([j], false, 3) = (others.as_slice(), runs[i].closed || v == NO_VERTEX, body.edges.iter().filter(|e| e.v0 == v || e.v1 == v).count()) else { continue };
+            let [one, other] = [i, *j].map(|i| (&runs[i], corners[i].1.as_slice(), &corners[i].2, &corners[i].3));
+            // Round an outer corner they don't get to each other's walls.
+            let away = |run: &Run| if run.v0 == v { run.curve.derivative(run.t0) } else { -run.curve.derivative(run.t1) };
+            let toward = body.faces.get(*other.0.faces.iter().find(|f| !one.0.faces.contains(f)).unwrap_or(&usize::MAX)).map(|f| f.outward_normal(body.vertices[v]).dot(away(one.0)));
+            if other.2.convex || !toward.is_some_and(|d| d > 0.0) {
+                continue;
+            }
+            let Some((plane, from)) = meeting_of(body, kind, v, one, other) else { continue };
+            working.set(Some(body.vertices[v]));
+            let middle = middle(&runs[i]);
+            let big = 4.0 * (size + adds[k].aabb().diagonal());
+            let there = middle - plane.z * (2.0 * (middle - plane.origin).dot(plane.z));
+            let mut past = half_space(&plane, there, middle, big, feature)?;
+            if let Some(from) = from {
+                past = boolean_with(&past, &half_space(&from, from.origin + from.z, middle, big, feature)?, BoolOp::Intersect, Checks::Interim)?;
+            }
+            adds[k] = boolean_with(&adds[k], &past, BoolOp::Subtract, Checks::Interim)?;
+            mark_source(&mut adds[k], body, &runs[i].faces);
+            pasts.push((i, v, past));
+        }
     }
 
     // What fails from here on is about all of them together, or a corner.
@@ -3260,8 +3431,18 @@ fn blend_runs(body: &Body, runs: Vec<Run>, kind: Kind, firsts: &Firsts, feature:
         let piece = on_past(*a, *ea).and_then(|x| on_past(*b, *eb).and_then(|y| boolean_with(&x, &y, BoolOp::Intersect, Checks::Interim)));
         if let Ok(mut piece) = piece {
             if !piece.faces.is_empty() {
-                let meeting: Vec<usize> = [*a, *b].iter().flat_map(|i| runs[*i].faces).collect();
-                mark_source(&mut piece, body, &meeting);
+                let theirs: Vec<usize> = [*a, *b].iter().flat_map(|i| runs[*i].faces).collect();
+                let (_, _, corner, section) = &corners[*a];
+                if meeting && !corner.convex {
+                    for side in corner.sides.iter().filter(|side| corners[*b].2.sides.iter().any(|other| other.face == side.face)) {
+                        let along = faces_along(body, &runs[*a], side, size);
+                        piece = kept_over(body, &index, piece, &along, section.lift(corner.p, section.station), 2.0 * made[*a].2, name, feature)?;
+                    }
+                }
+                for (_, _, past) in pasts.iter().filter(|(i, at, _)| (i == a || i == b) && *at != v) {
+                    piece = boolean_with(&piece, past, BoolOp::Subtract, Checks::Interim)?;
+                }
+                mark_source(&mut piece, body, &theirs);
                 if corners[*a].2.convex {
                     cuts.push(piece);
                     cut_at.push(body.vertices[v]);
