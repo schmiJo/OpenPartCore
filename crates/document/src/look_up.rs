@@ -806,7 +806,7 @@ impl Document {
             false => vec![scoped.clone()],
         };
         let (tries, takes) = match op {
-            Op::Fillet { .. } | Op::FilletWidth { .. } | Op::FilletOverflow { .. } | Op::FilletPart { .. } | Op::FilletShaped { .. } | Op::FilletCurved { .. } | Op::FilletRadii { .. } | Op::Chamfer { .. } | Op::ChamferTwo { .. } => (solids_first(), Takes::Blends),
+            Op::Fillet { .. } | Op::FilletWidth { .. } | Op::FilletOverflow { .. } | Op::FilletPart { .. } | Op::FilletShaped { .. } | Op::FilletCurved { .. } | Op::FilletRadii { .. } | Op::Chamfer { .. } | Op::ChamferOverflow { .. } | Op::ChamferTwo { .. } => (solids_first(), Takes::Blends),
             Op::DeleteFace { .. } | Op::RemoveFaces { .. } | Op::FullRound { .. } | Op::Draft { .. } => (solids_first(), Takes::Any),
             Op::ExtendSheet { .. } => (vec![only(&|h| h.body.sheet)], Takes::Boundary),
             Op::Flange { .. } | Op::Hem { .. } | Op::Join { .. } if feature.scope.is_empty() => (vec![only(&|h| self.sheet_of(&h.body, env).is_ok())], Takes::Any),

@@ -133,6 +133,8 @@ struct Run {
     faces: [usize; 2],
     /// Body edges making up the run.
     members: Vec<usize>,
+    /// The plane its tool is to end on exactly at either end, where that isn't its own square end: see `ending_on_arcs`.
+    caps: [Option<Frame>; 2],
 }
 
 /// How a swept tool should finish at one end of its edge.
@@ -608,7 +610,7 @@ pub fn fillet_part(body: &Body, edges: &[usize], radius: f64, part: &Part, featu
         let at = |s: f64| edge.t0 + (edge.t1 - edge.t0) * s;
         let faces = [uses[e][0].0, uses[e][1].0];
         let (v0, v1) = (if from == 0.0 { edge.v0 } else { NO_VERTEX }, if to == 1.0 { edge.v1 } else { NO_VERTEX });
-        runs.push(Run { curve: edge.curve.clone(), t0: at(from), t1: at(to), v0, v1, closed: false, faces, members: vec![e] });
+        runs.push(Run { curve: edge.curve.clone(), t0: at(from), t1: at(to), v0, v1, closed: false, faces, members: vec![e], caps: [None; 2] });
     }
     blend_along(body, runs, Kind::Fillet(radius), &Firsts::default(), feature, false).map_err(|why| match why {
         Error::Unsupported(s) => Error::Unsupported(format!("a fillet on part of an edge needs an exact surface there: {s}")),
@@ -666,9 +668,26 @@ pub enum Overflow {
 /// done, it's refused.
 pub fn fillet_overflow(body: &Body, edges: &[usize], radius: f64, overflow: Overflow, options: BlendOptions, feature: u32) -> Result<Body> {
     let plain = fillet_once(body, edges, radius, options, feature);
+    overflowing(body, edges, Kind::Fillet(radius), plain, overflow, options, feature)
+}
+
+/// Bevels edges with one distance, with neighbouring edges kept or giving way all over, as [`fillet_overflow`] rounds them.
+/// Kept, a wall lower than the distance leaves a flatter or steeper bevel that ends on its far edge, as a plain chamfer
+/// does; giving way, the bevel keeps its angle, and the face past that edge is carried on to meet it.
+pub fn chamfer_overflow(body: &Body, edges: &[usize], distance: f64, overflow: Overflow, options: BlendOptions, feature: u32) -> Result<Body> {
+    let plain = chamfer_with(body, edges, distance, options, feature);
+    overflowing(body, edges, Kind::Chamfer(distance), plain, overflow, options, feature)
+}
+
+fn overflowing(body: &Body, edges: &[usize], kind: Kind, plain: Result<Body>, overflow: Overflow, options: BlendOptions, feature: u32) -> Result<Body> {
+    let (what, size) = match kind {
+        Kind::Fillet(r) => (format!("a fillet of radius {r}"), r),
+        Kind::Chamfer(d) => (format!("a chamfer of {d}"), d),
+        _ => return Err(Error::Internal("only a fillet or a chamfer of one size can be told what to do with edges in its way".into())),
+    };
     let selected = if options.propagate { propagate_tangents(body, edges)? } else { edges.to_vec() };
     let beside = edges_beside(body, &selected);
-    let place = |why: Error, e: usize| Error::InvalidInput(format!("a fillet of radius {radius} runs into an edge that's to stay as it is, and can't be made to roll along it: {why}")).at(body.edges[e].eval_mid());
+    let place = |why: Error, e: usize| Error::InvalidInput(format!("{what} runs into an edge that's to stay as it is, and can't be made to run along it: {why}")).at(body.edges[e].eval_mid());
     match overflow {
         Overflow::Keep => {
             let changed = |out: &Body| beside.iter().copied().find(|&e| !is_still_there(body, e, out, None));
@@ -676,10 +695,10 @@ pub fn fillet_overflow(body: &Body, edges: &[usize], radius: f64, overflow: Over
                 Ok(out) if changed(out).is_none() => return plain,
                 _ => {}
             }
-            match crate::rolling::blend(body, &selected, Kind::Fillet(radius), &Firsts::default(), feature) {
+            match crate::rolling::blend(body, &selected, kind, &Firsts::default(), feature) {
                 Ok(out) => match changed(&out) {
                     None => Ok(out),
-                    Some(e) => Err(Error::InvalidInput(format!("a fillet of radius {radius} can't keep an edge beside it that's to stay as it is")).at(body.edges[e].eval_mid())),
+                    Some(e) => Err(Error::InvalidInput(format!("{what} can't keep an edge beside it that's to stay as it is")).at(body.edges[e].eval_mid())),
                 },
                 // One that can't be made at all says why itself.
                 Err(why) => match plain.as_ref().map(changed) {
@@ -696,13 +715,13 @@ pub fn fillet_overflow(body: &Body, edges: &[usize], radius: f64, overflow: Over
             }
             let refused = |why: String| {
                 let at = plain.as_ref().ok().and_then(held).map(|e| body.edges[e].eval_mid());
-                let e = Error::InvalidInput(format!("a fillet of radius {radius} runs into an edge that's to give way, and that can't be done here: {why}"));
+                let e = Error::InvalidInput(format!("{what} runs into an edge that's to give way, and that can't be done here: {why}"));
                 at.map_or(e.clone(), |p| e.at(p))
             };
-            if !odd_ones_at_corners(body, &selected, radius).is_empty() {
+            if !odd_ones_at_corners(body, &selected, size).is_empty() {
                 return Err(refused("convex and concave edges meet at a corner".into()));
             }
-            blend_told(body, build_runs(body, &selected)?, Kind::Fillet(radius), &Firsts::default(), feature, false, true, None, &Cell::new(false)).map_err(|why| if plain.is_err() { why } else { refused(why.to_string()) })
+            blend_told(body, build_runs(body, &selected)?, kind, &Firsts::default(), feature, false, true, None, &Cell::new(false)).map_err(|why| if plain.is_err() { why } else { refused(why.to_string()) })
         }
     }
 }
@@ -875,6 +894,9 @@ fn exact_then_fitted(body: &Body, selected: &[usize], asked: &[usize], kind: Kin
         },
         Err(why) => why,
     };
+    if let Some(done) = build_runs(body, selected).ok().and_then(|runs| ending_on_arcs(&runs)).and_then(|runs| blend_told(body, runs, kind, firsts, feature, false, false, None, &Cell::new(false)).ok()) {
+        return Ok(done);
+    }
     // At a corner of four or more edges with some left sharp, where they can't just end, they run out along those.
     // Two distances don't, as they'd have to come to nothing together.
     match (!matches!(kind, Kind::Bevel(..))).then(|| crate::rolling::blend_running_out(body, selected, kind, feature)).flatten() {
@@ -1694,7 +1716,7 @@ fn build_runs(body: &Body, selected: &[usize]) -> Result<Vec<Run>> {
             }
         }
         let closed = v0 == v1;
-        runs.push(Run { curve: e.curve.clone(), t0, t1, v0, v1, closed, faces: faces_of(start)?, members });
+        runs.push(Run { curve: e.curve.clone(), t0, t1, v0, v1, closed, faces: faces_of(start)?, members, caps: [None; 2] });
     }
     Ok(runs)
 }
@@ -1974,6 +1996,49 @@ fn profile_past(corner: &Corner, circular: bool, r: f64, s: usize, e: Vec2, next
     Ok((Profile::new(path.close()), points))
 }
 
+/// A chamfer's section where the wall on side `s` ends at `e`, short of where the bevel from `t1` to `t2` would meet it, and gives
+/// way: the bevel as if the wall went on, as far as the face beyond the wall, carried on along `next` from `e`.
+/// With `behind`, what's added also takes in that much of the material behind the wall, which changes nothing it's joined to: where
+/// the side of the face it stands on runs tangent into the wall, it would end in a knife's edge there otherwise.
+fn bevel_past(corner: &Corner, t1: Vec2, t2: Vec2, s: usize, e: Vec2, next: Vec2, behind: f64) -> Result<(Profile, Vec<Vec2>)> {
+    let p = corner.p;
+    let [a, b] = corner.sides;
+    let along = t2 - t1;
+    let cross = next.cross(along);
+    let x = (cross.abs() > 1e-9 * along.norm() * next.norm())
+        .then(|| e + next * ((t1 - e).cross(along) / cross))
+        .filter(|x| x.dist(e) > MIN_FEATURE && (*x - t1).dot(along) > MIN_FEATURE * along.norm() && (t2 - *x).dot(along) > MIN_FEATURE * along.norm())
+        .ok_or_else(|| Error::InvalidInput("the chamfer is wider than a face beside this edge, and the next face, carried on, doesn't meet it".into()))?;
+    let run = |path: PathBuilder, side: &Side, from: Vec2, to: Vec2| match side.trace {
+        Trace::Line => path.line_to(to),
+        Trace::Arc { centre, .. } => path.arc_to(to, centre, (from - centre).cross(to - centre) > 0.0),
+    };
+    let points = if s == 1 { vec![p, t1, e, x] } else { vec![p, e, t2, x] };
+    if behind > 0.0 {
+        let (back, stands) = (corner.sides[s].normal * -behind, if s == 1 { &a } else { &b });
+        let t = if s == 1 { t1 } else { t2 };
+        // Without a corner where it goes straight on, so that the wall's edges aren't on the added piece as well.
+        let straight = |u: Vec2, v: Vec2| u.normalized().cross(v.normalized()).abs() < 1e-12;
+        let from_behind = matches!(stands.trace, Trace::Line) && straight(back, t - p);
+        let mut path = run(PathBuilder::new(if from_behind { p + back } else { p }), stands, p, t).line_to(x);
+        if !straight(back, e - x) {
+            path = path.line_to(e);
+        }
+        path = path.line_to(e + back).line_to(p + back);
+        if !from_behind {
+            path = path.line_to(p);
+        }
+        return Ok((Profile::new(path.close()), points));
+    }
+    let path = PathBuilder::new(p);
+    let (path, last) = if s == 1 {
+        (run(path, &a, p, t1).line_to(x).line_to(e), e)
+    } else {
+        (run(path, &a, p, e).line_to(x).line_to(t2), t2)
+    };
+    Ok((Profile::new(run(path, &b, last, p).close()), points))
+}
+
 /// The planes past the edges where a face beside a run ends within `limit` of it, each with a point on the side of the face. The
 /// ball's contacts that are on the face, `standing`, have to be there too, all of them: past a slot, say, the round goes on.
 #[allow(clippy::too_many_arguments)]
@@ -2035,6 +2100,71 @@ fn next_face_trace(body: &Body, run: &Run, section: &Section, wall: &[usize], e:
         }
     }
     found.ok_or_else(|| Error::Internal("a wall's far edge with no stations".into()))
+}
+
+/// The face past a wall's far edge `e`, where a flat or straight wall runs on into it smoothly and it's round in the section all
+/// along the run, as the wall's side for the ball to stand on, and the faces it's made of: a tip's round past the flat sides
+/// of an ear. Nobody sees an edge there, so the ball rolls on over it.
+#[allow(clippy::too_many_arguments)]
+fn smooth_next(body: &Body, run: &Run, section: &Section, wall_side: &Side, wall: &[usize], e: Vec2, stations: &[f64], size: f64) -> Option<(Side, Vec<usize>)> {
+    if !matches!(wall_side.trace, Trace::Line) {
+        return None;
+    }
+    let mut found: Option<(Trace, Vec<usize>)> = None;
+    for st in stations {
+        let at = section.lift(e, *st);
+        let (f, face) = body.faces.iter().enumerate().find(|(f, face)| {
+            !wall.contains(f) && !run.faces.contains(f) && face.loops.iter().flatten().any(|c| {
+                let edge = &body.edges[c.edge];
+                edge.curve.could_be_within(at, edge.t0, edge.t1, 1e-7) && edge.curve.closest(at, edge.t0, edge.t1).1 < 1e-7
+                    && wall.iter().any(|w| body.faces[*w].loops.iter().flatten().any(|x| x.edge == c.edge))
+            })
+        })?;
+        let trace @ Trace::Arc { centre, radius } = trace_of(&face.surface, section, size).ok()? else { return None };
+        if face.outward_normal(at).cross(body.faces[wall_side.face].outward_normal(at)).norm() > 1e-6 || face.outward_normal(at).dot(body.faces[wall_side.face].outward_normal(at)) < 0.0 {
+            return None;
+        }
+        match &mut found {
+            None => found = Some((trace, vec![f])),
+            Some((Trace::Arc { centre: c, radius: r }, faces)) if c.dist(centre) < TOL && (*r - radius).abs() < TOL => {
+                if !faces.contains(&f) {
+                    faces.push(f);
+                }
+            }
+            _ => return None,
+        }
+    }
+    found.map(|(trace, faces)| (Side { trace, ..*wall_side }, faces))
+}
+
+/// A fillet's section where the ball rolls on over a smooth edge at `e` on side `s` and touches the round face past it, `next`.
+fn profile_onto(corner: &Corner, circular: bool, r: f64, s: usize, e: Vec2, next: &Side) -> Result<(Profile, Vec<Vec2>)> {
+    let p = corner.p;
+    let mut sides = corner.sides;
+    sides[s] = *next;
+    let (c, t1, t2) = fillet_circle(p, &sides[0], &sides[1], r, corner.convex)?;
+    if circular && c.x < -TOL {
+        return Err(Error::InvalidInput(format!("a fillet of radius {r} that rolls on over a smooth edge crosses this edge's axis")));
+    }
+    let Trace::Arc { centre, .. } = next.trace else { return Err(Error::Internal("a round face without a round section".into())) };
+    let touch = if s == 1 { t2 } else { t1 };
+    if (touch - e).dot(next.into) <= MIN_FEATURE {
+        return Err(Error::InvalidInput(format!("a fillet of radius {r} touches neither the wall beside this edge nor the round face past it")));
+    }
+    let along = |path: PathBuilder, side: &Side, from: Vec2, to: Vec2| match side.trace {
+        Trace::Line => path.line_to(to),
+        Trace::Arc { centre, .. } => path.arc_to(to, centre, (from - centre).cross(to - centre) > 0.0),
+    };
+    let round = |path: PathBuilder, from: Vec2, to: Vec2| path.arc_to(to, centre, (from - centre).cross(to - centre) > 0.0);
+    let turn = (t1 - c).cross(t2 - c) > 0.0;
+    let path = PathBuilder::new(p);
+    let path = if s == 1 {
+        round(along(path, &corner.sides[0], p, t1).arc_to(t2, c, turn), t2, e).line_to(p)
+    } else {
+        along(round(path.line_to(e), e, t1).arc_to(t2, c, turn), &corner.sides[1], t2, p)
+    };
+    let mid = c + (((t1 - c) + (t2 - c)).normalized()) * r;
+    Ok((Profile::new(path.close()), vec![p, t1, t2, mid, e]))
 }
 
 /// The section of a circular blend whose radius exceeds the rim's. The rolling ball's
@@ -2447,8 +2577,9 @@ fn end_condition(
                 // as where a web runs tangent into a boss, it never crosses.
                 let sense = if v == run.v1 { 1.0 } else { -1.0 };
                 let other = other_crossing(&section.frame, radius, &plane, station, sense);
-                if other.is_none() && carries_on {
-                    // Going on round past where it only touches the wall would cut into what's behind it.
+                if other.is_none() && (carries_on || !convex) {
+                    // Going on round past where it only touches the wall would cut into what's behind it, or fill in beside it,
+                    // on the same side of the wall as before.
                     return Ok(End::Flush);
                 }
                 let back = other.unwrap_or(TAU).min(run.t1 - run.t0) / 2.0;
@@ -2561,7 +2692,51 @@ fn sweep(profile: &Profile, run: &Run, section: &Section, ends: [End; 2], featur
             }
         }
     }
+    if !section.circular {
+        for (cap, _) in run.caps.iter().zip(&ends).filter(|(_, end)| matches!(end, End::Flush)) {
+            if let Some(plane) = cap {
+                end_in(&mut tool, plane, section.frame.z)?;
+            }
+        }
+    }
     Ok(tool)
+}
+
+/// Sets the end of a tool swept along `dir` that is nearest a plane into that plane, which is square to `dir` but for less than
+/// 1e-6. Its corners go along `dir` onto it. Its round edges stay round: they'd be ellipses longer than wide by less than a
+/// trillionth.
+fn end_in(tool: &mut Body, plane: &Frame, dir: Vec3) -> Result<()> {
+    let onto = |p: Vec3| p + dir * ((plane.origin - p).dot(plane.z) / dir.dot(plane.z));
+    let end = tool.faces.iter().position(|f| match &f.surface {
+        Surface::Plane(frame) => frame.z.cross(dir).norm() < 1e-9 && (frame.origin - plane.origin).dot(dir).abs() < 1e-5,
+        _ => false,
+    });
+    let Some(end) = end else { return Err(Error::Internal("a blend's tool without a flat end".into())) };
+    let rim: Vec<usize> = tool.faces[end].loops.iter().flatten().map(|c| c.edge).collect();
+    let corners: Vec<usize> = rim.iter().flat_map(|e| [tool.edges[*e].v0, tool.edges[*e].v1]).collect();
+    if let Surface::Plane(frame) = &mut tool.faces[end].surface {
+        *frame = Frame::new(onto(frame.origin), if frame.z.dot(plane.z) > 0.0 { plane.z } else { -plane.z }, frame.x);
+    }
+    for v in &corners {
+        tool.vertices[*v] = onto(tool.vertices[*v]);
+    }
+    for (i, edge) in tool.edges.iter_mut().enumerate() {
+        if !corners.contains(&edge.v0) && !corners.contains(&edge.v1) {
+            continue;
+        }
+        match &mut edge.curve {
+            Curve::Line { origin, dir: along } => {
+                let (a, b) = (tool.vertices[edge.v0], tool.vertices[edge.v1]);
+                (*origin, *along) = (a, (b - a).normalized());
+                (edge.t0, edge.t1) = (0.0, a.dist(b));
+            }
+            Curve::Circle { frame, .. } if rim.contains(&i) => {
+                *frame = Frame::new(onto(frame.origin), if frame.z.dot(plane.z) > 0.0 { plane.z } else { -plane.z }, frame.x);
+            }
+            _ => return Err(Error::Unsupported("a tool of this section can't end in a plane given to it".into())),
+        }
+    }
+    Ok(())
 }
 
 /// The part of space at angles `from` to `to` about `frame.z`, out to `radius` and `height` either side of `frame.origin`.
@@ -2649,6 +2824,31 @@ fn blend_told(body: &Body, runs: Vec<Run>, kind: Kind, firsts: &Firsts, feature:
     })
 }
 
+/// The same runs with each straight one that carries on into an arc told to end in the plane the arc's tool ends in. Both
+/// stop square, which is the same plane if the line touches the arc's circle exactly. If it's a little off, as where the arc's
+/// center was rounded, the two ends are too close to tell apart and not the same, and one can't be cut after the other. None
+/// if there's no such place.
+fn ending_on_arcs(runs: &[Run]) -> Option<Vec<Run>> {
+    let mut out = runs.to_vec();
+    let mut any = false;
+    for run in out.iter_mut().filter(|r| !r.closed) {
+        let Curve::Line { dir, .. } = run.curve else { continue };
+        for (end, v) in [run.v0, run.v1].into_iter().enumerate() {
+            let arc = runs.iter().filter(|r| !r.closed && v != NO_VERTEX && (r.v0 == v || r.v1 == v)).find_map(|r| match &r.curve {
+                Curve::Circle { frame, .. } => Some((*frame, r.curve.eval(if r.v0 == v { r.t0 } else { r.t1 }), r.curve.derivative(if r.v0 == v { r.t0 } else { r.t1 }).normalized())),
+                _ => None,
+            });
+            let Some((frame, at, along)) = arc else { continue };
+            let off = along.cross(dir).norm();
+            if off > 1e-12 && off < 1e-6 {
+                run.caps[end] = Some(Frame::new(at, along, frame.z));
+                any = true;
+            }
+        }
+    }
+    any.then_some(out)
+}
+
 /// `working` is a point on the edge being worked on, or the corner, while it's one of them alone, for a refusal to say
 /// where it is. `kept` is set where a blend that takes material off is kept to what's over a face it runs off.
 fn blend_runs(body: &Body, runs: Vec<Run>, kind: Kind, firsts: &Firsts, feature: u32, square_on_curves: bool, gives_way: bool, standing: Option<&Standing>, kept: &Cell<bool>, working: &Cell<Option<Vec3>>) -> Result<Body> {
@@ -2707,11 +2907,29 @@ fn blend_runs(body: &Body, runs: Vec<Run>, kind: Kind, firsts: &Firsts, feature:
             let s = usize::from(far[1].is_some());
             return Err(Error::InvalidInput(format!("a chamfer goes {} along a {} beside this edge that isn't that wide. With two distances both are kept, so it doesn't fit", corner.sides[s].cut, body.faces[corner.sides[s].face].surface.name())));
         }
-        if let (true, true, Kind::Fillet(r)) = (through_edge, gives_way, kind) {
+        if let (true, true, Kind::Fillet(_) | Kind::Chamfer(_)) = (through_edge, gives_way, kind) {
             let s = usize::from(far[1].is_some());
             let e = far[s].unwrap_or(corner.p);
-            let next = next_face_trace(body, run, &section, &along[s], e, &stations, size)?;
-            (profile, points) = profile_past(&corner, section.circular, r, s, e, next)?;
+            let next = || next_face_trace(body, run, &section, &along[s], e, &stations, size);
+            (profile, points) = match kind {
+                Kind::Fillet(r) => match smooth_next(body, run, &section, &corner.sides[s], &along[s], e, &stations, size) {
+                    Some((side, on)) => {
+                        let (profile, points) = profile_onto(&corner, section.circular, r, s, e, &side)?;
+                        if let Some(st) = stations.iter().find(|st| !on.iter().any(|f| index.locate_on_face(*f, section.lift(points[s + 1], **st), 2.0 * TOL) != FaceLoc::Outside)) {
+                            return Err(Error::Unsupported("a ball that rolls on over a smooth edge runs off the face past it as well".into()).at(section.lift(points[s + 1], *st)));
+                        }
+                        (profile, points)
+                    }
+                    None => profile_past(&corner, section.circular, r, s, e, next()?)?,
+                },
+                _ => {
+                    let back = corner.sides[s].normal * -1.0;
+                    let within = |d: f64| stations.iter().all(|st| [0.1, 0.5, 0.9].iter().all(|k| index.locate_in_body(section.lift(corner.p + (e - corner.p) * *k + back * d, *st)) == BodyLoc::Inside));
+                    let straight = matches!(corner.sides[s].trace, Trace::Line);
+                    let behind = if corner.convex || !straight { 0.0 } else { [0.5, 0.2, 0.05].iter().map(|k| k * corner.p.dist(e)).find(|d| within(*d) && within(0.5 * d) && (!section.circular || (corner.p + back * *d).x > TOL)).unwrap_or(0.0) };
+                    bevel_past(&corner, points[1], points[2], s, e, next()?, behind)?
+                }
+            };
         } else if through_edge {
             (profile, points) = profile_of(&corner, kind, section.circular, far)?;
         }
@@ -3200,6 +3418,35 @@ mod tests {
 
     /// Where a tool kept to what's over an ear's underside leaves no step, the body is the exact way's own to the last bit. Going
     /// past the wall gives the same shape with its faces in another order, and a saved document can go by their order.
+    #[test]
+    fn a_line_a_hair_off_its_arc_ends_where_the_arc_does() {
+        // Both ends round, and one line's end turned a little round the big one, so that it isn't quite square to the radius
+        // there. The two tools' ends are the same plane but for that.
+        for (r, q, l, off) in [(4.0, 3.55, 15.7, 2.4e-8), (4.0, 3.0, 14.0, -2.4e-8), (5.0, 3.0, 17.0, 2.4e-8), (3.0, 4.5, 16.0, -2.4e-8), (3.5, 2.5, 13.0, 3e-8)] {
+            let turn = f64::acos((r - q) / l);
+            let on = |c: f64, r: f64, a: f64| v2(c + r * a.cos(), r * a.sin());
+            let path = PathBuilder::new(on(0.0, r, off - turn)).line_to(on(l, q, -turn)).arc_to(on(l, q, turn), v2(l, 0.0), true);
+            let path = path.line_to(on(0.0, r, turn)).arc_to(on(0.0, r, off - turn), v2(0.0, 0.0), true);
+            let part = crate::build::extrude(&Profile::new(path.close()), &Frame::WORLD, 5.0, 1).unwrap();
+            let rim = part.edges_where(|i, _| (part.edge_midpoint(i).z - 5.0).abs() < 1e-9);
+            // What the round takes off: along the lines, and round the ends by its area at each height.
+            let bent = |r: f64, angle: f64| (0..2000).map(|k| {
+                let z = (k as f64 + 0.5) / 2000.0;
+                let back = 1.0 - (1.0 - z * z).sqrt();
+                angle * (r * r - (r - back) * (r - back)) / 2000.0
+            }).sum::<f64>();
+            let want = 2.0 * (l * l - (r - q) * (r - q)).sqrt() * (1.0 - PI / 4.0) + bent(r, PI - turn) + bent(q, turn);
+            let with = |runs: Vec<Run>| blend_told(&part, runs, Kind::Fillet(1.0), &Firsts::default(), 9, false, false, None, &Cell::new(false));
+            let runs = build_runs(&part, &rim).unwrap();
+            let capped = ending_on_arcs(&runs).unwrap();
+            assert!(matches!(with(runs), Err(e) if e.to_string().contains("near-degenerate")), "{r} {q} {l}: no need for this here");
+            let out = with(capped).unwrap();
+            crate::validate::validate(&out).unwrap();
+            let volume = |b: &Body| crate::mass::mass_properties(b).volume;
+            assert!((volume(&part) - volume(&out) - want).abs() < 1e-4);
+        }
+    }
+
     #[test]
     fn a_kept_tool_that_leaves_no_step_gives_the_same_body() {
         let points = [(44.9, 0.0), (43.8, 15.0), (24.9, 30.0), (11.3, 45.0), (12.0, 60.0)].map(|(x, z)| v3(x, z, 0.0));

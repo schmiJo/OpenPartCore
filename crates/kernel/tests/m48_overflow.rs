@@ -167,3 +167,64 @@ fn what_it_refuses() {
     assert!(why.contains("stay as it is"), "{why}");
     assert!(told(&pocket, v3(1.0, 0.0, 20.0), 4.0, Overflow::Move).is_ok());
 }
+
+fn chamfered(b: &Body, p: Vec3, d: f64, overflow: Overflow) -> Result<Body> {
+    let out = chamfer_overflow(b, &[edge_at(b, p)], d, overflow, BlendOptions { propagate: true }, 9)?;
+    validate(&out).unwrap();
+    Ok(out)
+}
+
+/// A chamfer wider than the wall beside it is high. Giving way, it stays at 45 degrees and the face past the wall is carried on
+/// to it; kept, it goes to the wall's far edge, as without being told.
+#[test]
+fn a_chamfer_wider_than_its_wall() {
+    let h = 4.0;
+    let step = union(&block(v3(0.0, 0.0, 0.0), v3(40.0, 30.0, 10.0), 1), &block(v3(0.0, 0.0, 10.0), v3(40.0, 15.0, h), 2)).unwrap();
+    let plate = block(v3(0.0, 0.0, 0.0), v3(40.0, 30.0, h), 1);
+    for d in [4.5, 6.0, 9.0] {
+        let (moved, kept) = (40.0 * (d * h - h * h / 2.0), 40.0 * d * h / 2.0);
+        let foot = v3(20.0, 15.0, 10.0);
+        let top = v3(20.0, 30.0, h);
+        close(volume(&chamfered(&step, foot, d, Overflow::Move).unwrap()) - volume(&step), moved, 1e-8, "foot of a step");
+        close(volume(&chamfered(&step, foot, d, Overflow::Keep).unwrap()) - volume(&step), kept, 1e-8, "foot of a step, kept");
+        close(volume(&plate) - volume(&chamfered(&plate, top, d, Overflow::Move).unwrap()), moved, 1e-8, "edge of a plate");
+        close(volume(&plate) - volume(&chamfered(&plate, top, d, Overflow::Keep).unwrap()), kept, 1e-8, "edge of a plate, kept");
+    }
+    // Round a boss, by its area at each height.
+    let boss = union(&block(v3(-30.0, -30.0, 0.0), v3(60.0, 60.0, 10.0), 1), &cylinder(&at(0.0, 0.0, 10.0), 8.0, h, 2).unwrap()).unwrap();
+    for d in [4.5, 7.0] {
+        let want = integral(0.0, h, |z| PI * ((8.0 + d - z).powi(2) - 64.0));
+        close(volume(&chamfered(&boss, v3(8.0, 0.0, 10.0), d, Overflow::Move).unwrap()) - volume(&boss), want, 1e-5, "foot of a boss");
+    }
+    // Where nothing's in the way, all three are the same.
+    let small = volume(&chamfer(&step, &[edge_at(&step, v3(20.0, 15.0, 10.0))], 2.0, 9).unwrap());
+    for overflow in [Overflow::Keep, Overflow::Move] {
+        assert_eq!(volume(&chamfered(&step, v3(20.0, 15.0, 10.0), 2.0, overflow).unwrap()), small);
+    }
+}
+
+/// An ear whose flat sides run smoothly into its round tip, lower than the round at its foot. The ball rolls on and touches the
+/// tip's round.
+#[test]
+fn a_ball_rolls_on_over_a_smooth_edge() {
+    let plate = block(v3(-30.0, -10.0, -5.0), v3(60.0, 20.0, 5.0), 1);
+    let (w, t) = (6.0, 4.0);
+    for (h, r) in [(3.0, 5.0), (2.0, 6.0), (4.5, 5.0)] {
+        // Its outline in x and z, along y.
+        let up = Frame { origin: v3(0.0, t / 2.0, -1.0), x: v3(1.0, 0.0, 0.0), y: v3(0.0, 0.0, 1.0), z: v3(0.0, -1.0, 0.0) };
+        let tip = v2(0.0, h + 1.0);
+        let outline = PathBuilder::new(v2(-w, 0.0)).line_to(v2(w, 0.0)).line_to(v2(w, h + 1.0)).arc_to(v2(-w, h + 1.0), tip, true).close();
+        let part = union(&plate, &extrude(&Profile::new(outline), &up, t, 2).unwrap()).unwrap();
+        let foot = v3(w, 0.0, 0.0);
+        let moved = told(&part, foot, r, Overflow::Move).unwrap();
+        // The ball's middle is r over the plate and r outside the tip, and they touch on the line between the two middles.
+        let x = ((w + r).powi(2) - (h - r).powi(2)).sqrt();
+        let top = r + (h - r) * r / (w + r);
+        let side = |z: f64| if z < h { w } else { (w * w - (z - h) * (z - h)).sqrt() };
+        let want = t * integral(0.0, top, |z| x - (r * r - (z - r) * (z - r)).max(0.0).sqrt() - side(z));
+        close(volume(&moved) - volume(&part), want, 1e-4, "ball on a tip");
+        // Without being told it stops at that edge, which stays.
+        let plain = fillet(&part, &[edge_at(&part, foot)], r, 9).unwrap();
+        assert!(volume(&plain) < volume(&moved) - 1e-3);
+    }
+}

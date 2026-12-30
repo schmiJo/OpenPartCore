@@ -520,7 +520,7 @@ impl Op {
     /// The edge selections in this feature's own fields, for what they depend on. Those that place it are looked up for its key.
     pub(crate) fn edge_selects(&self) -> Vec<&EdgeSelect> {
         match self.plain() {
-            Op::Fillet { edges, .. } | Op::FilletWidth { edges, .. } | Op::FilletOverflow { edges, .. } | Op::FilletPart { edges, .. } | Op::Chamfer { edges, .. } | Op::Flange { edges, .. } | Op::Hem { edges, .. } | Op::Join { edges, .. } | Op::ExtendSheet { edges, .. } => vec![edges],
+            Op::Fillet { edges, .. } | Op::FilletWidth { edges, .. } | Op::FilletOverflow { edges, .. } | Op::FilletPart { edges, .. } | Op::Chamfer { edges, .. } | Op::ChamferOverflow { edges, .. } | Op::Flange { edges, .. } | Op::Hem { edges, .. } | Op::Join { edges, .. } | Op::ExtendSheet { edges, .. } => vec![edges],
             Op::Sweep { path, .. } => match path.parts().0 {
                 SweepPath::Edges(edges) => vec![edges],
                 _ => Vec::new(),

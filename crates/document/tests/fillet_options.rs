@@ -210,6 +210,32 @@ fn an_edge_it_runs_into() {
     assert!(with(r#","overflow":"keep","rho":0.5"#).err().unwrap().to_string().contains("together"));
 }
 
+#[test]
+fn an_edge_a_chamfer_runs_into() {
+    let with = |more: &str| {
+        let text = format!(
+            r#"{{"format":"coreshape-document","version":1,"parameters":[{{"name":"d","value":"6"}}],"next_id":4,"features":[
+            {{"id":1,"name":"Plate","type":"solid","shape":"box","dx":40,"dy":30,"dz":4,"mode":"new_body"}},
+            {{"id":3,"name":"Chamfer","type":"chamfer","edges":{{"between":["f1:end","f1:side.0"]}},"distance":"d"{more}}}]}}"#
+        );
+        Document::from_json(&parse(&text).unwrap())
+    };
+    let volume = |more: &str| built(&mut with(more).unwrap());
+    let (plain, kept) = (volume(""), volume(r#","overflow":"keep""#));
+    assert_eq!(plain, kept);
+    near(kept, 4800.0 - 40.0 * 6.0 * 4.0 / 2.0);
+    // At 45 degrees, a triangle of 6 less the one of 2 that's under the plate.
+    near(volume(r#","overflow":"move""#), 4800.0 - 40.0 * (36.0 - 4.0) / 2.0);
+    let mut doc = with(r#","overflow":"move""#).unwrap();
+    let text = doc.to_json().to_text();
+    assert!(text.contains(r#""overflow""#));
+    assert_eq!(Document::from_json(&parse(&text).unwrap()).unwrap().to_json().to_text(), text);
+    doc.set_parameter("d", "3").unwrap();
+    near(built(&mut doc), 4800.0 - 40.0 * 9.0 / 2.0);
+    assert!(with(r#","overflow":"both""#).err().unwrap().to_string().contains("keep"));
+    assert!(with(r#","overflow":"move","distance2":3"#).err().unwrap().to_string().contains("together"));
+}
+
 /// Asked for every edge, a blend leaves out the ones where two faces are tangent all along, and makes just what it does with
 /// the others picked by hand. A smooth edge that's picked alone is still refused, and so is a part that has no others.
 #[test]
