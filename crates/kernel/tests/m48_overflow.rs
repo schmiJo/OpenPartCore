@@ -228,3 +228,41 @@ fn a_ball_rolls_on_over_a_smooth_edge() {
         assert!(volume(&plain) < volume(&moved) - 1e-3);
     }
 }
+
+/// A floor that goes over a round into a ramp, with a slot cut down to the floor. Its walls run out to nothing along the round,
+/// and there the chamfer ends on the floor. It takes off what it does with a deeper slot, where it fits all the way, above the
+/// floor. The slot's end is round, which makes its rim an ellipse, or square.
+#[test]
+fn a_chamfer_runs_out_with_its_wall() {
+    for (lean, bend, wide, d, round) in [(45.0f64, 8.0, 12.0, 1.2, true), (30.0, 10.0, 9.0, 0.8, true), (55.0, 7.0, 14.0, 1.0, true), (45.0, 8.0, 12.0, 1.2, false), (35.0, 12.0, 8.0, 0.5, true), (40.0, 6.0, 10.0, 1.5, true), (8.0, 9.0, 10.0, 1.2, true)] {
+        let (s, c) = lean.to_radians().sin_cos();
+        let (x, z) = (bend * s, bend * (1.0 - c));
+        let up = 14.0;
+        let far = x + (up - z) * c / s;
+        // Seen from the front, extruded back.
+        let front = Frame { origin: v3(0.0, 40.0, 0.0), x: v3(1.0, 0.0, 0.0), y: v3(0.0, 0.0, 1.0), z: v3(0.0, -1.0, 0.0) };
+        let outline = PathBuilder::new(v2(-20.0, -8.0)).line_to(v2(far + 12.0, -8.0)).line_to(v2(far + 12.0, up)).line_to(v2(far, up)).line_to(v2(x, z)).arc_to(v2(0.0, 0.0), v2(0.0, bend), false).line_to(v2(-20.0, 0.0)).close();
+        let ramp = extrude(&Profile::new(outline), &front, 40.0, 1).unwrap();
+        let slot = |floor: f64| {
+            let (a, b, end) = (20.0 - wide / 2.0, 20.0 + wide / 2.0, x + 1.5);
+            let path = PathBuilder::new(v2(-30.0, a)).line_to(v2(end, a));
+            let path = if round { path.arc_to(v2(end, b), v2(end, 20.0), true) } else { path.line_to(v2(end, b)) };
+            let hole = extrude(&Profile::new(path.line_to(v2(-30.0, b)).close()), &at(0.0, 0.0, floor), 30.0, 2).unwrap();
+            subtract(&ramp, &hole).unwrap()
+        };
+        let (part, deep) = (slot(0.0), slot(-3.0));
+        let on = v3(x + 0.75, 20.0 - wide / 2.0, z + 0.75 * s / c);
+        let all = |b: &Body| if round { vec![edge_at(b, on)] } else { vec![edge_at(b, on), edge_at(b, v3(x + 1.5, 20.0, z + 1.5 * s / c)), edge_at(b, v3(x + 0.75, 20.0 + wide / 2.0, z + 0.75 * s / c))] };
+        let whole = chamfer(&deep, &all(&deep), d, 9).unwrap();
+        let over = intersect(&subtract(&deep, &whole).unwrap(), &block(v3(-50.0, -50.0, 0.0), v3(150.0, 150.0, 60.0), 3)).unwrap();
+        let ours = chamfer(&part, &all(&part), d, 9);
+        if lean < 10.0 {
+            // The wall is still lower than the chamfer where the slot's side turns into its round end.
+            assert!(ours.unwrap_err().to_string().contains("doesn't fit"));
+            continue;
+        }
+        let out = ours.unwrap();
+        validate(&out).unwrap();
+        close(volume(&part) - volume(&out), volume(&over), 1e-5, &format!("{lean} {bend} {wide} {d} {round}"));
+    }
+}

@@ -907,10 +907,109 @@ fn exact_then_fitted(body: &Body, selected: &[usize], asked: &[usize], kind: Kin
     if let Ok(done) = crate::rolling::blend_round_slight_corners(body, asked, kind, firsts, feature) {
         return Ok(done);
     }
+    if let Some(done) = running_out_with_a_wall(body, selected, kind, feature) {
+        return Ok(done);
+    }
     if in_line {
         return blend(body, selected, kind, firsts, feature, true).map_err(|_| why);
     }
     joined_behind_a_wall(body, selected, kind, firsts, feature).ok_or(why)
+}
+
+/// Chamfers a chain where the wall beside some of its edges gets lower than the chamfer part of the way along, down to nothing
+/// maybe, as round a slot in a floor that rises to a ramp, with other edges in it that only the fitted route takes. That has no
+/// way to end a chamfer on the floor below a wall. So those edges are done on their own, each kept to what's behind its wall,
+/// and what the others lose is worked out on a copy with a block taken away where they join, for them to end at.
+fn running_out_with_a_wall(body: &Body, selected: &[usize], kind: Kind, feature: u32) -> Option<Body> {
+    let Kind::Chamfer(d) = kind else { return None };
+    let (mut low, mut rest) = (Vec::new(), Vec::new());
+    for &e in selected {
+        match runs_off_a_wall(body, e, d) {
+            [true, false] => low.push(e),
+            // Done on its own it would leave what's past the smooth edge.
+            [true, true] => return None,
+            _ => rest.push(e),
+        }
+    }
+    if low.is_empty() || rest.is_empty() {
+        return None;
+    }
+    let alone = BlendOptions { propagate: false };
+    let first = chamfer_with(body, &low, d, alone, feature).ok()?;
+    let mut copy = body.clone();
+    for &e in &low {
+        let edge = &body.edges[e];
+        for (v, t, way) in [(edge.v0, edge.t0, 1.0), (edge.v1, edge.t1, -1.0)] {
+            if !rest.iter().any(|&o| body.edges[o].v0 == v || body.edges[o].v1 == v) {
+                continue;
+            }
+            // Towards the low edge, from where they join.
+            let (at, on) = (body.vertices[v], edge.curve.derivative(t).normalized() * way);
+            let near = rest.iter().flat_map(|&o| { let o = &body.edges[o]; (0..=256).map(move |k| o.curve.eval(o.t0 + (o.t1 - o.t0) * k as f64 / 256.0)) }).filter(|p| p.dist(at) < 4.0 * d);
+            if near.into_iter().any(|p| (p - at).dot(on) > TOL) {
+                return None;
+            }
+            let f = Frame::new(at, on, on.any_perpendicular());
+            let wide = 1.4 * d;
+            let block = box_solid(&Frame { origin: at - (f.x + f.y) * wide, ..f }, 2.0 * wide, 2.0 * wide, wide, feature).ok()?;
+            copy = boolean_with(&copy, &block, BoolOp::Subtract, Checks::Interim).ok()?;
+        }
+    }
+    let there = |part: &Body, e: usize| {
+        let (old, mid) = (&body.edges[e], body.edges[e].eval_mid());
+        let ends = [body.vertices[old.v0], body.vertices[old.v1]];
+        part.edges.iter().position(|n| {
+            let now = [part.vertices[n.v0], part.vertices[n.v1]];
+            n.curve.closest(mid, n.t0, n.t1).1 < TOL && (0..2).all(|i| now.iter().any(|p| p.dist(ends[i]) < 10.0 * TOL))
+        })
+    };
+    let picked: Vec<usize> = rest.iter().map(|&e| there(&copy, e)).collect::<Option<_>>()?;
+    let done = chamfer_with(&copy, &picked, d, alone, feature).ok()?;
+    let gone = crate::boolean::subtract(&copy, &done).ok()?;
+    let out = crate::boolean::subtract(&first, &gone).ok()?;
+    // Each took off something of its own, and nothing was missed.
+    crate::mass::volumes_agree(&[&out, &gone], &[&first], body).then_some(out)
+}
+
+/// Whether a straight or round edge's chamfer comes down past the far edge of a face beside it along part of the way, and not
+/// all of it: over an edge that's sharp, and over a smooth one, as where a slot's side turns into its round end.
+fn runs_off_a_wall(body: &Body, e: usize, d: f64) -> [bool; 2] {
+    let size = body.aabb().diagonal();
+    let index = Index::new(body);
+    let uses = body.edge_uses();
+    let ask = || -> Result<[bool; 2]> {
+        let [run] = &build_runs(body, &[e])?[..] else { return Ok([false; 2]) };
+        let section = section_of(run, size)?;
+        let mut corner = corner_of(body, run, &section, size)?;
+        corner.sides.iter_mut().for_each(|side| side.cut = d);
+        let (_, points) = profile_of(&corner, Kind::Chamfer(d), section.circular, [None, None])?;
+        let stations = stations_of(run, &section);
+        let mut over = [false; 2];
+        for s in (0..2).filter(|_| corner.convex) {
+            let along = faces_along(body, run, &corner.sides[s], size);
+            let on = |st: &f64| along.iter().any(|f| index.locate_on_face(*f, section.lift(points[s + 1], *st), 2.0 * TOL) != FaceLoc::Outside);
+            let past = |st: &f64| {
+                let to = |k: f64| section.lift(corner.p + (points[s + 1] - corner.p) * k, *st);
+                let still = |k: f64| along.iter().any(|f| index.locate_on_face(*f, to(k), 2.0 * TOL) != FaceLoc::Outside);
+                let (mut a, mut b) = (0.0, 1.0);
+                for _ in 0..40 {
+                    let k = (a + b) / 2.0;
+                    if still(k) { a = k } else { b = k }
+                }
+                // Next to a corner it can be more than one edge, and one that's sharp will do.
+                let there = to(a);
+                body.edges.iter().enumerate().filter(|(i, x)| *i != e && along.iter().any(|f| body.faces[*f].loops.iter().flatten().any(|c| c.edge == *i)) && x.curve.closest(there, x.t0, x.t1).1 < 1e-5).any(|(i, _)| {
+                    let n: Vec<Vec3> = uses[i].iter().map(|u| body.faces[u.0].outward_normal(there)).collect();
+                    n.len() != 2 || n[0].cross(n[1]).norm() > 1e-6 || n[0].dot(n[1]) < 0.0
+                })
+            };
+            if stations.iter().any(on) {
+                stations.iter().filter(|st| !on(st)).for_each(|st| over[usize::from(!past(st))] = true);
+            }
+        }
+        Ok(over)
+    };
+    ask().unwrap_or([false; 2])
 }
 
 /// Blends a chain of edges that sticks out of a flat wall and goes back into it, where its two ends, carried on, run smoothly
