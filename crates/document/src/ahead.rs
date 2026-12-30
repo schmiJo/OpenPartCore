@@ -120,10 +120,10 @@ fn is_import(op: &Op) -> bool {
     matches!(op.plain(), Op::ImportStep { .. } | Op::ImportStepParts { .. })
 }
 
-/// Whether a feature makes bodies of its own, going by nothing about those there are.
+/// Whether a feature makes bodies of its own, going by nothing about those there are. Copies of parts go by those parts.
 #[cfg(not(target_arch = "wasm32"))]
 fn makes_only_new(op: &Op) -> bool {
-    matches!(op.mode(), Some(Mode::NewBody | Mode::Surface)) && !looks_around(op) && !matches!(op.plain(), Op::Thicken { .. })
+    matches!(op.mode(), Some(Mode::NewBody | Mode::Surface)) && !looks_around(op) && !matches!(op.plain(), Op::Thicken { .. } | Op::Pattern { .. } | Op::Mirror { .. })
 }
 
 /// Whether what a feature comes to goes by nothing but what its key is made from, so that it can be built before others are

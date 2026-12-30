@@ -1281,6 +1281,10 @@ pub enum Op {
     /// list in `op` is empty. In a file it's the plain feature with `{"faces": F}` where the list goes. See
     /// `Op::asking_faces`, which makes one.
     WithFaces { op: Box<Op>, faces: Box<Ask<FaceQuery>> },
+    /// A `Pattern` or `Mirror` of whole parts with every copy a part of its own, whatever it touches or overlaps. In a file
+    /// it's the plain feature with `"mode": "new_body"`. The parts it adds go copy by copy: with two parts copied, the first
+    /// two are the first copy of each, so more copies leave the names of those before them.
+    CopiesApart { op: Box<Op> },
     /// Holes at points of a sketch or a plane, cut from the parts it acts on: see `HoleSpec` for what each is like, and
     /// `HoleEnd` for how deep. Each goes in against the sketch's normal, or along it with `opposite`, and starts where
     /// its axis first meets the parts, or at the sketch's plane with `from_sketch`. Its faces are named for its hole:
@@ -1623,7 +1627,7 @@ impl Op {
     /// The feature itself, without the choices a sheet metal one may have beside it, or the query in place of its faces.
     pub fn plain(&self) -> &Op {
         match self {
-            Op::SheetWith { op, .. } | Op::WithFaces { op, .. } => op.plain(),
+            Op::SheetWith { op, .. } | Op::WithFaces { op, .. } | Op::CopiesApart { op } => op.plain(),
             other => other,
         }
     }
@@ -1638,7 +1642,7 @@ impl Op {
 
     pub fn kind(&self) -> &'static str {
         match self.plain() {
-            Op::SheetWith { .. } | Op::WithFaces { .. } => unreachable!("its plain feature"),
+            Op::SheetWith { .. } | Op::WithFaces { .. } | Op::CopiesApart { .. } => unreachable!("its plain feature"),
             Op::Sketch { .. } => "sketch",
             Op::ConstrainedSketch { .. } => "constrained_sketch",
             Op::Extrude { .. } => "extrude",
@@ -1731,6 +1735,9 @@ impl Op {
 
     /// How this combines with a body, for the features that make a solid.
     pub fn mode(&self) -> Option<Mode> {
+        if matches!(self, Op::CopiesApart { .. }) {
+            return Some(Mode::NewBody);
+        }
         match self.plain() {
             Op::Extrude { mode, .. }
             | Op::Revolve { mode, .. }
@@ -1784,7 +1791,7 @@ impl Op {
 
     fn label(&self) -> &'static str {
         match self.plain() {
-            Op::SheetWith { .. } | Op::WithFaces { .. } => unreachable!("its plain feature"),
+            Op::SheetWith { .. } | Op::WithFaces { .. } | Op::CopiesApart { .. } => unreachable!("its plain feature"),
             Op::Sketch { .. } | Op::ConstrainedSketch { .. } => "Sketch",
             Op::Extrude { .. } => "Extrude",
             Op::Revolve { .. } => "Revolve",
@@ -2092,6 +2099,7 @@ impl Op {
                 with.exprs(&mut out);
                 return out;
             }
+            Op::CopiesApart { op } => return op.exprs(),
             Op::WithFaces { op, faces } => {
                 out.extend(op.exprs());
                 faces.query.collect_exprs(&mut out);
@@ -2472,7 +2480,7 @@ fn as_it_was(before: &Body, after: &Body, feature: u32) -> bool {
 
 /// What to say about a feature that's meant to change the parts and didn't. It isn't an error, and it's easy to miss.
 fn did_nothing(op: &Op, feature: FeatureId, held: &[Held], result: &RunResult) -> Option<String> {
-    let why = match (op, op.mode()) {
+    let why = match (op.plain(), op.mode()) {
         (Op::Pattern { .. } | Op::Mirror { .. }, _) => "its copies add only what was there already, or remove where there's nothing",
         (Op::Hole { .. }, _) | (_, Some(Mode::Remove)) => "there's nothing where it removes",
         (_, Some(Mode::Add)) => "what it adds was there already",
@@ -4694,7 +4702,7 @@ impl Document {
             feature.scope.iter().filter_map(|id| held.iter().find(|h| h.id == *id).map(|h| (h.id, h.body.clone()))).collect()
         };
         // Copies are refused with nothing there to copy, even those that go by nothing else about the bodies.
-        if matches!(feature.op, Op::Pattern { .. } | Op::Mirror { .. }) && scope.is_empty() {
+        if matches!(feature.op.plain(), Op::Pattern { .. } | Op::Mirror { .. }) && scope.is_empty() {
             own.push_str(" with nothing there");
         }
         // A sketch depends only on its own inputs. Everything else also depends on the bodies it acts on, and on its
@@ -4809,7 +4817,7 @@ impl Document {
             Ok(out)
         };
         match feature.op.plain() {
-            Op::SheetWith { .. } | Op::WithFaces { .. } => unreachable!("its plain feature"),
+            Op::SheetWith { .. } | Op::WithFaces { .. } | Op::CopiesApart { .. } => unreachable!("its plain feature"),
             Op::Sketch { plane, regions } => {
                 let list = resolve_regions(regions, env)?;
                 let open = resolve_open(regions, env)?;
@@ -5497,11 +5505,11 @@ impl Document {
             }
             Op::Pattern { of, along } => {
                 let moves: Vec<CopyMove> = pattern_moves(along, env, &look)?.into_iter().map(CopyMove::Moved).collect();
-                self.copied(scope, !feature.scope.is_empty(), of, tag, &moves, listed)
+                self.copied(scope, !feature.scope.is_empty(), of, tag, &moves, listed, matches!(feature.op, Op::CopiesApart { .. }))
             }
             Op::Mirror { of, plane } => {
                 let f = look.plane(plane)?;
-                self.copied(scope, !feature.scope.is_empty(), of, tag, &[CopyMove::Mirrored(Mirror::new(f.origin, f.z))], listed)
+                self.copied(scope, !feature.scope.is_empty(), of, tag, &[CopyMove::Mirrored(Mirror::new(f.origin, f.z))], listed, matches!(feature.op, Op::CopiesApart { .. }))
             }
             Op::ImportStep { text, mode: Mode::Surface } => sheets(coreshape::import::step::read_step_sheets(text, tag)?),
             Op::ImportStep { text, mode } => {
@@ -6246,8 +6254,12 @@ impl Document {
     /// Copies added: of listed features' solids, applied as they were, or of each body acted on if none are listed.
     /// `copies` makes the images of one solid. A copy that doesn't touch what it was copied from is a body of its own.
     /// Each feature's copies act on the bodies that one acts on, unless the feature that copies names its own (`named`).
+    /// With `apart`, every copy of a body is one of its own, whatever it touches.
     #[allow(clippy::too_many_arguments)]
-    fn copied(&self, scope: &[(BodyId, Arc<Body>)], named: bool, of: &[FeatureId], feature: u32, places: &[CopyMove], listed: &Listed) -> Result<RunResult> {
+    fn copied(&self, scope: &[(BodyId, Arc<Body>)], named: bool, of: &[FeatureId], feature: u32, places: &[CopyMove], listed: &Listed, apart: bool) -> Result<RunResult> {
+        if apart && !of.is_empty() {
+            return Err(Error::InvalidInput("\"mode\" is for copies of whole parts, with no \"of\": copies of a feature do what that feature does, so give the feature itself \"new_body\" for copies that stay apart".into()));
+        }
         // Copies of sheets come out as sheets, whatever else is there or isn't.
         let only_sheets = !of.is_empty() && of.iter().all(|id| self.cache.get(id).and_then(|c| c.tools.as_ref()).is_some_and(|(tools, _)| tools.iter().all(|b| b.sheet)));
         if scope.is_empty() && !only_sheets {
@@ -6269,6 +6281,16 @@ impl Document {
             }
         };
         let mut out = Changes::default();
+        if apart {
+            let each: Vec<Vec<Arc<Body>>> = scope.iter().map(|(_, body)| copies(body).into_iter().map(Arc::new).collect()).collect();
+            // Copy by copy, so that one more copy leaves the names of those before it.
+            out.added = (0..places.len()).flat_map(|k| each.iter().map(move |made| made[k].clone())).collect();
+            for (_, body) in scope {
+                bring(listed, Some(&listed_on(body)));
+            }
+            let tools = Some((Arc::new(out.added.clone()), Mode::NewBody));
+            return Ok(RunResult { listed: copied, ..out.done(tools) });
+        }
         if of.is_empty() {
             for (id, body) in scope {
                 out.settle(*id, boolean_many(body, &copies(body), BoolOp::Union)?, feature);
@@ -7705,12 +7727,28 @@ fn read_mode(v: &Value) -> Result<Mode> {
     }
 }
 
+/// A pattern or a mirror with its `mode`, if it has one.
+fn copies_with(v: &Value, op: Op) -> Result<Op> {
+    match v.get("mode") {
+        None => Ok(op),
+        Some(mode) if mode.as_str() == Some("new_body") => Ok(Op::CopiesApart { op: Box::new(op) }),
+        Some(_) => Err(Error::InvalidInput(format!("a {}'s \"mode\" can only be \"new_body\", for copies that stay parts of their own. Without one, a copy that touches what it's of joins it", op.kind()))),
+    }
+}
+
 /// A feature's operation as JSON, with the fields a caller supplies.
 pub fn op_value(op: &Op) -> Value {
     match op {
         Op::SheetWith { op, with } => match op_value(op) {
             Value::Obj(mut items) => {
                 items.extend(with.values().into_iter().map(|(k, v)| (k.to_string(), v)));
+                Value::Obj(items)
+            }
+            other => other,
+        },
+        Op::CopiesApart { op } => match op_value(op) {
+            Value::Obj(mut items) => {
+                items.push(("mode".to_string(), Value::str("new_body")));
                 Value::Obj(items)
             }
             other => other,
@@ -8905,7 +8943,7 @@ fn read_plain_op(v: &Value, extra: &[&str], asked: bool) -> Result<Op> {
         "pattern" => {
             let of = read_ids(v)?;
             let along = if v.get("direction").is_some() {
-                with(&["type", "of", "direction", "count", "spacing"])?;
+                with(&["type", "of", "direction", "count", "spacing", "mode"])?;
                 let direction = field(v, "direction", "a linear pattern")?;
                 PatternPath::Linear {
                     direction: if direction.as_array().is_some() { LineRef::along(read_point3(direction)?) } else { read_line_ref(direction)? },
@@ -8913,7 +8951,7 @@ fn read_plain_op(v: &Value, extra: &[&str], asked: bool) -> Result<Op> {
                     spacing: expr_field(v, "spacing", "a linear pattern")?,
                 }
             } else {
-                with(&["type", "of", "center", "axis", "count", "degrees"])?;
+                with(&["type", "of", "center", "axis", "count", "degrees", "mode"])?;
                 let axis = match v.get("axis") {
                     Some(line) if line.as_array().is_none() => {
                         if v.get("center").is_some() {
@@ -8928,10 +8966,10 @@ fn read_plain_op(v: &Value, extra: &[&str], asked: bool) -> Result<Op> {
                 };
                 PatternPath::Circular { axis, count: expr_field(v, "count", "a pattern")?, degrees: v.get("degrees").map(read_expr).transpose()?.unwrap_or(Expr::number(360.0)) }
             };
-            Ok(Op::Pattern { of, along })
+            copies_with(v, Op::Pattern { of, along })
         }
         "mirror" => {
-            with(&["type", "of", "point", "normal", "plane"])?;
+            with(&["type", "of", "point", "normal", "plane", "mode"])?;
             let plane = match v.get("plane") {
                 Some(_) if v.get("point").is_some() || v.get("normal").is_some() => {
                     return Err(Error::InvalidInput("a mirror takes \"plane\", or \"point\" and \"normal\", not both".into()))
@@ -8942,7 +8980,7 @@ fn read_plain_op(v: &Value, extra: &[&str], asked: bool) -> Result<Op> {
                     normal: read_point3(field(v, "normal", "a mirror")?)?,
                 },
             };
-            Ok(Op::Mirror { of: read_ids(v)?, plane })
+            copies_with(v, Op::Mirror { of: read_ids(v)?, plane })
         }
         "helix" => {
             with(&["type", "sketch", "point", "axis", "pitch", "turns", "left_handed", "mode", "regions"])?;

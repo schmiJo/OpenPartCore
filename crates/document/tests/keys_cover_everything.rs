@@ -44,3 +44,21 @@ fn copies_of_new_bodies_notice_when_theres_nothing_left() {
     doc.set_scope(gone, vec![BodyId { feature: e, index: 0 }]).unwrap();
     same_as_from_nothing(&mut doc);
 }
+
+#[test]
+fn copies_kept_apart_notice_what_they_are_copies_of() {
+    let mut doc = Document::new();
+    let first = doc.with(block(0.0, Mode::NewBody));
+    let plane = PlaneRef::through(point3(10.0, 0.0, 0.0), point3(1.0, 0.0, 0.0));
+    doc.with(Op::CopiesApart { op: Box::new(Op::Mirror { of: vec![], plane }) });
+    same_as_from_nothing(&mut doc);
+    // Another part before it is copied too, and with that gone again it isn't.
+    let second = doc.insert(block(50.0, Mode::NewBody), None, 1).unwrap();
+    same_as_from_nothing(&mut doc);
+    assert_eq!(doc.rebuild(None).bodies.len(), 4);
+    doc.delete(second).unwrap();
+    same_as_from_nothing(&mut doc);
+    assert_eq!(doc.rebuild(None).bodies.len(), 2);
+    doc.suppress(first, true).unwrap();
+    same_as_from_nothing(&mut doc);
+}

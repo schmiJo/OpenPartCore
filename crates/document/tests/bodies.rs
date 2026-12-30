@@ -982,3 +982,100 @@ fn removing_with_no_body_at_all_is_still_refused() {
     doc.with(Op::solid(Primitive::Cylinder { radius: 1.0.into(), height: 2.0.into() }, Placement::xy(0.0), Mode::Remove));
     assert_eq!(doc.rebuild(None).failed, Some(0));
 }
+
+fn copies_apart(of: &str, mode: &str, more: &str) -> Document {
+    let text = format!(
+        r#"{{"format": "coreshape-document", "version": 1, "units": "mm", "next_id": 20, "parameters": [{{"name": "n", "value": 3}}, {{"name": "gap", "value": 5}}, {{"name": "high", "value": 5}}],
+        "features": [
+        {{"id": 1, "name": "A", "type": "solid", "shape": "box", "dx": 5, "dy": 5, "dz": "high", "mode": "new_body"}},
+        {{"id": 2, "name": "B", "type": "solid", "shape": "box", "dx": 5, "dy": 4, "dz": 3, "at": {{"origin": [0, 5, 0]}}, "mode": "new_body"}},
+        {{"id": 3, "name": "Row", "type": "pattern", "of": {of}, "direction": [1, 0, 0], "count": "n", "spacing": "gap"{mode}}}{more}]}}"#
+    );
+    Document::from_json(&json::parse(&text).unwrap()).unwrap()
+}
+
+/// Each part's name, volume and middle.
+fn listed(o: &Outcome) -> Vec<(String, f64, [f64; 3])> {
+    let round = |x: f64| (x * 1e6).round() / 1e6;
+    o.bodies
+        .iter()
+        .map(|b| {
+            validate(&b.body).unwrap();
+            let c = b.body.aabb().center();
+            (b.id.text(), round(vol(&b.body)), [c.x, c.y, c.z].map(round))
+        })
+        .collect()
+}
+
+#[test]
+fn copies_kept_apart_stay_parts_of_their_own_though_they_touch() {
+    let apart = r#", "mode": "new_body""#;
+    // Without it, each row is one part, and so it stays.
+    let o = ok(&mut copies_apart("[]", "", ""));
+    assert_eq!(listed(&o), vec![("f1".into(), 375.0, [7.5, 2.5, 2.5]), ("f2".into(), 180.0, [7.5, 7.0, 1.5])]);
+
+    let mut doc = copies_apart("[]", apart, "");
+    let part = |id: &str, volume: f64, x: f64, y: f64, z: f64| (id.to_string(), volume, [x, y, z]);
+    let three = vec![
+        part("f1", 125.0, 2.5, 2.5, 2.5),
+        part("f2", 60.0, 2.5, 7.0, 1.5),
+        part("f3", 125.0, 7.5, 2.5, 2.5),
+        part("f3.1", 60.0, 7.5, 7.0, 1.5),
+        part("f3.2", 125.0, 12.5, 2.5, 2.5),
+        part("f3.3", 60.0, 12.5, 7.0, 1.5),
+    ];
+    assert_eq!(listed(&ok(&mut doc)), three);
+    // One more leaves the names of those there were.
+    doc.set_parameter("n", 4.0).unwrap();
+    let four = listed(&ok(&mut doc));
+    assert_eq!(four[..6], three[..]);
+    assert_eq!(four[6..], [part("f3.4", 125.0, 17.5, 2.5, 2.5), part("f3.5", 60.0, 17.5, 7.0, 1.5)]);
+    // Overlapping, they're as whole, and they follow what they're copies of.
+    doc.set_parameter("gap", 3.0).unwrap();
+    doc.set_parameter("high", 10.0).unwrap();
+    let moved = listed(&ok(&mut doc));
+    assert_eq!(moved.len(), 8);
+    assert_eq!(moved[6], part("f3.4", 250.0, 11.5, 2.5, 5.0));
+    // It's saved, and comes back the same.
+    let text = doc.save_text();
+    let mut again = Document::from_json(&json::parse(&text).unwrap()).unwrap();
+    assert_eq!(again.save_text(), text);
+    assert_eq!(listed(&ok(&mut again)), moved);
+}
+
+#[test]
+fn a_mirrored_part_kept_apart_can_be_worked_on_alone_and_copied() {
+    let more = r#",
+        {"id": 4, "name": "Other side", "type": "mirror", "of": [], "bodies": ["f1"], "plane": {"point": [5, 0, 0], "normal": [1, 0, 0]}, "mode": "new_body"},
+        {"id": 5, "name": "Bore", "type": "solid", "shape": "box", "dx": 1, "dy": 1, "dz": 50, "at": {"origin": [7, 2, -5]}, "bodies": ["f4"], "mode": "remove"},
+        {"id": 6, "name": "Up", "type": "pattern", "of": [4], "direction": [0, 0, 1], "count": 3, "spacing": 5}"#;
+    let mut doc = copies_apart("[]", "", more);
+    doc.delete(FeatureId(3)).unwrap();
+    let want = |n: f64| {
+        vec![
+            ("f1".to_string(), 125.0, [2.5, 2.5, 2.5]),
+            ("f2".into(), 60.0, [2.5, 7.0, 1.5]),
+            ("f4".into(), 120.0, [7.5, 2.5, 2.5]),
+            // Copies of the mirror are of what it made, before the bore, and are parts of their own as it is.
+            ("f6".into(), 125.0, [7.5, 2.5, 2.5 + n]),
+            ("f6.1".into(), 125.0, [7.5, 2.5, 2.5 + 2.0 * n]),
+        ]
+    };
+    assert_eq!(listed(&ok(&mut doc)), want(5.0));
+}
+
+#[test]
+fn only_copies_of_whole_parts_can_be_kept_apart() {
+    let mut doc = copies_apart("[1]", r#", "mode": "new_body""#, "");
+    let o = doc.rebuild(None);
+    assert_eq!(o.failed, Some(2));
+    assert!(format!("{:?}", o.steps[2].state).contains("copies of whole parts"), "{:?}", o.steps[2].state);
+    // It says so, and the document can still be saved and opened.
+    let text = doc.save_text();
+    Document::from_json(&json::parse(&text).unwrap()).unwrap();
+    for (kind, rest) in [("pattern", r#""direction": [1, 0, 0], "count": 2, "spacing": 5"#), ("mirror", r#""normal": [1, 0, 0]"#)] {
+        let v = json::parse(&format!(r#"{{"type": "{kind}", "of": [], {rest}, "mode": "remove"}}"#)).unwrap();
+        let e = read_op(&v, &[]).unwrap_err().to_string();
+        assert!(e.contains("new_body"), "{e}");
+    }
+}
