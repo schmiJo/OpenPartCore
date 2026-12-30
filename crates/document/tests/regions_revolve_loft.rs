@@ -224,7 +224,7 @@ fn json_takes_regions_on_revolve_and_loft() {
     let op = read(r#"{"type": "loft", "sections": [2, {"sketch": 3, "region": "r00000000abcd"}]}"#).unwrap();
     let Op::Loft { sections, .. } = &op else { panic!() };
     assert_eq!(sections[0], LoftSection::from(FeatureId(2)));
-    assert_eq!(sections[1].sketch, FeatureId(3));
+    assert_eq!(sections[1].sketch, Some(FeatureId(3)));
     assert!(sections[1].region.is_some());
     assert_eq!(read(&op_value(&op).to_text()).unwrap(), op);
     assert!(read(r#"{"type": "loft", "sections": [2, {"sketch": 3}]}"#).is_err());

@@ -751,6 +751,14 @@ a circle has no twist, whichever way either was drawn. To another smooth outline
 and its own joints go straight out to the sides of the outline with corners, so a rectangle to a rounded rectangle has twelve
 sides. A smooth outline with exactly as many joints as the other has corners is matched to it one to one.
 
+**A section can be a part's flat face,** with its holes, by name or [key](#face-keys), in place of a sketch or beside others:
+`{"face": "f2:end"}`, with a `start` if need be. The loft follows the face wherever it goes. If it's the first section, the
+sides are `wall.0`, told apart by what was across each edge, as an extruded face's are. Not for a thin loft.
+
+```json
+{ "id": 16, "type": "loft", "sections": [{"face": "f2:end"}, {"face": "f4:start"}], "mode": "add" }
+```
+
 To turn a loft from there, give a section a `start`: a point on its outer outline, written as `from` and `to` are.
 
 ```json

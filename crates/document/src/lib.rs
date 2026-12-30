@@ -1407,14 +1407,15 @@ pub enum LoftEndSpec {
 }
 
 /// One section of a loft: a sketch, which has to hold one outline, or one region of a constrained sketch, so that a sketch
-/// with several outlines can feed it.
+/// with several outlines can feed it. Or a flat face of a part, with its holes, and then there's no sketch.
 ///
 /// `start` is a point on its outline that goes with the other sections' starts: an edge of the loft runs from each to the
 /// next. A section without one takes the corner, or on a smooth outline the place, that turns least from its neighbours'. With
 /// none at all, the loft matches its sections by itself.
 #[derive(Clone, PartialEq)]
 pub struct LoftSection {
-    pub sketch: FeatureId,
+    pub sketch: Option<FeatureId>,
+    pub face: Option<FaceKey>,
     pub region: Option<RegionBy>,
     /// Whether that region is one of the sketch's curves and its face's edges together: see `RegionPick`.
     pub imprint: Imprint,
@@ -1427,7 +1428,10 @@ pub struct LoftSection {
 impl std::fmt::Debug for LoftSection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut out = f.debug_struct("LoftSection");
-        out.field("sketch", &self.sketch).field("region", &self.region).field("imprint", &self.imprint);
+        if let Some(face) = &self.face {
+            return out.field("face", face).field("start", &self.start).finish();
+        }
+        out.field("sketch", &self.sketch.unwrap_or(FeatureId(0))).field("region", &self.region).field("imprint", &self.imprint);
         if !self.with.is_empty() {
             out.field("with", &others::sorted(&self.with));
         }
@@ -1443,19 +1447,40 @@ impl LoftSection {
 
     /// The region it picks, if it picks one.
     fn pick(&self) -> Option<RegionPick> {
-        self.region.map(|region| RegionPick { sketch: self.sketch, region, imprint: self.imprint, with: self.with.clone() })
+        self.region.zip(self.sketch).map(|(region, sketch)| RegionPick { sketch, region, imprint: self.imprint, with: self.with.clone() })
+    }
+
+    /// The whole sketch it goes through, if it picks no region of it.
+    fn whole_sketch(&self) -> Option<FeatureId> {
+        self.sketch.filter(|_| self.region.is_none())
+    }
+
+    /// What a refusal calls it.
+    fn text(&self) -> String {
+        match (&self.sketch, &self.face) {
+            (Some(id), _) => format!("f{}", id.0),
+            (None, Some(face)) => face.text(),
+            (None, None) => "nothing".into(),
+        }
+    }
+}
+
+/// A flat face of a part as a section.
+impl From<FaceKey> for LoftSection {
+    fn from(face: FaceKey) -> LoftSection {
+        LoftSection { sketch: None, face: Some(face), region: None, imprint: Imprint::No, with: Vec::new(), start: None }
     }
 }
 
 impl From<FeatureId> for LoftSection {
     fn from(sketch: FeatureId) -> LoftSection {
-        LoftSection { sketch, region: None, imprint: Imprint::No, with: Vec::new(), start: None }
+        LoftSection { sketch: Some(sketch), face: None, region: None, imprint: Imprint::No, with: Vec::new(), start: None }
     }
 }
 
 impl From<RegionPick> for LoftSection {
     fn from(pick: RegionPick) -> LoftSection {
-        LoftSection { sketch: pick.sketch, region: Some(pick.region), imprint: pick.imprint, with: pick.with, start: None }
+        LoftSection { sketch: Some(pick.sketch), face: None, region: Some(pick.region), imprint: pick.imprint, with: pick.with, start: None }
     }
 }
 
@@ -1694,8 +1719,8 @@ impl Op {
         self.surface_from() == Some(id)
             || matches!(self.plain(), Op::Extrude { sketch: Some(sketch), regions, thin: Some(_), .. } | Op::Revolve { sketch, regions, thin: Some(_), .. } if *sketch == id && regions.is_empty())
             || matches!(self, Op::Sweep { sketch, regions, thin: Some(_), .. } if *sketch == id && regions.is_empty())
-            || matches!(self, Op::Loft { sections, thin: Some(_), .. } if sections.iter().any(|s| s.sketch == id && s.region.is_none()))
-            || matches!(self, Op::Loft { sections, mode: Mode::Surface, .. } if sections.iter().any(|s| s.sketch == id && s.region.is_none()))
+            || matches!(self, Op::Loft { sections, thin: Some(_), .. } if sections.iter().any(|s| s.whole_sketch() == Some(id)))
+            || matches!(self, Op::Loft { sections, mode: Mode::Surface, .. } if sections.iter().any(|s| s.whole_sketch() == Some(id)))
             || matches!(self, Op::Loft { shape, .. } if shape.guides.contains(&id))
             || matches!(self, Op::Sweep { path, .. } if path.uses_open_curves_of(id))
             || matches!(self.plain(), Op::SheetMetal { sketch, regions, .. } if *sketch == id && regions.is_empty())
@@ -1785,7 +1810,8 @@ impl Op {
             }
             Op::Tab { sketch } | Op::Bend { sketch, .. } | Op::Rip { sketch, .. } | Op::Rib { sketch, .. } => out.push(*sketch),
             Op::Loft { sections, shape, .. } => {
-                out.extend(sections.iter().map(|s| s.sketch));
+                out.extend(sections.iter().filter_map(|s| s.sketch));
+                sections.iter().filter_map(|s| s.face.as_ref()).for_each(|f| f.references(&mut out));
                 out.extend(shape.guides.iter().copied());
             }
             Op::Hole { at, end, .. } => {
@@ -2498,6 +2524,7 @@ fn body_tools(op: &Op) -> &[BodyId] {
 fn looks_around(op: &Op) -> bool {
     matches!(op.plain(), Op::Extrude { end, faces, .. } if *end != ExtrudeEnd::Blind || !faces.is_empty() || op.asked_faces().is_some())
         || matches!(op, Op::Sweep { path, .. } if path.looks_around())
+        || matches!(op, Op::Loft { sections, .. } if sections.iter().any(|s| s.face.is_some()))
         || matches!(op, Op::Hole { end: HoleEnd::UpTo(_), .. } | Op::Hole { at: HoleAt::Cylinder { .. }, .. })
         || matches!(op, Op::Split { tool: SplitTool::Face(_), .. })
         || matches!(op, Op::ExtendSheet { .. })
@@ -4093,7 +4120,7 @@ impl Document {
             | Op::Tab { sketch }
             | Op::Bend { sketch, .. }
             | Op::Rip { sketch, .. } => vec![*sketch],
-            Op::Loft { sections, shape, .. } => sections.iter().map(|s| s.sketch).chain(shape.guides.iter().copied()).collect(),
+            Op::Loft { sections, shape, .. } => sections.iter().filter_map(|s| s.sketch).chain(shape.guides.iter().copied()).collect(),
             _ => Vec::new(),
         };
         for sketch in &list {
@@ -4657,7 +4684,7 @@ impl Document {
             | Op::Rip { sketch, .. }
             | Op::Rib { sketch, .. }
             | Op::Hole { at: HoleAt::Sketch { sketch, .. }, .. } => vec![*sketch],
-            Op::Loft { sections, shape, .. } => sections.iter().map(|s| s.sketch).chain(shape.guides.iter().copied()).collect(),
+            Op::Loft { sections, shape, .. } => sections.iter().filter_map(|s| s.sketch).chain(shape.guides.iter().copied()).collect(),
             Op::Pattern { of, .. } | Op::Mirror { of, .. } => of.clone(),
             _ => Vec::new(),
         };
@@ -4980,6 +5007,9 @@ impl Document {
                 if *mode == Mode::Surface {
                     return Err(Error::InvalidInput("a thin loft makes a wall with a thickness, and a surface has none".into()));
                 }
+                let drawn_on = |s: &LoftSection| {
+                    s.sketch.ok_or_else(|| Error::InvalidInput(format!("a thin loft follows a sketch's outlines and curves, and can't take a part's face, {}, as a section", s.text())))
+                };
                 let guide_wires = shape.guides.iter().map(|id| Ok((guide_curves(*id, &sketch_output(id)?, shape.closed)?, sketch_output(id)?.frame))).collect::<Result<Vec<_>>>()?;
                 let guides: Vec<(&Wire, Frame)> = guide_wires.iter().flat_map(|(wires, frame)| wires.iter().map(move |w| (w, *frame))).collect();
                 let starts = loft_starts(sections, &look)?;
@@ -4987,24 +5017,25 @@ impl Document {
                 let started = !options.starts.is_empty();
                 let (left, right) = t.sides(env)?;
                 // The walls are named by the first section's segments.
-                let named_by = sketch_output(&sections[0].sketch)?;
+                let named_by = sketch_output(&drawn_on(&sections[0])?)?;
                 // Each section's walls, in its own plane: the rings round its outlines and the strips along its open curves.
                 let mut walls: Vec<(Vec<(Profile, u32)>, Frame)> = Vec::with_capacity(sections.len());
                 // And what each follows, which is what the guides run through.
                 let mut drawn: Vec<Vec<Wire>> = Vec::with_capacity(sections.len());
                 for section in sections {
-                    let out = sketch_output(&section.sketch)?;
+                    let id = drawn_on(section)?;
+                    let out = sketch_output(&id)?;
                     let picked: Vec<RegionPick> = section.pick().into_iter().collect();
-                    walls.push((thin_walls(section.sketch, 0, &out, &picked, left, right, "a thin loft's section")?, out.frame));
-                    drawn.push(thin_follows(section.sketch, &out, &picked)?);
+                    walls.push((thin_walls(id, 0, &out, &picked, left, right, "a thin loft's section")?, out.frame));
+                    drawn.push(thin_follows(id, &out, &picked)?);
                 }
                 // They go through the sections in order, the first wall of each, then the second, and so on.
                 let kinds = |list: &[(Profile, u32)]| list.iter().map(|w| if w.0.holes.is_empty() { "an open curve" } else { "an outline" }).collect::<Vec<_>>();
                 let first = kinds(&walls[0].0);
                 if let Some((k, _)) = walls.iter().enumerate().find(|(_, w)| kinds(&w.0) != first) {
                     return Err(Error::InvalidInput(format!(
-                        "a thin loft's sections have to follow the same outlines and curves in the same order, and section {k} (f{}) has {} where the first has {}",
-                        sections[k].sketch.0,
+                        "a thin loft's sections have to follow the same outlines and curves in the same order, and section {k} ({}) has {} where the first has {}",
+                        sections[k].text(),
                         kinds(&walls[k].0).join(", "),
                         first.join(", ")
                     )));
@@ -5044,10 +5075,10 @@ impl Document {
                 // As a surface, it goes between open curves too, if that's what its sections hold.
                 if *mode == Mode::Surface {
                     let mut curves: Vec<(Arc<Vec<Wire>>, Frame)> = Vec::new();
-                    for section in sections.iter().filter(|s| s.region.is_none()) {
-                        let out = sketch_output(&section.sketch)?;
+                    for id in sections.iter().filter_map(LoftSection::whole_sketch) {
+                        let out = sketch_output(&id)?;
                         if !out.open.is_empty() && !out.profiles.is_empty() && out.by_entity {
-                            return Err(Error::InvalidInput(format!("a loft's section f{} holds open curves as well as an outline, and it goes through one or the other", section.sketch.0)));
+                            return Err(Error::InvalidInput(format!("a loft's section f{} holds open curves as well as an outline, and it goes through one or the other", id.0)));
                         }
                         if !out.open.is_empty() && out.profiles.is_empty() {
                             curves.push((out.open.clone(), out.frame));
@@ -5062,7 +5093,7 @@ impl Document {
                         }
                         let count = curves[0].0.len();
                         if let Some(k) = curves.iter().position(|c| c.0.len() != count) {
-                            return Err(Error::InvalidInput(format!("a loft's section f{} has {} open curves and the first has {count}: each needs the same", sections[k].sketch.0, curves[k].0.len())));
+                            return Err(Error::InvalidInput(format!("a loft's section {} has {} open curves and the first has {count}: each needs the same", sections[k].text(), curves[k].0.len())));
                         }
                         let (from, to) = (shape.from.as_ref().map(|p| look.point(p)).transpose()?, shape.to.as_ref().map(|p| look.point(p)).transpose()?);
                         let mut guides: Vec<(Wire, Frame)> = Vec::new();
@@ -5087,22 +5118,40 @@ impl Document {
                             };
                             made.push(coreshape::loft_open_through(&through, &options, tag)?);
                         }
-                        return sheets(named_by_region(Vec::new(), made, sketch_output(&sections[0].sketch)?.by_entity));
+                        return sheets(named_by_region(Vec::new(), made, sections[0].sketch.map(|id| sketch_output(&id)).transpose()?.is_some_and(|out| out.by_entity)));
                     }
                 }
                 let mut list: Vec<(Profile, Frame)> = Vec::with_capacity(sections.len());
-                for section in sections {
-                    let out = sketch_output(&section.sketch)?;
+                // The first section's sides, if it's a face: what's across each edge, by the number its side goes by.
+                let mut first_face: Option<(FaceTag, Vec<Vec<FaceTag>>)> = None;
+                for (k, section) in sections.iter().enumerate() {
+                    let Some(id) = section.sketch else {
+                        let key = section.face.as_ref().ok_or_else(|| Error::InvalidInput("a loft's section needs a sketch or a face".into()))?;
+                        let everything = whole().ok_or_else(|| Error::InvalidInput("a face as a loft's section needs a part to take it from".into()))?;
+                        let found = keys::find_one(&everything, key)?;
+                        let [f] = found[..] else {
+                            return Err(Error::InvalidInput(format!("a loft's section is one flat face, and {} are called {}: a face's key picks one of them", found.len(), key.text())));
+                        };
+                        let (frame, profile, coedges) = flat_face_profile(&everything, f).map_err(|e| Error::InvalidInput(format!("the face {} can't be a loft's section: {e}", key.text())))?;
+                        if k == 0 {
+                            let uses = everything.edge_uses();
+                            let across = coedges.iter().map(|c| uses[c.edge].iter().filter(|u| u.0 != f).map(|u| everything.faces[u.0].tag).collect()).collect();
+                            first_face = Some((everything.faces[f].tag, across));
+                        }
+                        list.push((profile, frame));
+                        continue;
+                    };
+                    let out = sketch_output(&id)?;
                     let profile = match section.pick() {
-                        Some(pick) => picked_profiles(section.sketch, &out, &[pick])?.remove(0),
-                        None => match out.closed(section.sketch, "a loft's section")?.as_slice() {
+                        Some(pick) => picked_profiles(id, &out, &[pick])?.remove(0),
+                        None => match out.closed(id, "a loft's section")?.as_slice() {
                             [one] => one.clone(),
                             many => {
                                 return Err(Error::InvalidInput(format!(
                                     "a loft's section f{} must hold one outline, not {}, or name one of its regions: {{\"sketch\": {}, \"region\": \"r...\"}}",
-                                    section.sketch.0,
+                                    id.0,
                                     many.len(),
-                                    section.sketch.0
+                                    id.0
                                 )))
                             }
                         },
@@ -5135,7 +5184,12 @@ impl Document {
                 };
                 // Its sides are named by the first section's segments.
                 let made = coreshape::loft::loft_through(&through, &options, tag)?;
-                applied(vec![name_edge_walls(made, tag, 0, &sketch_output(&sections[0].sketch)?)], *mode)
+                let named = match (sections[0].sketch, first_face) {
+                    (Some(id), _) => name_edge_walls(made, tag, 0, &sketch_output(&id)?),
+                    (None, Some((from, across))) => named_for_face(made, tag, 0, from, |id| across.get(id as usize).cloned().unwrap_or_default()),
+                    (None, None) => made,
+                };
+                applied(vec![named], *mode)
             }
             Op::Sweep { sketch, path, mode, regions, thin } => {
                 if thin.is_some() && *mode == Mode::Surface {
@@ -7969,10 +8023,13 @@ pub fn op_value(op: &Op) -> Value {
                         sections
                             .iter()
                             .map(|s| {
-                                if s.region.is_none() && s.start.is_none() {
-                                    return Value::Num(s.sketch.0 as f64);
+                                let id = s.sketch.map(|id| Value::Num(id.0 as f64));
+                                let mut items = Vec::new();
+                                match (id, &s.face) {
+                                    (Some(id), _) if s.region.is_none() && s.start.is_none() => return id,
+                                    (Some(id), _) => items.push(("sketch", id)),
+                                    (None, face) => items.extend(face.as_ref().map(|f| ("face", Value::str(f.text())))),
                                 }
-                                let mut items = vec![("sketch", Value::Num(s.sketch.0 as f64))];
                                 items.extend(s.region.as_ref().map(region_item));
                                 items.extend(s.imprint.item());
                                 items.extend(others::item(&s.with));
@@ -8637,13 +8694,18 @@ fn read_plain_op(v: &Value, extra: &[&str], asked: bool) -> Result<Op> {
         }
         "loft" => {
             with(&["type", "sections", "mode", "thin", "from", "to", "closed", "guides", "start", "end"])?;
-            let bad = || Error::InvalidInput("\"sections\" must be a list of sketch ids, or of {\"sketch\": 4}, with a \"region\" of it, a \"start\" point on its outline, or both".into());
+            let bad = || Error::InvalidInput("\"sections\" must be a list of sketch ids, or of {\"sketch\": 4}, with a \"region\" of it, a \"start\" point on its outline, or both, or of a part's flat face, {\"face\": \"f1:end\"}".into());
             let sections = field(v, "sections", "a loft")?
                 .as_array()
                 .ok_or_else(bad)?
                 .iter()
                 .map(|x| match x.as_f64() {
                     Some(n) => Some(n).filter(|n| n.fract() == 0.0 && *n >= 1.0 && *n < u32::MAX as f64).map(|n| LoftSection::from(FeatureId(n as u32))).ok_or_else(bad),
+                    None if x.get("face").is_some() => {
+                        known_keys(x, &["face", "start"])?;
+                        let start = x.get("start").map(planes::read_point_ref).transpose()?;
+                        Ok(LoftSection { start, ..LoftSection::from(FaceKey::parse(x.get("face").and_then(Value::as_str).ok_or_else(bad)?)?) })
+                    }
                     None if x.get("sketch").is_some() => {
                         known_keys(x, &["sketch", "region", "inside", "imprint", "with", "start"])?;
                         if x.get("region").is_some_and(|r| r.as_str().is_none()) {
@@ -8656,7 +8718,7 @@ fn read_plain_op(v: &Value, extra: &[&str], asked: bool) -> Result<Op> {
                         if region.is_none() && (start.is_none() || imprint != Imprint::No || !with.is_empty()) {
                             return Err(bad());
                         }
-                        Ok(LoftSection { sketch: read_sketch_id(x)?, region, imprint, with, start })
+                        Ok(LoftSection { sketch: Some(read_sketch_id(x)?), face: None, region, imprint, with, start })
                     }
                     None => Err(bad()),
                 })

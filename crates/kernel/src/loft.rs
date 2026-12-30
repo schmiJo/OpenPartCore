@@ -1224,7 +1224,7 @@ pub(crate) fn add_sides(body: &mut Body, pieces: &[Piece], rows: &Rows, ends: &E
                     Some(body.add_edge(curve, t0, t1, corner_vertex[&(i, s[1])], corner_vertex[&(j, s[1])]))
                 };
                 // A flat piece is a plane, which everything downstream handles better and more exactly.
-                let surface = flat_frame_at(&patch, loose).map_or_else(|| Surface::Free { frame: Frame::WORLD, patch }, Surface::Plane);
+                let surface = flat_frame(&patch).map_or_else(|| Surface::Free { frame: Frame::WORLD, patch }, Surface::Plane);
                 let within = |x: &&(usize, usize, Coedge)| x.0 >= s[0] && x.1 <= s[1];
                 let mut edges = Vec::with_capacity(4);
                 edges.extend(low);
@@ -1928,16 +1928,9 @@ pub(crate) fn sides_keep_apart(wires: &[Vec<Arc<Patch>>], open: bool) -> Result<
     Ok(())
 }
 
-/// A frame for a patch that's flat, whose normal is the patch's.
+/// A frame for a patch that's flat, whose normal is the patch's. Its weights don't matter: they're above zero, and so every
+/// point of it is between its control points.
 pub(crate) fn flat_frame(patch: &Patch) -> Option<Frame> {
-    flat_frame_at(patch, false)
-}
-
-/// That, or with `any_weights`, for a rational one too.
-fn flat_frame_at(patch: &Patch, any_weights: bool) -> Option<Frame> {
-    if !any_weights && !patch.is_polynomial() {
-        return None;
-    }
     let ((u0, u1), (v0, v1)) = patch.domain();
     let (origin, du, dv) = patch.derivs((u0 + u1) / 2.0, (v0 + v1) / 2.0);
     let z = du.cross(dv).normalized();
