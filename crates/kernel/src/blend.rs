@@ -342,12 +342,26 @@ fn onto_the_floor(body: &Body, edges: &[usize], radius: f64, options: BlendOptio
     let done = fillet_alone(body, &inside, radius, BlendOptions { propagate: true }, Fit::Plain, feature).ok()?;
     let left = edges_left_in(body, &rest, &done, radius).ok()?;
     let chain = propagate_tangents(&done, &left).ok()?;
-    // As in `inside_first`: not on along an edge that's to stay sharp.
+    // As in `inside_first`: not on along an edge that's to stay sharp. Where the end of a foot's round goes smoothly on into one, as
+    // where the rib stands flush with the edge of its plate, the round gets smaller along that end until there's nothing of it, as
+    // in `mixed_corners`.
     let sharp: Vec<usize> = (0..body.edges.len()).filter(|e| !selected.contains(e)).collect();
-    if same_edges_in(body, &sharp, &done).iter().any(|e| chain.contains(e)) {
-        return None;
-    }
-    let out = crate::rolling::blend_settling(&done, &chain, Kind::Fillet(radius), feature).ok()?;
+    let stay: Vec<usize> = same_edges_in(body, &sharp, &done).into_iter().filter(|e| chain.contains(e)).collect();
+    let out = if stay.is_empty() {
+        crate::rolling::blend_settling(&done, &chain, Kind::Fillet(radius), feature).or_else(|_| crate::rolling::blend_settling_beside(&done, &chain, Kind::Fillet(radius), feature)).ok()?
+    } else {
+        let ends_of = |e: usize| [done.edges[e].v0, done.edges[e].v1];
+        let touches = |v: usize, list: &[usize]| list.iter().any(|&e| ends_of(e).contains(&v));
+        // The ends of the feet's rounds, and nothing else that wasn't picked.
+        let made: Vec<usize> = chain.iter().copied().filter(|e| !left.contains(e) && ends_of(*e).iter().any(|v| touches(*v, &left)) && !stay.contains(e)).collect();
+        let mut spans: Vec<(usize, Vec<(f64, f64)>)> = left.iter().map(|&e| (e, vec![(0.0, radius), (1.0, radius)])).collect();
+        for &e in &made {
+            let ([v0, v1], full) = (ends_of(e), vec![(0.0, radius), (1.0, radius)]);
+            spans.push((e, if touches(v1, &stay) { vec![(0.0, radius), (1.0, 0.0)] } else if touches(v0, &stay) { vec![(0.0, 0.0), (1.0, radius)] } else { full }));
+        }
+        let picked: Vec<usize> = spans.iter().map(|x| x.0).collect();
+        crate::rolling::blend_varying_settling(&done, &picked, &crate::rolling::Varying::Spans(spans), feature).ok()?
+    };
     let along: Vec<(Vec3, bool, bool)> = selected.iter().map(|&e| (body.edges[e].eval_mid(), !inside.contains(&e), true)).collect();
     check_blend(body, &out, &along, "fillet").ok()?;
     Some(out)

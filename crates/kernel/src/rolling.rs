@@ -2423,6 +2423,8 @@ struct Tries {
     twice: Option<usize>,
     /// Ending where a side comes down to the face across the end smoothly and only just touches it.
     settling: bool,
+    /// And that isn't right at the end of the edge, but a little before or past it.
+    beside_the_end: bool,
 }
 
 /// The same, for a chain that touches one face in more than one place, as one round an ear does whose rim is one round from
@@ -2446,6 +2448,71 @@ fn touching_twice(body: &Body, edges: &[usize], kind: Kind, firsts: &Firsts, var
 /// under it.
 pub(crate) fn blend_settling(body: &Body, edges: &[usize], kind: Kind, feature: u32) -> Result<Body> {
     blend_chains(body, edges, kind, &Firsts::default(), None, feature, Tries { settling: true, ..Tries::default() })
+}
+
+/// The same where the edge comes to that face at a slant, so that the side gets down to it a little before the edge's end or past it.
+pub(crate) fn blend_settling_beside(body: &Body, edges: &[usize], kind: Kind, feature: u32) -> Result<Body> {
+    blend_chains(body, edges, kind, &Firsts::default(), None, feature, Tries { settling: true, beside_the_end: true, ..Tries::default() })
+}
+
+/// `blend_varying` where some of the chains' ends come down to a face smoothly, at the end of the edge or beside it.
+pub(crate) fn blend_varying_settling(body: &Body, edges: &[usize], varying: &Varying, feature: u32) -> Result<Body> {
+    blend_chains(body, edges, Kind::Fillet(varying.largest()), &Firsts::default(), Some(varying), feature, Tries { settling: true, beside_the_end: true, ..Tries::default() })
+}
+
+/// Where a side of a chain comes down smoothly to the face across its end, how far along the end's element it gets there: from 0
+/// to 1 along it, and past that straight on. `None` where neither side does, or not near the end.
+fn settled_at(body: &Body, solver: &Solver, uses: &[Vec<(usize, usize, usize, bool)>], e: &Element, end: &End, at_finish: bool, size: f64, length: f64) -> Option<f64> {
+    let v = body.vertices[end.vertex];
+    let third = &body.faces[end.third];
+    let smooth = |face: usize| out_normal(&body.faces[face], v).cross(out_normal(third, v)).norm() < 1e-6 && out_normal(&body.faces[face], v).dot(out_normal(third, v)) > 0.0;
+    let (which, face, edge) = match (smooth(e.left), smooth(e.right)) {
+        (true, false) => (0, e.left, end.left_edge),
+        (false, true) => (1, e.right, end.right_edge),
+        _ => return None,
+    };
+    if !uses[edge].iter().any(|u| u.0 == face) || !uses[edge].iter().any(|u| u.0 == end.third) {
+        return None;
+    }
+    let g = &body.edges[edge];
+    let (tip, way) = if at_finish { (1.0, 1.0) } else { (0.0, -1.0) };
+    // How far on its face it is from that edge, `d` past the end or, below zero, before it.
+    let from = |d: f64| -> Option<f64> {
+        let (p, t) = if d > 0.0 { (e.point(body, tip) + e.tangent(body, tip) * (way * d), e.tangent(body, tip)) } else { (e.point(body, tip + way * d / length), e.tangent(body, tip + way * d / length)) };
+        let st = solver.station(p, t, None)?;
+        let q = if which == 0 { st.section[0].point() } else { st.section[st.section.len() - 1].point() };
+        let (t, _) = g.curve.closest(q, g.t0, g.t1);
+        let on = g.curve.eval(t);
+        let across = out_normal(&body.faces[face], on).cross(g.curve.derivative(t).normalized());
+        let inward = across * across.dot(e.point(body, 0.5) - on).signum();
+        Some((q - on).dot(inward))
+    };
+    let start = from(0.0)?;
+    let step = 0.02 * size;
+    let (mut lo, mut hi) = (0.0, 0.0);
+    for k in 1..=100 {
+        let d = step * k as f64 * start.signum();
+        if d <= -0.5 * length {
+            return None;
+        }
+        if from(d)? * start <= 0.0 {
+            (lo, hi) = (d - step * start.signum(), d);
+            break;
+        }
+    }
+    if lo == hi {
+        return None;
+    }
+    for _ in 0..60 {
+        let m = (lo + hi) / 2.0;
+        if from(m)? * start > 0.0 {
+            lo = m;
+        } else {
+            hi = m;
+        }
+    }
+    let d = (lo + hi) / 2.0;
+    Some(tip + way * d / length)
 }
 
 /// The same as `blend`, also along a face with a slight ridge in it that the ball gets over in a jump: see `Jump`. That's for
@@ -3802,6 +3869,23 @@ fn fit_chain(
     };
     // Past an open end, on the end element's own faces as they carry on.
     let solver_past = |e: &Element, kind: Kind| Solver { lefts: vec![e.left], rights: vec![e.right], kind, side, body, index, walk: quick.then(Walk::default) };
+    // Where a side settles onto the face across an end beside the end itself, it runs to there: short of the end, or on past it.
+    let mut on_by = [0.0; 2];
+    if tries.beside_the_end {
+        for (k, finish) in [(0, &start_end), (1, &finish_end)] {
+            let (Some(Finish::Cut(end)), i) = (finish, if k == 0 { 0 } else { els.len() - 1 }) else { continue };
+            let e = &els[i];
+            let Some(s) = settled_at(body, &solver_past(e, kind), uses, e, end, k == 1, size, lengths[i]) else { continue };
+            // A traced edge's direction right at its end can be a little off, and then it's a hair past.
+            let hair = 1e-4 * size / lengths[i].max(1e-12);
+            if (-hair..=1.0 + hair).contains(&s) {
+                if k == 0 { bounds[i].0 = s } else { bounds[i].1 = s }
+            } else {
+                on_by[k] = (if k == 0 { -s } else { s - 1.0 }) * lengths[i];
+            }
+        }
+    }
+    let bounds = bounds;
     // Where it isn't the same all along, what it is at each place.
     let law = laws.map(|m| law_for(chain, m)).transpose()?;
     // Where the chain stops short of a ball corner, its radius gets to its value at the corner there, at the ball.
@@ -3868,6 +3952,11 @@ fn fit_chain(
     let plane_at = |i: usize, s: f64| -> Plane {
         match &guides[i] {
             Some(g) => g.plane(s),
+            // That hair past an end is straight on, where a traced edge would stop.
+            None if tries.beside_the_end && !(0.0..=1.0).contains(&s) => {
+                let (tip, way) = (s.clamp(0.0, 1.0), els[i].tangent(body, s.clamp(0.0, 1.0)));
+                (els[i].point(body, tip) + way * ((s - tip) * lengths[i]), way, None)
+            }
             None => (els[i].point(body, s), els[i].tangent(body, s), None),
         }
     };
@@ -4228,6 +4317,14 @@ fn fit_chain(
                 }
             }
         };
+        if tries.beside_the_end {
+            let last = stations.len() - 1;
+            for (finish, k) in [(&start_end, 0), (&finish_end, last)] {
+                if let Some(Finish::Cut(end)) = finish {
+                    put_down(&body.faces[end.third].surface, &mut stations[k]);
+                }
+            }
+        }
         // Past open ends, far enough that the end's third face cuts the whole section.
         let mut before: Vec<Station> = Vec::new();
         let mut after: Vec<Station> = Vec::new();
@@ -4239,7 +4336,7 @@ fn fit_chain(
             // reflex corner is past the corner.
             let at_least = if matches!(start_end, Some(Finish::Mitre(..) | Finish::Pyramid(..))) { 4.0 * size } else { 0.0 };
             let slight = matches!(&start_end, Some(Finish::Mitre(k, _)) if mitres[*k].slight);
-            (before, breaks_before) = extend(body, &solver, els[0].point(body, 0.0), els[0].tangent(body, 0.0), -step.min(size * 0.5).max(size * 0.05), a.third, stations[0].clone(), els[0].point(body, 0.5), kind, at_least, slight, tries).map_err(|e| e.at(els[0].point(body, 0.0)))?;
+            (before, breaks_before) = extend(body, &solver, els[0].point(body, 0.0), els[0].tangent(body, 0.0), -step.min(size * 0.5).max(size * 0.05), a.third, stations[0].clone(), els[0].point(body, 0.5), kind, at_least, slight, on_by[0], tries).map_err(|e| e.at(els[0].point(body, 0.0)))?;
         }
         if let Some(Finish::Cut(z) | Finish::Mitre(_, z) | Finish::Pyramid(_, z)) = &finish_end {
             let l = els.len() - 1;
@@ -4247,7 +4344,7 @@ fn fit_chain(
             let solver = solver_past(&els[l], kind_at(l, 1.0));
             let at_least = if matches!(finish_end, Some(Finish::Mitre(..) | Finish::Pyramid(..))) { 4.0 * size } else { 0.0 };
             let slight = matches!(&finish_end, Some(Finish::Mitre(k, _)) if mitres[*k].slight);
-            (after, breaks_after) = extend(body, &solver, els[l].point(body, 1.0), els[l].tangent(body, 1.0), step.min(size * 0.5).max(size * 0.05), z.third, stations[stations.len() - 1].clone(), els[l].point(body, 0.5), kind, at_least, slight, tries).map_err(|e| e.at(els[l].point(body, 1.0)))?;
+            (after, breaks_after) = extend(body, &solver, els[l].point(body, 1.0), els[l].tangent(body, 1.0), step.min(size * 0.5).max(size * 0.05), z.third, stations[stations.len() - 1].clone(), els[l].point(body, 0.5), kind, at_least, slight, on_by[1], tries).map_err(|e| e.at(els[l].point(body, 1.0)))?;
         }
         let lead = before.len();
         // Where on the chain's edges the stretch after a station is.
@@ -4542,13 +4639,29 @@ struct Ridden {
 /// matters into a mitre, which keeps some of what's past the end, so those are looked for when `at_least` asks to go some
 /// way past, and otherwise only on a second try (`afresh`).
 #[allow(clippy::too_many_arguments)]
-fn extend(body: &Body, solver: &Solver, from: Vec3, travel: Vec3, step: f64, third: usize, first: Station, inside: Vec3, kind: Kind, at_least: f64, slight: bool, tries: Tries) -> Result<(Vec<Station>, Vec<usize>)> {
+fn extend(body: &Body, solver: &Solver, from: Vec3, travel: Vec3, step: f64, third: usize, first: Station, inside: Vec3, kind: Kind, at_least: f64, slight: bool, on_by: f64, tries: Tries) -> Result<(Vec<Station>, Vec<usize>)> {
     let afresh = tries.afresh;
     let c = &body.faces[third];
     let near_side = c.surface.sdf(inside);
     let points = |s: &Station| -> Vec<Vec3> { s.section.iter().map(|q| q.point()).chain([s.mid]).collect() };
-    if tries.settling && settles(&c.surface, near_side, &first) {
+    // Into a corner with another chain (`at_least`) it goes on, whatever a side touches there.
+    if tries.settling && !(tries.beside_the_end && at_least > 0.0) && settles(&c.surface, near_side, &first) {
         return Ok((Vec::new(), Vec::new()));
+    }
+    if on_by > 0.0 {
+        let count = ((on_by / step.abs()).ceil() as usize).max(3);
+        let mut near = Some(first.center);
+        let on: Option<Vec<Station>> = (1..=count)
+            .map(|k| {
+                let st = solver.station(from + travel * (step.signum() * on_by * k as f64 / count as f64), travel, near)?;
+                near = Some(st.center);
+                Some(st)
+            })
+            .collect();
+        if let Some(mut on) = on.filter(|on| on.last().is_some_and(|st| settles(&c.surface, near_side, st))) {
+            on.iter_mut().rev().take(1).for_each(|st| put_down(&c.surface, st));
+            return Ok((on, Vec::new()));
+        }
     }
     // For each side, between which knot lines of its face's surface it is, where it has them, and past which of the
     // surface's edges, where past an edge the surface carries on along its tangents there, and past a corner along the
@@ -4659,6 +4772,20 @@ fn settles(third: &Surface, near_side: f64, at: &Station) -> bool {
     let past = |p: Vec3| -third.sdf(p) * near_side.signum();
     let ends = [past(at.section[0].point()), past(at.section[at.section.len() - 1].point())];
     ends[0].min(ends[1]).abs() <= TOL && ends[0].max(ends[1]) > 1e-3 * at.section[0].point().dist(at.section[at.section.len() - 1].point()) && past(at.mid) > TOL
+}
+
+/// Puts the side that has come down to a flat face right onto it. The patch is tangent to it there, so what's left between them, as
+/// little as it is, moves the end of the curve where they meet by about its square root.
+fn put_down(third: &Surface, st: &mut Station) {
+    let Surface::Plane(at) = third else { return };
+    let last = st.section.len() - 1;
+    for k in [0, last] {
+        let p = st.section[k].point();
+        let off = (p - at.origin).dot(at.z);
+        if off != 0.0 && off.abs() < 1e-9 {
+            st.section[k] = Hom::of(p - at.z * off, st.section[k].w);
+        }
+    }
 }
 
 /// The curve where a blend's patch meets a third face, across from `u = 0` to `u = 1`, or the other way. It looks

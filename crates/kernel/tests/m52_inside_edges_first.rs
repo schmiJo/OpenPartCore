@@ -272,7 +272,8 @@ fn what_cant_be_done_either_way_is_refused_as_before() {
     assert!(why.contains("a fillet of radius 6 doesn't fit on this edge at (25.4996, -10.4175, 4.0000)"), "{why}");
 }
 
-/// With one edge of the mouth picked and not the others, what's done second would run on round the uprights to those.
+/// With one edge of the mouth picked and not the others, its round fades out round the ends of the uprights', and the other three
+/// stay as sharp as they are with only the inside edges rounded.
 #[test]
 fn edges_that_werent_picked_stay_sharp() {
     let b = tray(10.0);
@@ -280,9 +281,29 @@ fn edges_that_werent_picked_stay_sharp() {
     let inside: Vec<usize> = all(&b).into_iter().filter(|&e| !edge_is_convex(&b, &uses, e).unwrap()).collect();
     let mouth: Vec<usize> = all(&b).into_iter().filter(|&e| uses[e].iter().any(|u| b.faces[u.0].tag.feature == 2) && !inside.contains(&e)).collect();
     assert_eq!((inside.len(), mouth.len()), (8, 4));
-    for &one in &mouth {
-        let picked: Vec<usize> = inside.iter().copied().chain([one]).collect();
-        let why = fillet_with(&b, &picked, 1.0, ON, 9).map(|out| volume(&out)).unwrap_err().to_string();
-        assert!(why.contains("a convex blend running on round the end of a concave one meets it in a way this can't follow"), "{why}");
+    // How much of an edge of the tray is still there as a sharp one.
+    let sharp = |out: &Body, e: usize| -> f64 {
+        let (from, to) = (b.edges[e].curve.eval(b.edges[e].t0), b.edges[e].curve.eval(b.edges[e].t1));
+        let along = (to - from).normalized();
+        let off = |p: Vec3| (p - from - along * (p - from).dot(along)).norm();
+        let lines = out.edges.iter().filter(|x| matches!(x.curve, Curve::Line { .. }));
+        lines.map(|x| (x.curve.eval(x.t0), x.curve.eval(x.t1))).filter(|(p, q)| off(*p) < 1e-6 && off(*q) < 1e-6).map(|(p, q)| p.dist(q)).sum()
+    };
+    for r in [0.5, 1.0, 2.0] {
+        let only_inside = fillet_with(&b, &inside, r, ON, 9).unwrap();
+        for &one in &mouth {
+            let picked: Vec<usize> = inside.iter().copied().chain([one]).collect();
+            let out = fillet_with(&b, &picked, r, ON, 9).unwrap();
+            validate(&out).unwrap();
+            assert_eq!(sharp(&out, one), 0.0);
+            for &other in mouth.iter().filter(|&&e| e != one) {
+                let (left, before) = (sharp(&out, other), sharp(&only_inside, other));
+                assert!(before > 20.0 && (left - before).abs() < 1e-5, "r {r}: {left} of {before} left");
+            }
+            // What the two take and add by themselves, but for the two corners.
+            let alone = volume(&fillet_with(&b, &[one], r, ON, 9).unwrap()) - volume(&b);
+            let more = volume(&out) - volume(&only_inside) - alone;
+            assert!(more.abs() < 0.1 * r * r * r, "r {r}: {more} at the corners");
+        }
     }
 }
