@@ -1616,6 +1616,9 @@ fn stretch_beside(body: &Body, chain: &Chain, on: &dyn Fn(&Element) -> bool, p: 
     stretches.into_iter().min_by(|a, b| off(a).total_cmp(&off(b))).unwrap_or_default()
 }
 
+/// What a chain is refused with that needs `blend_touching_twice`.
+pub(crate) const TWICE: &str = "a blended chain that touches one face in separate places isn't available yet";
+
 /// Puts `pieces` in a face's loop in place of the coedges of `gone`, which have to run consecutively in it.
 fn replace_in_loop(face: &mut Face, gone: &[usize], pieces: &[Coedge]) -> Result<()> {
     for lp in &mut face.loops {
@@ -1627,7 +1630,7 @@ fn replace_in_loop(face: &mut Face, gone: &[usize], pieces: &[Coedge]) -> Result
         let start = (0..n).find(|&i| !gone.contains(&lp[i].edge) && gone.contains(&lp[(i + 1) % n].edge)).map_or(0, |i| (i + 1) % n);
         let rest: Vec<Coedge> = (0..n).map(|k| lp[(start + k) % n]).skip_while(|c| gone.contains(&c.edge)).collect();
         if rest.iter().any(|c| gone.contains(&c.edge)) {
-            return Err(Error::Unsupported("a blended chain that touches one face in separate places isn't available yet".into()));
+            return Err(Error::Unsupported(TWICE.into()));
         }
         let mut out = pieces.to_vec();
         out.extend(rest);
@@ -2271,15 +2274,20 @@ impl Law {
     }
 }
 
+impl Varying {
+    fn largest(&self) -> f64 {
+        match self {
+            Varying::Along { stations, .. } => stations.iter().map(|s| s.1).fold(0.0, f64::max),
+            Varying::ByEdge(list) => list.iter().map(|x| x.1).fold(0.0, f64::max),
+            Varying::Spans(list) => list.iter().flat_map(|x| x.1.iter().map(|p| p.1)).fold(0.0, f64::max),
+            Varying::Tables(list) => list.iter().map(|x| x.1.largest()).fold(0.0, f64::max),
+        }
+    }
+}
+
 /// Fillets edges with a radius that varies along them.
 pub(crate) fn blend_varying(body: &Body, edges: &[usize], varying: &Varying, feature: u32) -> Result<Body> {
-    let largest = match varying {
-        Varying::Along { stations, .. } => stations.iter().map(|s| s.1).fold(0.0, f64::max),
-        Varying::ByEdge(list) => list.iter().map(|x| x.1).fold(0.0, f64::max),
-        Varying::Spans(list) => list.iter().flat_map(|x| x.1.iter().map(|p| p.1)).fold(0.0, f64::max),
-        Varying::Tables(list) => list.iter().map(|x| x.1.largest()).fold(0.0, f64::max),
-    };
-    blend_with(body, edges, Kind::Fillet(largest), &Firsts::default(), Some(varying), feature)
+    blend_with(body, edges, Kind::Fillet(varying.largest()), &Firsts::default(), Some(varying), feature)
 }
 
 /// Blends edges by working on the faces directly: see the notes at the top of this module.
@@ -2309,8 +2317,17 @@ struct Tries {
 
 /// The same, for a chain that touches one face in more than one place, as one round an ear does whose rim is one round from
 /// the top of its foot to the bottom.
-pub(crate) fn blend_touching_twice(body: &Body, edges: &[usize], radius: f64, feature: u32) -> Result<Body> {
-    let from = |k: usize| blend_chains(body, edges, Kind::Fillet(radius), &Firsts::default(), None, feature, Tries { twice: Some(k), ..Tries::default() });
+pub(crate) fn blend_touching_twice(body: &Body, edges: &[usize], kind: Kind, firsts: &Firsts, feature: u32) -> Result<Body> {
+    touching_twice(body, edges, kind, firsts, None, feature)
+}
+
+/// `blend_varying` for such a chain.
+pub(crate) fn blend_varying_touching_twice(body: &Body, edges: &[usize], varying: &Varying, feature: u32) -> Result<Body> {
+    touching_twice(body, edges, Kind::Fillet(varying.largest()), &Firsts::default(), Some(varying), feature)
+}
+
+fn touching_twice(body: &Body, edges: &[usize], kind: Kind, firsts: &Firsts, varying: Option<&Varying>, feature: u32) -> Result<Body> {
+    let from = |k: usize| blend_chains(body, edges, kind, firsts, varying, feature, Tries { twice: Some(k), ..Tries::default() });
     from(0).or_else(|why| (1..3).find_map(|k| from(k).ok()).ok_or(why))
 }
 

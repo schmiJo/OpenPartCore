@@ -201,7 +201,25 @@ pub fn fillet(body: &Body, edges: &[usize], radius: f64, feature: u32) -> Result
 /// before, they're all made at once, which is what they'd be if they had been picked together: at a square corner always, and
 /// at others where it can't be done on its own.
 pub fn fillet_with(body: &Body, edges: &[usize], radius: f64, options: BlendOptions, feature: u32) -> Result<Body> {
-    fillet_once(body, edges, radius, options, feature).or_else(|why| fillet_again(body, edges, radius, options, feature).ok_or(why))
+    fillet_once(body, edges, radius, options, feature).or_else(|why| {
+        let again = fillet_again(body, edges, radius, options, feature);
+        again.or_else(|| touches_twice(&why).then(|| fillet_alone(body, edges, radius, options, Fit::Twice, feature).ok()).flatten()).ok_or(why)
+    })
+}
+
+/// Which of the fitted route's ways a blend takes where it comes to that.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Fit {
+    Plain,
+    /// As `rolling::blend_afresh`.
+    Afresh,
+    /// As `rolling::blend_touching_twice`.
+    Twice,
+}
+
+/// Whether a blend was refused because one of its chains touches a face in more than one place.
+fn touches_twice(why: &Error) -> bool {
+    matches!(why, Error::Unsupported(text) if text.contains(crate::rolling::TWICE))
 }
 
 /// What's left to try for a fillet that was refused. Only then, so that every fillet that can be made without it is made the
@@ -210,7 +228,7 @@ fn fillet_again(body: &Body, edges: &[usize], radius: f64, options: BlendOptions
     if !(radius.is_finite() && radius >= MIN_FEATURE) || edges.iter().any(|&e| e >= body.edges.len()) {
         return None;
     }
-    let afresh = beside_free_form(body, edges).then(|| fillet_alone(body, edges, radius, options, true, feature).ok()).flatten();
+    let afresh = beside_free_form(body, edges).then(|| fillet_alone(body, edges, radius, options, Fit::Afresh, feature).ok()).flatten();
     afresh.or_else(|| inside_first(body, edges, radius, options, feature)).or_else(|| over_a_narrow_gap(body, edges, radius, options, feature)).or_else(|| outside_first(body, edges, radius, options, feature)).or_else(|| over_a_ridge(body, edges, radius, options, feature)).or_else(|| over_smaller_rounds(body, edges, radius, options, feature))
 }
 
@@ -429,9 +447,9 @@ fn over_a_narrow_gap(body: &Body, edges: &[usize], radius: f64, options: BlendOp
     if among_rounds && options.propagate {
         picked = propagate_tangents(&filled, &picked).ok()?;
     }
-    let rounded = match fillet_alone(&filled, &picked, radius, options, false, feature) {
+    let rounded = match fillet_alone(&filled, &picked, radius, options, Fit::Plain, feature) {
         Ok(rounded) => rounded,
-        Err(_) if among_rounds => crate::rolling::blend_touching_twice(&filled, &picked, radius, feature).ok()?,
+        Err(_) if among_rounds => crate::rolling::blend_touching_twice(&filled, &picked, Kind::Fillet(radius), &Firsts::default(), feature).ok()?,
         Err(_) => return None,
     };
     let index = Index::new(body);
@@ -503,7 +521,7 @@ fn inside_first(body: &Body, edges: &[usize], radius: f64, options: BlendOptions
         return None;
     }
     let follow_on = BlendOptions { propagate: true };
-    let done = fillet_alone(body, &inside, radius, follow_on, false, feature).ok()?;
+    let done = fillet_alone(body, &inside, radius, follow_on, Fit::Plain, feature).ok()?;
     let left = edges_left_in(body, &rest, &done, radius).ok()?;
     // Round the end of a first one it can come to an edge that's to stay sharp, which isn't for it to go on along.
     let sharp: Vec<usize> = (0..body.edges.len()).filter(|e| !selected.contains(e)).collect();
@@ -511,7 +529,7 @@ fn inside_first(body: &Body, edges: &[usize], radius: f64, options: BlendOptions
     if same_edges_in(body, &sharp, &done).iter().any(|e| chain.contains(e)) {
         return None;
     }
-    let out = fillet_alone(&done, &left, radius, follow_on, false, feature).ok()?;
+    let out = fillet_alone(&done, &left, radius, follow_on, Fit::Plain, feature).ok()?;
     // Each step was checked against what it started from. All of it against the part itself, too, as if done at once.
     let along: Vec<(Vec3, bool, bool)> = selected.iter().map(|&e| (body.edges[e].eval_mid(), !inside.contains(&e), true)).collect();
     check_blend(body, &out, &along, "fillet").ok()?;
@@ -530,7 +548,7 @@ fn outside_first(body: &Body, edges: &[usize], radius: f64, options: BlendOption
     if inside.is_empty() || rest.is_empty() {
         return None;
     }
-    let done = fillet_alone(body, &rest, radius, options, false, feature).ok()?;
+    let done = fillet_alone(body, &rest, radius, options, Fit::Plain, feature).ok()?;
     let left = edges_left_in(body, &inside, &done, radius).ok()?;
     let out = over_a_narrow_gap(&done, &left, radius, options, feature)?;
     let along: Vec<(Vec3, bool, bool)> = selected.iter().map(|&e| (body.edges[e].eval_mid(), !inside.contains(&e), true)).collect();
@@ -559,7 +577,7 @@ pub(crate) fn fillet_once(body: &Body, edges: &[usize], radius: f64, options: Bl
             return Ok(done);
         }
     }
-    fillet_alone(body, edges, radius, options, false, feature).or_else(|why| joined().ok_or(why))
+    fillet_alone(body, edges, radius, options, Fit::Plain, feature).or_else(|why| joined().ok_or(why))
 }
 
 /// Rounds of one radius that picked edges end at, taken off again.
@@ -651,7 +669,7 @@ impl Earlier {
     fn joined(&self, body: &Body, radius: f64, options: BlendOptions, feature: u32) -> Option<Body> {
         let bare = &self.bare;
         let as_it_is = |again: &Body| again.faces.len() == body.faces.len() && crate::mass::volumes_agree(&[again], &[body], body);
-        if ![false, true].iter().any(|&propagate| fillet_alone(bare, &self.edges, radius, BlendOptions { propagate }, false, feature).is_ok_and(|again| as_it_is(&again))) {
+        if ![false, true].iter().any(|&propagate| fillet_alone(bare, &self.edges, radius, BlendOptions { propagate }, Fit::Plain, feature).is_ok_and(|again| as_it_is(&again))) {
             return None;
         }
         // As far as a blend that follows on goes from these edges.
@@ -664,10 +682,10 @@ impl Earlier {
         };
         let mut done = if options.propagate && reach(&self.edges)?.len() > self.edges.len() {
             // Earlier ones that stopped where they could have followed on still do.
-            let stop = |all: Vec<usize>| fillet_alone(bare, &all, radius, BlendOptions { propagate: false }, false, feature).ok();
+            let stop = |all: Vec<usize>| fillet_alone(bare, &all, radius, BlendOptions { propagate: false }, Fit::Plain, feature).ok();
             stop(both(reach(&self.picked)?)).or_else(|| stop(both(propagate_tangents(bare, &self.picked).ok()?)))?
         } else {
-            fillet_alone(bare, &both(self.picked.clone()), radius, options, false, feature).ok()?
+            fillet_alone(bare, &both(self.picked.clone()), radius, options, Fit::Plain, feature).ok()?
         };
         keep_names(body, &self.rounds, &mut done, feature);
         Some(done)
@@ -753,15 +771,15 @@ pub fn fillet_part(body: &Body, edges: &[usize], radius: f64, part: &Part, featu
     })
 }
 
-/// Rounds edges on their own, whatever rounds they end at. `afresh` is as for `rolling::blend_afresh`.
-fn fillet_alone(body: &Body, edges: &[usize], radius: f64, options: BlendOptions, afresh: bool, feature: u32) -> Result<Body> {
+/// Rounds edges on their own, whatever rounds they end at.
+fn fillet_alone(body: &Body, edges: &[usize], radius: f64, options: BlendOptions, fit: Fit, feature: u32) -> Result<Body> {
     body.needs_solid("a fillet")?;
     if !(radius.is_finite() && radius >= MIN_FEATURE) {
         return Err(Error::InvalidInput(format!("fillet radius {radius} is too small")));
     }
     // Over a slight kink whichever side of it was picked. Where that can't be, it goes as far as it's smooth.
     if let Some(all) = over_slight_kinks(body, edges, options) {
-        if let Ok(done) = fillet_alone(body, &all, radius, options, afresh, feature) {
+        if let Ok(done) = fillet_alone(body, &all, radius, options, fit, feature) {
             return Ok(done);
         }
     }
@@ -769,7 +787,7 @@ fn fillet_alone(body: &Body, edges: &[usize], radius: f64, options: BlendOptions
     if let Some(done) = opposite_corners(body, &selected, Kind::Fillet(radius), feature) {
         return done;
     }
-    if let Some(done) = mixed_corners(body, &selected, radius, afresh, feature)? {
+    if let Some(done) = mixed_corners(body, &selected, radius, fit, feature)? {
         return Ok(done);
     }
     // A corner where convex edges and concave ones meet has no ball that touches them all. It does once the odd one out
@@ -777,16 +795,16 @@ fn fillet_alone(body: &Body, edges: &[usize], radius: f64, options: BlendOptions
     let first = odd_ones_at_corners(body, &selected, radius);
     if !first.is_empty() && first.len() < selected.len() {
         let rest: Vec<usize> = selected.iter().copied().filter(|e| !first.contains(e)).collect();
-        let done = route(body, &first, &first, radius, afresh, feature)?;
+        let done = route(body, &first, &first, radius, fit, feature)?;
         let left = edges_left_in(body, &rest, &done, radius)?;
         // They now run around what was just done, whether or not this was asked to follow tangents.
         let chain = propagate_tangents(&done, &left)?;
-        return route(&done, &chain, &left, radius, afresh, feature);
+        return route(&done, &chain, &left, radius, fit, feature);
     }
     if let Some(done) = stopping_there(body, &selected, Kind::Fillet(radius), &Firsts::default(), options, feature) {
         return Ok(done);
     }
-    route(body, &selected, edges, radius, afresh, feature)
+    route(body, &selected, edges, radius, fit, feature)
 }
 
 /// What a fillet does where it runs into an edge of a face beside the one it's on.
@@ -823,7 +841,7 @@ pub fn chamfer_overflow(body: &Body, edges: &[usize], distance: f64, overflow: O
         Overflow::Keep => Kind::Ramp(distance),
         Overflow::Move => Kind::Chamfer(distance),
     };
-    overflowing(body, edges, kind, &Firsts::default(), chamfer_as(body, edges, kind, options, feature), overflow, options, feature)
+    overflowing(body, edges, kind, &Firsts::default(), chamfer_as(body, edges, kind, options, Fit::Plain, feature), overflow, options, feature)
 }
 
 /// Bevels edges with a distance along the face on either side, as [`chamfer_two`] does, with neighbouring edges giving way. Where
@@ -954,7 +972,7 @@ fn stopping_there(body: &Body, selected: &[usize], kind: Kind, firsts: &Firsts, 
 /// first; then each convex chain runs on round the end of the concave blend, along the arc where that meets the face
 /// across, which carries on smoothly into the edge left sharp. Along that arc its radius goes smoothly to nothing, so it
 /// ends at the point where the arc meets that edge, and the edge stays sharp.
-fn mixed_corners(body: &Body, selected: &[usize], radius: f64, afresh: bool, feature: u32) -> Result<Option<Body>> {
+fn mixed_corners(body: &Body, selected: &[usize], radius: f64, fit: Fit, feature: u32) -> Result<Option<Body>> {
     let uses = body.edge_uses();
     let mut at_vertex: Vec<Vec<usize>> = vec![Vec::new(); body.vertices.len()];
     for (i, e) in body.edges.iter().enumerate() {
@@ -986,7 +1004,7 @@ fn mixed_corners(body: &Body, selected: &[usize], radius: f64, afresh: bool, fea
     }
     let chain = propagate_tangents(body, &concave)?;
     let first: Vec<usize> = chain.iter().copied().filter(|e| selected.contains(e)).collect();
-    let done = route(body, &chain, &first, radius, afresh, feature)?;
+    let done = route(body, &chain, &first, radius, fit, feature)?;
     let others: Vec<usize> = selected.iter().copied().filter(|e| !first.contains(e)).collect();
     if others.is_empty() {
         return Ok(Some(done));
@@ -999,7 +1017,7 @@ fn mixed_corners(body: &Body, selected: &[usize], radius: f64, afresh: bool, fea
     let arcs: Vec<usize> = reach.iter().copied().filter(|e| !rest.contains(e) && made(*e)).collect();
     if arcs.is_empty() {
         let chain = propagate_tangents(&done, &rest)?;
-        return route(&done, &chain, &rest, radius, afresh, feature).map(Some);
+        return route(&done, &chain, &rest, radius, fit, feature).map(Some);
     }
     // The rest at the radius; each arc from the radius where it meets them to nothing at its other end, smoothly.
     let mut spans: Vec<(usize, Vec<(f64, f64)>)> = rest.iter().map(|e| (*e, vec![(0.0, radius), (1.0, radius)])).collect();
@@ -1015,25 +1033,30 @@ fn mixed_corners(body: &Body, selected: &[usize], radius: f64, afresh: bool, fea
         spans.push((a, if from_start { vec![(0.0, radius), (1.0, 0.0)] } else { vec![(0.0, 0.0), (1.0, radius)] }));
     }
     let picked: Vec<usize> = spans.iter().map(|x| x.0).collect();
-    crate::rolling::blend_varying(&done, &picked, &crate::rolling::Varying::Spans(spans), feature).map(Some)
+    let varying = if fit == Fit::Twice { crate::rolling::blend_varying_touching_twice } else { crate::rolling::blend_varying };
+    varying(&done, &picked, &crate::rolling::Varying::Spans(spans), feature).map(Some)
 }
 
 /// An exact surface where there is one. Where there isn't, a fitted one, held to a stated tolerance.
 /// The exact route's Booleans can also fail on a tangency between their tools, which the fitted route never meets, so a
 /// failure like that gets the fitted route's try too, keeping the exact route's reason if that fails as well.
 pub(crate) fn fillet_route(body: &Body, selected: &[usize], asked: &[usize], radius: f64, feature: u32) -> Result<Body> {
-    route(body, selected, asked, radius, false, feature)
+    route(body, selected, asked, radius, Fit::Plain, feature)
 }
 
-fn route(body: &Body, selected: &[usize], asked: &[usize], radius: f64, afresh: bool, feature: u32) -> Result<Body> {
-    exact_then_fitted(body, selected, asked, Kind::Fillet(radius), &Firsts::default(), afresh, feature)
+fn route(body: &Body, selected: &[usize], asked: &[usize], radius: f64, fit: Fit, feature: u32) -> Result<Body> {
+    exact_then_fitted(body, selected, asked, Kind::Fillet(radius), &Firsts::default(), fit, feature)
 }
 
 /// The exact route, and the fitted one where that can't. An end on a curved wall goes to the fitted route, which cuts the
 /// blend by the wall; where that can't either, the exact tools run on past the wall, and where that's no wall something
 /// stands on, the exact route stops square there, as it always did.
-fn exact_then_fitted(body: &Body, selected: &[usize], asked: &[usize], kind: Kind, firsts: &Firsts, afresh: bool, feature: u32) -> Result<Body> {
-    let fitted = if afresh { crate::rolling::blend_afresh } else { crate::rolling::blend };
+fn exact_then_fitted(body: &Body, selected: &[usize], asked: &[usize], kind: Kind, firsts: &Firsts, fit: Fit, feature: u32) -> Result<Body> {
+    let fitted = match fit {
+        Fit::Plain => crate::rolling::blend,
+        Fit::Afresh => crate::rolling::blend_afresh,
+        Fit::Twice => crate::rolling::blend_touching_twice,
+    };
     let mut in_line = false;
     let kept = Cell::new(false);
     let exact = build_runs(body, selected).and_then(|runs| blend_told(body, runs, kind, firsts, feature, false, false, None, &kept));
@@ -1256,7 +1279,7 @@ fn down_to_the_floor(body: &Body, selected: &[usize], kind: Kind, feature: u32) 
     let below = |e: usize| height(copy.edges[e].eval_mid()) < TOL;
     let propagate = more.iter().all(|&e| picked.contains(&e) || below(e));
     // Along the trench's own rim it can run into itself. It may as well stop at the floor, square to the edge.
-    let on = |propagate: bool| chamfer_as(&copy, &picked, kind, BlendOptions { propagate }, feature).ok();
+    let on = |propagate: bool| chamfer_as(&copy, &picked, kind, BlendOptions { propagate }, Fit::Plain, feature).ok();
     let whole = if propagate { on(true).or_else(|| on(false))? } else { on(false)? };
     // Somewhere it fits above the floor.
     let bevel = |f: usize| whole.faces[f].tag.feature == feature && !copy.faces.iter().any(|x| x.tag == whole.faces[f].tag);
@@ -1294,7 +1317,7 @@ fn running_out_with_a_wall(body: &Body, selected: &[usize], kind: Kind, feature:
         return None;
     }
     let alone = BlendOptions { propagate: false };
-    let first = chamfer_as(body, &low, kind, alone, feature).ok()?;
+    let first = chamfer_as(body, &low, kind, alone, Fit::Plain, feature).ok()?;
     let mut copy = body.clone();
     for &e in &low {
         let edge = &body.edges[e];
@@ -1323,7 +1346,7 @@ fn running_out_with_a_wall(body: &Body, selected: &[usize], kind: Kind, feature:
         })
     };
     let picked: Vec<usize> = rest.iter().map(|&e| there(&copy, e)).collect::<Option<_>>()?;
-    let done = chamfer_as(&copy, &picked, kind, alone, feature).ok()?;
+    let done = chamfer_as(&copy, &picked, kind, alone, Fit::Plain, feature).ok()?;
     let gone = crate::boolean::subtract(&copy, &done).ok()?;
     let out = crate::boolean::subtract(&first, &gone).ok()?;
     // Each took off something of its own, and nothing was missed.
@@ -1800,18 +1823,19 @@ pub fn chamfer(body: &Body, edges: &[usize], distance: f64, feature: u32) -> Res
 /// Bevels edges, with control over tangent propagation. Where a wall is lower than the distance, the bevel keeps its angle and
 /// the face past the wall is carried on to it: see [`chamfer_overflow`] for one that keeps the wall's far edge instead.
 pub fn chamfer_with(body: &Body, edges: &[usize], distance: f64, options: BlendOptions, feature: u32) -> Result<Body> {
-    chamfer_as(body, edges, Kind::Chamfer(distance), options, feature)
+    let kind = Kind::Chamfer(distance);
+    chamfer_as(body, edges, kind, options, Fit::Plain, feature).or_else(|why| if touches_twice(&why) { chamfer_as(body, edges, kind, options, Fit::Twice, feature).map_err(|_| why) } else { Err(why) })
 }
 
 /// A chamfer with one distance: `Kind::Chamfer`, or `Kind::Ramp`.
-fn chamfer_as(body: &Body, edges: &[usize], kind: Kind, options: BlendOptions, feature: u32) -> Result<Body> {
+fn chamfer_as(body: &Body, edges: &[usize], kind: Kind, options: BlendOptions, fit: Fit, feature: u32) -> Result<Body> {
     let distance = kind.size();
     body.needs_solid("a chamfer")?;
     if !(distance.is_finite() && distance >= MIN_FEATURE) {
         return Err(Error::InvalidInput(format!("chamfer distance {distance} is too small")));
     }
     if let Some(all) = over_slight_kinks(body, edges, options) {
-        if let Ok(done) = chamfer_as(body, &all, kind, options, feature) {
+        if let Ok(done) = chamfer_as(body, &all, kind, options, fit, feature) {
             return Ok(done);
         }
     }
@@ -1822,7 +1846,7 @@ fn chamfer_as(body: &Body, edges: &[usize], kind: Kind, options: BlendOptions, f
     if let Some(done) = stopping_there(body, &selected, kind, &Firsts::default(), options, feature) {
         return Ok(done);
     }
-    exact_then_fitted(body, &selected, edges, kind, &Firsts::default(), false, feature)
+    exact_then_fitted(body, &selected, edges, kind, &Firsts::default(), fit, feature)
 }
 
 /// How a chamfer with two distances goes: `first` along the first side of each edge and `second` along the other. Which side
@@ -1938,7 +1962,7 @@ pub fn chamfer_two(body: &Body, edges: &[usize], by: &TwoDistances, options: Ble
     let made = |selected: &[usize], asked: &[usize]| -> Result<Body> {
         let go = |body: &Body, selected: &[usize], asked: &[usize], firsts: &Firsts| match stopping_there(body, selected, kind, firsts, options, feature) {
             Some(done) => Ok(done),
-            None => exact_then_fitted(body, selected, asked, kind, firsts, false, feature),
+            None => exact_then_fitted(body, selected, asked, kind, firsts, Fit::Plain, feature),
         };
         let inward = going_in_at_opposites(body, selected);
         if inward.is_empty() {
@@ -4136,7 +4160,7 @@ mod tests {
             let exact = blend_told(&part, build_runs(&part, &edges).unwrap(), kind, &Firsts::default(), 9, false, false, None, &kept).unwrap();
             let past = past_the_wall(&part, &edges, kind, &Firsts::default(), 9).unwrap();
             assert!(kept.get() && as_large(&past, &exact) && bits(&past) != bits(&exact), "this no longer comes out two ways");
-            let done = exact_then_fitted(&part, &edges, &edges, kind, &Firsts::default(), false, 9).unwrap();
+            let done = exact_then_fitted(&part, &edges, &edges, kind, &Firsts::default(), Fit::Plain, 9).unwrap();
             assert!(bits(&done) == bits(&exact), "the body has changed");
         }
     }
