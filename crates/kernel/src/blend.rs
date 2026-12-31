@@ -201,6 +201,11 @@ pub fn fillet(body: &Body, edges: &[usize], radius: f64, feature: u32) -> Result
 /// before, they're all made at once, which is what they'd be if they had been picked together: at a square corner always, and
 /// at others where it can't be done on its own.
 pub fn fillet_with(body: &Body, edges: &[usize], radius: f64, options: BlendOptions, feature: u32) -> Result<Body> {
+    fillet_unrolled(body, edges, radius, options, feature).or_else(|why| by_rolling(body, edges, radius, options, feature).ok_or(why))
+}
+
+/// The same without the rolling ball at the end, for what tries another radius when one is refused.
+pub(crate) fn fillet_unrolled(body: &Body, edges: &[usize], radius: f64, options: BlendOptions, feature: u32) -> Result<Body> {
     fillet_once(body, edges, radius, options, feature).or_else(|why| {
         let again = fillet_again(body, edges, radius, options, feature);
         again.or_else(|| touches_twice(&why).then(|| fillet_alone(body, edges, radius, options, Fit::Twice, feature).ok()).flatten()).ok_or(why)
@@ -230,6 +235,51 @@ fn fillet_again(body: &Body, edges: &[usize], radius: f64, options: BlendOptions
     }
     let afresh = beside_free_form(body, edges).then(|| fillet_alone(body, edges, radius, options, Fit::Afresh, feature).ok()).flatten();
     afresh.or_else(|| inside_first(body, edges, radius, options, feature)).or_else(|| over_a_narrow_gap(body, edges, radius, options, feature)).or_else(|| outside_first(body, edges, radius, options, feature)).or_else(|| over_a_ridge(body, edges, radius, options, feature)).or_else(|| over_smaller_rounds(body, edges, radius, options, feature)).or_else(|| onto_the_floor(body, edges, radius, options, feature))
+}
+
+/// The last thing to try: a ball rolled along each chain by itself, over whatever it comes to. Chains that the other ways can
+/// round alone are left to them.
+fn by_rolling(body: &Body, edges: &[usize], radius: f64, options: BlendOptions, feature: u32) -> Option<Body> {
+    if !(radius.is_finite() && radius >= MIN_FEATURE) || edges.iter().any(|&e| e >= body.edges.len()) {
+        return None;
+    }
+    let all = propagate_tangents(body, edges).ok()?;
+    if !options.propagate && all.len() > edges.len() {
+        return None;
+    }
+    let uses = body.edge_uses();
+    let mut left = all.clone();
+    let mut chains: Vec<Vec<usize>> = Vec::new();
+    while let Some(&e) = left.first() {
+        let chain = propagate_tangents(body, &[e]).ok()?;
+        left.retain(|x| !chain.contains(x));
+        chains.push(chain);
+    }
+    // Where two of them meet is a corner, which one ball after another doesn't make.
+    let ends = |c: &[usize]| -> Vec<usize> { c.iter().flat_map(|&e| [body.edges[e].v0, body.edges[e].v1]).collect() };
+    for (k, a) in chains.iter().enumerate() {
+        let of_a = ends(a);
+        if chains[k + 1..].iter().any(|b| ends(b).iter().any(|v| of_a.contains(v))) {
+            return None;
+        }
+    }
+    let sharp: Vec<usize> = (0..body.edges.len()).filter(|e| !all.contains(e)).collect();
+    let mut done = body.clone();
+    for chain in &chains {
+        let now = edges_left_in(body, chain, &done, radius).ok()?;
+        let on = propagate_tangents(&done, &now).ok()?;
+        if same_edges_in(body, &sharp, &done).iter().any(|e| on.contains(e)) {
+            return None;
+        }
+        let alone = if chains.len() > 1 { fillet_alone(&done, &on, radius, BlendOptions { propagate: true }, Fit::Plain, feature).ok() } else { None };
+        done = match alone {
+            Some(x) => x,
+            None => crate::rolling::blend_rolling(&done, &on, radius, feature).ok()?,
+        };
+    }
+    let along: Vec<(Vec3, bool, bool)> = all.iter().filter_map(|&e| Some((body.edges[e].eval_mid(), edge_is_convex(body, &uses, e)?, true))).collect();
+    check_blend(body, &done, &along, "fillet").ok()?;
+    Some(done)
 }
 
 /// Rounds the edges round a side that go in, and those that stick out and come down to them at a slant, as round one side of a

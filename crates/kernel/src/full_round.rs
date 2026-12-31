@@ -4,7 +4,7 @@
 //! The ball that touches all three faces at once touches the middle one along a single line. So the two halves either side
 //! of that line are plain fillets, on the middle face's edges with either side, and what's to be found is their radius.
 
-use crate::blend::{edge_is_convex, fillet_with, propagate_tangents, BlendOptions};
+use crate::blend::{edge_is_convex, fillet_unrolled, propagate_tangents, BlendOptions};
 use crate::boolean::classify::{FaceLoc, Index};
 use crate::boolean::ssi::coincident;
 use crate::error::{Error, Result};
@@ -101,10 +101,11 @@ pub fn full_round(body: &Body, side1: &[usize], middle: &[usize], side2: &[usize
     let mut sorted: Vec<f64> = radii.iter().map(|x| x.0).collect();
     sorted.sort_unstable_by(f64::total_cmp);
     let radius = sorted[sorted.len() / 2];
-    let round = |radius: f64| fillet_with(body, &both, radius, BlendOptions { propagate: true }, feature);
+    let round = |radius: f64| fillet_unrolled(body, &both, radius, BlendOptions { propagate: true }, feature);
     // The two rounds just touch, along the middle. When rounding has made the radius the least bit too big, they cross instead,
     // and as slowly as they part there, that's far enough off the middle to be neither one line nor two. A hair less, far
-    // below what a point's place is good for, and they just miss each other.
+    // below what a point's place is good for, and they just miss each other. A ball rolled along one side after the other would
+    // take the first of these as it is, and leave a sliver of the middle.
     let out = round(radius).or_else(|why| SHORT.iter().find_map(|by| round(radius * (1.0 - by)).ok()).ok_or(why))?;
 
     // All of the middle has to be gone. What's left of it would be a face between the same names.

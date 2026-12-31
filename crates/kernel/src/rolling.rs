@@ -50,8 +50,10 @@ use crate::validate::validate;
 use std::cell::RefCell;
 use std::sync::Arc;
 
+mod ball;
 mod gap;
 mod runout;
+pub(crate) use ball::blend_rolling;
 use gap::{gap_at, Gap};
 pub(crate) use runout::{blend_running_out, fillet_running_out, opposites_meet};
 
@@ -3522,6 +3524,12 @@ struct Placed {
 /// Fillets edges by this route even where an exact one exists, which is how the exact ones can check it.
 pub fn fillet_fitted(body: &Body, edges: &[usize], radius: f64, feature: u32) -> Result<Body> {
     blend(body, edges, Kind::Fillet(radius), &Firsts::default(), feature)
+}
+
+/// Fillets one chain of edges with a ball that rolls over whatever it comes to, even where another way would do, which is how
+/// those can check it.
+pub fn fillet_rolled(body: &Body, edges: &[usize], radius: f64, feature: u32) -> Result<Body> {
+    blend_rolling(body, edges, radius, feature)
 }
 
 /// Chamfers edges by this route even where an exact one exists.

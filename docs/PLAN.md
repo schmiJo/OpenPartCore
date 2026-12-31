@@ -64,6 +64,7 @@ progress happens on the `next` branch in `.worktrees/next`, so the main working 
 
 | Commit | Change | What to do |
 |---|---|---|
+| Fillets with a rolling ball | Nothing breaking. Fillets that every other way refuses are tried once more by rolling a ball along the edge and over what it meets: from face to face over smooth edges, over a sharp edge a face ends at, and into ends where four or more edges meet. Many of them are built now. A fillet that's still refused takes a little longer to say so, in the worst cases seconds | Nothing |
 | Fillets round a rib's side | Nothing breaking. Rounding the edges round one side of a rib or gusset, where the foot goes in and the slanted edge sticks out, ended in an internal error. It's built now | Nothing |
 | Fillets that touch a face twice | Nothing breaking. A fillet or chamfer whose chain comes back to a face in another place, as round the whole inner side of a fork's arm, was refused ("touches one face in separate places"). It's built now | Nothing |
 | Wider rounds after smaller ones | Nothing breaking. A fillet that runs smoothly on round an earlier one of a smaller radius, at a corner that isn't square, was refused ("doesn't fit on this edge"). It's built now, as if both had been picked together, and both keep their names | Nothing |
