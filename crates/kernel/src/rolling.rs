@@ -3385,14 +3385,17 @@ fn meet_three(body: &Body, chains: &[Chain], fitted: &[Fitted], p: &mut Pyramid,
 /// Points where two surfaces meet, from one point on both to another, in planes across the way between, each found from
 /// the last. None where it can't be followed.
 fn trace_between(a: &Surface, b: &Surface, from: Vec3, to: Vec3) -> Option<Vec<Vec3>> {
-    const ACROSS: usize = 16;
+    trace_in_steps(a, b, from, to, 16)
+}
+
+fn trace_in_steps(a: &Surface, b: &Surface, from: Vec3, to: Vec3, across: usize) -> Option<Vec<Vec3>> {
     let chord = to - from;
     let d = chord.normalized();
     let mut points = vec![from];
     let mut x = from;
-    for k in 1..ACROSS {
-        let g = from + chord * (k as f64 / ACROSS as f64);
-        x += chord / ACROSS as f64;
+    for k in 1..across {
+        let g = from + chord * (k as f64 / across as f64);
+        x += chord / across as f64;
         let mut done = false;
         for _ in 0..40 {
             let (fa, fb, fd) = (a.sdf(x), b.sdf(x), d.dot(x - g));
@@ -3501,26 +3504,49 @@ fn meet(body: &Body, chains: &[Chain], fitted: &[Fitted], m: &mut Mitre, kind: K
     }
     let (sa, sb) = (&fitted[m.chains[0].0].surfaces, &fitted[m.chains[1].0].surfaces);
     let (sa, sb) = (&sa[if m.chains[0].1 { sa.len() - 1 } else { 0 }], &sb[if m.chains[1].1 { sb.len() - 1 } else { 0 }]);
-    let traced = |x: &Surface, y: &Surface, from: Vec3, to: Vec3| -> Result<Curve> {
-        let points = trace_between(x, y, from, to).ok_or_else(|| Error::NearDegenerate(format!("{}: where it meets the other at a corner couldn't be traced", too_big(kind))))?;
-        meeting_curve(points, x, y)
-    };
     // Where the third edge is hardly a crease, and bends inwards, the two run almost side by side: where they cut each other
     // comes out somewhere else than at the edge, and tracing it ends in a jump to there. What belongs there is a piece where
     // the ball rolls round the edge, which this doesn't make.
-    let runs_smoothly = |c: &Curve| -> bool {
-        let Curve::Sampled(s) = c else { return true };
-        s.points.windows(3).all(|w| {
+    let smooth = |points: &[Vec3]| -> bool {
+        points.windows(3).all(|w| {
             let (a, b) = (w[1] - w[0], w[2] - w[1]);
             a.dot(b) > 0.9 * a.norm() * b.norm()
         })
+    };
+    let runs_smoothly = |c: &Curve| -> bool {
+        let Curve::Sampled(s) = c else { return true };
+        smooth(&s.points)
+    };
+    let traced = |x: &Surface, y: &Surface, from: Vec3, to: Vec3, has_to_run_smoothly: bool| -> Result<Curve> {
+        let points = trace_between(x, y, from, to).ok_or_else(|| Error::NearDegenerate(format!("{}: where it meets the other at a corner couldn't be traced", too_big(kind))))?;
+        let can_be_smooth = has_to_run_smoothly && smooth(&points);
+        let curve = meeting_curve(points, x, y)?;
+        // A spline through that few points can be further off the two between them than an edge may be. Then it takes more.
+        // And so it does where the points run smoothly but following the two goes back and forth, as it can by a hair where
+        // they start out tangent to each other, on the face they share.
+        let off = |c: &Curve, n: usize| -> f64 {
+            let Curve::Spline(s) = c else { return 0.0 };
+            let (t0, t1) = s.domain();
+            (0..=n).map(|k| c.eval(t0 + (t1 - t0) * k as f64 / n as f64)).map(|p| x.sdf(p).abs().max(y.sdf(p).abs())).fold(0.0, f64::max)
+        };
+        if off(&curve, 4) <= crate::validate::GEOM_TOL.max(1.5 * body.tolerance) && !(can_be_smooth && !runs_smoothly(&curve)) {
+            return Ok(curve);
+        }
+        for across in [64, 256] {
+            let Some(finer) = trace_in_steps(x, y, from, to, across).and_then(|points| Spline::through(&points).ok()) else { break };
+            let finer = Curve::Spline(Arc::new(finer));
+            if off(&finer, 4 * across) <= FIT {
+                return Ok(finer);
+            }
+        }
+        Ok(curve)
     };
     let side_by_side = || refuse("run almost side by side there, as the edge left sharp between them hardly bends near it, and where they cut each other doesn't come out at that edge. That needs a corner piece this kernel doesn't have");
     m.q = q;
     if ma.dist(mb) <= 2.0 * gap {
         // Regular: both reach the third edge at one point, M, and the curve where they meet runs from Q to it.
         let mm = (ma + mb) * 0.5;
-        let curve = traced(sa, sb, q, mm)?;
+        let curve = traced(sa, sb, q, mm, true)?;
         if !runs_smoothly(&curve) {
             return Err(side_by_side());
         }
@@ -3568,12 +3594,12 @@ fn meet(body: &Body, chains: &[Chain], fitted: &[Fitted], m: &mut Mitre, kind: K
     m.cap_face = if e.left == m.shared { e.right } else { e.left };
     let (s_shallow, s_deeper) = if shallow == 0 { (sa, sb) } else { (sb, sa) };
     let mm = if deeper == 0 { ma } else { mb };
-    let curve = traced(s_shallow, s_deeper, q, k)?;
+    let curve = traced(s_shallow, s_deeper, q, k, true)?;
     if !runs_smoothly(&curve) {
         return Err(side_by_side());
     }
     m.curve = Some(curve);
-    m.cap = Some(traced(s_deeper, &body.faces[m.cap_face].surface, k, mm)?);
+    m.cap = Some(traced(s_deeper, &body.faces[m.cap_face].surface, k, mm, false)?);
     m.m = mm;
     m.k = k;
     m.deeper = Some(deeper);

@@ -18,7 +18,7 @@ use crate::hash::HashMap;
 
 /// Largest gap allowed between geometry that should coincide. Intersection points
 /// are merged at `TOL`, so a vertex can be up to a little over `TOL` off a curve.
-const GEOM_TOL: f64 = 5.0 * TOL;
+pub(crate) const GEOM_TOL: f64 = 5.0 * TOL;
 
 /// Counts for a valid body, per shell and in total.
 #[derive(Clone, Debug, PartialEq, Eq)]
