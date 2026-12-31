@@ -3917,6 +3917,8 @@ fn fit_chain(
     let mut placed_by_length: Option<(Vec<Lengths>, Vec<Vec<f64>>)> = None;
     // Stations found so far, by what they were found from. Placed by length, most of them are the same ones each time.
     let known: RefCell<HashMap<[u64; 5], Option<Station>>> = RefCell::default();
+    // And for those walked to, which edge a side has run off its face over.
+    let known_off: RefCell<HashMap<(usize, u64), Option<(usize, usize)>>> = RefCell::default();
     loop {
         let total: usize = match &placed_by_length {
             None => per_element.iter().sum(),
@@ -3982,7 +3984,8 @@ fn fit_chain(
             let regular = |s: f64, near: Option<Vec3>| {
                 let (p, n, hint) = plane_at(i, s);
                 let near = near.or(hint);
-                let from = near.map(|c| [i as u64, s.to_bits(), c.x.to_bits(), c.y.to_bits(), c.z.to_bits()]);
+                // Walked to, it's proven in the end, whichever ball it was found from, so it's kept when there are more stations.
+                let from = if quick { Some([i as u64, s.to_bits(), 0, 0, 0]) } else { near.map(|c| [i as u64, s.to_bits(), c.x.to_bits(), c.y.to_bits(), c.z.to_bits()]) };
                 if let Some(found) = from.and_then(|k| known.borrow().get(&k).cloned()) {
                     return found;
                 }
@@ -3998,14 +4001,25 @@ fn fit_chain(
                 for j in &jumps[i] {
                     found = found.and_then(|st| j.evened(body, if j.which == 0 { e.left } else { e.right }, s, st));
                 }
-                if let Some(k) = from {
+                if let Some(k) = from.filter(|_| !quick || found.is_some()) {
                     known.borrow_mut().insert(k, found.clone());
                 }
                 found
             };
             let chain_edges: Vec<usize> = els.iter().map(|x| x.edge).collect();
             let chain_ends: Vec<usize> = if chain.closed { Vec::new() } else { vec![els[0].start, els[els.len() - 1].end] };
-            let mode = |st: &Station| runs_off(body, index, &solver, st, &chain_edges, &chain_ends);
+            let mode = |s: f64, st: &Station| {
+                if !quick {
+                    return runs_off(body, index, &solver, st, &chain_edges, &chain_ends);
+                }
+                let asked = (i, s.to_bits());
+                if let Some(found) = known_off.borrow().get(&asked) {
+                    return Ok(*found);
+                }
+                let found = runs_off(body, index, &solver, st, &chain_edges, &chain_ends)?;
+                known_off.borrow_mut().insert(asked, found);
+                Ok(found)
+            };
             if matches!(kind, Kind::Fillet(_)) && !fractions.is_empty() {
                 let mut marked: Vec<(f64, Option<(usize, usize)>)> = Vec::with_capacity(fractions.len());
                 let mut probe_near = near;
@@ -4017,7 +4031,7 @@ fn fit_chain(
                     let m = match regular(s, probe_near) {
                         Some(st) if !by_an_end(s) => {
                             probe_near = Some(st.center);
-                            mode(&st).map_err(|_| Error::InvalidInput(format!("{}: both its sides run off their faces", too_big(kind_at(i, s)))).at(place(s)))?
+                            mode(s, &st).map_err(|()| Error::InvalidInput(format!("{}: both its sides run off their faces", too_big(kind_at(i, s)))).at(place(s)))?
                         }
                         Some(st) => {
                             probe_near = Some(st.center);
