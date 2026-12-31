@@ -229,7 +229,35 @@ fn fillet_again(body: &Body, edges: &[usize], radius: f64, options: BlendOptions
         return None;
     }
     let afresh = beside_free_form(body, edges).then(|| fillet_alone(body, edges, radius, options, Fit::Afresh, feature).ok()).flatten();
-    afresh.or_else(|| inside_first(body, edges, radius, options, feature)).or_else(|| over_a_narrow_gap(body, edges, radius, options, feature)).or_else(|| outside_first(body, edges, radius, options, feature)).or_else(|| over_a_ridge(body, edges, radius, options, feature)).or_else(|| over_smaller_rounds(body, edges, radius, options, feature))
+    afresh.or_else(|| inside_first(body, edges, radius, options, feature)).or_else(|| over_a_narrow_gap(body, edges, radius, options, feature)).or_else(|| outside_first(body, edges, radius, options, feature)).or_else(|| over_a_ridge(body, edges, radius, options, feature)).or_else(|| over_smaller_rounds(body, edges, radius, options, feature)).or_else(|| onto_the_floor(body, edges, radius, options, feature))
+}
+
+/// Rounds the edges round a side that go in, and those that stick out and come down to them at a slant, as round one side of a
+/// stiffening rib. The round of the slanted edge goes on round the end of the foot's at its full radius, down into the floor,
+/// which cuts it, as it does with an upright edge.
+fn onto_the_floor(body: &Body, edges: &[usize], radius: f64, options: BlendOptions, feature: u32) -> Option<Body> {
+    let selected = propagate_tangents(body, edges).ok()?;
+    if !options.propagate && selected.len() > edges.len() {
+        return None;
+    }
+    let uses = body.edge_uses();
+    let (inside, rest): (Vec<usize>, Vec<usize>) = selected.iter().partition(|&&e| edge_is_convex(body, &uses, e) == Some(false));
+    let ends = |e: usize| [body.edges[e].v0, body.edges[e].v1];
+    if !rest.iter().any(|&e| inside.iter().any(|&i| ends(i).iter().any(|v| ends(e).contains(v)))) {
+        return None;
+    }
+    let done = fillet_alone(body, &inside, radius, BlendOptions { propagate: true }, Fit::Plain, feature).ok()?;
+    let left = edges_left_in(body, &rest, &done, radius).ok()?;
+    let chain = propagate_tangents(&done, &left).ok()?;
+    // As in `inside_first`: not on along an edge that's to stay sharp.
+    let sharp: Vec<usize> = (0..body.edges.len()).filter(|e| !selected.contains(e)).collect();
+    if same_edges_in(body, &sharp, &done).iter().any(|e| chain.contains(e)) {
+        return None;
+    }
+    let out = crate::rolling::blend_settling(&done, &chain, Kind::Fillet(radius), feature).ok()?;
+    let along: Vec<(Vec3, bool, bool)> = selected.iter().map(|&e| (body.edges[e].eval_mid(), !inside.contains(&e), true)).collect();
+    check_blend(body, &out, &along, "fillet").ok()?;
+    Some(out)
 }
 
 /// Rounds edges that run smoothly round earlier rounds of a smaller radius, which a ball this size doesn't fit into. They're
