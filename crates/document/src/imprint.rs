@@ -4,7 +4,6 @@
 //! pick that says so, as the feature that picks finds it. The sketch stays where it was built either way. They're named by the faces on either side, so that a region keeps its id while dimensions change. A wall swept from one is
 //! named the same way: `f9:edge_wall.0[f2:end|f2:side.3]` stands on the edge between those two faces.
 
-use crate::keys::Keys;
 use crate::picks::picks_of_edges;
 use crate::planes::Looker;
 use crate::*;
@@ -124,9 +123,9 @@ fn face_under(plane: &Placement) -> Option<&FaceKey> {
 pub(crate) fn face_edges(plane: &Placement, frame: &Frame, look: &Looker, picks: bool) -> Result<Edges> {
     let key = face_under(plane)
         .ok_or_else(|| Error::InvalidInput("a sketch's regions with the edges of the face it's on need a sketch on a face, and this one's plane has no \"on_face\"".into()))?;
-    let (body, found) = look.picked_faces(key)?;
-    // Asked for over and over, and on a part with many edges it takes a while to work out.
-    let size = body.rough_size();
+    let (part, found) = look.picked_faces(key)?;
+    let body = &part.whole;
+    let size = part.size();
     // Whether a face is in the plane, and if it is, whether it faces the way the sketch does.
     let facing = |face: &Face| match &face.surface {
         Surface::Plane(p) if p.z.cross(frame.z).norm() <= 1e-9 && (p.origin - frame.origin).dot(frame.z).abs() <= 1e-9 * size => {
@@ -147,8 +146,7 @@ pub(crate) fn face_edges(plane: &Placement, frame: &Frame, look: &Looker, picks:
     if sides.is_empty() {
         return Err(Error::InvalidInput(format!("the face {} has no edges in the sketch's plane", key.text())));
     }
-    let uses = body.edge_uses();
-    let keys = Keys::default();
+    let (uses, keys) = (part.uses(), &part.keys);
     let chains = keys.chains(body);
     // An original is named the same whether or not something copies it.
     let name = |f: usize| {
@@ -161,7 +159,7 @@ pub(crate) fn face_edges(plane: &Placement, frame: &Frame, look: &Looker, picks:
         names.dedup();
         names.join(with)
     };
-    let mut selects = if picks { picks_of_edges(body, &keys, &keys.all(body), &uses, sides.keys().copied()) } else { Vec::new() }.into_iter();
+    let mut selects = if picks { picks_of_edges(body, keys, part.face_keys(), part.meets(), sides.keys().copied()) } else { Vec::new() }.into_iter();
     let flat = |v: usize| {
         let q = frame.to_local(body.vertices[v]);
         [q.x, q.y]

@@ -5,6 +5,7 @@
 //! see `PlaneRef`, `PointRef` and `LineRef`.
 
 use super::*;
+use crate::known_parts::KnownPart;
 use coreshape_sketch::{EntityId, Geometry, Part, Ref};
 use std::cell::OnceCell;
 
@@ -426,7 +427,7 @@ pub(crate) struct Looker<'a> {
     doc: &'a Document,
     env: &'a Env,
     all: &'a [Held],
-    whole: OnceCell<Option<Arc<Body>>>,
+    whole: OnceCell<Option<Arc<KnownPart>>>,
 }
 
 fn bad(why: String) -> Error {
@@ -478,15 +479,18 @@ impl<'a> Looker<'a> {
         Ok(d.normalized())
     }
 
-    fn whole(&self, what: &str) -> Result<&Arc<Body>> {
-        self.whole.get_or_init(|| whole_of(self.all)).as_ref().ok_or_else(|| bad(format!("{what} needs a part, and there's none before it")))
+    fn part(&self) -> Option<&Arc<KnownPart>> {
+        self.whole.get_or_init(|| self.doc.known_part(self.all)).as_ref()
+    }
+
+    fn whole(&self, what: &str) -> Result<&Arc<KnownPart>> {
+        self.part().ok_or_else(|| bad(format!("{what} needs a part, and there's none before it")))
     }
 
     /// The faces a key picks, which have to be there.
     fn faces(&self, key: &FaceKey) -> Result<(&Arc<Body>, Vec<usize>)> {
-        let gone = || key.gone();
-        let body = self.whole.get_or_init(|| whole_of(self.all)).as_ref().ok_or_else(gone)?;
-        Ok((body, crate::keys::find_one(body, key)?))
+        let (part, found) = self.picked_faces(key)?;
+        Ok((&part.whole, found))
     }
 
     /// The one face a key picks, or the first of several that are all on one surface, as a circle's two halves are.
@@ -510,8 +514,9 @@ impl<'a> Looker<'a> {
     }
 
     /// Every face a key picks, and the body they're on.
-    pub(crate) fn picked_faces(&self, key: &FaceKey) -> Result<(&Arc<Body>, Vec<usize>)> {
-        self.faces(key)
+    pub(crate) fn picked_faces(&self, key: &FaceKey) -> Result<(&Arc<KnownPart>, Vec<usize>)> {
+        let part = self.part().ok_or_else(|| key.gone())?;
+        Ok((part, crate::keys::find_one_by(&part.keys, &part.whole, key)?))
     }
 
     /// The surface of the face a key picks, or of the first of several that are all on one surface.
@@ -522,8 +527,9 @@ impl<'a> Looker<'a> {
 
     /// The one edge a selection picks.
     fn one_edge(&self, query: &EdgeSelect, what: &str) -> Result<(&Arc<Body>, usize)> {
-        let body = self.whole(what)?;
-        let picked = self.doc.placing_edges(query, body, self.all, self.env)?;
+        let part = self.whole(what)?;
+        let body = &part.whole;
+        let picked = self.doc.placing_edges(query, part, self.all, self.env)?;
         match picked.as_slice() {
             [one] => Ok((body, *one)),
             many => Err(bad(format!("that edge selection picks {} edges, and {what} takes one", many.len()))),
@@ -534,8 +540,9 @@ impl<'a> Looker<'a> {
     /// one, and either says the same.
     fn one_line(&self, query: &EdgeSelect, what: &str) -> Result<(&Arc<Body>, usize)> {
         if query.is_asking() {
-            let body = self.whole(what)?;
-            let picked = self.doc.placing_edges(query, body, self.all, self.env)?;
+            let part = self.whole(what)?;
+            let body = &part.whole;
+            let picked = self.doc.placing_edges(query, part, self.all, self.env)?;
             if joined_pieces(body, &picked).is_some() {
                 return Ok((body, picked[0]));
             }

@@ -56,6 +56,7 @@ mod hole_tables;
 mod imprint;
 mod others;
 mod keys;
+mod known_parts;
 mod look_up;
 mod measure;
 mod picks;
@@ -2743,7 +2744,7 @@ fn unplaced(sketch: &coreshape_sketch::Sketch) -> bool {
 /// A sketch with each projected entity put where the parts now put it, seen along the sketch's normal from `frame`.
 fn placed_sketch(doc: &Document, sketch: &coreshape_sketch::Sketch, frame: &Frame, all: &[Held], env: &Env) -> Result<coreshape_sketch::Sketch> {
     let mut out = sketch.clone();
-    let mut everything: Option<Arc<Body>> = None;
+    let mut everything: Option<Arc<known_parts::KnownPart>> = None;
     for e in sketch.projected() {
         let from = &e.projection.as_ref().expect("projected").from;
         let fail = |why: String| Error::InvalidProfile(noted(format!("entity {} is projected from {}, and {why}", e.id.0, from.to_text()), None, Reason::ProjectionLost, &[e.id]));
@@ -2755,16 +2756,17 @@ fn placed_sketch(doc: &Document, sketch: &coreshape_sketch::Sketch, frame: &Fram
             }
             ProjectFrom::Edge(query) => {
                 if everything.is_none() {
-                    everything = whole_of(all);
+                    everything = doc.known_part(all);
                 }
-                let body = everything.as_ref().ok_or_else(|| fail("there's no part before the sketch".into()))?;
-                let edges = doc.placing_edges(&query, body, all, env).map_err(|why| fail(why.to_string()))?;
+                let part = everything.as_ref().ok_or_else(|| fail("there's no part before the sketch".into()))?;
+                let body = &part.whole;
+                let edges = doc.placing_edges(&query, part, all, env).map_err(|why| fail(why.to_string()))?;
                 let one = match edges.as_slice() {
                     [one] => body.edges[*one].clone(),
                     several => joined_pieces(body, several)
                         .ok_or_else(|| fail(format!("that picks {} edges, where a projection takes one, or the pieces of one line, circle or ellipse that meet end to end", edges.len())))?,
                 };
-                project_edge(body, body.rough_size(), &one, frame).map_err(|why| fail(why.to_string()))?
+                project_edge(body, part.size(), &one, frame).map_err(|why| fail(why.to_string()))?
             }
             ProjectFrom::Sketch(id, of) => {
                 let (there, solved) = doc.solved_sketch(id).map_err(|why| fail(why.to_string()))?;
@@ -3267,6 +3269,7 @@ fn ends_on_a_makeshift_face(sheet: &Body, to: &Body, plane: Option<&Frame>) -> b
 /// curve or a free-form face, a sheet, with whether it's a sheet. A sheet faces as the face does, out of its part.
 fn face_cutter(look: &Looker, key: &FaceKey, around: &Aabb, tag: u32) -> Result<(Body, bool)> {
     let (body, found) = look.picked_faces(key)?;
+    let body = &body.whole;
     match &body.faces[found[0]].surface {
         Surface::Plane(_) => Ok((half_space(&look.plane(&PlaneRef::Face(key.clone()))?, around, tag)?, false)),
         Surface::Extruded { .. } | Surface::Revolved { .. } => Ok((curve_sheet(body, &found, around, tag)?, true)),
@@ -3733,6 +3736,8 @@ pub struct Document {
     features: Watched<Vec<Feature>>,
     /// The steps' keys, for as long as those two stay as they are: see `unchanged`.
     known: KnownKeys,
+    /// What finding faces and edges takes, for the parts last asked about.
+    parts: known_parts::KnownParts,
     next_id: u32,
     /// Whatever an app wants kept with the document. It changes nothing in the model.
     app: Option<Value>,
@@ -6921,7 +6926,7 @@ pub fn select_edges(query: &EdgeSelect, body: &Body, env: &Env) -> Result<Vec<us
     if query.is_asking() {
         return Finder::new(body, vec![(None, body)], None, env, None).select(query);
     }
-    select_with(query, body, env, &Answers::default())
+    select_with(query, body, env, &Answers::default(), &Keys::default())
 }
 
 /// Refuses an edge picked by where two faces meet and what's at its ends, if by now that fits edges in several places.
@@ -6941,9 +6946,8 @@ fn one_place(body: &Body, q: &EdgeSelect, found: &[usize], keys: &Keys) -> Resul
 }
 
 /// The edges a selection picks, with what the queries in it found.
-fn select_with(query: &EdgeSelect, body: &Body, env: &Env, answers: &Answers) -> Result<Vec<usize>> {
-    let uses = body.edge_uses();
-    let keys = Keys::default();
+fn select_with(query: &EdgeSelect, body: &Body, env: &Env, answers: &Answers, keys: &Keys) -> Result<Vec<usize>> {
+    let uses = keys.uses(body);
     // A key made to pick one face that now fits several can't say which it meant.
     let mut named = Vec::new();
     query.keys(&mut named);
@@ -6960,14 +6964,14 @@ fn select_with(query: &EdgeSelect, body: &Body, env: &Env, answers: &Answers) ->
     for (i, q) in parts.iter().enumerate() {
         let mut found = Vec::new();
         for e in 0..body.edges.len() {
-            if q.matches(body, e, &uses, env, &keys, answers)? {
+            if q.matches(body, e, uses, env, keys, answers)? {
                 found.push(e);
             }
         }
         if found.is_empty() {
             if let Some(now) = q.where_merged(body) {
                 for e in 0..body.edges.len() {
-                    if now.matches(body, e, &uses, env, &keys, answers)? {
+                    if now.matches(body, e, uses, env, keys, answers)? {
                         found.push(e);
                     }
                 }
@@ -6986,7 +6990,7 @@ fn select_with(query: &EdgeSelect, body: &Body, env: &Env, answers: &Answers) ->
         }
         // Two places where the same faces meet, told apart by where they end, are one place each.
         if let EdgeSelect::Chain { .. } = q {
-            one_place(body, q, &found, &keys)?;
+            one_place(body, q, &found, keys)?;
         }
         list.extend(found);
     }

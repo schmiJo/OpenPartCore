@@ -101,3 +101,47 @@ fn answers_kept_go_with_every_change() {
     doc.delete(boss).unwrap();
     now(&mut doc, "a feature deleted");
 }
+
+/// The part a sketch looks at is kept as one body, with its faces' keys, for as long as nothing changes. Here it's of several
+/// bodies, with a sketch that takes an edge of one and lies on another.
+#[test]
+fn several_bodies_are_looked_at_again_after_a_change() {
+    let block = |x: Expr, size: Expr| {
+        let mut at = Placement::xy(0.0);
+        at.origin = [x, 0.0.into(), 0.0.into()];
+        Op::Solid { primitive: Primitive::Box { dx: size, dy: 30.0.into(), dz: 5.0.into() }, at, mode: Mode::NewBody }
+    };
+    let across = |edge: &str| {
+        let mut sketch = Sketch::new();
+        sketch.line([10.0, 0.0], [10.0, 30.0]);
+        sketch.project(json::parse(&format!(r#"{{"edge": {{"between": ["f1:end", "f1:side.{edge}"]}}}}"#)).unwrap());
+        Op::ConstrainedSketch { plane: Placement::xy(5.0).following(FaceKey::parse("f2:end").unwrap()), sketch }
+    };
+    let mut doc = Document::new();
+    doc.set_parameter("r", 5.0).unwrap();
+    doc.set_parameter("up", 7.0).unwrap();
+    doc.set_parameter("wide", 40.0).unwrap();
+    doc.with(block(0.0.into(), "wide".into()));
+    let second = doc.with(block(60.0.into(), 25.0.into()));
+    let sketch = doc.with(across("0"));
+    doc.with(round(20.0));
+
+    let mut seen = vec![holds(&mut doc, "as made")];
+    assert!(seen[0].iter().any(|a| a.contains("regions") && a.starts_with("2 at 4: Ok")), "{:?}", seen[0]);
+    let mut now = |doc: &mut Document, after: &str| {
+        let next = holds(doc, after);
+        assert!(!seen.contains(&next), "{after}: it should have changed something");
+        seen.push(next);
+    };
+    doc.set_parameter("wide", 35.0).unwrap();
+    now(&mut doc, "the first body");
+    doc.edit(second, block(55.0.into(), 25.0.into())).unwrap();
+    now(&mut doc, "the second body");
+    doc.edit(sketch, across("1")).unwrap();
+    now(&mut doc, "the edge it takes");
+    doc.suppress(second, true).unwrap();
+    now(&mut doc, "the body it's on is gone");
+    doc.suppress(second, false).unwrap();
+    doc.set_parameter("wide", 45.0).unwrap();
+    now(&mut doc, "and back");
+}

@@ -7,6 +7,7 @@
 //! query at all.
 
 use super::*;
+use crate::known_parts::KnownPart;
 use crate::measure::{shown_areas, Facets};
 use crate::query::{edge_query_value, face_query_value, EdgeQuery, Needs};
 use coreshape::blend::{edge_is_convex, propagate_tangents};
@@ -105,7 +106,6 @@ pub(crate) struct Finder<'a> {
     sight: Sight,
     /// The bodies in sight for now.
     seen: Vec<bool>,
-    uses: OnceCell<Vec<Vec<(usize, usize, usize, bool)>>>,
     seams: OnceCell<Vec<bool>>,
     keys: Keys,
     /// Each body's facets, for the middles of faces and the areas of free-form ones.
@@ -145,11 +145,11 @@ impl<'a> Finder<'a> {
             .collect();
         let n = parts.len();
         let sight = sight.unwrap_or(Sight { tries: vec![vec![true; n]], takes: Takes::Any });
-        Finder { whole, parts, doc, env, seen: vec![true; n], sight, uses: OnceCell::new(), seams: OnceCell::new(), keys: Keys::default(), facets: (0..n).map(|_| OnceCell::new()).collect(), nothing: RefCell::default() }
+        Finder { whole, parts, doc, env, seen: vec![true; n], sight, seams: OnceCell::new(), keys: Keys::default(), facets: (0..n).map(|_| OnceCell::new()).collect(), nothing: RefCell::default() }
     }
 
     fn uses(&self) -> &[Vec<(usize, usize, usize, bool)>] {
-        self.uses.get_or_init(|| self.whole.edge_uses())
+        self.keys.uses(self.whole)
     }
 
     fn part_of_face(&self, f: usize) -> usize {
@@ -681,7 +681,7 @@ impl<'a> Finder<'a> {
             let found = self.ask_edges(ask, false)?;
             answers.add(ask, found);
         }
-        select_with(select, self.whole, self.env, &answers)
+        select_with(select, self.whole, self.env, &answers, &self.keys)
     }
 }
 
@@ -869,11 +869,11 @@ impl Document {
     }
 
     /// The edges a selection picks from all there are, for what places something.
-    pub(crate) fn placing_edges(&self, select: &EdgeSelect, whole: &Body, all: &[Held], env: &Env) -> Result<Vec<usize>> {
+    pub(crate) fn placing_edges(&self, select: &EdgeSelect, part: &KnownPart, all: &[Held], env: &Env) -> Result<Vec<usize>> {
         if !select.is_asking() {
-            return select_edges(select, whole, env);
+            return select_with(select, &part.whole, env, &Answers::default(), &part.keys);
         }
-        self.finder(whole, all, env, None).select(select)
+        self.finder(&part.whole, all, env, None).select(select)
     }
 
     /// The faces of everything side by side that a feature's query finds.
@@ -970,7 +970,7 @@ impl Document {
     pub fn select_edges_on(&self, select: &EdgeSelect, bodies: &[NamedBody]) -> Result<Vec<usize>> {
         let env = self.environment()?;
         let all: Vec<Held> = bodies.iter().map(|b| Held { id: b.id, body: b.body.clone(), key: Key::default(), name: None, copy_of: None }).collect();
-        let whole = whole_of(&all).ok_or_else(|| Error::InvalidInput("there's no body to pick edges on".into()))?;
+        let whole = self.known_part(&all).ok_or_else(|| Error::InvalidInput("there's no body to pick edges on".into()))?;
         self.placing_edges(select, &whole, &all, &env)
     }
 }

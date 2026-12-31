@@ -24,8 +24,8 @@ use crate::{FaceRef, FeatureId};
 use coreshape::error::{Error, Result};
 use coreshape::surface::Surface;
 use coreshape::topo::{Body, CopyStep};
-use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FaceKey {
@@ -223,7 +223,7 @@ struct Pieces {
 }
 
 impl Pieces {
-    fn of(body: &Body) -> Pieces {
+    fn of(body: &Body, uses: &Uses, size: f64) -> Pieces {
         // Every face under a name lists the same features, so a copy's key has the same form as the original's.
         let mut features: HashMap<_, BTreeSet<u32>> = HashMap::new();
         for f in &body.faces {
@@ -245,8 +245,7 @@ impl Pieces {
             })
             .collect();
         let n = body.faces.len();
-        let uses = body.edge_uses();
-        let tolerance = 1e-7 * body.rough_size();
+        let tolerance = 1e-7 * size;
         let mut parent: Vec<usize> = (0..n).collect();
         fn root(parent: &mut [usize], mut x: usize) -> usize {
             while parent[x] != x {
@@ -255,7 +254,7 @@ impl Pieces {
             }
             x
         }
-        for list in &uses {
+        for list in uses {
             if let [x, y] = list.as_slice() {
                 let (x, y) = (x.0, y.0);
                 if x != y && base[x] == base[y] && same_surface(body, x, y, tolerance) {
@@ -277,7 +276,7 @@ impl Pieces {
             faces[p].push(f);
         }
         let mut around: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); faces.len()];
-        for list in &uses {
+        for list in uses {
             for x in list {
                 for y in list {
                     if piece_of[x.0] != piece_of[y.0] {
@@ -324,7 +323,7 @@ fn copies_match(body: &Body, f: usize, key: &FaceKey) -> bool {
 
 /// One key per face, in face order, each picking out that face, and the other half of a round face if it has one.
 pub fn face_keys(body: &Body) -> Vec<FaceKey> {
-    keys_of(body, &Pieces::of(body))
+    Keys::default().all(body)
 }
 
 fn keys_of(body: &Body, pieces: &Pieces) -> Vec<FaceKey> {
@@ -382,7 +381,11 @@ fn keys_of(body: &Body, pieces: &Pieces) -> Vec<FaceKey> {
 
 /// The faces a key picks, in face order. A plain name gives every face with that name.
 pub fn find_faces(body: &Body, key: &FaceKey) -> Vec<usize> {
-    let keys = Keys::default();
+    find_faces_by(&Keys::default(), body, key)
+}
+
+/// The same with the body's own `Keys`.
+fn find_faces_by(keys: &Keys, body: &Body, key: &FaceKey) -> Vec<usize> {
     let found: Vec<usize> = (0..body.faces.len()).filter(|&f| keys.matches(body, f, key)).collect();
     crate::trace::record(body, crate::trace::Kind::Face, || key.text(), &found);
     found
@@ -402,15 +405,20 @@ pub(crate) fn merged_into(body: &Body, key: &FaceKey) -> Option<FaceKey> {
         })
         .collect();
     let first = *held.first()?;
-    let pieces = Pieces::of(body);
-    held.iter().all(|&f| pieces.piece_of[f] == pieces.piece_of[first]).then(|| keys_of(body, &pieces)[first].clone())
+    let keys = Keys::default();
+    let pieces = keys.pieces(body);
+    held.iter().all(|&f| pieces.piece_of[f] == pieces.piece_of[first]).then(|| keys_of(body, pieces)[first].clone())
 }
 
 /// The faces a key picks, or the one that what it names is part of by now: see `merged_into`.
 pub(crate) fn find_or_merged(body: &Body, key: &FaceKey) -> Vec<usize> {
-    let found = find_faces(body, key);
+    find_or_merged_by(&Keys::default(), body, key)
+}
+
+fn find_or_merged_by(keys: &Keys, body: &Body, key: &FaceKey) -> Vec<usize> {
+    let found = find_faces_by(keys, body, key);
     match found.is_empty() {
-        true => merged_into(body, key).map_or(found, |k| find_faces(body, &k)),
+        true => merged_into(body, key).map_or(found, |k| find_faces_by(keys, body, &k)),
         false => found,
     }
 }
@@ -418,11 +426,16 @@ pub(crate) fn find_or_merged(body: &Body, key: &FaceKey) -> Vec<usize> {
 /// The faces a key picks, which have to be there, and, for a key made to pick one piece, be one piece. Picking two
 /// would be guessing that both were meant.
 pub fn find_one(body: &Body, key: &FaceKey) -> Result<Vec<usize>> {
-    let found = find_or_merged(body, key);
+    find_one_by(&Keys::default(), body, key)
+}
+
+/// The same with the body's own `Keys`.
+pub(crate) fn find_one_by(keys: &Keys, body: &Body, key: &FaceKey) -> Result<Vec<usize>> {
+    let found = find_or_merged_by(keys, body, key);
     if found.is_empty() {
         return Err(key.gone());
     }
-    Keys::default().one_piece(body, key, &found)?;
+    keys.one_piece(body, key, &found)?;
     Ok(found)
 }
 
@@ -454,10 +467,9 @@ pub(crate) struct Chains {
 }
 
 impl Chains {
-    fn of(body: &Body, pieces: &Pieces) -> Chains {
-        let uses = body.edge_uses();
+    fn of(body: &Body, pieces: &Pieces, uses: &Uses, size: f64) -> Chains {
         let n = body.edges.len();
-        let tolerance = 1e-7 * body.rough_size();
+        let tolerance = 1e-7 * size;
         let pair = |e: usize| match uses[e].as_slice() {
             [x, y] => {
                 let (p, q) = (pieces.piece_of[x.0], pieces.piece_of[y.0]);
@@ -536,24 +548,44 @@ impl Chains {
     }
 }
 
-/// Face keys worked out once, the first time something needs to tell pieces apart.
+/// A body's edges' uses, as `Body::edge_uses` gives them.
+pub(crate) type Uses = Vec<Vec<(usize, usize, usize, bool)>>;
+
+/// Face keys worked out once, the first time something needs to tell pieces apart, and what they take. All for one body.
 #[derive(Default)]
 pub(crate) struct Keys {
-    pieces: OnceCell<Pieces>,
-    chains: OnceCell<Chains>,
+    size: OnceLock<f64>,
+    uses: OnceLock<Uses>,
+    pieces: OnceLock<Pieces>,
+    chains: OnceLock<Chains>,
     /// For each key with a position, the pieces it counts among, in order.
-    ordered: RefCell<HashMap<FaceKey, Vec<usize>>>,
+    ordered: Mutex<HashMap<FaceKey, Vec<usize>>>,
     /// For each edge selection with a position, the chains it counts among, in order.
-    chain_lists: RefCell<HashMap<String, Vec<usize>>>,
+    chain_lists: Mutex<HashMap<String, Vec<usize>>>,
+}
+
+/// What a lock holds. Work that was broken off leaves it with whole lists only, so it's as good after that.
+fn open<T>(held: &Mutex<T>) -> MutexGuard<'_, T> {
+    held.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl Keys {
+    /// The body's `rough_size`.
+    pub(crate) fn size(&self, body: &Body) -> f64 {
+        *self.size.get_or_init(|| body.rough_size())
+    }
+
+    /// The body's `edge_uses`.
+    pub(crate) fn uses(&self, body: &Body) -> &Uses {
+        self.uses.get_or_init(|| body.edge_uses())
+    }
+
     fn pieces(&self, body: &Body) -> &Pieces {
-        self.pieces.get_or_init(|| Pieces::of(body))
+        self.pieces.get_or_init(|| Pieces::of(body, self.uses(body), self.size(body)))
     }
 
     pub(crate) fn chains(&self, body: &Body) -> &Chains {
-        self.chains.get_or_init(|| Chains::of(body, self.pieces(body)))
+        self.chains.get_or_init(|| Chains::of(body, self.pieces(body), self.uses(body), self.size(body)))
     }
 
     /// The same as `face_keys`.
@@ -586,7 +618,7 @@ impl Keys {
     /// The chains, in order, among which an edge selection with a position counts: those with an edge that `fits`.
     /// `text` is the selection, which they're kept under.
     pub(crate) fn chain_order(&self, body: &Body, text: &str, along: &FaceKey, fits: impl Fn(usize) -> bool) -> Vec<usize> {
-        if let Some(list) = self.chain_lists.borrow().get(text) {
+        if let Some(list) = open(&self.chain_lists).get(text) {
             return list.clone();
         }
         let chains = self.chains(body);
@@ -594,7 +626,7 @@ impl Keys {
         list.sort_unstable();
         list.dedup();
         let list = self.order_chains(body, along, &list);
-        self.chain_lists.borrow_mut().insert(text.to_string(), list.clone());
+        open(&self.chain_lists).insert(text.to_string(), list.clone());
         list
     }
 
@@ -621,7 +653,7 @@ impl Keys {
             return false;
         }
         if let Some(n) = key.nth {
-            let mut ordered = self.ordered.borrow_mut();
+            let mut ordered = open(&self.ordered);
             let list = ordered.entry(key.clone()).or_insert_with(|| {
                 let list: Vec<usize> = (0..pieces.faces.len())
                     .filter(|&q| {
