@@ -42,7 +42,7 @@ use crate::error::{Error, Result};
 use crate::hash::HashMap;
 use crate::math::*;
 use crate::patch::{interpolation_knots, Collocation, Patch, PatchFoot};
-use crate::spline::{Hom, Spline};
+use crate::spline::{basis_functions, find_knot_span, Hom, Spline};
 use crate::surface::{refine_on_two, Surface};
 use crate::tess::{tessellate, TessParams};
 use crate::topo::{Body, Coedge, Edge, Face, FaceOrigin, FaceTag};
@@ -692,6 +692,20 @@ impl<'a> Solver<'a> {
             Surface::Free { frame, patch } => frame.dir_to_world(self.foot(f, patch, frame.to_local(p)).normal) * sign(face),
             _ => out_normal(face, p),
         }
+    }
+
+    /// How far a blend's side is from the faces it's on. A place on a face that close to it is proof enough that it fits, so only
+    /// where walking finds none does it take a search.
+    fn off_faces(&self, list: &[usize], q: Vec3) -> f64 {
+        if let Some(walk) = &self.walk {
+            walk.on.set(true);
+            let off = self.out(self.holding_of(list, q), q).abs();
+            walk.on.set(false);
+            if off <= FIT {
+                return off;
+            }
+        }
+        self.holding(list, q).surface.sdf(q).abs()
     }
 
     /// Whether the ball of a section found by walking is the one a full search finds: with nothing of either side nearer.
@@ -1424,7 +1438,44 @@ fn split_stretches(places: &mut Vec<f64>, stops: &[f64], lengths: &Lengths, stre
 /// itself and carry on along its tangents. So each stretch between `breaks` is fitted on its own, sharing only the
 /// section where they meet, and they join with a knot of full multiplicity.
 fn patch_through(stations: &[Station], params: &[f64], breaks: &[usize]) -> Result<Patch> {
+    threads_through(stations, params, breaks)?.patch()
+}
+
+/// The curves along a blend that its patch is made of, one through each control point of its sections. The first and the last are
+/// its two sides, which is all that's looked at to see whether it fits.
+struct Threads {
+    knots: Vec<f64>,
+    columns: Vec<Vec<Hom>>,
+}
+
+impl Threads {
     const DEGREE: usize = 3;
+
+    /// Where one of them is: just where the patch's side is, for the first and the last.
+    fn at(&self, which: usize, v: f64) -> Vec3 {
+        let column = &self.columns[which];
+        let span = find_knot_span(&self.knots, Self::DEGREE, v, column.len());
+        let basis = basis_functions(&self.knots, Self::DEGREE, span, v);
+        basis.iter().zip(&column[span - Self::DEGREE..]).fold(Hom::ZERO, |sum, (b, q)| Hom { a: sum.a + q.a * *b, w: sum.w + q.w * *b }).point()
+    }
+
+    fn patch(self) -> Result<Patch> {
+        let across = self.columns.len();
+        let mut knots_u = vec![0.0; across];
+        knots_u.extend(vec![1.0; across]);
+        let count = self.columns[0].len();
+        let mut points = Vec::with_capacity(across * count);
+        let mut weights = Vec::with_capacity(across * count);
+        for q in self.columns.iter().flatten() {
+            points.push(q.point());
+            weights.push(q.w);
+        }
+        Patch::new((across - 1, Self::DEGREE), (knots_u, self.knots), (across, count), points, weights)
+    }
+}
+
+fn threads_through(stations: &[Station], params: &[f64], breaks: &[usize]) -> Result<Threads> {
+    const DEGREE: usize = Threads::DEGREE;
     let stuck = || Error::NearDegenerate("a blend's stations can't be interpolated".into());
     let across = stations[0].section.len();
     let mut knots_v: Vec<f64> = Vec::new();
@@ -1458,22 +1509,10 @@ fn patch_through(stations: &[Station], params: &[f64], breaks: &[usize]) -> Resu
             knots_v.extend_from_slice(&knots[DEGREE + 1..]);
         }
     }
-    let degree_u = across - 1;
-    let mut knots_u = vec![0.0; across];
-    knots_u.extend(vec![1.0; across]);
-    let count = columns[0].len();
-    let mut points = Vec::with_capacity(across * count);
-    let mut weights = Vec::with_capacity(across * count);
-    for column in &columns {
-        for q in column {
-            if !(q.w > 1e-6) {
-                return Err(Error::NearDegenerate("a blend's weights went out of range between stations".into()));
-            }
-            points.push(q.point());
-            weights.push(q.w);
-        }
+    if columns.iter().flatten().any(|q| !(q.w > 1e-6)) {
+        return Err(Error::NearDegenerate("a blend's weights went out of range between stations".into()));
     }
-    Patch::new((degree_u, DEGREE), (knots_u, knots_v), (across, count), points, weights)
+    Ok(Threads { knots: knots_v, columns })
 }
 
 /// Where a run of the chain on one side ends: a seam that the side's curve crosses there.
@@ -2433,7 +2472,7 @@ fn blend_with(body: &Body, edges: &[usize], kind: Kind, firsts: &Firsts, varying
 }
 
 /// A fillet's fits are first done the quick way: with the ball walked along free-form faces and not searched for at each of its
-/// steps. Where that's refused, for whatever reason, it's all
+/// steps, and only made into surfaces once their sides are where they should be. Where that's refused, for whatever reason, it's all
 /// fitted the thorough way, so that whether there's a fillet, and what's said when there isn't, never hangs on it.
 fn blend_chains(body: &Body, edges: &[usize], kind: Kind, firsts: &Firsts, varying: Option<&Varying>, feature: u32, tries: Tries) -> Result<Body> {
     let fitted = AtomicBool::new(false);
@@ -4267,7 +4306,9 @@ fn fit_chain(
             vec![(0, all.len() - 1)]
         };
         let mut patches = Vec::with_capacity(cuts.len());
-        let mut folded = false;
+        let mut threaded = Vec::new();
+        // Why there's no patch, and between which stations.
+        let mut folds: Option<(Error, usize, usize)> = None;
         let mut worst = 0.0f64;
         let mut worst_after = 0;
         // Which elements the fit is off on.
@@ -4278,27 +4319,19 @@ fn fit_chain(
             let mut breaks: Vec<usize> = joints.iter().chain(stops.iter()).map(|j| lead + j).chain(past_breaks.iter().copied()).filter(|j| *j > a && *j < b).map(|j| j - a).collect();
             breaks.sort_unstable();
             breaks.dedup();
-            let patch = match patch_through(&all[a..=b], &params[a..=b], &breaks) {
-                Ok(patch) => patch,
+            // Walked to, it's only made into a patch, which is most of the work, once its sides fit.
+            let made = threads_through(&all[a..=b], &params[a..=b], &breaks).and_then(|threads| if quick { Ok((Some(threads), None)) } else { threads.patch().map(|patch| (None, Some(patch))) });
+            let (threads, patch) = match made {
+                Ok(made) => made,
                 Err(why) => {
-                    let why = match why {
-                        Error::InvalidInput(why) if why.contains("fold") || why.contains("pole") => {
-                            // The patch says how far along itself, which is how far along the stations.
-                            let v = why.split("v = ").nth(1).and_then(|x| x.split(',').next()).and_then(|x| x.parse::<f64>().ok());
-                            let j = v.map_or(a, |v| params.partition_point(|p| *p <= v).clamp(a + 1, b) - 1);
-                            Error::InvalidInput(too_big(kind)).at(place_after(j))
-                        }
-                        other => other,
-                    };
-                    // It can be too few stations, or their uneven steps, that make a cubic swing so far it folds over. One
-                    // that really does still does with twice as many.
-                    if quick || (placed_by_length.is_some() && 2 * total > MAX_STATIONS) {
-                        return Err(why);
-                    }
-                    folded = true;
-                    refused = Some(why);
+                    folds = Some((why, a, b));
                     break;
                 }
+            };
+            let side_at = |which: usize, v: f64| match (&threads, &patch) {
+                (Some(threads), _) => threads.at(if which == 0 { 0 } else { threads.columns.len() - 1 }, v),
+                (None, Some(patch)) => patch.eval(which as f64, v),
+                (None, None) => unreachable!(),
             };
             // Halfway between stations, where a fit is at its worst, measured on the faces themselves. What's past
             // an open end gets cut off, so it doesn't count, except into a mitre or where chamfers meet at a point, where
@@ -4313,16 +4346,23 @@ fn fit_chain(
             // checked once it's known.
             let too_far = |j: usize, v: f64| (j < lead && params[lead] - v > PAST_CHECKED * size) || (j >= lead + stations.len() - 1 && v - params[lead + stations.len() - 1] > PAST_CHECKED * size);
             let places: Vec<(usize, f64)> = (first..last).flat_map(|j| looks.iter().map(move |x| (j, at((j, *x))))).filter(|(j, v)| !too_far(*j, *v)).collect();
-            let off_at = |&(j, v): &(usize, f64)| -> f64 {
-                let (pa, pb) = (patch.eval(0.0, v), patch.eval(1.0, v));
-                // By a joint it can be on the next element's face, whose surface may not be this one's.
-                let solver = if j < lead {
-                    solver_past(&els[0], kind)
+            // By a joint it can be on the next element's face, whose surface may not be this one's.
+            let beside = |j: usize| -> usize {
+                if j < lead {
+                    0
                 } else if j >= lead + stations.len() - 1 {
-                    solver_past(&els[els.len() - 1], kind)
+                    els.len() + 1
                 } else {
-                    solver_at(&els[owner[j - lead]])
-                };
+                    owner[j - lead] + 1
+                }
+            };
+            let solver_beside = |which: usize| match which {
+                0 => solver_past(&els[0], kind),
+                x if x > els.len() => solver_past(&els[els.len() - 1], kind),
+                x => solver_at(&els[x - 1]),
+            };
+            let off_at = |solver: &Solver, v: f64| -> f64 {
+                let (pa, pb) = (side_at(0, v), side_at(1, v));
                 // Where a side rides on an edge, it has to stay on the edge.
                 let off = |which: usize, q: Vec3, list: &[usize]| -> f64 {
                     match riding_at(v, which) {
@@ -4330,15 +4370,30 @@ fn fit_chain(
                             let g = &body.edges[r.edge];
                             g.curve.closest(q, g.t0, g.t1).1
                         }
-                        None => solver.holding(list, q).surface.sdf(q).abs(),
+                        None => solver.off_faces(list, q),
                     }
                 };
                 off(0, pa, &solver.lefts).max(off(1, pb, &solver.rights))
             };
             // Each takes a search on every free-form face beside it, and goes by none of the others.
             let slow = places.len() >= 16 && els.iter().any(|e| [e.left, e.right].iter().any(|f| matches!(body.faces[*f].surface, Surface::Free { .. })));
-            let found: Vec<f64> = if slow { crate::par::map(&places, off_at, |_| {}) } else { places.iter().map(off_at).collect() };
-            for (&(j, _), here) in places.iter().zip(found) {
+            // A few at a time, so that one can be walked to from the one before.
+            let runs: Vec<&[(usize, f64)]> = places.chunks(if quick { 16 } else { 1 }).collect();
+            let off_along = |run: &&[(usize, f64)]| -> Vec<f64> {
+                let mut last: Option<(usize, Solver)> = None;
+                let mut out = Vec::with_capacity(run.len());
+                for &(j, v) in *run {
+                    let which = beside(j);
+                    let (_, solver) = match last.take() {
+                        Some(x) if x.0 == which => last.insert(x),
+                        _ => last.insert((which, solver_beside(which))),
+                    };
+                    out.push(off_at(solver, v));
+                }
+                out
+            };
+            let found: Vec<Vec<f64>> = if slow { crate::par::map(&runs, off_along, |_| {}) } else { runs.iter().map(off_along).collect() };
+            for (&(j, _), here) in places.iter().zip(found.into_iter().flatten()) {
                 if here > FIT {
                     off_on[if j < lead { 0 } else { owner.get(j - lead).copied().unwrap_or(els.len() - 1) }] = true;
                     off_between.push(j.saturating_sub(lead).min(owner.len() - 1));
@@ -4347,9 +4402,36 @@ fn fit_chain(
                     (worst, worst_after) = (here, j);
                 }
             }
-            patches.push(patch);
+            patches.extend(patch);
+            threaded.extend(threads.map(|x| (x, a, b)));
         }
-        if folded {
+        if worst <= FIT && folds.is_none() {
+            for (threads, a, b) in threaded {
+                match threads.patch() {
+                    Ok(patch) => patches.push(patch),
+                    Err(why) => {
+                        folds = Some((why, a, b));
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some((why, a, b)) = folds {
+            let why = match why {
+                Error::InvalidInput(why) if why.contains("fold") || why.contains("pole") => {
+                    // The patch says how far along itself, which is how far along the stations.
+                    let v = why.split("v = ").nth(1).and_then(|x| x.split(',').next()).and_then(|x| x.parse::<f64>().ok());
+                    let j = v.map_or(a, |v| params.partition_point(|p| *p <= v).clamp(a + 1, b) - 1);
+                    Error::InvalidInput(too_big(kind)).at(place_after(j))
+                }
+                other => other,
+            };
+            // It can be too few stations, or their uneven steps, that make a cubic swing so far it folds over. One
+            // that really does still does with twice as many.
+            if quick || (placed_by_length.is_some() && 2 * total > MAX_STATIONS) {
+                return Err(why);
+            }
+            refused = Some(why);
             match &mut placed_by_length {
                 None => placed_by_length = Some(by_length()),
                 Some((along, places)) => {
@@ -4365,8 +4447,9 @@ fn fit_chain(
         // Where a corner is filled, the surface there carries on from this one, so its sides have to head the right way there as
         // well as being in the right place.
         let mut square = true;
-        for (there, e, patch, v) in [(0, 0, &patches[0], params[0]), (1, els.len() - 1, &patches[patches.len() - 1], params[params.len() - 1])] {
-            let Some(want) = &headings[there] else { continue };
+        for (there, e, patch, v) in [(0, 0, patches.first(), params[0]), (1, els.len() - 1, patches.last(), params[params.len() - 1])] {
+            // With no patch yet, it doesn't fit yet.
+            let (Some(want), Some(patch)) = (&headings[there], patch) else { continue };
             for (u, d) in [(0.0, want[0]), (1.0, want[1])] {
                 if patch.derivs(u, v).2.normalized().cross(d).norm() > TURN {
                     off_on[e] = true;
