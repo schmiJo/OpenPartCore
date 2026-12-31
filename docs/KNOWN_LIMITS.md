@@ -563,14 +563,22 @@ These move a body's surfaces, so they are exact.
   wall belongs in every one of them, up to 3.7 times the walls' thickness from the outside. All the others are the same to
   the last bit.
   With nothing open it's 10 of 807, all ten wrong as well.
-- **What can still come out wrong there, without a word:** beside rounded edges, where a round's piece also ends with the
-  round and this proof doesn't hold, nothing is refused. One of the 2,546 shells that still build has such a wall, 1.4 times the
-  thickness from the outside. A few more have slivers up to 6 % of the thickness too much. In one there's a bit of wall right
-  beside an opening that can be read either way, as an edge's corner or as too much. Parts with free-form faces or
-  tori aren't checked this way, nor are faces that move out. Shell such a part before rounding it or adding the second boss.
-- **Two corners that only just move past each other can still come out wrong.** The plate moved out that's left in the table has
-  two bosses whose corners end up 0.04 mm by 0.4 mm inside each other. The result crosses itself there, and its volume counts
-  that bit twice. Whether walls cross is found by sampling them, which misses a crossing as small as that.
+- **Beside rounded edges, on tori and with faces moving out it's proven the same way since 2026-12-31.** A round's piece ends
+  where the round does. What divides it from the next one is straight out and in from the edge between them, and once that's
+  taken into account the proof holds there too. Faces moving out are the same thing with inside and outside changed over. A
+  shell refused for it says where a piece of wall would be left standing, and what to do instead. Of 5,390 random shells and
+  parts moved out that built before, with bosses, bites, balls and tori, most of them rounded, one is refused now, which had
+  a sheet 1.4 times the thickness from the outside. All the others are the same to the last bit.
+- **What still isn't checked:** walls near a free-form face, as its surface can't be followed far enough from itself to prove
+  anything. In the same part, places away from such faces are. Of 175 random shells of lofts and elliptical blocks,
+  three had a wall that nothing explains. Two are the one wall that bosses that hardly overlap get, see below, and one is 3 %
+  too thick in a corner, so refusing all of that kind would refuse right ones. A few shells
+  beside round and leaning faces have slivers up to 6 % of the thickness too much. In one there's a bit of wall right beside
+  an opening that can be read either way, as an edge's corner or as too much.
+- **Corners that only just move past each other are noticed since 2026-12-31.** The points looked at along the walls miss a
+  crossing of a few hundredths of a millimetre, and the result's volume counted that bit twice. Now no edge of a result may
+  run through one of its faces. The plate that's left as wrong in the table comes out right, and none of the 8,000 is refused
+  for it.
 - **Two bosses that hardly overlap get one wall between their rooms.** Where a round boss runs only a little into another, or
   into a plate's side, their moved sides don't meet any more once the walls are thick enough. The walls from the notches either
   side then run into one, all across, so there's no way through between the rooms, even where a ball as wide as the walls are
