@@ -204,7 +204,7 @@ fn one_surface_fits_both(a: &Surface, b: &Surface) -> bool {
 }
 
 /// Whether two edges lie on the same curve, so they can become one.
-fn same_curve(a: &Edge, b: &Edge) -> bool {
+pub(crate) fn same_curve(a: &Edge, b: &Edge) -> bool {
     match (&a.curve, &b.curve) {
         (Curve::Spline(x), Curve::Spline(y)) => x == y,
         (Curve::Line { origin, dir }, Curve::Line { origin: o2, dir: d2 }) => {

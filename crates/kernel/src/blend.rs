@@ -201,7 +201,37 @@ pub fn fillet(body: &Body, edges: &[usize], radius: f64, feature: u32) -> Result
 /// before, they're all made at once, which is what they'd be if they had been picked together: at a square corner always, and
 /// at others where it can't be done on its own.
 pub fn fillet_with(body: &Body, edges: &[usize], radius: f64, options: BlendOptions, feature: u32) -> Result<Body> {
-    fillet_unrolled(body, edges, radius, options, feature).or_else(|why| by_rolling(body, edges, radius, options, feature).ok_or(why))
+    let all_ways = |body: &Body, edges: &[usize]| fillet_unrolled(body, edges, radius, options, feature).or_else(|why| by_rolling(body, edges, radius, options, feature).ok_or(why));
+    all_ways(body, edges).or_else(|why| without_seams(body, edges, options, "fillet", all_ways).ok_or(why))
+}
+
+/// Blends a refused one on the same part without the seams that only cut one surface in pieces, as beside a corner whose next
+/// face is narrower than the ball. A Boolean leaves none of those either, and the faces keep all their names. One that has to
+/// stay, on a wall that goes round by more than half a turn, moves further from the corner.
+fn without_seams(body: &Body, edges: &[usize], options: BlendOptions, name: &str, make: impl Fn(&Body, &[usize]) -> Result<Body>) -> Option<Body> {
+    if edges.iter().any(|&e| e >= body.edges.len()) {
+        return None;
+    }
+    let selected = if options.propagate { propagate_tangents(body, edges).ok()? } else { edges.to_vec() };
+    // Only where a face at the edges, or at their ends, goes on over a seam.
+    let ends: Vec<usize> = selected.iter().flat_map(|&e| [body.edges[e].v0, body.edges[e].v1]).collect();
+    let near: Vec<usize> = (0..body.faces.len()).filter(|&f| body.faces[f].loops.iter().flatten().any(|c| ends.contains(&body.start_vertex(*c)))).collect();
+    let uses = body.edge_uses();
+    let size = body.rough_aabb().diagonal();
+    let seam = |list: &[(usize, usize, usize, bool)]| matches!(list, [a, b] if (near.contains(&a.0) || near.contains(&b.0)) && coincident(&body.faces[a.0].surface, &body.faces[b.0].surface, size).is_some());
+    if !uses.iter().any(|list| seam(list)) {
+        return None;
+    }
+    let (tidy, picked) = crate::seams::out_of_the_way(body, &selected)?;
+    let lies_on = |p: Vec3, e: &Edge| e.curve.could_be_within(p, e.t0, e.t1, 1e-7) && e.curve.closest(p, e.t0, e.t1).1 < 1e-7;
+    // An edge that wasn't picked can have become one with a picked one, which goes on into it.
+    if !options.propagate && (0..body.edges.len()).any(|e| !selected.contains(&e) && picked.iter().any(|&g| lies_on(body.edges[e].eval_mid(), &tidy.edges[g]))) {
+        return None;
+    }
+    let out = make(&tidy, &picked).ok()?;
+    let along: Vec<(Vec3, bool, bool)> = selected.iter().filter_map(|&e| Some((body.edges[e].eval_mid(), edge_is_convex(body, &uses, e)?, true))).collect();
+    check_blend(body, &out, &along, name).ok()?;
+    Some(out)
 }
 
 /// The same without the rolling ball at the end, for what tries another radius when one is refused.
@@ -1192,6 +1222,11 @@ fn exact_then_fitted(body: &Body, selected: &[usize], asked: &[usize], kind: Kin
         Err(Error::Unsupported(_)) => match fitted(body, asked, kind, firsts, feature) {
             Ok(done) => return Ok(done),
             Err(why) => match past_the_wall(body, selected, kind, firsts, feature).map_or_else(|| blend(body, selected, kind, firsts, feature, true).map(|done| without_ledges(body, selected, kind, feature, done)), Ok) {
+                // Stopping square leaves a bit of the edge sharp at its end. If only a seam kept it from running out there, it does.
+                Ok(done) if matches!(kind, Kind::Chamfer(_) | Kind::Fillet(_)) => {
+                    let ran_out = without_seams(body, selected, BlendOptions { propagate: true }, kind.name(), |tidy, picked| fitted(tidy, picked, kind, firsts, feature));
+                    return Ok(ran_out.filter(|out| !crate::mass::volumes_agree(&[out], &[&done], body)).unwrap_or(done));
+                }
                 Ok(done) => return Ok(done),
                 Err(_) => why,
             },
@@ -1938,7 +1973,8 @@ pub fn chamfer(body: &Body, edges: &[usize], distance: f64, feature: u32) -> Res
 /// the face past the wall is carried on to it: see [`chamfer_overflow`] for one that keeps the wall's far edge instead.
 pub fn chamfer_with(body: &Body, edges: &[usize], distance: f64, options: BlendOptions, feature: u32) -> Result<Body> {
     let kind = Kind::Chamfer(distance);
-    chamfer_as(body, edges, kind, options, Fit::Plain, feature).or_else(|why| if touches_twice(&why) { chamfer_as(body, edges, kind, options, Fit::Twice, feature).map_err(|_| why) } else { Err(why) })
+    let all_ways = |body: &Body, edges: &[usize]| chamfer_as(body, edges, kind, options, Fit::Plain, feature).or_else(|why| if touches_twice(&why) { chamfer_as(body, edges, kind, options, Fit::Twice, feature).map_err(|_| why) } else { Err(why) });
+    all_ways(body, edges).or_else(|why| without_seams(body, edges, options, "chamfer", all_ways).ok_or(why))
 }
 
 /// A chamfer with one distance: `Kind::Chamfer`, or `Kind::Ramp`.
