@@ -47,6 +47,23 @@ fn the_edge_of_a_bolts_head_ends_where_four_edges_meet() {
     }
 }
 
+/// The same by the plain fillet, one edge and all six. It used to stop square where the edge ends, with a flat ledge there.
+#[test]
+fn a_bolts_head_is_rounded_with_no_ledge_at_the_top() {
+    let plain = head(None);
+    let corners: Vec<usize> = (0..6).map(|k| f64::to_radians(60.0 * k as f64)).map(|a| edge_at(&plain, v3(17.0 / 3f64.sqrt() * a.cos(), 17.0 / 3f64.sqrt() * a.sin(), 3.0))).collect();
+    for r in [0.5, 1.5] {
+        let once = volume(&plain) - volume(&head(Some(r)));
+        for list in [&corners[..1], &corners[..]] {
+            let out = fillet(&plain, list, r, 5).unwrap();
+            validate(&out).unwrap();
+            assert!((volume(&plain) - volume(&out) - once * list.len() as f64).abs() < 1e-5 * list.len() as f64, "r {r}, {} edges", list.len());
+            assert!(!out.faces.iter().any(|f| f.tag.feature == 5 && matches!(f.surface, Surface::Plane(_))), "r {r}");
+            assert_eq!(out.faces.len(), plain.faces.len() + list.len());
+        }
+    }
+}
+
 /// A round knob with a rounded rim and one flute down its side.
 fn knob() -> Body {
     let disc = cylinder(&Frame::WORLD, 20.0, 24.0, 1).unwrap();

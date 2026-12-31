@@ -1126,6 +1126,39 @@ fn route(body: &Body, selected: &[usize], asked: &[usize], radius: f64, fit: Fit
     exact_then_fitted(body, selected, asked, Kind::Fillet(radius), &Firsts::default(), fit, feature)
 }
 
+/// A round that stops square at an edge's end leaves a flat ledge there, where the wall it comes to leans away, as at the corner
+/// of a bolt's head whose top is turned off. A ball rolled on over that wall leaves none. Only where there is such a ledge, and
+/// only if the ball takes more than what's there now, and leaves no ledge itself.
+fn without_ledges(body: &Body, selected: &[usize], kind: Kind, feature: u32, done: Body) -> Body {
+    let Kind::Fillet(radius) = kind else { return done };
+    let uses = body.edge_uses();
+    if !selected.iter().all(|&e| edge_is_convex(body, &uses, e) == Some(true)) {
+        return done;
+    }
+    // Where each edge ends, and which way it goes there.
+    let ends: Vec<(Vec3, Vec3)> = selected
+        .iter()
+        .flat_map(|&e| {
+            let x = &body.edges[e];
+            [(x.v0, x.t0), (x.v1, x.t1)].map(|(v, t)| (body.vertices[v], x.curve.derivative(t).normalized()))
+        })
+        .collect();
+    let ledge = |b: &Body| {
+        b.faces.iter().any(|f| match &f.surface {
+            Surface::Plane(at) if f.tag.feature == feature && !body.faces.iter().any(|g| g.tag == f.tag) => ends.iter().any(|(p, way)| at.z.cross(*way).norm() < 1e-9 && at.z.dot(*p - at.origin).abs() < TOL),
+            _ => false,
+        })
+    };
+    if !ledge(&done) {
+        return done;
+    }
+    let volume = |b: &Body| crate::mass::mass_properties(b).volume;
+    match by_rolling(body, selected, radius, BlendOptions { propagate: true }, feature) {
+        Some(rolled) if !ledge(&rolled) && volume(&rolled) < volume(&done) => rolled,
+        _ => done,
+    }
+}
+
 /// The exact route, and the fitted one where that can't. An end on a curved wall goes to the fitted route, which cuts the
 /// blend by the wall; where that can't either, the exact tools run on past the wall, and where that's no wall something
 /// stands on, the exact route stops square there, as it always did.
@@ -1155,7 +1188,7 @@ fn exact_then_fitted(body: &Body, selected: &[usize], asked: &[usize], kind: Kin
         },
         Err(Error::Unsupported(_)) => match fitted(body, asked, kind, firsts, feature) {
             Ok(done) => return Ok(done),
-            Err(why) => match past_the_wall(body, selected, kind, firsts, feature).map_or_else(|| blend(body, selected, kind, firsts, feature, true), Ok) {
+            Err(why) => match past_the_wall(body, selected, kind, firsts, feature).map_or_else(|| blend(body, selected, kind, firsts, feature, true).map(|done| without_ledges(body, selected, kind, feature, done)), Ok) {
                 Ok(done) => return Ok(done),
                 Err(_) => why,
             },
