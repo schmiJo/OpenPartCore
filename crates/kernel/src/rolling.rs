@@ -4302,6 +4302,11 @@ fn fit_chain(
             let span = span_of(k);
             let m = (joints[k] + span / 2) % (all.len() - 1);
             vec![(0, m), (m, all.len() - 1)]
+        } else if matches!((&start_end, &finish_end), (Some(Finish::Point), Some(Finish::Point))) && els[0].start == els[els.len() - 1].end {
+            // Once round from a point back to the same one, its sides would each be an edge from a vertex to itself.
+            let k = els.len() / 2;
+            let m = lead + (joints[k] + joints[k + 1]) / 2;
+            vec![(0, m), (m, all.len() - 1)]
         } else {
             vec![(0, all.len() - 1)]
         };
@@ -4868,14 +4873,11 @@ fn assemble(
     }
 
     // One side at a time: where it crosses seams, and which face each stretch is on.
-    let mut vertex_at_cuts: Vec<[usize; 2]> = Vec::new();
-    for &(a, _) in cuts {
+    // Where one patch gives way to the next, which an open chain's first doesn't have at its start.
+    let mut vertex_at_cuts: Vec<Option<[usize; 2]>> = Vec::new();
+    for (k, &(a, _)) in cuts.iter().enumerate() {
         let v = params[a];
-        if chain.closed {
-            let left = work.add_vertex(point_at(0.0, v));
-            let right = work.add_vertex(point_at(1.0, v));
-            vertex_at_cuts.push([left, right]);
-        }
+        vertex_at_cuts.push((chain.closed || k > 0).then(|| [work.add_vertex(point_at(0.0, v)), work.add_vertex(point_at(1.0, v))]));
     }
     let mut piece_edges: [Vec<(f64, f64, Coedge)>; 2] = [Vec::new(), Vec::new()];
     for (which, side_u) in [(0usize, 0.0f64), (1, 1.0)] {
@@ -4943,12 +4945,8 @@ fn assemble(
         crossings.sort_by(|a, b| a.v.total_cmp(&b.v));
 
         // Vertices along this side, in order.
-        let mut stops: Vec<(f64, usize)> = Vec::new();
-        if chain.closed {
-            for (k, &(a, _)) in cuts.iter().enumerate() {
-                stops.push((params[a], vertex_at_cuts[k][which]));
-            }
-        } else {
+        let mut stops: Vec<(f64, usize)> = cuts.iter().zip(&vertex_at_cuts).filter_map(|(&(a, _), at)| Some((params[a], at.as_ref()?[which]))).collect();
+        if !chain.closed {
             let (first_v, last_v) = (start_sides.map(|t| if which == 0 { t.0 } else { t.1 }), finish_sides.map(|t| if which == 0 { t.0 } else { t.1 }));
             let (first_v, last_v) = (first_v.unwrap_or(range_start), last_v.unwrap_or(range_end));
             // At a ball corner, where the ball touches the face, which the chain beside it on that face shares.
@@ -5314,28 +5312,30 @@ fn assemble(
     let copies = [first.left, first.right].iter().map(|&f| &body.faces[f].origin.copies).max().cloned().unwrap_or_default();
     let origin = FaceOrigin { copies, between, also: Vec::new() };
     let tag = FaceTag { feature, slot: SLOT_SEG_BASE + 1 };
-    // Between a closed chain's patches, one edge across, which both of them have since it's the same station.
-    let mut arcs: Vec<Coedge> = Vec::new();
-    if chain.closed {
-        for (k, &(a, _)) in cuts.iter().enumerate() {
-            let curve = patch_of(&surfaces[k]).iso_curve(params[a], false)?;
-            let (t0, t1) = curve.domain();
-            arcs.push(work.add_edge(Curve::Spline(Arc::new(curve)), t0, t1, vertex_at_cuts[k][0], vertex_at_cuts[k][1]));
-        }
+    // Between a chain's patches, one edge across, which both of them have since it's the same station.
+    let mut arcs: Vec<Option<Coedge>> = Vec::new();
+    for (k, (&(a, _), at)) in cuts.iter().zip(&vertex_at_cuts).enumerate() {
+        let Some([left, right]) = *at else {
+            arcs.push(None);
+            continue;
+        };
+        let curve = patch_of(&surfaces[k]).iso_curve(params[a], false)?;
+        let (t0, t1) = curve.domain();
+        arcs.push(Some(work.add_edge(Curve::Spline(Arc::new(curve)), t0, t1, left, right)));
     }
     for (k, &(a, b)) in cuts.iter().enumerate() {
         let (lo, hi) = (params[a], params[b]);
         let inside = |p: &(f64, f64, Coedge)| p.0 >= lo - 1e-12 && p.1 <= hi + 1e-12;
         // Across the start, left to right. Then up the right side, across the end, and back down the left.
         let mut lp = Vec::new();
-        if chain.closed {
-            lp.push(arcs[k]);
+        if let Some(arc) = arcs[k] {
+            lp.push(arc);
         } else if !start_point {
             lp.extend(start_coedge.clone().ok_or_else(|| Error::Internal("an open chain with no start".into()))?);
         }
         lp.extend(piece_edges[1].iter().filter(|p| inside(p)).map(|p| p.2));
-        if chain.closed {
-            lp.push(arcs[(k + 1) % cuts.len()].flipped());
+        if let Some(arc) = arcs[(k + 1) % cuts.len()] {
+            lp.push(arc.flipped());
         } else if !finish_point {
             lp.extend(finish_coedge.clone().ok_or_else(|| Error::Internal("an open chain with no end".into()))?);
         }
