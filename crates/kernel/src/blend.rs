@@ -237,7 +237,8 @@ fn fillet_again(body: &Body, edges: &[usize], radius: f64, options: BlendOptions
     afresh.or_else(|| inside_first(body, edges, radius, options, feature)).or_else(|| over_a_narrow_gap(body, edges, radius, options, feature)).or_else(|| outside_first(body, edges, radius, options, feature)).or_else(|| over_a_ridge(body, edges, radius, options, feature)).or_else(|| over_smaller_rounds(body, edges, radius, options, feature)).or_else(|| onto_the_floor(body, edges, radius, options, feature))
 }
 
-/// The last thing to try: a ball rolled along each chain by itself, over whatever it comes to. Chains that the other ways can
+/// The last things to try: a ball rolled along each chain by itself, over whatever it comes to, and one that stops where a side
+/// comes down smoothly to the face across the end. Chains that the other ways can
 /// round alone are left to them.
 fn by_rolling(body: &Body, edges: &[usize], radius: f64, options: BlendOptions, feature: u32) -> Option<Body> {
     if !(radius.is_finite() && radius >= MIN_FEATURE) || edges.iter().any(|&e| e >= body.edges.len()) {
@@ -274,7 +275,9 @@ fn by_rolling(body: &Body, edges: &[usize], radius: f64, options: BlendOptions, 
         let alone = if chains.len() > 1 { fillet_alone(&done, &on, radius, BlendOptions { propagate: true }, Fit::Plain, feature).ok() } else { None };
         done = match alone {
             Some(x) => x,
-            None => crate::rolling::blend_rolling(&done, &on, radius, feature).ok()?,
+            // Then with its ends settling onto what they come down to smoothly, as where a wall's rounded corner turns into the
+            // side the chain ends at.
+            None => crate::rolling::blend_rolling(&done, &on, radius, feature).or_else(|_| crate::rolling::blend_settling(&done, &on, Kind::Fillet(radius), feature)).ok()?,
         };
     }
     let along: Vec<(Vec3, bool, bool)> = all.iter().filter_map(|&e| Some((body.edges[e].eval_mid(), edge_is_convex(body, &uses, e)?, true))).collect();
