@@ -300,7 +300,7 @@ fn fillet_again(body: &Body, edges: &[usize], radius: f64, options: BlendOptions
         return None;
     }
     let afresh = beside_free_form(body, edges).then(|| fillet_alone(body, edges, radius, options, Fit::Afresh, feature).ok()).flatten();
-    afresh.or_else(|| inside_first(body, edges, radius, options, feature)).or_else(|| over_a_narrow_gap(body, edges, radius, options, feature)).or_else(|| outside_first(body, edges, radius, options, feature)).or_else(|| over_a_ridge(body, edges, radius, options, feature)).or_else(|| over_smaller_rounds(body, edges, radius, options, feature)).or_else(|| onto_the_floor(body, edges, radius, options, feature))
+    afresh.or_else(|| inside_first(body, edges, radius, options, feature)).or_else(|| over_a_narrow_gap(body, edges, radius, options, feature)).or_else(|| outside_first(body, edges, radius, options, feature)).or_else(|| over_a_ridge(body, edges, radius, options, feature)).or_else(|| over_smaller_rounds(body, edges, radius, options, feature)).or_else(|| onto_the_floor(body, edges, radius, options, feature)).or_else(|| round_the_foot(body, edges, radius, options, feature))
 }
 
 /// The last things to try: a ball rolled along each chain by itself, over whatever it comes to, and one that stops where a side
@@ -391,6 +391,42 @@ fn onto_the_floor(body: &Body, edges: &[usize], radius: f64, options: BlendOptio
     let along: Vec<(Vec3, bool, bool)> = selected.iter().map(|&e| (body.edges[e].eval_mid(), !inside.contains(&e), true)).collect();
     check_blend(body, &out, &along, "fillet").ok()?;
     Some(out)
+}
+
+/// `mixed_corners` turned inside out: an edge that sticks out comes down to a corner where two go in, of which one is to stay
+/// sharp, as an upright edge of a block on a plate with the foot of only one side picked. The upright goes first, and the foot's
+/// round runs on round its end, along the arc where it stands on the plate, and comes to nothing where that meets the sharp edge.
+fn round_the_foot(body: &Body, edges: &[usize], radius: f64, options: BlendOptions, feature: u32) -> Option<Body> {
+    let selected = propagate_tangents(body, edges).ok()?;
+    if !options.propagate && selected.len() > edges.len() {
+        return None;
+    }
+    let uses = body.edge_uses();
+    let convex: Vec<Option<bool>> = (0..body.edges.len()).map(|e| edge_is_convex(body, &uses, e)).collect();
+    let mut first: Vec<usize> = Vec::new();
+    for v in 0..body.vertices.len() {
+        let here: Vec<usize> = (0..body.edges.len()).filter(|&e| body.edges[e].v0 == v || body.edges[e].v1 == v).collect();
+        let picked = |e: &&usize| selected.contains(*e);
+        if here.len() == 3 && here.iter().filter(picked).count() == 2 && here.iter().filter(|&&e| convex[e] == Some(false)).count() == 2 {
+            first.extend(here.iter().filter(picked).filter(|&&e| convex[e] == Some(true)));
+        }
+    }
+    if first.is_empty() {
+        return None;
+    }
+    let first: Vec<usize> = propagate_tangents(body, &first).ok()?.into_iter().filter(|e| selected.contains(e)).collect();
+    let mut done = fillet_alone(body, &first, radius, BlendOptions { propagate: true }, Fit::Plain, feature).ok()?;
+    // Then what goes in, and then the rest of what sticks out, round the ends of that in turn.
+    for way in [false, true] {
+        let next: Vec<usize> = selected.iter().copied().filter(|&e| !first.contains(&e) && convex[e] == Some(way)).collect();
+        if !next.is_empty() {
+            let made = fading_out(body, &done, &next, radius, Fit::Plain, feature);
+            done = made.or_else(|why| if touches_twice(&why) { fading_out(body, &done, &next, radius, Fit::Twice, feature) } else { Err(why) }).ok()?;
+        }
+    }
+    let along: Vec<(Vec3, bool, bool)> = selected.iter().filter_map(|&e| Some((body.edges[e].eval_mid(), convex[e]?, true))).collect();
+    check_blend(body, &done, &along, "fillet").ok()?;
+    Some(done)
 }
 
 /// Rounds edges that run smoothly round earlier rounds of a smaller radius, which a ball this size doesn't fit into. They're
@@ -1173,15 +1209,21 @@ fn mixed_corners(body: &Body, selected: &[usize], radius: f64, fit: Fit, feature
     if others.is_empty() {
         return Ok(Some(done));
     }
-    let rest = edges_left_in(body, &others, &done, radius)?;
+    fading_out(body, &done, &others, radius, fit, feature).map(Some)
+}
+
+/// Rounds `others`, edges of `body`, in what it became when the edges they meet were rounded. Where that takes them on along
+/// arcs at those rounds' ends, their radius goes to nothing there: see `mixed_corners`.
+fn fading_out(body: &Body, done: &Body, others: &[usize], radius: f64, fit: Fit, feature: u32) -> Result<Body> {
+    let rest = edges_left_in(body, others, done, radius)?;
     // The arcs at the concave blends' ends that the rest runs on into: edges of a face that blend made, smooth with them.
-    let reach = propagate_tangents(&done, &rest)?;
+    let reach = propagate_tangents(done, &rest)?;
     let new_uses = done.edge_uses();
     let made = |e: usize| new_uses[e].iter().any(|u| done.faces[u.0].tag.feature == feature && !body.faces.iter().any(|f| f.tag == done.faces[u.0].tag));
     let arcs: Vec<usize> = reach.iter().copied().filter(|e| !rest.contains(e) && made(*e)).collect();
     if arcs.is_empty() {
-        let chain = propagate_tangents(&done, &rest)?;
-        return route(&done, &chain, &rest, radius, fit, feature).map(Some);
+        let chain = propagate_tangents(done, &rest)?;
+        return route(done, &chain, &rest, radius, fit, feature);
     }
     // The rest at the radius; each arc from the radius where it meets them to nothing at its other end, smoothly.
     let mut spans: Vec<(usize, Vec<(f64, f64)>)> = rest.iter().map(|e| (*e, vec![(0.0, radius), (1.0, radius)])).collect();
@@ -1192,13 +1234,15 @@ fn mixed_corners(body: &Body, selected: &[usize], radius: f64, fit: Fit, feature
         let from_start = match (touches(v0), touches(v1)) {
             (true, false) => true,
             (false, true) => false,
+            // At the far end of an edge that stays sharp.
+            (false, false) => continue,
             _ => return Err(Error::Unsupported("a convex blend running on round the end of a concave one meets it in a way this can't follow".into()).at(done.edges[a].eval_mid())),
         };
         spans.push((a, if from_start { vec![(0.0, radius), (1.0, 0.0)] } else { vec![(0.0, 0.0), (1.0, radius)] }));
     }
     let picked: Vec<usize> = spans.iter().map(|x| x.0).collect();
     let varying = if fit == Fit::Twice { crate::rolling::blend_varying_touching_twice } else { crate::rolling::blend_varying };
-    varying(&done, &picked, &crate::rolling::Varying::Spans(spans), feature).map(Some)
+    varying(done, &picked, &crate::rolling::Varying::Spans(spans), feature)
 }
 
 /// An exact surface where there is one. Where there isn't, a fitted one, held to a stated tolerance.

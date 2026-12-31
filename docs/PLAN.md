@@ -65,6 +65,7 @@ progress happens on the `next` branch in `.worktrees/next`, so the main working 
 
 | Commit | Change | What to do |
 |---|---|---|
+| An upright edge with the foot of one side | Nothing breaking. Fillets of an upright edge and only one of the feet beside it build where they were refused ("it runs off a neighbouring face"); the foot's round fades out round the corner | Nothing |
 | Curved faces mesh faster | Nothing breaking. Free-form faces are filled with triangles in less time, for showing them, for a blend's own check and for a part's bounds. The meshes are the same to the last bit | Nothing |
 | Sweeps along lines and arcs in a third of the time | Nothing. Where a path's pieces clearly meet only end to end, they're sewn at the section they share instead of being joined by Booleans: a rounded bar along a line, a bend and a line takes 2.6 ms instead of 8.4. What comes out is the same to the last bit, and goes through the same checks. Paths that come back near themselves, and bends of half a turn or more, are joined as before | Nothing |
 | Fillets at corners where a wall's halves meet | Nothing breaking, and nothing in the file format. Where the two halves of a tapered or round wall meet right at a corner, as they can on a hexagon head or in a ridged bore, fillets meeting there were refused. They now come out as if the halves met elsewhere. Chamfers stay as they were, and so does every fillet made before, to the last bit | Nothing |
