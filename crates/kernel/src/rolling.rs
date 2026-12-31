@@ -41,13 +41,14 @@ use crate::curve::Curve;
 use crate::error::{Error, Result};
 use crate::hash::HashMap;
 use crate::math::*;
-use crate::patch::{interpolation_knots, Collocation, Patch};
+use crate::patch::{interpolation_knots, Collocation, Patch, PatchFoot};
 use crate::spline::{Hom, Spline};
 use crate::surface::{refine_on_two, Surface};
 use crate::tess::{tessellate, TessParams};
 use crate::topo::{Body, Coedge, Edge, Face, FaceOrigin, FaceTag};
 use crate::validate::validate;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 mod ball;
@@ -641,9 +642,63 @@ struct Solver<'a> {
     side: f64,
     body: &'a Body,
     index: &'a Index<'a>,
+    walk: Option<Walk>,
+}
+
+/// Where the ball last touched each free-form face, so that the next nearest point is found by walking there from it, with no
+/// search over the face. That isn't proof that it's the nearest, so what's made of it gets proven once it's used. Kept with each
+/// solver, as what's found depends a little on where the walk starts, and that has to be the same place each time.
+#[derive(Default)]
+struct Walk {
+    /// Whether it's the ball that's being looked for, and not what it's checked by.
+    on: Cell<bool>,
+    last: RefCell<Vec<(usize, Vec3, PatchFoot)>>,
 }
 
 impl<'a> Solver<'a> {
+    /// The nearest point of a free-form face's surface to a point, both in its own frame.
+    fn foot(&self, f: usize, patch: &Patch, p: Vec3) -> PatchFoot {
+        let Some(walk) = self.walk.as_ref().filter(|w| w.on.get()) else { return patch.foot(p) };
+        let mut last = walk.last.borrow_mut();
+        let at = last.iter().position(|x| x.0 == f);
+        let from = at.map(|k| last[k]);
+        if let Some((_, _, foot)) = from.filter(|x| x.1 == p) {
+            return foot;
+        }
+        let foot = from.and_then(|(_, _, x)| patch.foot_from(p, x.u, x.v)).unwrap_or_else(|| patch.foot(p));
+        match at {
+            Some(k) => last[k] = (f, p, foot),
+            None => last.push((f, p, foot)),
+        }
+        foot
+    }
+
+    /// How far a point is out from a face's surface.
+    fn out(&self, f: usize, p: Vec3) -> f64 {
+        let face = &self.body.faces[f];
+        match &face.surface {
+            Surface::Free { frame, patch } => {
+                let p = frame.to_local(p);
+                patch.signed_distance_at(p, &self.foot(f, patch, p)) * sign(face)
+            }
+            _ => out_sdf(face, p),
+        }
+    }
+
+    /// Which way is out from a face's surface at the point of it that's nearest.
+    fn way_out(&self, f: usize, p: Vec3) -> Vec3 {
+        let face = &self.body.faces[f];
+        match &face.surface {
+            Surface::Free { frame, patch } => frame.dir_to_world(self.foot(f, patch, frame.to_local(p)).normal) * sign(face),
+            _ => out_normal(face, p),
+        }
+    }
+
+    /// Whether the ball of a section found by walking is the one a full search finds: with nothing of either side nearer.
+    fn is_proven(&self, st: &Station) -> bool {
+        [(&self.lefts, st.section[0].point()), (&self.rights, st.section[st.section.len() - 1].point())].into_iter().all(|(list, q)| (out_sdf(self.holding(list, st.center), st.center) - self.side * st.center.dist(q)).abs() < 1e-9)
+    }
+
     /// The one of these faces that really has the nearest point to `p`. A seam needn't be square to the edge, so a contact can
     /// still be on the face before while the edge has gone on to the next, and all that says which is where the foot lands.
     fn holding_of(&self, list: &[usize], p: Vec3) -> usize {
@@ -663,8 +718,12 @@ impl<'a> Solver<'a> {
                     continue;
                 }
             }
-            if faces[f].surface.foot_within(p) {
-                let off = faces[f].surface.sdf(p).abs();
+            let inside = match &faces[f].surface {
+                Surface::Free { frame, patch } => patch.holds_foot(&self.foot(f, patch, frame.to_local(p))),
+                other => other.foot_within(p),
+            };
+            if inside {
+                let off = self.out(f, p).abs();
                 if off <= reach {
                     within.push((f, off));
                 }
@@ -710,8 +769,8 @@ impl<'a> Solver<'a> {
 
     fn fillet_station(&self, p: Vec3, n: Vec3, r: f64, near: Option<Vec3>) -> Option<Station> {
         let target = self.side * r;
-        let (c, left, right) = self.ball_between(p, n, r, near)?;
-        let (pa, pb) = (c - out_normal(left, c) * target, c - out_normal(right, c) * target);
+        let (c, na, nb) = self.ball_between(p, n, r, near)?;
+        let (pa, pb) = (c - na * target, c - nb * target);
         let (a, b) = ((pa - c).normalized(), (pb - c).normalized());
         let half = 0.5 * a.dot(b).clamp(-1.0, 1.0).acos();
         // Close to a half turn, the faces nearly face each other and there's no sensible arc.
@@ -764,23 +823,31 @@ impl<'a> Solver<'a> {
         [(&self.lefts, a), (&self.rights, b)].into_iter().all(|(list, q)| out_sdf(self.holding(list, q), q).abs() < 1e-9)
     }
 
-    /// The same, with the faces it touches on either side.
-    fn ball_between(&self, p: Vec3, n: Vec3, r: f64, near: Option<Vec3>) -> Option<(Vec3, &'a Face, &'a Face)> {
+    /// The same, with which way is out from the face it touches on either side.
+    fn ball_between(&self, p: Vec3, n: Vec3, r: f64, near: Option<Vec3>) -> Option<(Vec3, Vec3, Vec3)> {
+        let Some(walk) = &self.walk else { return self.ball_from(p, n, r, near) };
+        walk.on.set(true);
+        let found = self.ball_from(p, n, r, near);
+        walk.on.set(false);
+        found
+    }
+
+    fn ball_from(&self, p: Vec3, n: Vec3, r: f64, near: Option<Vec3>) -> Option<(Vec3, Vec3, Vec3)> {
         let target = self.side * r;
         let mut c = match near {
             Some(c) => c + n * n.dot(p - c),
             None => {
-                let (na, nb) = (out_normal(self.holding(&self.lefts, p), p), out_normal(self.holding(&self.rights, p), p));
+                let (na, nb) = (self.way_out(self.holding_of(&self.lefts, p), p), self.way_out(self.holding_of(&self.rights, p), p));
                 p + solve3(na, nb, n, target, target, 0.0)?
             }
         };
         for _ in 0..24 {
-            let (left, right) = (self.holding(&self.lefts, c), self.holding(&self.rights, c));
-            let (fa, fb, fc) = (out_sdf(left, c) - target, out_sdf(right, c) - target, n.dot(c - p));
+            let (left, right) = (self.holding_of(&self.lefts, c), self.holding_of(&self.rights, c));
+            let (fa, fb, fc) = (self.out(left, c) - target, self.out(right, c) - target, n.dot(c - p));
             if fa.abs().max(fb.abs()).max(fc.abs()) < 1e-11 {
-                return Some((c, left, right));
+                return Some((c, self.way_out(left, c), self.way_out(right, c)));
             }
-            c -= solve3(out_normal(left, c), out_normal(right, c), n, fa, fb, fc)?;
+            c -= solve3(self.way_out(left, c), self.way_out(right, c), n, fa, fb, fc)?;
             if !c.is_finite() || c.dist(p) > 8.0 * r + 8.0 * p.dist(near.unwrap_or(p)) {
                 return None;
             }
@@ -1961,7 +2028,7 @@ pub(crate) fn radii_for_width(body: &Body, edges: &[usize], width: f64) -> Resul
                 // Between flat faces that's it. Between others it's close, and the way from there is by how the width grows.
                 let mut r = width / (2.0 * (turn / 2.0).sin());
                 let across = |r: f64| -> Option<f64> {
-                    let solver = Solver { lefts: vec![e.left], rights: vec![e.right], kind: Kind::Fillet(r), side, body, index: &index };
+                    let solver = Solver { lefts: vec![e.left], rights: vec![e.right], kind: Kind::Fillet(r), side, body, index: &index, walk: None };
                     let st = solver.station(p, n, None)?;
                     Some(st.section[0].point().dist(st.section[2].point()))
                 };
@@ -2365,7 +2432,21 @@ fn blend_with(body: &Body, edges: &[usize], kind: Kind, firsts: &Firsts, varying
     })
 }
 
+/// A fillet's fits are first done the quick way: with the ball walked along free-form faces and not searched for at each of its
+/// steps. Where that's refused, for whatever reason, it's all
+/// fitted the thorough way, so that whether there's a fillet, and what's said when there isn't, never hangs on it.
 fn blend_chains(body: &Body, edges: &[usize], kind: Kind, firsts: &Firsts, varying: Option<&Varying>, feature: u32, tries: Tries) -> Result<Body> {
+    let fitted = AtomicBool::new(false);
+    let quick = matches!(kind, Kind::Fillet(_));
+    match blend_chains_by(body, edges, kind, firsts, varying, feature, tries, quick.then_some(&fitted)) {
+        Err(_) if fitted.into_inner() => blend_chains_by(body, edges, kind, firsts, varying, feature, tries, None),
+        done => done,
+    }
+}
+
+/// The quick way with `quick`, which is told if that's how all of it was fitted.
+#[allow(clippy::too_many_arguments)]
+fn blend_chains_by(body: &Body, edges: &[usize], kind: Kind, firsts: &Firsts, varying: Option<&Varying>, feature: u32, tries: Tries, quick: Option<&AtomicBool>) -> Result<Body> {
     let uses = body.edge_uses();
     let mut at_vertex: Vec<Vec<usize>> = vec![Vec::new(); body.vertices.len()];
     for (i, e) in body.edges.iter().enumerate() {
@@ -2434,14 +2515,21 @@ fn blend_chains(body: &Body, edges: &[usize], kind: Kind, firsts: &Firsts, varyi
     }
     // Each chain's fit goes by what's there already and by nothing of the others', so they can be done side by side. The first
     // to be refused is the one that's told of, in the chains' order.
-    let fit = |chain: &Chain| {
-        let go = |even: Option<Afresh>| fit_chain(body, &index, chain, kind, laws.as_ref(), &uses, &at_vertex, &balls, &mitres, &pyramids, tries, even);
+    let fit = |chain: &Chain, quick: bool| {
+        let go = |even: Option<Afresh>| fit_chain(body, &index, chain, kind, laws.as_ref(), &uses, &at_vertex, &balls, &mitres, &pyramids, tries, even, quick);
         let fitted = go(None);
         let fitted = if tries.ridges { fitted.or_else(|why| go(Some(Afresh::AtRidges)).or_else(|_| go(Some(Afresh::AtKnots))).map_err(|_| why)) } else { fitted };
         fitted.map_err(|e| e.at(chain.middle(body)))
     };
-    let mut fits = crate::par::ahead(&chains, true, fit);
-    let fitted: Vec<Fitted> = chains.iter().enumerate().map(|(i, chain)| fits.take(i, || fit(chain))).collect::<Result<_>>()?;
+    let fit_all = |quick: bool| -> Result<Vec<Fitted>> {
+        let mut fits = crate::par::ahead(&chains, true, |chain| fit(chain, quick));
+        chains.iter().enumerate().map(|(i, chain)| fits.take(i, || fit(chain, quick))).collect()
+    };
+    // On flat and round faces alone looking for the nearest point is quick as it is.
+    let slow = |f: usize| matches!(body.faces[f].surface, Surface::Free { .. } | Surface::Extruded { .. } | Surface::Revolved { .. });
+    let pays = chains.iter().flat_map(|c| &c.elements).any(|e| slow(e.left) || slow(e.right));
+    let quickly = quick.filter(|_| pays).and_then(|used| fit_all(true).ok().inspect(|_| used.store(true, Ordering::Relaxed)));
+    let fitted = quickly.map_or_else(|| fit_all(false), Ok)?;
     for m in &mut mitres {
         let corner = body.vertices[m.vertex];
         meet(body, &chains, &fitted, m, kind).map_err(|e| e.at(corner))?;
@@ -2585,7 +2673,7 @@ fn grooves_of(body: &Body, index: &Index, chains: Vec<Chain>, r: f64) -> Result<
         let side = side_of(body, &chain)?;
         let ball_at = |i: usize, s: f64| -> Option<Vec3> {
             let e = &els[i];
-            let solver = Solver { lefts: vec![e.left], rights: vec![e.right], kind: Kind::Fillet(r), side, body, index };
+            let solver = Solver { lefts: vec![e.left], rights: vec![e.right], kind: Kind::Fillet(r), side, body, index, walk: None };
             solver.station(e.point(body, s), e.tangent(body, s), None).map(|st| st.center)
         };
         // The ball has to touch the faces the chain runs on either side. A groove can't be measured that way: from its spine
@@ -3551,6 +3639,7 @@ fn fit_chain(
     pyramids: &[Pyramid],
     tries: Tries,
     even: Option<Afresh>,
+    quick: bool,
 ) -> Result<Fitted> {
     let els = &chain.elements;
     let size = kind.size();
@@ -3670,10 +3759,10 @@ fn fit_chain(
         let mut rights = near_faces(i, false);
         lefts.sort_by_key(|f| *f != e.left);
         rights.sort_by_key(|f| *f != e.right);
-        Solver { lefts, rights, kind, side, body, index }
+        Solver { lefts, rights, kind, side, body, index, walk: quick.then(Walk::default) }
     };
     // Past an open end, on the end element's own faces as they carry on.
-    let solver_past = |e: &Element, kind: Kind| Solver { lefts: vec![e.left], rights: vec![e.right], kind, side, body, index };
+    let solver_past = |e: &Element, kind: Kind| Solver { lefts: vec![e.left], rights: vec![e.right], kind, side, body, index, walk: quick.then(Walk::default) };
     // Where it isn't the same all along, what it is at each place.
     let law = laws.map(|m| law_for(chain, m)).transpose()?;
     // Where the chain stops short of a ball corner, its radius gets to its value at the corner there, at the ball.
@@ -3705,7 +3794,7 @@ fn fit_chain(
             // Narrowing to nothing at the chain's start, it's marched from its other end, where the next one starts.
             if i == 0 && matches!(start_end, Some(Finish::Point)) {
                 let back = Element { edge: e.edge, forward: !e.forward, left: e.right, right: e.left, start: e.end, end: e.start };
-                let solver = Solver { lefts: solver.rights.clone(), rights: solver.lefts.clone(), kind, side, body, index };
+                let solver = Solver { lefts: solver.rights.clone(), rights: solver.lefts.clone(), kind, side, body, index, walk: None };
                 let start = match els.get(1) {
                     Some(next) => solver_at(next).ball_center(next.point(body, 0.0), next.tangent(body, 0.0), r, None),
                     None => solver.ball_center(back.point(body, 0.0), back.tangent(body, 0.0), r, None),
@@ -4189,7 +4278,7 @@ fn fit_chain(
                     };
                     // It can be too few stations, or their uneven steps, that make a cubic swing so far it folds over. One
                     // that really does still does with twice as many.
-                    if placed_by_length.is_some() && 2 * total > MAX_STATIONS {
+                    if quick || (placed_by_length.is_some() && 2 * total > MAX_STATIONS) {
                         return Err(why);
                     }
                     folded = true;
@@ -4301,6 +4390,20 @@ fn fit_chain(
                 }
             }
             continue;
+        }
+        // What was found by walking, held to a full search. A side riding on an edge isn't up to its face.
+        if quick {
+            let solvers: Vec<Solver> = els.iter().map(&solver_at).collect();
+            let unproven = |k: &usize| marks[*k].is_none() && !solvers[owner[(*k).min(owner.len() - 1)]].is_proven(&stations[*k]);
+            // Past an open end, on the end element's own faces.
+            let (first, last) = (solver_past(&els[0], kind), solver_past(&els[els.len() - 1], kind));
+            let past = all[..lead].iter().find(|st| !first.is_proven(st)).or_else(|| all[lead + stations.len()..].iter().find(|st| !last.is_proven(st)));
+            if let Some(st) = past {
+                return Err(Error::NearDegenerate("a ball walked along its faces isn't up to them past its end".into()).at(st.center));
+            }
+            if let Some(k) = (0..stations.len()).find(unproven) {
+                return Err(Error::NearDegenerate("a ball walked along its faces isn't up to them".into()).at(stations[k].center));
+            }
         }
         let frame = Frame::WORLD;
         let surfaces: Vec<Surface> = patches.into_iter().map(|p| Surface::Free { frame, patch: Arc::new(p) }).collect();

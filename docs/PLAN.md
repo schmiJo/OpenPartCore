@@ -48,7 +48,8 @@ oracle, through a neighbouring FreeCAD build, read-only.
 | M12 | Splines in sketches, extruded and revolved (phases 1 and 2 of `NURBS_DESIGN.md`) | Done, with the limits in `KNOWN_LIMITS.md`. Phase 3 isn't decided |
 | M13 | STEP import of analytic surfaces and swept curves | Done, checked on OpenCASCADE's files only |
 | M14 | Free-form surfaces and lofts, read from and written to STEP (phase 3 of `NURBS_DESIGN.md`) | Done, with the limits in `KNOWN_LIMITS.md` |
-| M15 | Fitted fillets and chamfers on traced, elliptical, spline and free-form edges | Done, with the limits in `KNOWN_LIMITS.md` |
+| M15 | Fitted fille| Fitted fillets are quicker | Nothing breaking. A fillet beside a free-form, drawn or turned face is made with the ball walked along the face in place of searching the whole face at each step, and what was found that way is proven by a search at the end. The last decimals can differ, within the same 1.5e-7 mm of the faces. Where that way is refused it's done as before, so nothing that was built is refused, and a refusal there takes about a quarter longer | Nothing |
+ts and chamfers on traced, elliptical, spline and free-form edges | Done, with the limits in `KNOWN_LIMITS.md` |
 | M16 | Tolerant STEP import, surfaces with poles, checked on NIST's test files | Done: 30 of 33 read, with the limits in `KNOWN_LIMITS.md` |
 
 ## For code building on this repository
