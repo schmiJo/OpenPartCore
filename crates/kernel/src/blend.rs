@@ -154,6 +154,16 @@ enum End {
     Clip { plane: Frame, keep: Vec3, reach: f64, back: f64 },
 }
 
+impl End {
+    /// How far it runs on with nothing to trim it.
+    fn past(&self) -> f64 {
+        match self {
+            End::Extend(x) => *x,
+            _ => 0.0,
+        }
+    }
+}
+
 /// What stands on a wall, for blending its edges that end at the wall: the tools run on past it, and what they take out of the
 /// wall is put back.
 struct Standing {
@@ -3404,6 +3414,87 @@ fn half_space(plane: &Frame, keep: Vec3, centre: Vec3, reach: f64, feature: u32)
     box_solid(&Frame { origin, ..f }, 2.0 * reach, 2.0 * reach, reach, feature)
 }
 
+/// Where a tool that runs on past an end of its edge would reach over a gap to something else, as from one tooth to the next, the
+/// ends that keep it in the gap. `None` where it reaches nothing. Refused where what it does there is all one piece, as below a gap's floor.
+fn short_of_neighbours(body: &Body, index: &Index, run: &Run, section: &Section, points: &[Vec2], convex: bool, ends: [End; 2], tool: &Body) -> Result<Option<[End; 2]>> {
+    if run.closed {
+        return Ok(None);
+    }
+    let (radius, from, to) = match (section.circular, &run.curve) {
+        (true, Curve::Circle { radius, .. }) => (*radius, run.t0, run.t1),
+        (true, _) => return Ok(None),
+        _ => (1.0, 0.0, run.t1 - run.t0),
+    };
+    // Whether anything is there at all but what the edge ends at.
+    let near = |end: usize| -> bool {
+        let past = ends[end].past();
+        let v = if end == 0 { run.v0 } else { run.v1 };
+        if past <= 0.0 || v == NO_VERTEX {
+            return false;
+        }
+        let mut around = Aabb::EMPTY;
+        for k in 0..=8 {
+            let on = past / radius * k as f64 / 8.0;
+            points.iter().for_each(|q| around.add(section.lift(*q, if end == 0 { from - on } else { to + on })));
+        }
+        let around = around.inflated(0.05 * past);
+        body.faces.iter().enumerate().any(|(f, face)| !run.faces.contains(&f) && !face.loops.iter().flatten().any(|c| body.start_vertex(*c) == v) && body.face_aabb(f).overlaps(&around))
+    };
+    let look = [near(0), near(1)];
+    if look == [false, false] {
+        return Ok(None);
+    }
+    let Ok(does) = boolean_with(tool, body, if convex { BoolOp::Intersect } else { BoolOp::Subtract }, Checks::Interim) else { return Ok(None) };
+    let pieces = does.solids();
+    // Just beside the edge, on the side the tool acts on, going on past each end: how far on that side is come to again.
+    let beside = points[0] + (points.iter().fold(Vec2::default(), |a, q| a + *q) * (1.0 / points.len() as f64) - points[0]) * 0.02;
+    let there = |on: f64, end: usize| index.locate_in_body(section.lift(beside, if end == 0 { from - on } else { to + on })) == if convex { BodyLoc::Inside } else { BodyLoc::Outside };
+    let again = |end: usize| -> Option<f64> {
+        let past = ends[end].past() / radius;
+        let mut left = false;
+        (1..=64).map(|k| past * k as f64 / 64.0).find(|on| {
+            let there = there(*on, end);
+            left |= !there;
+            left && there
+        })
+    };
+    let middle = (from + to) / 2.0;
+    let start = section.lift(Vec2::default(), 0.0);
+    let station = |p: Vec3| {
+        if section.circular {
+            let l = section.frame.to_local(p);
+            middle + wrap_pi(l.y.atan2(l.x) - middle)
+        } else {
+            (p - start).dot(section.frame.z)
+        }
+    };
+    let mut kept = ends;
+    let mut any = false;
+    for end in (0..2).filter(|e| look[*e]) {
+        // How far past the end each piece starts and stops.
+        let spans: Vec<(f64, f64)> = pieces
+            .iter()
+            .map(|piece| {
+                let at = piece.edges.iter().flat_map(|x| (0..=16).map(move |k| x.curve.eval(x.t0 + (x.t1 - x.t0) * k as f64 / 16.0)));
+                at.map(|p| if end == 0 { from - station(p) } else { station(p) - to }).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), x| (a.min(x), b.max(x)))
+            })
+            .collect();
+        let beyond = spans.iter().map(|s| s.0).filter(|a| *a > 1e-6).fold(f64::INFINITY, f64::min);
+        let own = spans.iter().filter(|s| s.0 <= 1e-6).map(|s| s.1).fold(0.0, f64::max);
+        let joined = again(end).is_some_and(|on| on < own);
+        if !joined && !beyond.is_finite() {
+            continue;
+        }
+        if joined || (beyond - own) * radius < 2.0 * MIN_FEATURE {
+            let at = section.lift(points[0], if end == 0 { from } else { to });
+            return Err(Error::Unsupported("a blend that runs on past its end into what's next to it isn't something a swept tool can do".into()).at(at));
+        }
+        kept[end] = End::Extend((own + beyond) / 2.0 * radius);
+        any = true;
+    }
+    Ok(any.then_some(kept))
+}
+
 /// Sweeps a profile along a run to make the tool solid.
 fn sweep(profile: &Profile, run: &Run, section: &Section, ends: [End; 2], feature: u32) -> Result<Body> {
     let extension = |e: &End| match e {
@@ -3820,7 +3911,13 @@ fn blend_runs(body: &Body, runs: Vec<Run>, kind: Kind, firsts: &Firsts, feature:
             Some(section_of(&short, size).and_then(|place| sweep(&profile, &short, &place, [End::Flush, End::Flush], feature)))
         };
         let (ends, swept) = match ends.and_then(|ends| fit_ends(run, &section, &points, ends)) {
-            Ok(ends) => (ends, sweep(&profile, run, &section, ends, feature)),
+            Ok(ends) => match sweep(&profile, run, &section, ends, feature) {
+                Ok(tool) if standing.is_none() => match short_of_neighbours(body, &index, run, &section, &points, corner.convex, ends, &tool)? {
+                    Some(ends) => (ends, sweep(&profile, run, &section, ends, feature)),
+                    None => (ends, Ok(tool)),
+                },
+                swept => (ends, swept),
+            },
             // Not flush, so no mitre is made at these ends, as none was for a trimmed end that couldn't be made.
             Err(why) => ([End::Extend(0.0), End::Extend(0.0)], Err(why)),
         };
