@@ -3044,11 +3044,13 @@ fn faces_along(body: &Body, run: &Run, side: &Side, size: f64) -> Vec<usize> {
 fn far_edge_of(body: &Body, run: &Run, section: &Section, s: &Side, faces: &[usize], p: Vec2, contact: Vec2, stations: &[f64]) -> Option<Vec2> {
     let limit = along_trace(s, p, contact)?;
     let mut found: Vec<(f64, Vec2)> = Vec::new();
-    for c in faces.iter().flat_map(|f| body.faces[*f].loops.iter().flatten()) {
-        if run.members.contains(&c.edge) {
-            continue;
-        }
-        let e = &body.edges[c.edge];
+    // Not the seams between those faces, which are inside the wall.
+    let around: Vec<usize> = {
+        let all: Vec<usize> = faces.iter().flat_map(|f| body.faces[*f].loops.iter().flatten()).map(|c| c.edge).collect();
+        all.iter().copied().filter(|e| !run.members.contains(e) && all.iter().filter(|x| *x == e).count() == 1).collect()
+    };
+    for &edge in &around {
+        let e = &body.edges[edge];
         let q = section.project(e.curve.eval(e.t0));
         let one_point = [0.25, 0.5, 0.75, 1.0].iter().all(|k| section.project(e.curve.eval(e.t0 + (e.t1 - e.t0) * k)).dist(q) < 1e-7);
         if !one_point {
@@ -3065,12 +3067,27 @@ fn far_edge_of(body: &Body, run: &Run, section: &Section, s: &Side, faces: &[usi
     // All along, on that same line: a window in the wall has edges like this too, for part of the way.
     let there = |q: Vec2, st: f64| -> bool {
         let at = section.lift(q, st);
-        faces.iter().flat_map(|f| body.faces[*f].loops.iter().flatten()).any(|c| {
-            let e = &body.edges[c.edge];
-            !run.members.contains(&c.edge) && e.curve.closest(at, e.t0, e.t1).1 < 1e-7
-        })
+        around.iter().map(|e| &body.edges[*e]).any(|e| e.curve.closest(at, e.t0, e.t1).1 < 1e-7)
     };
     found.into_iter().map(|x| x.1).find(|q| stations.iter().all(|st| there(*q, *st)))
+}
+
+/// The faces that carry a side's faces on past the edge at `e` in the section on the same surface, as where a round wall comes
+/// in two pieces.
+fn same_wall_past(body: &Body, section: &Section, faces: &[usize], e: Vec2, size: f64) -> Vec<usize> {
+    let uses = body.edge_uses();
+    let mut out: Vec<usize> = Vec::new();
+    for c in faces.iter().flat_map(|f| body.faces[*f].loops.iter().flatten()) {
+        if section.project(body.edges[c.edge].eval_mid()).dist(e) > 1e-7 {
+            continue;
+        }
+        for u in &uses[c.edge] {
+            if !faces.contains(&u.0) && !out.contains(&u.0) && coincident(&body.faces[u.0].surface, &body.faces[faces[0]].surface, size).is_some() {
+                out.push(u.0);
+            }
+        }
+    }
+    out
 }
 
 /// Region centre for probing what lies past the end of an edge.
@@ -3618,17 +3635,29 @@ fn blend_runs(body: &Body, runs: Vec<Run>, kind: Kind, firsts: &Firsts, feature:
         }
         let (mut profile, mut points) = profile_of(&corner, kind, section.circular, [None, None])?;
         let stations = stations_of(run, &section);
-        let along = [faces_along(body, run, &corner.sides[0], size), faces_along(body, run, &corner.sides[1], size)];
-        let landed = |s: usize, q: Vec2, st: f64| along[s].iter().any(|f| index.locate_on_face(*f, section.lift(q, st), 2.0 * TOL) != FaceLoc::Outside);
+        let mut along = [faces_along(body, run, &corner.sides[0], size), faces_along(body, run, &corner.sides[1], size)];
         // A wall too short for the ball all along the run: it rides on the wall's far edge.
-        let far_of = |s: usize, points: &[Vec2]| -> Option<Vec2> {
+        let far_of = |s: usize, along: &[usize]| -> Option<Vec2> {
             let q = points[s + 1];
-            if stations.iter().any(|st| landed(s, q, *st)) {
+            if stations.iter().any(|st| along.iter().any(|f| index.locate_on_face(*f, section.lift(q, *st), 2.0 * TOL) != FaceLoc::Outside)) {
                 return None;
             }
-            far_edge_of(body, run, &section, &corner.sides[s], &along[s], corner.p, q, &stations)
+            far_edge_of(body, run, &section, &corner.sides[s], along, corner.p, q, &stations)
         };
-        let far = [far_of(0, &points), far_of(1, &points)];
+        let mut far = [None, None];
+        for s in [0, 1] {
+            far[s] = far_of(s, &along[s]);
+            // Where the same surface goes on past that, the wall was only cut in two there, and it isn't its end.
+            while let Some(e) = far[s] {
+                let more = same_wall_past(body, &section, &along[s], e, size);
+                if more.is_empty() {
+                    break;
+                }
+                along[s].extend(more);
+                far[s] = far_of(s, &along[s]);
+            }
+        }
+        let landed = |s: usize, q: Vec2, st: f64| along[s].iter().any(|f| index.locate_on_face(*f, section.lift(q, st), 2.0 * TOL) != FaceLoc::Outside);
         if far[0].is_some() && far[1].is_some() {
             return Err(Error::InvalidInput(format!("a {name} of this size doesn't fit: both of the faces beside this edge are too short for it")));
         }
