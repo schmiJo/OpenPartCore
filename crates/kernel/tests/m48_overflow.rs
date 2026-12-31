@@ -285,7 +285,7 @@ fn a_ball_rolls_on_over_a_smooth_edge() {
 /// floor. The slot's end is round, which makes its rim an ellipse, or square.
 #[test]
 fn a_chamfer_runs_out_with_its_wall() {
-    for (lean, bend, wide, d, round) in [(45.0f64, 8.0, 12.0, 1.2, true), (30.0, 10.0, 9.0, 0.8, true), (55.0, 7.0, 14.0, 1.0, true), (45.0, 8.0, 12.0, 1.2, false), (35.0, 12.0, 8.0, 0.5, true), (40.0, 6.0, 10.0, 1.5, true), (8.0, 9.0, 10.0, 1.2, true)] {
+    for (lean, bend, wide, d, round) in [(45.0f64, 8.0, 12.0, 1.2, true), (30.0, 10.0, 9.0, 0.8, true), (55.0, 7.0, 14.0, 1.0, true), (45.0, 8.0, 12.0, 1.2, false), (35.0, 12.0, 8.0, 0.5, true), (40.0, 6.0, 10.0, 1.5, true), (14.0, 9.0, 10.0, 1.2, true), (8.0, 9.0, 10.0, 1.2, true)] {
         let (s, c) = lean.to_radians().sin_cos();
         let (x, z) = (bend * s, bend * (1.0 - c));
         let up = 14.0;
@@ -308,13 +308,39 @@ fn a_chamfer_runs_out_with_its_wall() {
         let over = intersect(&subtract(&deep, &whole).unwrap(), &block(v3(-50.0, -50.0, 0.0), v3(150.0, 150.0, 60.0), 3)).unwrap();
         let ours = chamfer(&part, &all(&part), d, 9);
         if lean < 10.0 {
-            // The wall is still lower than the chamfer where the slot's side turns into its round end.
+            // The wall is lower than the chamfer all along.
             assert!(ours.unwrap_err().to_string().contains("doesn't fit"));
             continue;
         }
         let out = ours.unwrap();
         validate(&out).unwrap();
         close(volume(&part) - volume(&out), volume(&over), 1e-5, &format!("{lean} {bend} {wide} {d} {round}"));
+    }
+}
+
+/// The same where the ramp meets the floor in a sharp crease, at a slant, and the wall is lower than the chamfer from part of the
+/// way round the slot's end on. It takes off what it does where the ramp goes on down with no floor there, above the floor.
+#[test]
+fn a_chamfer_comes_down_to_the_floor_past_a_smooth_edge() {
+    for (slope, past, wide, d) in [(0.87, 1.47, 10.0, 1.0), (0.87, 1.47, 10.0, 2.0), (0.3, 1.47, 10.0, 1.0), (0.6, 0.4, 8.0, 0.7), (1.0, 1.47, 10.0, 1.0)] {
+        let front = Frame { origin: v3(0.0, 40.0, 0.0), x: v3(1.0, 0.0, 0.0), y: v3(0.0, 0.0, 1.0), z: v3(0.0, -1.0, 0.0) };
+        let slotted = |deep: f64| {
+            let low = if deep > 0.0 { vec![v2(-8.0 / slope, -8.0)] } else { vec![v2(0.0, 0.0), v2(-20.0, 0.0), v2(-20.0, -8.0)] };
+            let outline: Vec<Vec2> = [v2(30.0, -8.0), v2(30.0, 30.0 * slope)].into_iter().chain(low).collect();
+            let ramp = extrude(&Profile::new(Wire::polygon(&outline)), &front, 40.0, 1).unwrap();
+            let (a, b) = (20.0 - wide / 2.0, 20.0 + wide / 2.0);
+            let slot = PathBuilder::new(v2(-60.0, a)).line_to(v2(past, a)).arc_to(v2(past, b), v2(past, 20.0), true).line_to(v2(-60.0, b)).close();
+            subtract(&ramp, &extrude(&Profile::new(slot), &at(0.0, 0.0, -deep), 60.0, 2).unwrap()).unwrap()
+        };
+        let (part, deep) = (slotted(0.0), slotted(5.0));
+        let on = v3(past / 2.0, 20.0 - wide / 2.0, past / 2.0 * slope);
+        let whole = chamfer(&deep, &[edge_at(&deep, on)], d, 9).unwrap();
+        let over = intersect(&subtract(&deep, &whole).unwrap(), &block(v3(-50.0, -50.0, 0.0), v3(150.0, 150.0, 60.0), 3)).unwrap();
+        let out = chamfer(&part, &[edge_at(&part, on)], d, 9).unwrap();
+        validate(&out).unwrap();
+        close(volume(&part) - volume(&out), volume(&over), 1e-5, &format!("{slope} {past} {wide} {d}"));
+        assert!(out.faces.iter().any(|f| f.tag.feature == 9), "the bevel keeps its name");
+        assert!(out.faces.iter().all(|f| [1, 2, 9].contains(&f.tag.feature)));
     }
 }
 

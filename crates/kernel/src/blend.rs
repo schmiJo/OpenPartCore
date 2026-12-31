@@ -967,10 +967,195 @@ fn exact_then_fitted(body: &Body, selected: &[usize], asked: &[usize], kind: Kin
     if let Some(done) = running_out_with_a_wall(body, selected, kind, feature) {
         return Ok(done);
     }
-    if in_line {
-        return blend(body, selected, kind, firsts, feature, true).map_err(|_| why);
+    let last = if in_line { blend(body, selected, kind, firsts, feature, true).ok() } else { joined_behind_a_wall(body, selected, kind, firsts, feature).or_else(|| blend_meeting(body, selected, kind, firsts, feature)) };
+    last.or_else(|| down_to_the_floor(body, selected, kind, feature)).ok_or(why)
+}
+
+/// Chamfers a chain whose walls stand on a flat floor and are lower than the chamfer in places, also where a smooth edge crosses
+/// them, as on a shallow ramp or round a slot's end. On a copy, a narrow trench along the foot of the walls carries them on down,
+/// so the chamfer fits there. What it takes off above the floor is what comes off here, so it ends on the floor and keeps its
+/// angle. Where the walls are lower all along, that isn't a chamfer running out, and it's left alone.
+fn down_to_the_floor(body: &Body, selected: &[usize], kind: Kind, feature: u32) -> Option<Body> {
+    let Kind::Chamfer(d) = kind else { return None };
+    let uses = body.edge_uses();
+    if selected.iter().any(|&e| edge_is_convex(body, &uses, e) != Some(true)) {
+        return None;
     }
-    joined_behind_a_wall(body, selected, kind, firsts, feature).or_else(|| blend_meeting(body, selected, kind, firsts, feature)).ok_or(why)
+    let points = |e: usize| { let x = &body.edges[e]; (0..=32).map(move |k| x.curve.eval(x.t0 + (x.t1 - x.t0) * k as f64 / 32.0)) };
+    // The feet of the walls, where any is nearer than the chamfer is wide, all on one plane, facing up from it.
+    let mut feet: Vec<usize> = Vec::new();
+    let mut floor: Option<(Vec3, Vec3)> = None;
+    let mut walls: Vec<usize> = selected.iter().flat_map(|e| uses[*e].iter().map(|u| u.0)).collect();
+    walls.sort_unstable();
+    walls.dedup();
+    let edges_of = |f: usize| body.faces[f].loops.iter().flatten().map(|c| c.edge).collect::<Vec<_>>();
+    let beyond = |f: usize, g: usize| match uses[g].as_slice() {
+        [a, b] if a.0 != b.0 && !selected.contains(&g) && edge_is_convex(body, &uses, g) == Some(false) => {
+            let o = if a.0 == f { b.0 } else { a.0 };
+            matches!(body.faces[o].surface, Surface::Plane(_)).then(|| (body.edges[g].eval_mid(), body.faces[o].outward_normal(body.edges[g].eval_mid())))
+        }
+        _ => None,
+    };
+    // How the chamfer comes down each: from places along its edges, square to them.
+    let legs = |f: usize| -> Vec<Vec3> {
+        let mut out = Vec::new();
+        for (&e, u) in selected.iter().flat_map(|e| uses[*e].iter().filter(|u| u.0 == f).map(move |u| (e, u))) {
+            let x = &body.edges[e];
+            for k in 0..=32 {
+                let t = x.t0 + (x.t1 - x.t0) * k as f64 / 32.0;
+                let (p, run) = (x.curve.eval(t), x.curve.derivative(t).normalized());
+                out.push(p + body.faces[f].outward_normal(p).cross(if u.3 { -run } else { run }).normalized() * d);
+            }
+        }
+        out
+    };
+    let mut low = Vec::new();
+    for &f in &walls {
+        let ends = legs(f);
+        for g in edges_of(f) {
+            let Some((at, up)) = beyond(f, g) else { continue };
+            if !ends.iter().any(|p| (*p - at).dot(up) < -TOL) {
+                continue;
+            }
+            low.push(f);
+            match floor {
+                None => floor = Some((at, up)),
+                Some((o, n)) if n.dist(up) < 1e-9 && (at - o).dot(n).abs() < TOL => {}
+                _ => return None,
+            }
+        }
+    }
+    let (origin, up) = floor?;
+    let height = |p: Vec3| (p - origin).dot(up);
+    if selected.iter().any(|&e| points(e).any(|p| height(p) < -TOL)) {
+        return None;
+    }
+    let feet_of = |f: usize| edges_of(f).into_iter().filter(|&g| beyond(f, g).is_some_and(|(at, n)| n.dist(up) < 1e-9 && height(at).abs() < TOL)).collect::<Vec<_>>();
+    feet.extend(low.iter().flat_map(|f| feet_of(*f)));
+    // How an edge heads away from a vertex it ends at.
+    let heading = |g: usize, v: usize| {
+        let x = &body.edges[g];
+        if x.v0 == v { x.curve.derivative(x.t0).normalized() } else { -x.curve.derivative(x.t1).normalized() }
+    };
+    // And those they turn into smoothly, since a trench that ends at such a place would nick the wall.
+    let others: Vec<usize> = walls.iter().flat_map(|f| feet_of(*f)).collect();
+    let smooth = |a: usize, b: usize| {
+        let (x, y) = (&body.edges[a], &body.edges[b]);
+        [x.v0, x.v1].into_iter().any(|v| (y.v0 == v || y.v1 == v) && heading(a, v).dot(heading(b, v)) < -0.99)
+    };
+    while let Some(&g) = others.iter().find(|g| !feet.contains(g) && feet.iter().any(|f| smooth(*f, **g))) {
+        feet.push(g);
+    }
+    feet.sort_unstable();
+    feet.dedup();
+    let index = Index::new(body);
+    let (deep, wide) = (2.0 * d, 0.1 * d);
+    let base = Frame::new(origin - up * deep, up, up.any_perpendicular());
+    let flat = |p: Vec3| v2((p - base.origin).dot(base.x), (p - base.origin).dot(base.y));
+    let mut copy = body.clone();
+    for &g in &feet {
+        let edge = &body.edges[g];
+        let mid = edge.eval_mid();
+        let open = |p: Vec3| index.locate_in_body(p + up * (1e-3 * d)) == BodyLoc::Outside;
+        let along = edge.curve.derivative((edge.t0 + edge.t1) / 2.0).normalized();
+        let side = up.cross(along);
+        let away = if open(mid + side * (0.5 * wide)) { side } else { -side };
+        let outline = match &edge.curve {
+            Curve::Line { .. } => {
+                // On past an end that nothing stands at, so that the walls end where the chamfer has run out.
+                let on = |v: usize, way: Vec3| {
+                    let p = body.vertices[v];
+                    let loose = !feet.iter().any(|&o| o != g && (body.edges[o].v0 == v || body.edges[o].v1 == v));
+                    // Not where the foot goes on smoothly into the next one, which bends away.
+                    let goes_on = feet.iter().any(|&o| o != g && [body.edges[o].v0, body.edges[o].v1].contains(&v) && heading(o, v).dot(way) > 0.99);
+                    if !goes_on && open(p + way * (0.5 * wide) + away * (0.5 * wide)) { p + way * if loose { 3.0 * d } else { wide } } else { p }
+                };
+                let (a, b) = (on(edge.v0, -along), on(edge.v1, along));
+                let mut list = [a, b, b + away * wide, a + away * wide].map(flat);
+                if (list[1] - list[0]).cross(list[2] - list[1]) < 0.0 {
+                    list.reverse();
+                }
+                Profile::new(Wire::polygon(&list))
+            }
+            Curve::Circle { frame, radius } if frame.z.cross(up).norm() < 1e-9 => {
+                let c = flat(frame.origin);
+                let far = radius + wide * (mid - frame.origin).normalized().dot(away).signum();
+                if far <= TOL {
+                    return None;
+                }
+                if edge.v0 == edge.v1 {
+                    let (small, large) = (radius.min(far), radius.max(far));
+                    let mut ring = Profile::new(Wire::circle(c, large));
+                    ring.holes.push(Wire::circle(c, small));
+                    ring
+                } else {
+                    let ccw = frame.z.dot(up) > 0.0;
+                    let (a, b) = (flat(edge.curve.eval(edge.t0)), flat(edge.curve.eval(edge.t1)));
+                    let out = |p: Vec2| c + (p - c) * (far / radius);
+                    Profile::new(PathBuilder::new(a).arc_to(b, c, ccw).line_to(out(b)).arc_to(out(a), c, !ccw).close())
+                }
+            }
+            _ => return None,
+        };
+        // Under a name of its own, as the chamfer's faces are told by theirs.
+        let trench = extrude(&outline, &base, deep, u32::MAX).ok()?;
+        copy = boolean_with(&copy, &trench, BoolOp::Subtract, Checks::Interim).ok()?;
+    }
+    // Where the chain comes down to the floor at a slant, it goes on a little under it, to an end square to it. Where it runs
+    // into the floor smoothly, it ends right there.
+    let ends: Vec<usize> = selected.iter().flat_map(|&e| [body.edges[e].v0, body.edges[e].v1]).collect();
+    for &e in selected {
+        let edge = &body.edges[e];
+        for v in [edge.v0, edge.v1] {
+            let (at, on) = (body.vertices[v], -heading(e, v));
+            if height(at).abs() > TOL || ends.iter().filter(|x| **x == v).count() > 1 {
+                continue;
+            }
+            let Some(top) = uses[e].iter().map(|u| u.0).find(|f| !low.contains(f)) else { continue };
+            let n = body.faces[top].outward_normal(at);
+            let flat = on.dot(up).abs() < 1e-6;
+            if !flat && !matches!((&edge.curve, &body.faces[top].surface), (Curve::Line { .. }, Surface::Plane(_))) {
+                continue;
+            }
+            let across = on.cross(n);
+            let outline: &[Vec2] = if flat { &[v2(0.0, -1.5), v2(4.0, -1.5), v2(4.0, 4.0), v2(0.0, 4.0)] } else { &[v2(-3.0, 0.0), v2(0.5, 0.0), v2(0.5, -1.5), v2(4.0, -1.5), v2(4.0, 4.0), v2(-3.0, 4.0)] };
+            let outline = Profile::new(Wire::polygon(&outline.iter().map(|p| *p * d).collect::<Vec<_>>()));
+            // Both ways from the wall: as far as the chamfer goes on the one side, and the trench on the other.
+            let back = edge.curve.eval(if v == edge.v0 { edge.t0 + 0.2 * (edge.t1 - edge.t0) } else { edge.t1 - 0.2 * (edge.t1 - edge.t0) });
+            let away = if index.locate_in_body(back - up * (0.5 * height(back)) + across * (0.1 * wide)) == BodyLoc::Outside { (wide, 2.5 * d) } else { (2.5 * d, wide) };
+            let pit = extrude(&outline, &Frame { origin: at - across * away.1, x: on, y: n, z: across }, away.0 + away.1, u32::MAX).ok()?;
+            let under = half_space(&Frame { origin, ..base }, origin - up, at, 20.0 * d, u32::MAX).ok()?;
+            let pit = boolean_with(&pit, &under, BoolOp::Intersect, Checks::Interim).ok()?;
+            copy = boolean_with(&copy, &pit, BoolOp::Subtract, Checks::Interim).ok()?;
+        }
+    }
+    // The same edges there, and none that carries on from them above the floor.
+    let there = |e: usize| {
+        let mid = body.edges[e].eval_mid();
+        copy.edges.iter().position(|n| n.curve.closest(mid, n.t0, n.t1).1 < TOL)
+    };
+    let picked: Vec<usize> = selected.iter().map(|&e| there(e)).collect::<Option<_>>()?;
+    let more = propagate_tangents(&copy, &picked).ok()?;
+    let below = |e: usize| height(copy.edges[e].eval_mid()) < TOL;
+    let propagate = more.iter().all(|&e| picked.contains(&e) || below(e));
+    // Along the trench's own rim it can run into itself. It may as well stop at the floor, square to the edge.
+    let on = |propagate: bool| chamfer_as(&copy, &picked, kind, BlendOptions { propagate }, feature).ok();
+    let whole = if propagate { on(true).or_else(|| on(false))? } else { on(false)? };
+    // Somewhere it fits above the floor.
+    let bevel = |f: usize| whole.faces[f].tag.feature == feature && !copy.faces.iter().any(|x| x.tag == whole.faces[f].tag);
+    let fits = whole.edge_uses().iter().enumerate().any(|(i, u)| {
+        let x = &whole.edges[i];
+        let on_a_wall = |f: usize| walls.iter().any(|&w| body.faces[w].tag == whole.faces[f].tag && feet.iter().any(|g| edges_of(w).contains(g)));
+        matches!(u.as_slice(), [a, b] if bevel(a.0) && on_a_wall(b.0) || bevel(b.0) && on_a_wall(a.0)) && (1..8).any(|k| height(x.curve.eval(x.t0 + (x.t1 - x.t0) * k as f64 / 8.0)) > TOL)
+    });
+    if !fits {
+        return None;
+    }
+    let gone = crate::boolean::subtract(&copy, &whole).ok()?;
+    let above = half_space(&Frame { origin, ..base }, origin + up, origin, 4.0 * body.aabb().diagonal(), feature).ok()?;
+    let gone = boolean_with(&gone, &above, BoolOp::Intersect, Checks::Interim).ok()?;
+    let out = crate::boolean::subtract(body, &gone).ok()?;
+    crate::mass::volumes_agree(&[&out, &gone], &[body], body).then_some(out)
 }
 
 /// Chamfers a chain where the wall beside some of its edges gets lower than the chamfer part of the way along, down to nothing
