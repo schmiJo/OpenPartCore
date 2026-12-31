@@ -211,7 +211,20 @@ fn fillet_again(body: &Body, edges: &[usize], radius: f64, options: BlendOptions
         return None;
     }
     let afresh = beside_free_form(body, edges).then(|| fillet_alone(body, edges, radius, options, true, feature).ok()).flatten();
-    afresh.or_else(|| inside_first(body, edges, radius, options, feature)).or_else(|| over_a_narrow_gap(body, edges, radius, options, feature)).or_else(|| outside_first(body, edges, radius, options, feature))
+    afresh.or_else(|| inside_first(body, edges, radius, options, feature)).or_else(|| over_a_narrow_gap(body, edges, radius, options, feature)).or_else(|| outside_first(body, edges, radius, options, feature)).or_else(|| over_a_ridge(body, edges, radius, options, feature))
+}
+
+/// Rounds edges of a face with a slight ridge across it, such as a chamfer's along a slanted rim: where its wall turns from flat
+/// to round the chamfer bends all at once, by a tenth of a degree or so.
+fn over_a_ridge(body: &Body, edges: &[usize], radius: f64, options: BlendOptions, feature: u32) -> Option<Body> {
+    if !(radius.is_finite() && radius >= MIN_FEATURE) || edges.iter().any(|&e| e >= body.edges.len()) {
+        return None;
+    }
+    // This route follows edges that carry on smoothly, picked or not.
+    if !beside_free_form(body, edges) || !options.propagate && propagate_tangents(body, edges).ok()?.len() > edges.len() {
+        return None;
+    }
+    crate::rolling::blend_over_ridges(body, edges, Kind::Fillet(radius), feature).ok()
 }
 
 /// The widest gap `over_a_narrow_gap` goes over, as the angle between the faces either side of it. A wider one is a place of
@@ -673,7 +686,16 @@ pub enum Overflow {
 /// done, it's refused.
 pub fn fillet_overflow(body: &Body, edges: &[usize], radius: f64, overflow: Overflow, options: BlendOptions, feature: u32) -> Result<Body> {
     let plain = fillet_once(body, edges, radius, options, feature);
-    overflowing(body, edges, Kind::Fillet(radius), &Firsts::default(), plain, overflow, options, feature)
+    overflowing(body, edges, Kind::Fillet(radius), &Firsts::default(), plain, overflow, options, feature).or_else(|why| {
+        let as_asked = |out: &Body| -> Result<bool> {
+            let selected = if options.propagate { propagate_tangents(body, edges)? } else { edges.to_vec() };
+            Ok(edges_beside(body, &selected).into_iter().all(|e| match overflow {
+                Overflow::Keep => is_still_there(body, e, out, None),
+                Overflow::Move => !is_still_there(body, e, out, Some(feature)),
+            }))
+        };
+        over_a_ridge(body, edges, radius, options, feature).filter(|out| as_asked(out).unwrap_or(false)).ok_or(why)
+    })
 }
 
 /// Bevels edges with one distance, with neighbouring edges kept or giving way all over, as [`fillet_overflow`] rounds them.

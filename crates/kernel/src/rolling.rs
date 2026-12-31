@@ -756,6 +756,12 @@ impl<'a> Solver<'a> {
         self.ball_between(p, n, r, near).map(|b| b.0)
     }
 
+    /// Whether both sides of a section are on the faces they're held to.
+    fn touches(&self, st: &Station) -> bool {
+        let (a, b) = (st.section[0].point(), st.section[st.section.len() - 1].point());
+        [(&self.lefts, a), (&self.rights, b)].into_iter().all(|(list, q)| out_sdf(self.holding(list, q), q).abs() < 1e-9)
+    }
+
     /// The same, with the faces it touches on either side.
     fn ball_between(&self, p: Vec3, n: Vec3, r: f64, near: Option<Vec3>) -> Option<(Vec3, &'a Face, &'a Face)> {
         let target = self.side * r;
@@ -1004,6 +1010,125 @@ fn knot_crossings(body: &Body, e: &Element, solver: &Solver, kind_at: &dyn Fn(f6
     out.sort_by(f64::total_cmp);
     out.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
     out
+}
+
+/// Where a side of a blend jumps over a ridge in its face as it goes along: a chamfer along a slanted rim has one where its
+/// wall turns from flat to round, since the wall's bend starts there all at once. A ball touches such a face on one side of
+/// the ridge and then on the other, and never on it.
+struct Jump {
+    /// Where along the element, and which side: 0 for the left and 1 for the right.
+    s: f64,
+    which: usize,
+    /// The knot the ridge is at, and whether it's one in v.
+    knot: f64,
+    in_v: bool,
+    /// Whether the side comes from below the knot.
+    rising: bool,
+    /// Where the side is just before and just after, in the surface's own coordinates.
+    from: (f64, f64),
+    to: (f64, f64),
+    /// How far either way it's evened out.
+    room: f64,
+}
+
+/// Where the fit of a blend whose jumps are evened out starts afresh.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Afresh {
+    /// Only where a side jumps, changes faces or goes past its surface.
+    AtRidges,
+    /// At each knot line a side goes over, as a fit does otherwise.
+    AtKnots,
+}
+
+/// The jumps among an element's crossings, with room to even each out before the next place a fit starts afresh, and those places:
+/// a knot line that a side just goes on over isn't one. A chamfer's face can have so many of them that starting afresh at each
+/// takes more stations than there may be.
+#[allow(clippy::too_many_arguments)]
+fn jumps_at(body: &Body, e: &Element, solver: &Solver, kind_at: &dyn Fn(f64) -> Kind, plane: &dyn Fn(f64) -> Plane, crossings: &[f64], bounds: (f64, f64), widest: f64, afresh: Afresh) -> (Vec<Jump>, Vec<f64>) {
+    let (mut jumps, mut stops) = (Vec::new(), Vec::new());
+    let sides = [(e.left, &solver.lefts), (e.right, &solver.rights)];
+    for &s in crossings {
+        let hair = 1e-7;
+        let contacts = |s: f64| -> Option<[Vec3; 2]> {
+            let (p, n, near) = plane(s);
+            let st = solver.station_as(kind_at(s), p, n, near)?;
+            Some([st.section[0].point(), st.section[st.section.len() - 1].point()])
+        };
+        let (Some(before), Some(after)) = (contacts(s - hair), contacts(s + hair)) else {
+            stops.push(s);
+            continue;
+        };
+        // Going on evenly a side gets about as far as the edge does in the same stretch.
+        let goes = e.point(body, s - hair).dist(e.point(body, s + hair));
+        let mut stop = afresh == Afresh::AtKnots;
+        for (which, (face, list)) in sides.into_iter().enumerate() {
+            let (a, b) = (before[which], after[which]);
+            if solver.holding_of(list, a) != solver.holding_of(list, b) {
+                stop = true;
+                continue;
+            }
+            let Surface::Free { frame, patch } = &body.faces[face].surface else { continue };
+            let (from, to) = (patch.foot(frame.to_local(a)), patch.foot(frame.to_local(b)));
+            stop |= from.boundary || to.boundary;
+            if a.dist(b) <= 10.0 * goes {
+                continue;
+            }
+            stop = true;
+            if a.dist(b) > 0.1 * kind_at(s).size() {
+                continue;
+            }
+            let (from, to) = ((from.u, from.v), (to.u, to.v));
+            for (direction, knots) in patch.interior_knots().iter().enumerate() {
+                let of = |q: (f64, f64)| if direction == 1 { q.1 } else { q.0 };
+                if let Some(&knot) = knots.iter().find(|k| (of(from) - **k) * (of(to) - **k) < 0.0) {
+                    jumps.push(Jump { s, which, knot, in_v: direction == 1, rising: of(from) < knot, from, to, room: 0.0 });
+                }
+            }
+        }
+        if stop {
+            stops.push(s);
+        }
+    }
+    for j in &mut jumps {
+        j.room = stops.iter().copied().chain([bounds.0, bounds.1]).filter(|x| *x != j.s).map(|x| (x - j.s).abs() / 2.0).fold(widest, f64::min);
+    }
+    (jumps, stops)
+}
+
+impl Jump {
+    /// A fillet's section by the jump, with its side slid along its face so that it gets to the ridge just where the jump is,
+    /// from both ways. How far that is goes by the ridge's angle: the ball is still within a few millionths of touching it.
+    fn evened(&self, body: &Body, face: usize, s: f64, st: Station) -> Option<Station> {
+        let far = (s - self.s).abs() / self.room;
+        let Surface::Free { frame, patch } = &body.faces[face].surface else { return Some(st) };
+        if far >= 1.0 || st.section.len() != 3 {
+            return Some(st);
+        }
+        let end = if self.which == 0 { 0 } else { 2 };
+        let foot = patch.foot(frame.to_local(st.section[end].point()));
+        let along = if self.in_v { foot.v } else { foot.u };
+        let last = if (along < self.knot) == self.rising { self.from } else { self.to };
+        let half = ((self.from.0 + self.to.0) / 2.0, (self.from.1 + self.to.1) / 2.0);
+        let ridge = if self.in_v { (half.0, self.knot) } else { (self.knot, half.1) };
+        let near = 1.0 - far;
+        let share = near * near * near * (near * (6.0 * near - 15.0) + 10.0);
+        let q = if far == 0.0 {
+            ridge
+        } else {
+            (foot.u + (ridge.0 - last.0) * share, foot.v + (ridge.1 - last.1) * share)
+        };
+        let slid = frame.to_world(patch.eval(q.0, q.1));
+        let other = st.section[2 - end].point();
+        // Still the ball's own arc, so what's between the sides stays round right up to the ridge.
+        let (a, b) = ((slid - st.center).normalized(), (other - st.center).normalized());
+        let peak = slid + solve3(a, b, a.cross(b).normalized(), 0.0, b.dot(other - slid), 0.0)?;
+        let w = (0.5 * a.dot(b).clamp(-1.0, 1.0).acos()).cos();
+        let mut section = st.section;
+        section[end] = Hom::of(slid, 1.0);
+        section[1] = Hom::of(peak, w);
+        let mid = (slid + other + peak * (2.0 * w)) / (2.0 + 2.0 * w);
+        Some(Station { section, mid, center: st.center })
+    }
 }
 
 /// The plane a station is found in, and a centre to start from where the plane alone doesn't say which ball.
@@ -2176,6 +2301,8 @@ struct Tries {
     slight: bool,
     /// Starting the fit afresh past open ends.
     afresh: bool,
+    /// Evening out a side that jumps over a ridge in its face.
+    ridges: bool,
     /// Touching one face in more than one place, with a closed chain's patches joined where `join_on_long_ones` says.
     twice: Option<usize>,
 }
@@ -2185,6 +2312,12 @@ struct Tries {
 pub(crate) fn blend_touching_twice(body: &Body, edges: &[usize], radius: f64, feature: u32) -> Result<Body> {
     let from = |k: usize| blend_chains(body, edges, Kind::Fillet(radius), &Firsts::default(), None, feature, Tries { twice: Some(k), ..Tries::default() });
     from(0).or_else(|why| (1..3).find_map(|k| from(k).ok()).ok_or(why))
+}
+
+/// The same as `blend`, also along a face with a slight ridge in it that the ball gets over in a jump: see `Jump`. That's for
+/// where nothing else worked.
+pub(crate) fn blend_over_ridges(body: &Body, edges: &[usize], kind: Kind, feature: u32) -> Result<Body> {
+    blend_chains(body, edges, kind, &Firsts::default(), None, feature, Tries { ridges: true, ..Tries::default() })
 }
 
 /// The same as `blend`, also where two chains meet at a corner that hardly bends, inwards, as where a line leaves a circle it nearly
@@ -2273,7 +2406,12 @@ fn blend_chains(body: &Body, edges: &[usize], kind: Kind, firsts: &Firsts, varyi
     }
     // Each chain's fit goes by what's there already and by nothing of the others', so they can be done side by side. The first
     // to be refused is the one that's told of, in the chains' order.
-    let fit = |chain: &Chain| fit_chain(body, &index, chain, kind, laws.as_ref(), &uses, &at_vertex, &balls, &mitres, &pyramids, tries.afresh).map_err(|e| e.at(chain.middle(body)));
+    let fit = |chain: &Chain| {
+        let go = |even: Option<Afresh>| fit_chain(body, &index, chain, kind, laws.as_ref(), &uses, &at_vertex, &balls, &mitres, &pyramids, tries.afresh, even);
+        let fitted = go(None);
+        let fitted = if tries.ridges { fitted.or_else(|why| go(Some(Afresh::AtRidges)).or_else(|_| go(Some(Afresh::AtKnots))).map_err(|_| why)) } else { fitted };
+        fitted.map_err(|e| e.at(chain.middle(body)))
+    };
     let mut fits = crate::par::ahead(&chains, true, fit);
     let fitted: Vec<Fitted> = chains.iter().enumerate().map(|(i, chain)| fits.take(i, || fit(chain))).collect::<Result<_>>()?;
     for m in &mut mitres {
@@ -3378,6 +3516,7 @@ fn fit_chain(
     mitres: &[Mitre],
     pyramids: &[Pyramid],
     afresh: bool,
+    even: Option<Afresh>,
 ) -> Result<Fitted> {
     let els = &chain.elements;
     let size = kind.size();
@@ -3574,7 +3713,7 @@ fn fit_chain(
     let least = if chain.closed { 8 } else { 4 };
     let mut per_element: Vec<usize> = lengths.iter().map(|l| ((l / (0.75 * size)).ceil() as usize).clamp(least, 64)).collect();
     let numbered: Vec<(usize, &Element)> = els.iter().enumerate().collect();
-    let crossings: Vec<Vec<f64>> = crate::par::map(
+    let mut crossings: Vec<Vec<f64>> = crate::par::map(
         &numbered,
         |&(i, e)| {
             let mut list = knot_crossings(body, e, &solver_at(e), &|s| kind_at(i, s), &|s| plane_at(i, s));
@@ -3594,6 +3733,17 @@ fn fit_chain(
         },
         |_| {},
     );
+    // Where a side jumps over a ridge in its face, evened out if asked for.
+    let mut jumps: Vec<Vec<Jump>> = els.iter().map(|_| Vec::new()).collect();
+    if let (Some(afresh), Kind::Fillet(_)) = (even, kind) {
+        for i in 0..els.len() {
+            let widest = (0.5 * size / lengths[i].max(1e-12)).min(0.5);
+            (jumps[i], crossings[i]) = jumps_at(body, &els[i], &solver_at(&els[i]), &|s| kind_at(i, s), &|s| plane_at(i, s), &crossings[i], bounds[i], widest, afresh);
+        }
+    }
+    if even.is_some() && jumps.iter().all(Vec::is_empty) {
+        return Err(Error::InvalidInput(too_big(kind)));
+    }
     // Which way its sides head where it ends at a corner that's filled, from the sections right by there.
     let heading = |finish: &Option<Finish>, i: usize, s: f64, step: f64| -> Option<[Vec3; 2]> {
         match finish {
@@ -3713,7 +3863,18 @@ fn fit_chain(
                 if let Some(found) = from.and_then(|k| known.borrow().get(&k).cloned()) {
                     return found;
                 }
-                let found = solver.station_as(kind_at(i, s), p, n, near);
+                let mut found = solver.station_as(kind_at(i, s), p, n, near);
+                // Right on a knot the foot found can be a hair beside the nearest, and then the side isn't on its face, or the ball
+                // never settles. A hair further along it does.
+                if even.is_some() && !found.as_ref().is_some_and(|st| solver.touches(st)) {
+                    found = [0.0, 1e-6, -1e-6, 1e-5, -1e-5].into_iter().find_map(|by| {
+                        let (p, n, hint) = plane_at(i, (s + by).clamp(0.0, 1.0));
+                        solver.station_as(kind_at(i, s), p, n, hint).filter(|st| solver.touches(st))
+                    });
+                }
+                for j in &jumps[i] {
+                    found = found.and_then(|st| j.evened(body, if j.which == 0 { e.left } else { e.right }, s, st));
+                }
                 if let Some(k) = from {
                     known.borrow_mut().insert(k, found.clone());
                 }
