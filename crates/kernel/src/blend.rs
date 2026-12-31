@@ -211,7 +211,137 @@ fn fillet_again(body: &Body, edges: &[usize], radius: f64, options: BlendOptions
         return None;
     }
     let afresh = beside_free_form(body, edges).then(|| fillet_alone(body, edges, radius, options, true, feature).ok()).flatten();
-    afresh.or_else(|| inside_first(body, edges, radius, options, feature)).or_else(|| over_a_narrow_gap(body, edges, radius, options, feature)).or_else(|| outside_first(body, edges, radius, options, feature)).or_else(|| over_a_ridge(body, edges, radius, options, feature))
+    afresh.or_else(|| inside_first(body, edges, radius, options, feature)).or_else(|| over_a_narrow_gap(body, edges, radius, options, feature)).or_else(|| outside_first(body, edges, radius, options, feature)).or_else(|| over_a_ridge(body, edges, radius, options, feature)).or_else(|| over_smaller_rounds(body, edges, radius, options, feature))
+}
+
+/// Rounds edges that run smoothly round earlier rounds of a smaller radius, which a ball this size doesn't fit into. They're
+/// taken off, and all of it is made again with each edge's own radius, as if picked together: the largest first, and then the
+/// smaller ones up to it. Only where putting the smaller ones back alone gives the body as it is.
+fn over_smaller_rounds(body: &Body, edges: &[usize], radius: f64, options: BlendOptions, feature: u32) -> Option<Body> {
+    let chain = propagate_tangents(body, edges).ok()?;
+    if !options.propagate && chain.len() > edges.len() {
+        return None;
+    }
+    let uses = body.edge_uses();
+    let size_of = |f: usize| {
+        let face = &body.faces[f];
+        crate::tweak::blend_radius(&face.surface).filter(|r| face.origin.between.len() >= 2 && *r < radius - 1e-9)
+    };
+    let mut rounds: Vec<usize> = chain.iter().flat_map(|&e| uses[e].iter().map(|u| u.0)).filter(|&f| size_of(f).is_some()).collect();
+    if rounds.is_empty() {
+        return None;
+    }
+    rounds.sort_unstable();
+    rounds.dedup();
+    // The edges asked for that aren't just the ends of those rounds.
+    let own: Vec<usize> = chain.iter().copied().filter(|&e| !uses[e].iter().any(|u| rounds.contains(&u.0))).collect();
+    // Going in or sticking out, all of it alike, so that it's known which side of the body the result has to be on.
+    let convex = edge_is_convex(body, &uses, *own.first()?)?;
+    if chain.iter().any(|&e| edge_is_convex(body, &uses, e) != Some(convex)) {
+        return None;
+    }
+    // With what they join up with, as at the corners of a rim.
+    let mut k = 0;
+    while k < rounds.len() {
+        for c in body.faces[rounds[k]].loops.iter().flatten() {
+            for u in &uses[c.edge] {
+                if !rounds.contains(&u.0) && (size_of(u.0).is_some() || body.faces[u.0].tag.feature == body.faces[rounds[k]].tag.feature) {
+                    rounds.push(u.0);
+                }
+            }
+        }
+        k += 1;
+    }
+    let bare = crate::delete::delete_faces(body, &rounds).ok()?;
+    let bare_uses = bare.edge_uses();
+    rounds.retain(|&f| size_of(f).is_some());
+    let mut sets: Vec<(Vec<usize>, crate::radii::Radius)> = Vec::new();
+    let mut earlier: Vec<usize> = Vec::new();
+    for (g, list) in bare_uses.iter().enumerate() {
+        let between = sides(&bare, list);
+        let Some(r) = rounds.iter().find(|&&f| in_order(body.faces[f].origin.between.clone()) == between).and_then(|&f| size_of(f)) else { continue };
+        // Faces of one name can be in several places, as either side of a groove. An edge that's still there wasn't rounded.
+        let mid = bare.edges[g].eval_mid();
+        if body.edges.iter().any(|x| x.curve.could_be_within(mid, x.t0, x.t1, 1e-7) && x.curve.closest(mid, x.t0, x.t1).1 < 1e-7) {
+            continue;
+        }
+        earlier.push(g);
+        match sets.iter_mut().find(|s| matches!(s.1, crate::radii::Radius::Constant(x) if (x - r).abs() < 1e-9)) {
+            Some(set) => set.0.push(g),
+            None => sets.push((vec![g], crate::radii::Radius::Constant(r))),
+        }
+    }
+    let mut picked = Vec::new();
+    for &e in &own {
+        let (old, between) = (&body.edges[e], sides(body, &uses[e]));
+        let on = |a: &Edge, b: &Edge| b.curve.closest(a.eval_mid(), b.t0, b.t1).1 < 1e-7;
+        let now: Vec<usize> = (0..bare.edges.len()).filter(|&g| sides(&bare, &bare_uses[g]) == between && (on(old, &bare.edges[g]) || on(&bare.edges[g], old))).collect();
+        if now.is_empty() {
+            return None;
+        }
+        picked.extend(now);
+    }
+    picked.sort_unstable();
+    picked.dedup();
+    if earlier.is_empty() || picked.iter().any(|g| earlier.contains(g)) {
+        return None;
+    }
+    let again = crate::radii::fillet_radii(&bare, &sets, feature).ok()?;
+    if again.faces.len() != body.faces.len() || !crate::mass::volumes_agree(&[&again], &[body], body) {
+        return None;
+    }
+    sets.push((picked, crate::radii::Radius::Constant(radius)));
+    let mut out = crate::radii::fillet_radii(&bare, &sets, feature).ok()?;
+    if out.solid_count() != body.solid_count() {
+        return None;
+    }
+    // Nothing of what came off with the smaller rounds may be left over.
+    let index = Index::new(body);
+    let wrong = if convex { BodyLoc::Outside } else { BodyLoc::Inside };
+    for face in out.faces.iter().filter(|f| f.tag.feature == feature) {
+        let inside = crate::boolean::trace::interior_points(&face.surface, &face.chart, &out.edges, &face.loops, 3, false);
+        if inside.is_empty() || inside.iter().any(|q| index.locate_in_body(face.surface.from_chart(&face.chart, *q)) == wrong) {
+            return None;
+        }
+    }
+    keep_names(body, &rounds, &mut out, feature);
+    // One that goes on over the crease between the wide ones can be fitted all along. It's still the same round where it lies
+    // on what was there.
+    let there = Index::new(&out);
+    let mut same: Vec<(usize, usize)> = Vec::new();
+    for g in (0..out.faces.len()).filter(|&g| out.faces[g].tag.feature == feature && matches!(out.faces[g].surface, Surface::Free { .. })) {
+        let on_it = |f: &usize| {
+            let face = &body.faces[*f];
+            let inside = crate::boolean::trace::interior_points(&face.surface, &face.chart, &body.edges, &face.loops, 5, false);
+            inside.iter().any(|q| there.locate_on_face(g, face.surface.from_chart(&face.chart, *q), 1e-5) == crate::boolean::classify::FaceLoc::Inside)
+        };
+        same.extend(rounds.iter().copied().find(on_it).map(|f| (g, f)));
+    }
+    drop(there);
+    for (g, f) in same {
+        out.faces[g].tag = body.faces[f].tag;
+        out.faces[g].origin = body.faces[f].origin.clone();
+    }
+    let along: Vec<(Vec3, bool, bool)> = own.iter().map(|&e| (body.edges[e].eval_mid(), convex, true)).collect();
+    check_blend(body, &out, &along, "fillet").ok()?;
+    Some(out)
+}
+
+/// Gives rounds made again the names they had: what's on the same surface in the same place is the same round.
+fn keep_names(body: &Body, rounds: &[usize], done: &mut Body, feature: u32) {
+    let size = body.aabb().diagonal();
+    let was: Vec<(usize, Aabb)> = rounds.iter().map(|&f| (f, body.face_aabb(f))).collect();
+    for g in 0..done.faces.len() {
+        if done.faces[g].tag.feature != feature {
+            continue;
+        }
+        let here = done.face_aabb(g);
+        let same = was.iter().find(|(f, there)| crate::boolean::ssi::coincident(&body.faces[*f].surface, &done.faces[g].surface, size).is_some() && here.overlaps(there));
+        if let Some(&(f, _)) = same {
+            done.faces[g].tag = body.faces[f].tag;
+            done.faces[g].origin = body.faces[f].origin.clone();
+        }
+    }
 }
 
 /// Rounds edges of a face with a slight ridge across it, such as a chamfer's along a slanted rim: where its wall turns from flat
@@ -539,20 +669,7 @@ impl Earlier {
         } else {
             fillet_alone(bare, &both(self.picked.clone()), radius, options, false, feature).ok()?
         };
-        // The earlier ones keep their names: what's on the same surface in the same place is the same round.
-        let size = body.aabb().diagonal();
-        let was: Vec<(usize, Aabb)> = self.rounds.iter().map(|&f| (f, body.face_aabb(f))).collect();
-        for g in 0..done.faces.len() {
-            if done.faces[g].tag.feature != feature {
-                continue;
-            }
-            let here = done.face_aabb(g);
-            let same = was.iter().find(|(f, there)| crate::boolean::ssi::coincident(&body.faces[*f].surface, &done.faces[g].surface, size).is_some() && here.overlaps(there));
-            if let Some(&(f, _)) = same {
-                done.faces[g].tag = body.faces[f].tag;
-                done.faces[g].origin = body.faces[f].origin.clone();
-            }
-        }
+        keep_names(body, &self.rounds, &mut done, feature);
         Some(done)
     }
 }
