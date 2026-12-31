@@ -321,6 +321,9 @@ const TRIES: usize = 8;
 /// though the curves do not. When that happens the affected face's edges get more
 /// samples and everything starts again. Both faces of an edge must use the same
 /// points, so a partial redo could tear the mesh.
+///
+/// All that can go wrong with a face is that its boundary crosses itself, which shows before its inside is filled with points.
+/// That's most of the work on a curved face, so from the second try on it waits until no face's boundary crosses itself.
 pub fn tessellate(body: &Body, params: &TessParams) -> Result<Mesh> {
     let mut density = vec![1usize; body.edges.len()];
     let mut graded = vec![false; body.edges.len()];
@@ -343,23 +346,33 @@ pub fn tessellate(body: &Body, params: &TessParams) -> Result<Mesh> {
             faces_of[c.edge].push(f);
         }
     }
-    for _attempt in 0..TRIES {
+    // Whether each face's boundary has been found not to cross itself, with its edges as they are now.
+    let mut fits = vec![false; body.faces.len()];
+    // A face on a plane, a cylinder or the like meshes in microseconds, so it takes many before sharing them out pays.
+    let shared = |todo: &[usize]| {
+        let slow = todo.iter().filter(|&&f| matches!(body.faces[f].surface, Surface::Free { .. } | Surface::Revolved { .. } | Surface::Extruded { .. })).count();
+        todo.len() >= 256 || (slow >= 16 && todo.len() >= 32)
+    };
+    for attempt in 0..TRIES {
         // Every face that fails gets its more samples at once, or a part with many thin faces runs out of tries.
         let mut crossed = false;
         // Each face meshes on its own from its edges' polylines, so with many to do, they're shared among the cores, and
         // what comes of each is taken in the faces' order, as one after another would.
-        let todo: Vec<usize> = (0..body.faces.len()).filter(|&f| pieces[f].is_none()).collect();
-        let mesh_of = |f: &usize| {
+        let todo: Vec<usize> = (0..body.faces.len()).filter(|&f| !fits[f]).collect();
+        let mesh_of = |f: &usize| -> Result<Option<Mesh>> {
+            if attempt > 0 {
+                return build_face(body, *f, &polylines, params, &mut Mesh::default(), Build::Boundary, None).map(|()| None);
+            }
             let mut piece = Mesh::default();
-            tessellate_face(body, *f, &polylines, params, &mut piece).map(|()| piece)
+            tessellate_face(body, *f, &polylines, params, &mut piece).map(|()| Some(piece))
         };
-        // A face on a plane, a cylinder or the like meshes in microseconds, so it takes many before sharing them out pays.
-        let slow = todo.iter().filter(|&&f| matches!(body.faces[f].surface, Surface::Free { .. } | Surface::Revolved { .. } | Surface::Extruded { .. })).count();
-        let shared = todo.len() >= 256 || (slow >= 16 && todo.len() >= 32);
-        let made: Vec<Result<Mesh>> = if shared { crate::par::map(&todo, mesh_of, |_| {}) } else { todo.iter().map(mesh_of).collect() };
+        let made: Vec<Result<Option<Mesh>>> = if shared(&todo) { crate::par::map(&todo, mesh_of, |_| {}) } else { todo.iter().map(mesh_of).collect() };
         for (&f, result) in todo.iter().zip(made) {
             match result {
-                Ok(piece) => pieces[f] = Some(piece),
+                Ok(piece) => {
+                    fits[f] = true;
+                    pieces[f] = piece;
+                }
                 Err(e) => {
                     crossed = true;
                     last_error = Some(e);
@@ -371,6 +384,15 @@ pub fn tessellate(body: &Body, params: &TessParams) -> Result<Mesh> {
             }
         }
         if !crossed {
+            let left: Vec<usize> = (0..body.faces.len()).filter(|&f| pieces[f].is_none()).collect();
+            let fill = |f: &usize| {
+                let mut piece = Mesh::default();
+                tessellate_face(body, *f, &polylines, params, &mut piece).map(|()| piece)
+            };
+            let filled: Vec<Result<Mesh>> = if shared(&left) { crate::par::map(&left, fill, |_| {}) } else { left.iter().map(fill).collect() };
+            for (&f, piece) in left.iter().zip(filled) {
+                pieces[f] = Some(piece?);
+            }
             let mut mesh = Mesh::default();
             for piece in pieces.into_iter().flatten() {
                 let base = mesh.positions.len() as u32;
@@ -382,6 +404,13 @@ pub fn tessellate(body: &Body, params: &TessParams) -> Result<Mesh> {
             mesh.edge_lines = polylines;
             return Ok(mesh);
         }
+        // One flat face can be enough to say that the whole won't mesh, and is far quicker to try than the faces round it.
+        if attempt == 0 {
+            let flat = |f: &usize| !fits[*f] && matches!(body.faces[*f].surface, Surface::Plane(_));
+            if let Some(why) = (0..body.faces.len()).rev().filter(flat).find_map(|f| never_meshes(body, f, params)) {
+                return Err(why);
+            }
+        }
         for e in 0..body.edges.len() {
             if std::mem::take(&mut needs_more[e]) {
                 density[e] *= 2;
@@ -389,6 +418,7 @@ pub fn tessellate(body: &Body, params: &TessParams) -> Result<Mesh> {
                 // The faces on both sides of it have to agree with it.
                 for &f in &faces_of[e] {
                     pieces[f] = None;
+                    fits[f] = false;
                 }
             }
         }
@@ -411,7 +441,7 @@ pub(crate) fn never_meshes(body: &Body, f: usize, params: &TessParams) -> Option
         for c in body.faces[f].loops.iter().flatten() {
             polylines[c.edge] = edge_polyline(&body.edges[c.edge], &body.vertices, params, 1 << attempt, attempt > 0, min_gap);
         }
-        match tessellate_face(body, f, &polylines, params, &mut Mesh::default()) {
+        match build_face(body, f, &polylines, params, &mut Mesh::default(), Build::Boundary, None) {
             Ok(()) => return None,
             Err(e) => why = Some(e),
         }
@@ -640,7 +670,7 @@ pub fn face_meshes_cleanly(body: &Body, f: usize, is_new: &[bool], params: &Tess
     }
     expected.retain(|_, v| *v != 0);
     let mut mesh = Mesh::default();
-    if build_face(body, f, &polylines, params, &mut mesh, false, Some(&chosen)).is_err() {
+    if build_face(body, f, &polylines, params, &mut mesh, Build::Unrefined, Some(&chosen)).is_err() {
         return false;
     }
     let mut open: HashMap<[[u64; 3]; 2], i32> = HashMap::default();
@@ -703,7 +733,17 @@ fn tessellate_face(
     params: &TessParams,
     mesh: &mut Mesh,
 ) -> Result<()> {
-    build_face(body, f, polylines, params, mesh, true, None)
+    build_face(body, f, polylines, params, mesh, Build::Whole, None)
+}
+
+/// How far `build_face` goes.
+#[derive(Clone, Copy, PartialEq)]
+enum Build {
+    /// Only to where it's known that the boundary doesn't cross itself, with no triangles.
+    Boundary,
+    /// With triangles between the boundary's points alone.
+    Unrefined,
+    Whole,
 }
 
 fn build_face(
@@ -712,7 +752,7 @@ fn build_face(
     polylines: &[Vec<Vec3>],
     params: &TessParams,
     mesh: &mut Mesh,
-    refine_surface: bool,
+    how: Build,
     only_loops: Option<&[usize]>,
 ) -> Result<()> {
     let face = &body.faces[f];
@@ -796,6 +836,10 @@ fn build_face(
     };
     let frame = FaceFrame { lo, scale };
 
+    let crosses = || Error::Internal(format!("face {f} ({}): boundary crosses itself at tessellation resolution", surface.name()));
+    if how == Build::Boundary && cdt::surely_cross(&placed.iter().map(|chain| chain.iter().map(|&(uv, _)| frame.to_grid(uv)).collect()).collect::<Vec<_>>()) {
+        return Err(crosses());
+    }
     let mut cdt = Cdt::new();
     let mut point_of: HashMap<u32, Vec3> = HashMap::default();
     let mut loop_ids = Vec::with_capacity(chains.len());
@@ -811,17 +855,15 @@ fn build_face(
     }
     for ids in &loop_ids {
         for i in 0..ids.len() {
-            cdt.constrain(ids[i], ids[(i + 1) % ids.len()]).map_err(|_| {
-                Error::Internal(format!(
-                    "face {f} ({}): boundary crosses itself at tessellation resolution",
-                    surface.name()
-                ))
-            })?;
+            cdt.constrain(ids[i], ids[(i + 1) % ids.len()]).map_err(|_| crosses())?;
         }
+    }
+    if how == Build::Boundary {
+        return Ok(());
     }
     cdt.mark_inside(&loop_ids);
 
-    if refine_surface && !matches!(surface, Surface::Plane(_)) {
+    if how == Build::Whole && !matches!(surface, Surface::Plane(_)) {
         refine(&mut cdt, &frame, surface, chart, &mut point_of, params);
     }
 

@@ -51,6 +51,30 @@ fn incircle(a: [i64; 2], b: [i64; 2], c: [i64; 2], d: [i64; 2]) -> i128 {
     alift * (bdx * cdy - cdx * bdy) + blift * (cdx * ady - adx * cdy) + clift * (adx * bdy - bdx * ady)
 }
 
+/// Whether closed chains of these points are certain to be refused by `Cdt::constrain`, as two of their pieces run through each
+/// other's insides, and not at a point of the chains, where both would be split. Exact, and far quicker than triangulating them,
+/// which is what tells where this finds nothing.
+pub fn surely_cross(chains: &[Vec<[i64; 2]>]) -> bool {
+    let mut pieces: Vec<[[i64; 2]; 2]> = chains.iter().flat_map(|c| (0..c.len()).map(|i| [c[i], c[(i + 1) % c.len()]])).filter(|[a, b]| a != b).collect();
+    for piece in &mut pieces {
+        piece.sort_unstable();
+    }
+    pieces.sort_unstable();
+    for (i, &[a, b]) in pieces.iter().enumerate() {
+        let (low, high) = (a[1].min(b[1]), a[1].max(b[1]));
+        for &[c, d] in pieces[i + 1..].iter().take_while(|p| p[0][0] < b[0]) {
+            if c[1].max(d[1]) <= low || c[1].min(d[1]) >= high {
+                continue;
+            }
+            let apart = |x: i128, y: i128| (x > 0 && y < 0) || (x < 0 && y > 0);
+            if apart(orient(a, b, c), orient(a, b, d)) && apart(orient(c, d, a), orient(c, d, b)) && !chains.iter().flatten().any(|&p| orient(a, b, p) == 0 && orient(c, d, p) == 0) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 impl Cdt {
     /// Empty triangulation covering `[0, GRID]^2`.
     pub fn new() -> Cdt {
@@ -647,5 +671,33 @@ mod tests {
         let e = c.insert([4 * g, 0], true).unwrap();
         c.constrain(a, b).unwrap();
         assert_eq!(c.constrain(d, e), Err(Crossing));
+    }
+
+    /// Wherever pieces are said to cross, the triangulation refuses them, and where they cross at a point they share, neither does.
+    #[test]
+    fn what_surely_crosses_is_refused() {
+        let refused = |chains: &[Vec<[i64; 2]>]| {
+            let mut cdt = Cdt::new();
+            let ids: Vec<Vec<u32>> = chains.iter().map(|c| c.iter().map(|&q| cdt.insert(q, true).unwrap()).collect()).collect();
+            ids.iter().any(|c| (0..c.len()).any(|i| cdt.constrain(c[i], c[(i + 1) % c.len()]).is_err()))
+        };
+        let bow = vec![vec![[0, 0], [100, 100], [100, 0], [0, 100]]];
+        assert!(surely_cross(&bow) && refused(&bow));
+        let through_a_point = vec![vec![[0, 0], [100, 100], [100, 0], [0, 100]], vec![[50, 50], [60, 52], [60, 48]]];
+        assert!(!surely_cross(&through_a_point) && !refused(&through_a_point));
+        let mut seed = 7u64;
+        let mut next = |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 33) % n) as i64
+        };
+        let mut found = [0; 2];
+        for _ in 0..20_000 {
+            let (sides, room) = (3 + next(4), 4 + next(30) as u64);
+            let chains: Vec<Vec<[i64; 2]>> = (0..1 + next(2)).map(|_| (0..sides).map(|_| [next(room), next(room)]).collect()).collect();
+            let said = surely_cross(&chains);
+            found[said as usize] += 1;
+            assert!(!said || refused(&chains), "{chains:?}");
+        }
+        assert!(found[0] > 1000 && found[1] > 1000, "{found:?}");
     }
 }
