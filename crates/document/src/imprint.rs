@@ -5,6 +5,7 @@
 //! named the same way: `f9:edge_wall.0[f2:end|f2:side.3]` stands on the edge between those two faces.
 
 use crate::keys::Keys;
+use crate::picks::picks_of_edges;
 use crate::planes::Looker;
 use crate::*;
 use coreshape::topo::Face;
@@ -160,7 +161,7 @@ pub(crate) fn face_edges(plane: &Placement, frame: &Frame, look: &Looker, picks:
         names.dedup();
         names.join(with)
     };
-    let selects = if picks { edge_picks(body, &face_keys(body)) } else { Vec::new() };
+    let mut selects = if picks { picks_of_edges(body, &keys, &keys.all(body), &uses, sides.keys().copied()) } else { Vec::new() }.into_iter();
     let flat = |v: usize| {
         let q = frame.to_local(body.vertices[v]);
         [q.x, q.y]
@@ -180,7 +181,7 @@ pub(crate) fn face_edges(plane: &Placement, frame: &Frame, look: &Looker, picks:
             on: if turned { [right, left] } else { [left, right] },
             name: joined(names, "|"),
             detail: joined(chains.ends[chains.of[e]].iter().map(|&f| name(f)).collect(), ","),
-            select: selects.get(e).map_or(Value::Null, edge_select_value),
+            select: selects.next().map_or(Value::Null, |s| edge_select_value(&s)),
         });
         let mut tags: Vec<FaceTag> = uses[e].iter().map(|u| body.faces[u.0].tag).collect();
         tags.sort();

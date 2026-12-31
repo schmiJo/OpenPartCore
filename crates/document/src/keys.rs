@@ -556,6 +556,11 @@ impl Keys {
         self.chains.get_or_init(|| Chains::of(body, self.pieces(body)))
     }
 
+    /// The same as `face_keys`.
+    pub(crate) fn all(&self, body: &Body) -> Vec<FaceKey> {
+        keys_of(body, self.pieces(body))
+    }
+
     /// Each piece's faces: one face, or a round one's two halves.
     pub(crate) fn pieces_of(&self, body: &Body) -> &[Vec<usize>] {
         &self.pieces(body).faces

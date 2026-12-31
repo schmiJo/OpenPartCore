@@ -73,6 +73,7 @@ mod sheet_make;
 mod sheet_table;
 mod sweep;
 mod thin;
+mod unchanged;
 mod up_to;
 pub use sheet_choices::{BendChoice, BendRef, CornerChoice, CornerReliefChoice, ReliefChoice, SheetChoices, SpanChoice};
 pub use sheet_flat::{FlatBend, FlatEdge, FlatPattern};
@@ -96,6 +97,7 @@ use planes::{Geo, Looker};
 pub use hole_tables::hole_sizes;
 pub use saved_steps::{set_clock, SavedStep, StepFrom, StepHeader, StepSource, STEP_VERSION};
 use saved_steps::{Key, Parts, Written};
+use unchanged::{KnownKeys, Watched};
 pub use coreshape::gear::{GearBody, GearShape, GearSizes};
 pub use gear::{GearCallout, GearRim, GearSpec, Hand};
 pub use keys::{face_keys, find_faces, find_one, FaceKey};
@@ -2509,6 +2511,17 @@ fn went_past(feature: &Feature, held: &[Held], result: &RunResult) -> Option<Str
     (!past.is_empty()).then(|| format!("on its way to the next face it goes through {}, which it doesn't act on and so doesn't stop at. With \"among\": \"all\" it stops at any part", past.join(", ")))
 }
 
+/// Takes a step's result that's built already into what there is.
+fn hand_on(c: &Cached, op: &Op, id: FeatureId, keyed: Key, held: &mut Vec<Held>, planes: &mut Vec<PlaneAt>, listed: &mut Listed) {
+    if !op.is_sketch() {
+        take_result(held, id, keyed, &c.changed, &c.added, &c.names, &c.copies);
+    }
+    if let Some(frame) = c.plane {
+        planes.push(PlaneAt { id, frame });
+    }
+    listed.take(&c.listed_gone, &c.listed);
+}
+
 /// A feature's results, applied to the bodies so far. A body keeps its place in the list however it changes.
 fn take_result(held: &mut Vec<Held>, feature: FeatureId, key: Key, changed: &[(BodyId, Option<Arc<Body>>)], added: &[Arc<Body>], names: &[Option<String>], copies: &[Option<CopyOf>]) {
     for (id, now) in changed {
@@ -3716,8 +3729,10 @@ fn open_chains(found: &coreshape_sketch::Arrangement) -> Vec<Wire> {
 /// Parameters and features. Everything saved is in here, and results are cached beside it.
 #[derive(Clone, Default)]
 pub struct Document {
-    params: Vec<Parameter>,
-    features: Vec<Feature>,
+    params: Watched<Vec<Parameter>>,
+    features: Watched<Vec<Feature>>,
+    /// The steps' keys, for as long as those two stay as they are: see `unchanged`.
+    known: KnownKeys,
     next_id: u32,
     /// Whatever an app wants kept with the document. It changes nothing in the model.
     app: Option<Value>,
@@ -4465,7 +4480,7 @@ impl Document {
             Ok(env) => env,
             Err(e) => {
                 let why = e.to_string();
-                for f in &self.features {
+                for f in self.features.iter() {
                     steps.push(Step { id: f.id, name: f.name.clone(), kind: f.op.kind(), state: StepState::Blocked, notes: Vec::new(), faults: Vec::new(), query_fault: None });
                 }
                 if let Some(first) = steps.first_mut() {
@@ -4485,7 +4500,19 @@ impl Document {
         let mut pool = coreshape::streams::Pool::default();
         let strong_wanted = self.step_keys || !self.step_offers.is_empty();
         self.turn += 1;
+        self.known.check((self.params.state(), self.features.state()));
+        // How many steps have a key so far.
+        let mut keyed_so_far = 0;
         for i in 0..n {
+            if let Some((keyed, c)) = Some(i).filter(|i| *i < last && failed.is_none()).and_then(|i| self.known_step(i, keyed_so_far, strong_wanted)) {
+                let f = &self.features[i];
+                keys.insert(f.id, keyed);
+                before = ahead::after(before, keyed.short);
+                keyed_so_far += 1;
+                hand_on(c, &f.op, f.id, keyed, &mut held, &mut planes, &mut listed);
+                steps.push(Step { id: f.id, name: f.name.clone(), kind: f.op.kind(), state: StepState::Reused, notes: c.notes.clone(), faults: Vec::new(), query_fault: None });
+                continue;
+            }
             if i < last && failed.is_none() && !self.features[i].suppressed {
                 self.place_at_first(i, &env, &held);
             }
@@ -4555,16 +4582,12 @@ impl Document {
                 }
             }
             let keyed = Key { short: key, strong: strong.unwrap_or_default() };
+            self.known.keep(keyed_so_far, feature.id, keyed);
+            keyed_so_far += 1;
             if let Some(c) = cached {
                 keys.insert(feature.id, keyed);
                 before = ahead::after(before, key);
-                if !feature.op.is_sketch() {
-                    take_result(&mut held, feature.id, keyed, &c.changed, &c.added, &c.names, &c.copies);
-                }
-                if let Some(frame) = c.plane {
-                    planes.push(PlaneAt { id: feature.id, frame });
-                }
-                listed.take(&c.listed_gone, &c.listed);
+                hand_on(&c, &feature.op, feature.id, keyed, &mut held, &mut planes, &mut listed);
                 steps.push(Step { notes: c.notes.clone(), ..step(StepState::Reused) });
                 continue;
             }
@@ -4648,6 +4671,19 @@ impl Document {
             };
         }
         finished(steps, &held, failed, planes, listed, &mut self.whole)
+    }
+
+    /// A step's key and what it built, if nothing in the document has changed since they were worked out, for one after
+    /// `before` others with a key.
+    fn known_step(&self, i: usize, before: usize, strong_wanted: bool) -> Option<(Key, &Cached)> {
+        let f = &self.features[i];
+        // What's recorded is what looking for them picks.
+        if f.suppressed || trace::on() {
+            return None;
+        }
+        let keyed = self.known.get(before, f.id)?;
+        let c = self.cache.get(&f.id).filter(|c| c.key == keyed.short && (!strong_wanted || c.strong.is_some()))?;
+        Some((Key { strong: c.strong.unwrap_or_default(), ..keyed }, c))
     }
 
     /// What a step goes by, with the bodies as they are when it's its turn, or why it can't be built.

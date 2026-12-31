@@ -242,7 +242,7 @@ impl Document {
         let build = sha256::digest(build.as_bytes());
         let Ok(env) = self.environment() else { return Vec::new() };
         let mut out = Vec::new();
-        for f in &self.features {
+        for f in self.features.iter() {
             let Some(c) = self.standing(f, &env) else { continue };
             let refused = why_not(f, c).map(str::to_string).or_else(|| c.written.get()?.as_ref().err().cloned());
             let saveable = refused.is_none();

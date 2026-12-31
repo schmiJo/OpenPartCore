@@ -64,6 +64,7 @@ progress happens on the `next` branch in `.worktrees/next`, so the main working 
 
 | Commit | Change | What to do |
 |---|---|---|
+| Asking after sketches in long histories | Nothing breaking. `sketch_arrangement` and `sketch_solve` with a `context`, `planes_list`, `holes_list` and any rebuild with nothing changed no longer work out again what every step goes by, and the edges of a sketch's face get their selections without the rest of the part's. With 120 features that's about 1 to 8 ms in place of 40 to 140, with the same answers | Nothing |
 | Rounds at a bolt head's top | A fillet of an edge that ends where a cone or another curved face turns the corner off, as on a hexagon head, stopped square there and left a flat ledge: up to 1.7 % too little taken off. It runs out over that face now, with one face fewer | Nothing, unless something picks the ledge |
 | Fillets with a rolling ball | Nothing breaking. Fillets that every other way refuses are tried once more by rolling a ball along the edge and over what it meets: from face to face over smooth edges, over a sharp edge a face ends at, and into ends where four or more edges meet. Many of them are built now. A fillet that's still refused takes a little longer to say so, in the worst cases seconds | Nothing |
 | Fillets round a rib's side | Nothing breaking. Rounding the edges round one side of a rib or gusset, where the foot goes in and the slanted edge sticks out, ended in an internal error. It's built now | Nothing |

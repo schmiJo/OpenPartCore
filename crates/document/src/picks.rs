@@ -3,7 +3,7 @@
 //! those keys, so that all three follow the model the same way.
 
 use crate::keys::Keys;
-use crate::{edge_name, EdgeSelect, Expr, FaceKey, FaceRef, VertexRef};
+use crate::{EdgeSelect, Expr, FaceKey, FaceRef, VertexRef};
 use coreshape::math::Vec3;
 use coreshape::topo::Body;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -27,6 +27,12 @@ fn between(a: &FaceKey, b: &FaceKey) -> EdgeSelect {
     }
 }
 
+/// The number of one of a set of things, a new one for one that has none.
+fn number<T: Eq + std::hash::Hash>(numbers: &mut HashMap<T, usize>, x: T) -> usize {
+    let next = numbers.len();
+    *numbers.entry(x).or_insert(next)
+}
+
 /// For each edge, a selection that picks it, and the rest of its chain: the other half of a whole rim, say, which is
 /// the same edge to someone looking at the part. `keys` are the body's face keys, as `face_keys` gives them.
 ///
@@ -35,31 +41,36 @@ fn between(a: &FaceKey, b: &FaceKey) -> EdgeSelect {
 /// one side of a tube, it's by where it is: its order along the way the places are most spread out, in the first face's
 /// own coordinates, which move with the part. That only goes wrong if a dimension moves them past each other.
 pub fn edge_picks(body: &Body, keys: &[FaceKey]) -> Vec<EdgeSelect> {
-    let uses = body.edge_uses();
-    let lookup = Keys::default();
+    picks_of_edges(body, &Keys::default(), keys, &body.edge_uses(), 0..body.edges.len())
+}
+
+/// The same for only the edges `asked` for, in that order. `lookup` is the body's, and `uses` its `edge_uses`.
+pub(crate) fn picks_of_edges(body: &Body, lookup: &Keys, keys: &[FaceKey], uses: &[Vec<(usize, usize, usize, bool)>], asked: impl IntoIterator<Item = usize>) -> Vec<EdgeSelect> {
     let chains = lookup.chains(body);
-    let names: Vec<String> = (0..body.edges.len()).map(|e| edge_name(body, e, &uses)).collect();
-    let key_pairs: Vec<Vec<FaceKey>> = (0..body.edges.len())
-        .map(|e| {
-            let mut pair: Vec<FaceKey> = uses[e].iter().map(|u| keys[u.0].clone()).collect();
-            pair.sort_by_key(FaceKey::text);
-            pair
-        })
-        .collect();
+    // Each face's name and key as numbers, since every edge there is gets looked at by the two of them.
+    let mut numbers: HashMap<String, usize> = HashMap::new();
+    let name_of: Vec<usize> = body.faces.iter().map(|f| number(&mut numbers, FaceRef::from_tag(f.tag).name())).collect();
+    let mut numbers: HashMap<&FaceKey, usize> = HashMap::new();
+    let key_of: Vec<usize> = keys.iter().map(|k| number(&mut numbers, k)).collect();
+    // The faces an edge is between by those numbers, whichever comes first.
+    let around = |e: usize, of: &[usize]| {
+        let mut list: Vec<usize> = uses[e].iter().map(|u| of[u.0]).collect();
+        list.sort_unstable();
+        list
+    };
     // The chains along which each pair of faces meets.
-    let mut meet: HashMap<&[FaceKey], BTreeSet<usize>> = HashMap::new();
-    for (e, pair) in key_pairs.iter().enumerate() {
-        if pair.len() == 2 {
-            meet.entry(pair.as_slice()).or_default().insert(chains.of[e]);
+    let mut meet: HashMap<Vec<usize>, BTreeSet<usize>> = HashMap::new();
+    let mut named: HashMap<Vec<usize>, BTreeSet<usize>> = HashMap::new();
+    for (e, list) in uses.iter().enumerate() {
+        if list.len() == 2 {
+            meet.entry(around(e, &key_of)).or_default().insert(chains.of[e]);
         }
+        named.entry(around(e, &name_of)).or_default().insert(chains.of[e]);
     }
-    let mut named: HashMap<&str, BTreeSet<usize>> = HashMap::new();
-    for (e, name) in names.iter().enumerate() {
-        named.entry(name.as_str()).or_default().insert(chains.of[e]);
-    }
-    // What's at each chain's ends, by name, what it replaced and which copy.
-    let ends: Vec<HashSet<&FaceKey>> = chains.ends.iter().map(|list| list.iter().map(|&f| lookup.base(body, f)).collect()).collect();
-    (0..body.edges.len())
+    // What's at a chain's ends, by name, what it replaced and which copy.
+    let ends = |c: usize| -> HashSet<&FaceKey> { chains.ends[c].iter().map(|&f| lookup.base(body, f)).collect() };
+    asked
+        .into_iter()
         .map(|e| {
             // A sheet's boundary edge has one face, so it's picked by where it is.
             if uses[e].len() < 2 {
@@ -67,26 +78,30 @@ pub fn edge_picks(body: &Body, keys: &[FaceKey]) -> Vec<EdgeSelect> {
             }
             // A name that fits only this chain is all it takes.
             let mine = chains.of[e];
-            if named[names[e].as_str()].len() == 1 {
+            if named[&around(e, &name_of)].len() == 1 {
                 let mut two = uses[e].iter().map(|u| FaceRef::from_tag(body.faces[u.0].tag)).collect::<Vec<_>>();
                 two.sort_by_key(|f| f.name());
                 return EdgeSelect::Between(two[0], two[1]);
             }
-            let (a, b) = (&key_pairs[e][0], &key_pairs[e][1]);
-            let others: Vec<usize> = meet[key_pairs[e].as_slice()].iter().copied().filter(|&c| c != mine).collect();
+            let mut pair: Vec<&FaceKey> = uses[e].iter().map(|u| &keys[u.0]).collect();
+            pair.sort_by_key(|k| k.text());
+            let (a, b) = (pair[0], pair[1]);
+            let meet = &meet[&around(e, &key_of)];
+            let others: Vec<usize> = meet.iter().copied().filter(|&c| c != mine).collect();
             if others.is_empty() {
                 return between(a, b);
             }
             // Earlier features first, as what a part started as lasts longer than what was done to it later.
-            let alone = ends[mine]
-                .iter()
-                .filter(|k| others.iter().all(|&c| !ends[c].contains(*k)))
+            let beside: Vec<HashSet<&FaceKey>> = others.iter().map(|&c| ends(c)).collect();
+            let alone = ends(mine)
+                .into_iter()
+                .filter(|k| beside.iter().all(|x| !x.contains(k)))
                 .min_by_key(|k| (k.face.feature.0, k.text()));
             match alone {
-                Some(k) => EdgeSelect::Chain { between: (a.clone(), b.clone()), ends: vec![(*k).clone()], nth: None },
+                Some(k) => EdgeSelect::Chain { between: (a.clone(), b.clone()), ends: vec![k.clone()], nth: None },
                 None => {
                     // Where it is, among the places these two faces meet, along the way they're most spread out.
-                    let mut all = meet[key_pairs[e].as_slice()].iter().copied().collect::<Vec<_>>();
+                    let mut all = meet.iter().copied().collect::<Vec<_>>();
                     all = lookup.order_chains(body, a, &all);
                     let nth = all.iter().position(|&c| c == mine).map(|n| n as u32);
                     EdgeSelect::Chain { between: (a.clone(), b.clone()), ends: Vec::new(), nth }
