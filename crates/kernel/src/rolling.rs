@@ -4952,7 +4952,16 @@ fn assemble(
         }
     };
     let seg_of = |v: f64| -> usize { cuts.iter().position(|&(_, b)| v <= params[b]).unwrap_or(cuts.len() - 1) };
-    let iso = |seg: usize, u: f64| -> Result<Spline> { patch_of(&surfaces[seg]).iso_curve(u, true) };
+    // A patch's side, once for all the edges along it.
+    let mut sides: Vec<(usize, f64, Arc<Spline>)> = Vec::new();
+    let mut iso = |seg: usize, u: f64| -> Result<Arc<Spline>> {
+        if let Some((.., made)) = sides.iter().find(|s| (s.0, s.1) == (seg, u)) {
+            return Ok(made.clone());
+        }
+        let made = Arc::new(patch_of(&surfaces[seg]).iso_curve(u, true)?);
+        sides.push((seg, u, made.clone()));
+        Ok(made)
+    };
     let point_at = |side_u: f64, v: f64| patch_of(&surfaces[seg_of(v)]).eval(side_u, v);
 
     // The first station from an open end whose whole section is on the edge's side of the third face.
@@ -5193,7 +5202,7 @@ fn assemble(
                 continue;
             }
             let seg = seg_of((a + b) / 2.0);
-            let curve = Curve::Spline(Arc::new(iso(seg, side_u)?));
+            let curve = Curve::Spline(iso(seg, side_u)?);
             let c = work.add_edge(curve, a, b, va, vb);
             piece_edges[which].push((a, b, c));
         }

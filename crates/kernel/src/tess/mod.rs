@@ -147,24 +147,17 @@ impl Mesh {
 /// Where to sample a spline: closer together where it bends, so that both the chord and the turning
 /// between samples stay within their limits. Spaced by accumulating how many samples each stretch needs.
 fn spline_params(s: &crate::spline::Spline, t0: f64, t1: f64, params: &TessParams, density: usize) -> Vec<f64> {
-    let mut breaks = vec![t0];
-    breaks.extend(s.breaks_between(t0, t1));
-    breaks.push(t1);
     const PER_SPAN: usize = 24;
     let mut stations: Vec<(f64, f64)> = vec![(t0, 0.0)];
     let mut total = 0.0;
-    for w in breaks.windows(2) {
-        let dt = (w[1] - w[0]) / PER_SPAN as f64;
-        for i in 0..PER_SPAN {
-            let t = w[0] + dt * (i as f64 + 0.5);
-            let (_, d1, d2) = s.derivs(t);
-            let speed = d1.norm().max(1e-12);
-            let curvature = d1.cross(d2).norm() / (speed * speed * speed);
-            let per_length = (curvature / params.angle).max((curvature / (8.0 * params.chord)).sqrt());
-            total += per_length * speed * dt;
-            stations.push((w[0] + dt * (i + 1) as f64, total));
-        }
-    }
+    s.derivatives_between(t0, t1, PER_SPAN, |(from, to), i, d1, d2| {
+        let dt = (to - from) / PER_SPAN as f64;
+        let speed = d1.norm().max(1e-12);
+        let curvature = d1.cross(d2).norm() / (speed * speed * speed);
+        let per_length = (curvature / params.angle).max((curvature / (8.0 * params.chord)).sqrt());
+        total += per_length * speed * dt;
+        stations.push((from + dt * (i + 1) as f64, total));
+    });
     let steps = (total.ceil() as usize).max(2) * density;
     let mut out = Vec::with_capacity(steps);
     let mut k = 1;

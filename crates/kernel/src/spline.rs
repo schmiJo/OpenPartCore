@@ -17,7 +17,9 @@ use crate::curve::CurveId;
 use crate::error::{Error, Result};
 use crate::kept::Recent;
 use crate::math::*;
+use std::borrow::Cow;
 use std::cell::RefCell;
+use std::sync::OnceLock;
 
 /// The highest degree allowed, which keeps evaluation free of allocation.
 pub const MAX_DEGREE: usize = 16;
@@ -93,7 +95,7 @@ impl PartialEq for Spline {
     }
 }
 
-fn binomial(n: usize, k: usize) -> f64 {
+pub(crate) fn binomial(n: usize, k: usize) -> f64 {
     let k = k.min(n - k);
     let mut out = 1.0;
     for i in 0..k {
@@ -102,38 +104,29 @@ fn binomial(n: usize, k: usize) -> f64 {
     out
 }
 
-/// The product of two polynomials in Bernstein form, as a third.
-fn product<T: Copy>(a: &[f64], b: &[T], zero: T, add: impl Fn(T, T, f64) -> T) -> Vec<T> {
-    let (m, n) = (a.len() - 1, b.len() - 1);
-    let mut out = vec![zero; m + n + 1];
-    for i in 0..=m {
-        for j in 0..=n {
-            let k = binomial(m, i) * binomial(n, j) / binomial(m + n, i + j);
-            out[i + j] = add(out[i + j], b[j], a[i] * k);
-        }
+/// Weights for multiplying Bernstein polynomials of degrees `a` and `b`, by `i` and then `j`.
+pub(crate) fn product_weights(a: usize, b: usize) -> Cow<'static, [f64]> {
+    const KEPT: usize = 12;
+    static TABLE: [[OnceLock<Vec<f64>>; KEPT]; KEPT] = [const { [const { OnceLock::new() }; KEPT] }; KEPT];
+    let make = || (0..=a).flat_map(|i| (0..=b).map(move |j| binomial(a, i) * binomial(b, j) / binomial(a + b, i + j))).collect();
+    if a < KEPT && b < KEPT {
+        return Cow::Borrowed(TABLE[a][b].get_or_init(make));
     }
-    out
+    Cow::Owned(make())
 }
 
-fn product_vec(a: &[f64], b: &[Vec3]) -> Vec<Vec3> {
-    product(a, b, Vec3::ZERO, |sum, x, k| sum + x * k)
-}
-
-/// The dot product of two vector polynomials, by component.
-fn dot_product(a: &[Vec3], b: &[Vec3]) -> Vec<f64> {
-    let (m, n) = (a.len() - 1, b.len() - 1);
-    let mut out = vec![0.0; m + n + 1];
-    for i in 0..=m {
-        for j in 0..=n {
-            let k = binomial(m, i) * binomial(n, j) / binomial(m + n, i + j);
-            out[i + j] += a[i].dot(b[j]) * k;
+/// Adds the product of two polynomials in Bernstein form to a third, with their `product_weights`.
+fn add_product(a: &[f64], b: &[Vec3], weights: &[f64], out: &mut [Vec3]) {
+    for (i, (x, row)) in a.iter().zip(weights.chunks_exact(b.len())).enumerate() {
+        for ((sum, y), k) in out[i..].iter_mut().zip(b).zip(row) {
+            *sum = *sum + *y * (*x * *k);
         }
     }
-    out
 }
 
 impl Span {
-    fn new(t0: f64, t1: f64, h: Vec<Hom>) -> Span {
+    /// `weights` are those for products of its degree and one less, of one less and it, and of it and twice it less one.
+    fn new(t0: f64, t1: f64, h: Vec<Hom>, weights: &[Cow<'static, [f64]>; 3]) -> Span {
         let p = h.len() - 1;
         let (mut lo, mut hi) = (v3(f64::INFINITY, f64::INFINITY, f64::INFINITY), v3(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY));
         let mut min_w = f64::INFINITY;
@@ -143,21 +136,47 @@ impl Span {
             hi = v3(hi.x.max(q.x), hi.y.max(q.y), hi.z.max(q.z));
             min_w = min_w.min(b.w);
         }
-        let a: Vec<Vec3> = h.iter().map(|b| b.a).collect();
-        let w: Vec<f64> = h.iter().map(|b| b.w).collect();
-        let da: Vec<Vec3> = a.windows(2).map(|x| (x[1] - x[0]) * p as f64).collect();
-        let dw: Vec<f64> = w.windows(2).map(|x| (x[1] - x[0]) * p as f64).collect();
-        let (first, second) = (product_vec(&w, &da), product_vec(&dw, &a));
-        let n: Vec<Vec3> = first.iter().zip(&second).map(|(x, y)| *x - *y).collect();
-        let c = dot_product(&a, &n);
-        let v = product_vec(&w, &n);
+        // In place, as a blend's sides have hundreds of these.
+        let (mut a, mut da) = ([Vec3::ZERO; MAX_DEGREE + 1], [Vec3::ZERO; MAX_DEGREE]);
+        let (mut w, mut dw) = ([0.0; MAX_DEGREE + 1], [0.0; MAX_DEGREE]);
+        for (i, b) in h.iter().enumerate() {
+            (a[i], w[i]) = (b.a, b.w);
+        }
+        for i in 0..p {
+            (da[i], dw[i]) = ((a[i + 1] - a[i]) * p as f64, (w[i + 1] - w[i]) * p as f64);
+        }
+        let (a, w, da, dw) = (&a[..=p], &w[..=p], &da[..p], &dw[..p]);
+        let mut n = vec![Vec3::ZERO; 2 * p];
+        add_product(w, da, &weights[0], &mut n);
+        let mut second = [Vec3::ZERO; 2 * MAX_DEGREE];
+        add_product(dw, a, &weights[1], &mut second[..2 * p]);
+        for (x, y) in n.iter_mut().zip(&second) {
+            *x = *x - *y;
+        }
+        let mut c = vec![0.0; 3 * p];
+        for (i, (x, row)) in a.iter().zip(weights[2].chunks_exact(n.len())).enumerate() {
+            for ((sum, y), k) in c[i..].iter_mut().zip(&n).zip(row) {
+                *sum += x.dot(*y) * *k;
+            }
+        }
+        let mut v = vec![Vec3::ZERO; 3 * p];
+        add_product(w, &n, &weights[2], &mut v);
         Span { t0, t1, start: h[0].point(), end: h[p].point(), h, lo, hi, min_w, n, c, v }
     }
 
     /// Value, first and second derivative in homogeneous form, with respect to `t`.
     fn homogeneous(&self, s: f64) -> (Hom, Hom, Hom) {
-        let p = self.h.len() - 1;
-        let mut work = [Hom::ZERO; MAX_DEGREE + 1];
+        // The compiler knows how many steps the usual degrees take. The steps are the same.
+        match self.h.len() {
+            3 => self.folded::<3>(s, 2),
+            4 => self.folded::<4>(s, 3),
+            n => self.folded::<{ MAX_DEGREE + 1 }>(s, n - 1),
+        }
+    }
+
+    #[inline(always)]
+    fn folded<const N: usize>(&self, s: f64, p: usize) -> (Hom, Hom, Hom) {
+        let mut work = [Hom::ZERO; N];
         work[..=p].copy_from_slice(&self.h);
         let (mut d1, mut d2) = (Hom::ZERO, Hom::ZERO);
         let scale = 1.0 / (self.t1 - self.t0);
@@ -179,6 +198,36 @@ impl Span {
             }
         }
         (work[0], d1, d2)
+    }
+
+    fn eval(&self, t: f64) -> Vec3 {
+        let s = (t - self.t0) / (self.t1 - self.t0);
+        match self.h.len() {
+            3 => self.value::<3>(s, 2),
+            4 => self.value::<4>(s, 3),
+            n => self.value::<{ MAX_DEGREE + 1 }>(s, n - 1),
+        }
+    }
+
+    #[inline(always)]
+    fn value<const N: usize>(&self, s: f64, p: usize) -> Vec3 {
+        let mut work = [Hom::ZERO; N];
+        work[..=p].copy_from_slice(&self.h);
+        for level in (0..p).rev() {
+            for i in 0..=level {
+                work[i] = work[i].lerp(work[i + 1], s);
+            }
+        }
+        work[0].point()
+    }
+
+    /// The point, first and second derivative at a `t` within it.
+    fn derivs(&self, t: f64) -> (Vec3, Vec3, Vec3) {
+        let (b, d1, d2) = self.homogeneous((t - self.t0) / (self.t1 - self.t0));
+        let c = b.point();
+        let c1 = (d1.a - c * d1.w) / b.w;
+        let c2 = (d2.a - c1 * (2.0 * d1.w) - c * d2.w) / b.w;
+        (c, c1, c2)
     }
 }
 
@@ -547,11 +596,30 @@ impl Spline {
         self.spans.iter().map(|s| s.t0).filter(|&k| k > t0 && k < t1).collect()
     }
 
+    /// The first and second derivative at the middles of `n` equal parts of each stretch between two knots or ends of this
+    /// range, in order, with the stretch's ends.
+    pub(crate) fn derivatives_between(&self, t0: f64, t1: f64, n: usize, mut each: impl FnMut((f64, f64), usize, Vec3, Vec3)) {
+        let mut breaks = vec![t0];
+        breaks.extend(self.breaks_between(t0, t1));
+        breaks.push(t1);
+        for w in breaks.windows(2) {
+            let dt = (w[1] - w[0]) / n as f64;
+            let span = self.span_at(w[0]);
+            for i in 0..n {
+                let t = w[0] + dt * (i as f64 + 0.5);
+                let (_, d1, d2) = if t >= span.t0 && t < span.t1 { span.derivs(t) } else { self.derivs(t) };
+                each((w[0], w[1]), i, d1, d2);
+            }
+        }
+    }
+
     /// Replaces the spans, from the control data, as control points in Bezier form by blossoming.
     fn build_spans(&mut self) {
         let p = self.degree;
         let hom: Vec<Hom> = self.points.iter().zip(&self.weights).map(|(q, w)| Hom::of(*q, *w)).collect();
-        let mut spans = Vec::new();
+        let mut spans = Vec::with_capacity(self.points.len() - p);
+        let weights = [product_weights(p, p - 1), product_weights(p - 1, p), product_weights(p, 2 * p - 1)];
+        let mut args = [0.0; MAX_DEGREE];
         for k in p..self.points.len() {
             let (t0, t1) = (self.knots[k], self.knots[k + 1]);
             if t1 <= t0 {
@@ -559,10 +627,11 @@ impl Spline {
             }
             let mut h = Vec::with_capacity(p + 1);
             for j in 0..=p {
-                let args: Vec<f64> = (0..p).map(|i| if i < p - j { t0 } else { t1 }).collect();
-                h.push(blossom(&hom, &self.knots, p, k, &args));
+                args[..p - j].fill(t0);
+                args[p - j..p].fill(t1);
+                h.push(blossom(&hom, &self.knots, p, k, &args[..p]));
             }
-            spans.push(Span::new(t0, t1, h));
+            spans.push(Span::new(t0, t1, h, &weights));
         }
         let mut bound: f64 = 0.0;
         for s in &spans {
@@ -574,7 +643,9 @@ impl Spline {
         let mut smallest = f64::INFINITY;
         for s in &self.spans {
             for i in 0..=16 {
-                let (_, d1, d2) = self.derivs(s.t0 + (s.t1 - s.t0) * i as f64 / 16.0);
+                let t = s.t0 + (s.t1 - s.t0) * i as f64 / 16.0;
+                // Its end belongs to the next span.
+                let (_, d1, d2) = if t < s.t1 { s.derivs(t) } else { self.derivs(t) };
                 let (speed, turn) = (d1.norm(), d1.cross(d2).norm());
                 if turn > 0.0 && speed > 0.0 {
                     smallest = smallest.min(speed * speed * speed / turn);
@@ -602,12 +673,7 @@ impl Spline {
             let (q, d, _) = self.derivs(end);
             return (q + d * (t - end), d, Vec3::ZERO);
         }
-        let span = self.span_at(t);
-        let (b, d1, d2) = span.homogeneous((t - span.t0) / (span.t1 - span.t0));
-        let c = b.point();
-        let c1 = (d1.a - c * d1.w) / b.w;
-        let c2 = (d2.a - c1 * (2.0 * d1.w) - c * d2.w) / b.w;
-        (c, c1, c2)
+        self.span_at(t).derivs(t)
     }
 
     pub fn eval(&self, t: f64) -> Vec3 {
@@ -615,17 +681,7 @@ impl Spline {
         if t < u0 || t > u1 {
             return self.derivs(t).0;
         }
-        let span = self.span_at(t);
-        let s = (t - span.t0) / (span.t1 - span.t0);
-        let p = span.h.len() - 1;
-        let mut work = [Hom::ZERO; MAX_DEGREE + 1];
-        work[..=p].copy_from_slice(&span.h);
-        for level in (0..p).rev() {
-            for i in 0..=level {
-                work[i] = work[i].lerp(work[i + 1], s);
-            }
-        }
-        work[0].point()
+        self.span_at(t).eval(t)
     }
 
     pub fn derivative(&self, t: f64) -> Vec3 {

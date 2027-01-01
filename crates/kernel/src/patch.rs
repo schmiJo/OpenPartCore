@@ -19,7 +19,7 @@ use crate::error::{Error, Result};
 use crate::kept::Recent;
 use crate::math::*;
 use crate::measuring::Measuring;
-use crate::spline::{basis_functions, box_distance, find_knot_span, Hom, Spline, MAX_DEGREE};
+use crate::spline::{basis_functions, box_distance, find_knot_span, product_weights, Hom, Spline, MAX_DEGREE};
 use std::cell::{Cell as ThreadCell, RefCell};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak};
@@ -220,15 +220,6 @@ impl Slopes {
         const SLACK: f64 = 1e-9;
         cx - px > 1.0 + SLACK || cx + px < -SLACK || cy - py > 1.0 + SLACK || cy + py < -SLACK
     }
-}
-
-fn binomial(n: usize, k: usize) -> f64 {
-    let k = k.min(n - k);
-    let mut out = 1.0;
-    for i in 0..k {
-        out = out * (n - i) as f64 / (i + 1) as f64;
-    }
-    out
 }
 
 /// One of a leaf's two stationary polynomials for any point `p`, whose coefficients are `c[i] - p . v[i]`. The vectors are
@@ -462,17 +453,6 @@ fn middle_at_end(first_half: &[f64], (r, c): (usize, usize)) -> f64 {
         *out = row[c - 1];
     }
     middle_of(&mut middles[..r])
-}
-
-/// Weights for multiplying Bernstein polynomials of degrees `a` and `b`.
-fn product_weights(a: usize, b: usize) -> Vec<f64> {
-    let mut out = vec![0.0; (a + 1) * (b + 1)];
-    for i in 0..=a {
-        for j in 0..=b {
-            out[i * (b + 1) + j] = binomial(a, i) * binomial(b, j) / binomial(a + b, i + j);
-        }
-    }
-    out
 }
 
 /// A product of two gridded Bernstein polynomials, with `join` multiplying their coefficients.
@@ -1008,8 +988,11 @@ impl BezierCell {
     }
 
     fn local(&self, s: f64, t: f64) -> Local {
-        let (bs, ds, dds) = bernstein(self.m, s);
-        let (bt, dt, ddt) = bernstein(self.n, t);
+        self.local_by(&bernstein(self.m, s), &bernstein(self.n, t))
+    }
+
+    /// The same, from the values and both derivatives of the basis along `s` and along `t`.
+    fn local_by(&self, (bs, ds, dds): &(Basis, Basis, Basis), (bt, dt, ddt): &(Basis, Basis, Basis)) -> Local {
         let (mut a, mut as_, mut at, mut ass, mut ast, mut att) = (Hom::ZERO, Hom::ZERO, Hom::ZERO, Hom::ZERO, Hom::ZERO, Hom::ZERO);
         let add = |sum: &mut Hom, q: Hom, f: f64| {
             sum.a += q.a * f;
@@ -1018,7 +1001,7 @@ impl BezierCell {
         let width = self.n + 1;
         for (i, row) in self.h.chunks_exact(width).enumerate() {
             let (bs, ds, dds) = (bs[i], ds[i], dds[i]);
-            for (((&q, bt), dt), ddt) in row.iter().zip(&bt).zip(&dt).zip(&ddt) {
+            for (((&q, bt), dt), ddt) in row.iter().zip(bt).zip(dt).zip(ddt) {
                 add(&mut a, q, bs * bt);
                 add(&mut as_, q, ds * bt);
                 add(&mut at, q, bs * dt);
@@ -1428,14 +1411,18 @@ impl Patch {
         let samples = ((12.0 * 12.0 * 8.0 / cells.len() as f64).sqrt() as usize).clamp(4, MOST);
         let near_pole = |q: Vec3| poles.iter().any(|p: &Vec3| p.dist(q) <= 1e-6 * size.max(1.0));
         // What a look at a cell finds at a given spacing: the tightest bend, or why it can't be used.
-        let scan = |c: &BezierCell, n: usize| -> std::result::Result<f64, String> {
+        // The basis at each of them is the same for every cell.
+        let places = |n: usize| -> [Vec<(Basis, Basis, Basis)>; 2] { [p, q].map(|degree| (0..=n).map(|a| bernstein(degree, a as f64 / n as f64)).collect()) };
+        let usual = places(samples);
+        let scan = |c: &BezierCell, [along_s, along_t]: &[Vec<(Basis, Basis, Basis)>; 2]| -> std::result::Result<f64, String> {
+            let n = along_s.len() - 1;
             let mut tightest = f64::INFINITY;
             // A fold is narrow and the normal doesn't have to come near zero at any sample, but it does turn over
             // between two close ones, which no smooth surface does at this spacing.
             let mut last_row = [Vec3::ZERO; MOST + 1];
             for a in 0..=n {
                 for b in 0..=n {
-                    let q = c.local(a as f64 / n as f64, b as f64 / n as f64);
+                    let q = c.local_by(&along_s[a], &along_t[b]);
                     let unit_n = q.ds.cross(q.dt);
                     let (e, f, g) = (q.ds.dot(q.ds), q.ds.dot(q.dt), q.dt.dot(q.dt));
                     let area2 = e * g - f * f;
@@ -1466,7 +1453,7 @@ impl Patch {
         for c in &cells {
             // A cell that looks wrong from a distance gets a closer look before anything is refused, since a sharp twist looks
             // like a fold if the samples are far enough apart.
-            let found = scan(c, samples).or_else(|why| if samples < MOST { scan(c, MOST) } else { Err(why) });
+            let found = scan(c, &usual).or_else(|why| if samples < MOST { scan(c, &places(MOST)) } else { Err(why) });
             match found {
                 Ok(tightest) => min_radius = min_radius.min(tightest),
                 Err(why) => return bad(why),
@@ -2862,6 +2849,7 @@ impl Collocation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::spline::binomial;
 
     /// A bicubic B-spline over a wavy height field, with several knot intervals each way.
     fn wavy() -> Patch {
