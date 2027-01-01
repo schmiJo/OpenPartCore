@@ -112,41 +112,37 @@ fn check_edge_use(body: &Body, errors: &mut Vec<String>) {
 fn check_vertex_fans(body: &Body, errors: &mut Vec<String>) {
     // Arriving at a vertex along one coedge and leaving along the next steps to
     // the neighbouring face. Follow these steps around each vertex.
-    let mut outgoing: HashMap<(usize, usize), Vec<(usize, bool)>> = HashMap::default();
-    let mut per_vertex: HashMap<usize, usize> = HashMap::default();
-    let mut leave_after: HashMap<(usize, bool), (usize, bool)> = HashMap::default();
+    let at = |(edge, reversed): (usize, bool)| 2 * edge + usize::from(reversed);
+    let mut leave_after: Vec<Option<(usize, bool)>> = vec![None; 2 * body.edges.len()];
     for face in &body.faces {
         for lp in &face.loops {
             for i in 0..lp.len() {
                 let (a, b) = (lp[i], lp[(i + 1) % lp.len()]);
-                leave_after.insert((a.edge, a.reversed), (b.edge, b.reversed));
-                let v = body.end_vertex(a);
-                *per_vertex.entry(v).or_insert(0) += 1;
-                outgoing.entry((v, b.edge)).or_default().push((b.edge, b.reversed));
+                leave_after[at((a.edge, a.reversed))] = Some((b.edge, b.reversed));
             }
         }
     }
-    let mut visited: HashMap<(usize, bool), bool> = HashMap::default();
+    let mut visited = vec![false; 2 * body.edges.len()];
     let mut fans: HashMap<usize, usize> = HashMap::default();
     for face in &body.faces {
         for lp in &face.loops {
             for &c in lp {
                 let key = (c.edge, c.reversed);
-                if visited.contains_key(&key) {
+                if visited[at(key)] {
                     continue;
                 }
                 let v = body.end_vertex(c);
                 *fans.entry(v).or_insert(0) += 1;
                 let mut cur = key;
                 loop {
-                    visited.insert(cur, true);
+                    visited[at(cur)] = true;
                     // Next coedge in this loop leaves v; its twin arrives at v in
                     // the neighbouring face.
-                    let Some(&(e, r)) = leave_after.get(&cur) else {
+                    let Some((e, r)) = leave_after[at(cur)] else {
                         break;
                     };
                     let twin = (e, !r);
-                    if visited.contains_key(&twin) {
+                    if visited[at(twin)] {
                         break;
                     }
                     cur = twin;
@@ -364,29 +360,23 @@ fn careful_area(body: &Body, face: &Face, lp: &[Coedge]) -> f64 {
 
 /// Loops must wind correctly in the chart, and holes must be inside the outer loop.
 fn check_windings(body: &Body, errors: &mut Vec<String>) {
+    let mut pts: Vec<Vec2> = Vec::new();
     for (f, face) in body.faces.iter().enumerate() {
         let sign = if face.flipped { -1.0 } else { 1.0 };
-        let polygons: Vec<Vec<Vec2>> = face
-            .loops
-            .iter()
-            .map(|lp| {
-                let mut pts = Vec::with_capacity(16 * lp.len());
-                for &c in lp {
-                    // A plane's chart is flat, so a line on it is a line there too, and its start is all it adds.
-                    let samples = if matches!(face.surface, Surface::Plane(_)) && matches!(body.edges[c.edge].curve, Curve::Line { .. }) { 1 } else { 16 };
-                    for k in 0..samples {
-                        pts.push(face.surface.to_chart(&face.chart, body.coedge_point(c, k as f64 / samples as f64)));
-                    }
+        for (l, lp) in face.loops.iter().enumerate() {
+            pts.clear();
+            for &c in lp {
+                // A plane's chart is flat, so a line on it is a line there too, and its start is all it adds.
+                let samples = if matches!(face.surface, Surface::Plane(_)) && matches!(body.edges[c.edge].curve, Curve::Line { .. }) { 1 } else { 16 };
+                for k in 0..samples {
+                    pts.push(face.surface.to_chart(&face.chart, body.coedge_point(c, k as f64 / samples as f64)));
                 }
-                pts
-            })
-            .collect();
-        for (l, poly) in polygons.iter().enumerate() {
-            let mut area = polygon_area(poly) * sign;
+            }
+            let mut area = polygon_area(&pts) * sign;
             // On a sliver of a face, thinner than a chord strays from its curve, a coarse polygon can come out the
             // wrong way round, so a wrong answer gets a careful second look before it counts.
             if (l == 0) == (area <= 0.0) {
-                area = careful_area(body, face, &face.loops[l]) * sign;
+                area = careful_area(body, face, lp) * sign;
             }
             if l == 0 && area <= 0.0 {
                 errors.push(format!("face {f} outer loop winds the wrong way (area {area:e})"));

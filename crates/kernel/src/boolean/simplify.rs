@@ -83,6 +83,28 @@ pub(crate) fn within_half_turn(surface: &Surface, points: &[Vec3]) -> bool {
     }
 }
 
+/// Whether points are on all four sides of a surface's axis, by more than any half turn can be. Then they don't fit within one,
+/// which is so for the two halves of every hole and shaft. False where that can't be told this way.
+fn goes_round(surface: &Surface, points: &[&[Vec3]]) -> bool {
+    if !matches!(surface, Surface::Cylinder { .. } | Surface::Cone { .. } | Surface::Revolved { .. } | Surface::Torus { .. }) {
+        return false;
+    }
+    let frame = surface.frame();
+    let mut sides = [false; 4];
+    for &p in points.iter().copied().flatten() {
+        let l = frame.to_local(p);
+        let rho = l.x.hypotenuse(l.y);
+        if rho > 1e-9 {
+            // Within 41.4 degrees of each of the four: what has all of them reaches over 187 degrees at least.
+            let near = 0.75 * rho;
+            for (side, on) in sides.iter_mut().zip([l.x > near, l.y > near, l.x < -near, l.y < -near]) {
+                *side |= on;
+            }
+        }
+    }
+    sides == [true; 4]
+}
+
 fn merge_faces(body: Body) -> Result<Body> {
     let size = body.rough_aabb().diagonal();
     let n = body.faces.len();
@@ -123,6 +145,10 @@ fn merge_faces(body: Body) -> Result<Body> {
             if points[r].is_none() {
                 points[r] = Some(boundary_points(&body, &body.faces[r]));
             }
+        }
+        let [all_a, all_b] = [ra, rb].map(|r| points[r].as_deref().unwrap_or_default());
+        if goes_round(&fa.surface, &[all_a, all_b]) {
+            continue;
         }
         let mut joined = points[ra].clone().unwrap_or_default();
         joined.extend_from_slice(points[rb].as_deref().unwrap_or_default());
@@ -364,4 +390,23 @@ fn compact(mut body: Body) -> Body {
     body.vertices = vertices;
     body.compute_shells();
     body
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_goes_round_doesnt_fit_within_half_a_turn() {
+        let surface = Surface::Cylinder { frame: Frame::WORLD, radius: 3.0 };
+        let arc = |from: f64, by: f64| -> Vec<Vec3> { (0..=8).map(|k| (from + by * k as f64 / 8.0).sin_cos()).map(|(s, c)| v3(3.0 * c, 3.0 * s, 1.0)).collect() };
+        for from in (0..72).map(|k| k as f64 * TAU / 72.0) {
+            // Both halves of a hole.
+            assert!(goes_round(&surface, &[&arc(from, PI), &arc(from + PI, PI)]));
+            for by in (1..=72).map(|k| k as f64 * TAU / 72.0) {
+                let points = arc(from, by);
+                assert!(!(goes_round(&surface, &[&points]) && within_half_turn(&surface, &points)), "{from} {by}");
+            }
+        }
+    }
 }

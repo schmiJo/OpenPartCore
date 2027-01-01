@@ -386,13 +386,19 @@ pub fn interior_points(
     quick: bool,
 ) -> Vec<Vec2> {
     let found = points_at_resolution(surface, chart, edges, loops, wanted, quick, 16);
+    let points = || found.iter().map(|f| f.1).collect::<Vec<_>>();
     // The polygon can stray further from a large arc than a thin wall is thick, and then a point well inside the polygons can
     // be nowhere near the region. So where that can happen, each point is checked against the true curves, and if too few
     // of them were really inside, the polygons get finer. A free-form surface's chart costs too much to do this on, and its
     // edges are short by comparison with what they bound.
     let curved = !matches!(surface, Surface::Free { .. }) && loops.iter().flatten().any(|c| !matches!(edges[c.edge].curve, crate::curve::Curve::Line { .. }) || !matches!(surface, Surface::Plane(_)));
     if !curved {
-        return found;
+        return points();
+    }
+    // A point further from the polygons than they stray from the curves is on the same side of both, and it has an odd number of
+    // their sides to its left, so it's inside. The hundredth is for the edges of imported parts, which can be a little off their faces.
+    if strays(surface, edges, loops, 16).is_some_and(|off| found.iter().all(|f| f.0 > 2.0 * off + 0.01)) {
+        return points();
     }
     let outlines: Option<Vec<super::winding::Outline>> = loops.iter().map(|l| super::winding::Outline::new(surface, chart, edges, l)).collect();
     let inside = |q: &Vec2| {
@@ -407,22 +413,43 @@ pub fn interior_points(
         let turns: f64 = loops.iter().flatten().map(|c| super::classify::edge_winding(surface, chart, &edges[c.edge], c.reversed, *q, &mut memo)).sum::<f64>() / TAU;
         turns.abs() > 0.5
     };
-    let mut kept: Vec<Vec2> = found.iter().copied().filter(|q| inside(q)).collect();
+    let mut kept: Vec<Vec2> = found.iter().map(|f| f.1).filter(|q| inside(q)).collect();
     if kept.len() == found.len() {
-        return found;
+        return kept;
     }
     if !quick {
         for finer in [64, 256, 1024] {
-            kept = points_at_resolution(surface, chart, edges, loops, wanted, quick, finer).into_iter().filter(|q| inside(q)).collect();
+            kept = points_at_resolution(surface, chart, edges, loops, wanted, quick, finer).into_iter().map(|f| f.1).filter(|q| inside(q)).collect();
             if kept.len() >= wanted.min(2) {
                 break;
             }
         }
     }
     if kept.is_empty() && !quick {
-        return found;
+        return points();
     }
     kept
+}
+
+/// How far the polygons of so many steps to an edge can be from the edges themselves in the face's chart, where that's plain
+/// from what they are.
+fn strays(surface: &Surface, edges: &[Edge], loops: &[Vec<Coedge>], samples: usize) -> Option<f64> {
+    use crate::curve::Curve;
+    let mut most = 0.0f64;
+    for c in loops.iter().flatten() {
+        let e = &edges[c.edge];
+        let step = (e.t1 - e.t0) / samples as f64;
+        // A chord is off its curve by an eighth of the step squared times the most the curve bends by.
+        most = most.max(match (surface, &e.curve) {
+            (Surface::Plane(_), Curve::Line { .. }) => 0.0,
+            (Surface::Plane(_), Curve::Circle { radius, .. }) => radius.abs() * step * step / 8.0,
+            (Surface::Plane(_), Curve::Ellipse { major, minor, .. }) => major.abs().max(minor.abs()) * step * step / 8.0,
+            // Along a cylinder or straight round it, which are both straight once it's unrolled.
+            (Surface::Cylinder { .. }, Curve::Line { .. } | Curve::Circle { .. }) => 0.0,
+            _ => return None,
+        });
+    }
+    Some(most)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -434,7 +461,7 @@ fn points_at_resolution(
     wanted: usize,
     quick: bool,
     samples: usize,
-) -> Vec<Vec2> {
+) -> Vec<(f64, Vec2)> {
     let fc = FaceChart { surface, chart, flipped: false };
     // Each loop with its bounds, so that far-away loops cost one comparison, and so do far-away stretches of a near one.
     let grow = |(lo, hi): (Vec2, Vec2), p: &Vec2| (v2(lo.x.min(p.x), lo.y.min(p.y)), v2(hi.x.max(p.x), hi.y.max(p.y)));
@@ -541,25 +568,25 @@ fn points_at_resolution(
     let Some(&(best, _)) = candidates.first() else {
         return Vec::new();
     };
-    let mut picked: Vec<Vec2> = Vec::with_capacity(wanted);
+    let mut picked: Vec<(f64, Vec2)> = Vec::with_capacity(wanted);
     for &(c, q) in &candidates {
         if picked.len() == wanted || c < best * 0.15 {
             break;
         }
-        if picked.iter().all(|p| p.dist(q) > best * 0.5) {
-            picked.push(q);
+        if picked.iter().all(|p| p.1.dist(q) > best * 0.5) {
+            picked.push((c, q));
         }
     }
     if quick {
         return picked;
     }
     // A narrow region may not have room for spread-out points. Use what exists.
-    for &(_, q) in &candidates {
+    for &(c, q) in &candidates {
         if picked.len() == wanted {
             break;
         }
-        if !picked.contains(&q) {
-            picked.push(q);
+        if !picked.iter().any(|p| p.1 == q) {
+            picked.push((c, q));
         }
     }
     picked
