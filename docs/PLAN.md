@@ -65,6 +65,7 @@ progress happens on the `next` branch in `.worktrees/next`, so the main working 
 
 | Commit | Change | What to do |
 |---|---|---|
+| Curved faces mesh faster | Nothing breaking. Free-form faces are filled with triangles in less time, for showing them, for a blend's own check and for a part's bounds. The meshes are the same to the last bit | Nothing |
 | Two rounds meeting beside each other at a corner | Nothing breaking. Fillets of two edges at a corner whose third edge stays sharp build in more places: a tooth's flank and its tip, flutes, splines. They were refused as running side by side, or as tangent at a point | Nothing |
 | All the edges round a rib's side | Nothing breaking. More fillets build that were refused, mostly with an internal error ("boundary crosses itself at tessellation resolution"): round a stiffening rib whose slope meets the floor or a wall at a slant, or that's flush with its plate at one end; and a pocket with leaning walls, its inside edges with only some of its mouth's | Nothing |
 | Wide blends beside a gap | **Corrects a wrong shape:** a wide fillet or chamfer on one tooth of a sprocket, wheel or rack took material off the next teeth too, and doesn't any more. One that goes deeper than the gap between them is refused, where it was built wrong | Look at wide blends on teeth: a size deeper than the gap has to come down |

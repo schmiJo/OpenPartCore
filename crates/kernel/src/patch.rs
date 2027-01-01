@@ -2343,6 +2343,12 @@ impl Patch {
         self.foot(p).normal
     }
 
+    /// The point at a chart position, or at the nearest one in the domain.
+    pub(crate) fn at_chart(&self, uv: Vec2) -> Vec3 {
+        let ((u0, u1), (v0, v1)) = self.domain();
+        self.eval((uv.x / self.scale.0).clamp(u0, u1), (uv.y / self.scale.1).clamp(v0, v1))
+    }
+
     /// How far a point near the surface is from it, by Newton's method from a chart position that's already
     /// close. No proof that it's the nearest part of the surface, which a mesh checking its own sag doesn't
     /// need, and it's a good deal faster than one.

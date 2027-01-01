@@ -180,6 +180,21 @@ impl Surface {
         }
     }
 
+    /// `distance_near`, for telling only whether it's more than `enough`: one that plainly isn't can come out as anything up
+    /// to that. The surface is no further off than its point at `uv`, and where that's close already, nothing is searched. Only
+    /// well within its tightest bend, though: about that far from it, the search can end at a place further off than that
+    /// point, and a mesh had points added for it.
+    pub(crate) fn distance_over(&self, chart: &Chart, uv: Vec2, p: Vec3, enough: f64) -> f64 {
+        if let Surface::Free { frame, patch } = self {
+            let there = patch.at_chart(uv).dist(frame.to_local(p));
+            // Short of it by more than rounding.
+            if there < (enough * (1.0 - 1e-9)).min(patch.min_radius() / 64.0) {
+                return there;
+            }
+        }
+        self.distance_near(chart, uv, p)
+    }
+
     /// The normal at a point of the surface, given its chart position, which saves a search on a free-form one.
     pub fn normal_near(&self, _chart: &Chart, uv: Vec2, p: Vec3) -> Vec3 {
         match self {
@@ -793,6 +808,33 @@ fn refine_hinted(a: &Surface, b: &Surface, p: Vec3, hints: &mut Hints) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_quick_look_says_the_same_about_a_sag_as_a_search() {
+        let (nu, nv) = (7, 6);
+        let points = (0..nu * nv).map(|k| ((k / nv) as f64 * 5.0, (k % nv) as f64 * 5.0)).map(|(x, y)| v3(x, y, 2.0 * (x * 0.3).sin() + 1.5 * (y * 0.4 + x * 0.1).cos())).collect();
+        let knots = |n: usize| [vec![0.0; 3], (0..=n - 3).map(|k| k as f64).collect(), vec![(n - 3) as f64; 3]].concat();
+        let patch: std::sync::Arc<crate::patch::Patch> = crate::patch::Patch::new((3, 3), (knots(nu), knots(nv)), (nu, nv), points, vec![1.0; nu * nv]).unwrap().into();
+        let frame = Frame { origin: v3(3.0, -2.0, 7.0), ..Frame::WORLD };
+        let free = Surface::Free { frame, patch: patch.clone() };
+        let chart = Chart::default();
+        let mut quick = 0;
+        for i in 1..40 {
+            for j in 1..40 {
+                let (u, v) = (i as f64 / 40.0 * (nu - 3) as f64, j as f64 / 40.0 * (nv - 3) as f64);
+                let uv = patch.chart_of(u, v);
+                for off in [0.0, 1e-4, 9.9e-3, 1.01e-2, 0.03, 0.4] {
+                    let p = frame.to_world(patch.eval(u, v) + v3(0.3, -0.2, 0.9) * off);
+                    for enough in [1e-3, 1e-2, 0.1] {
+                        let (search, look) = (free.distance_near(&chart, uv, p), free.distance_over(&chart, uv, p, enough));
+                        assert_eq!(search > enough, look > enough, "at {u}, {v}, off by {off}");
+                        quick += usize::from(search != look);
+                    }
+                }
+            }
+        }
+        assert!(quick > 1000, "only {quick} were settled without a search");
+    }
 
     #[test]
     fn surfaces_that_cross_right_at_a_side_are_found_to_cross() {

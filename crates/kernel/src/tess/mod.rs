@@ -942,7 +942,7 @@ fn refine(
                 // Distance from the chord to the surface. This is the mesh error;
                 // comparing against the chart midpoint would also count sliding
                 // along the surface, which is not an error at all.
-                let sag = surface.distance_near(chart, frame.from_grid(m), (world[a] + world[b]) * 0.5);
+                let sag = surface.distance_over(chart, frame.from_grid(m), (world[a] + world[b]) * 0.5, params.chord);
                 let na = *normals.entry(v[a]).or_insert_with(|| surface.normal_near(chart, frame.from_grid(ga), world[a]));
                 let nb = *normals.entry(v[b]).or_insert_with(|| surface.normal_near(chart, frame.from_grid(gb), world[b]));
                 let turn = na.dot(nb).clamp(-1.0, 1.0).acos();
@@ -956,7 +956,7 @@ fn refine(
             let c = [(grid[0][0] + grid[1][0] + grid[2][0]) / 3, (grid[0][1] + grid[1][1] + grid[2][1]) / 3];
             if c != grid[0] && c != grid[1] && c != grid[2] {
                 let flat = (world[0] + world[1] + world[2]) / 3.0;
-                let score = surface.distance_near(chart, frame.from_grid(c), flat) / params.chord;
+                let score = surface.distance_over(chart, frame.from_grid(c), flat, params.chord) / params.chord;
                 if score > 1.0 && score > worst {
                     candidate = Some(c);
                 }
