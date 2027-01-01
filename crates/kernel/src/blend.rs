@@ -216,6 +216,7 @@ pub fn fillet_with(body: &Body, edges: &[usize], radius: f64, options: BlendOpti
     all_ways(body, edges)
         .or_else(|why| without_seams(body, edges, options, "fillet", all_ways).ok_or(why))
         .or_else(|why| last_ways(body, edges, Kind::Fillet(radius), options, feature).ok_or(why))
+        .or_else(|why| with_other_seams(body, edges, options, "fillet", crate::seams::further_out_of_the_way, all_ways).ok_or(why))
 }
 
 /// The very last things to try: see `rolling::blend_nearly_round`, `rolling::blend_afresh_at_each` and
@@ -238,6 +239,12 @@ fn last_ways(body: &Body, edges: &[usize], kind: Kind, options: BlendOptions, fe
 /// face is narrower than the ball. A Boolean leaves none of those either, and the faces keep all their names. One that has to
 /// stay, on a wall that goes round by more than half a turn, moves further from the corner.
 fn without_seams(body: &Body, edges: &[usize], options: BlendOptions, name: &str, make: impl Fn(&Body, &[usize]) -> Result<Body>) -> Option<Body> {
+    with_other_seams(body, edges, options, name, crate::seams::out_of_the_way, make)
+}
+
+/// The same with the seams moved as `tidied` does it. `further_out_of_the_way` is only for fillets, and only when everything else has
+/// refused: bevels stop square at such a corner, and one that ran on over it would be a second way.
+fn with_other_seams(body: &Body, edges: &[usize], options: BlendOptions, name: &str, tidied: fn(&Body, &[usize]) -> Option<(Body, Vec<usize>)>, make: impl Fn(&Body, &[usize]) -> Result<Body>) -> Option<Body> {
     if edges.iter().any(|&e| e >= body.edges.len()) {
         return None;
     }
@@ -251,7 +258,7 @@ fn without_seams(body: &Body, edges: &[usize], options: BlendOptions, name: &str
     if !uses.iter().any(|list| seam(list)) {
         return None;
     }
-    let (tidy, picked) = crate::seams::out_of_the_way(body, &selected)?;
+    let (tidy, picked) = tidied(body, &selected)?;
     let lies_on = |p: Vec3, e: &Edge| e.curve.could_be_within(p, e.t0, e.t1, 1e-7) && e.curve.closest(p, e.t0, e.t1).1 < 1e-7;
     // An edge that wasn't picked can have become one with a picked one, which goes on into it.
     if !options.propagate && (0..body.edges.len()).any(|e| !selected.contains(&e) && picked.iter().any(|&g| lies_on(body.edges[e].eval_mid(), &tidy.edges[g]))) {

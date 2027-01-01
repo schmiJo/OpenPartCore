@@ -1,11 +1,11 @@
 //! Seams that only cut one surface into several faces: where they can't be merged away, they can move out of the way.
 
-use crate::boolean::simplify::{same_curve, simplify};
+use crate::boolean::simplify::{same_curve, simplify, within_half_turn};
 use crate::boolean::ssi::coincident;
 use crate::curve::Curve;
 use crate::math::*;
 use crate::surface::Surface;
-use crate::topo::Body;
+use crate::topo::{Body, Coedge};
 
 /// The part with no seams a surface doesn't need, and with those a round wall has to keep, as it goes round by more than half a
 /// turn, moved to the middle of its two faces where one of these edges ends at the narrower one. Also where those edges are
@@ -125,4 +125,207 @@ fn to_the_middle(body: &mut Body, seam: usize, f: usize, g: usize, near: &dyn Fn
         body.faces[face].chart = chart;
     }
     Some(())
+}
+
+/// The same as `out_of_the_way`, going further: the seams of a round or tapered wall that end where one of these edges does are
+/// moved to where nothing else ends, whatever edges the wall has there, as on a bolt's head, where they end at its corners.
+pub(crate) fn further_out_of_the_way(body: &Body, edges: &[usize]) -> Option<(Body, Vec<usize>)> {
+    let tidy = simplify(body.clone()).ok()?;
+    let picked = covered(body, edges, &tidy);
+    let mut moved = tidy.clone();
+    let mut any = false;
+    let ends: Vec<Vec3> = picked.iter().flat_map(|&e| [tidy.vertices[tidy.edges[e].v0], tidy.vertices[tidy.edges[e].v1]]).collect();
+    let size = moved.rough_aabb().diagonal();
+    for f in 0..moved.faces.len() {
+        for g in f + 1..moved.faces.len() {
+            let (a, b) = (&moved.faces[f], &moved.faces[g]);
+            if !matches!(a.surface, Surface::Cylinder { .. } | Surface::Cone { .. }) || a.flipped != b.flipped || a.loops.len() != 1 || b.loops.len() != 1 {
+                continue;
+            }
+            if coincident(&a.surface, &b.surface, size).is_none() {
+                continue;
+            }
+            if let Some(out) = turned_seams(&moved, f, g, &ends) {
+                moved = out;
+                any = true;
+            }
+        }
+    }
+    let again = any.then(|| simplify(moved).ok()).flatten()?;
+    let picked = covered(&tidy, &picked, &again);
+    (!picked.is_empty()).then_some((again, picked))
+}
+
+/// All the edges of one body that run along these edges of another of the same shape, which may be cut elsewhere.
+fn covered(old: &Body, edges: &[usize], new: &Body) -> Vec<usize> {
+    // Whether an edge goes the way another does halfway along that one. One that only ends there doesn't.
+    let along = |b: &Body, e: usize, other: &Body, g: usize| {
+        let (x, y) = (&b.edges[e], &other.edges[g]);
+        let p = y.eval_mid();
+        if !x.curve.could_be_within(p, x.t0, x.t1, 1e-7) {
+            return false;
+        }
+        let (t, off) = x.curve.closest(p, x.t0, x.t1);
+        off < 1e-7 && x.curve.derivative(t).normalized().cross(y.curve.derivative((y.t0 + y.t1) / 2.0).normalized()).norm() < 1e-3
+    };
+    (0..new.edges.len()).filter(|&g| edges.iter().any(|&e| along(old, e, new, g) || along(new, g, old, e))).collect()
+}
+
+/// Where a loop has turned far enough round its wall's axis from a seam.
+struct Crossed {
+    /// How many of its edges are passed altogether, and where on the next one it is.
+    passed: usize,
+    t: f64,
+}
+
+/// Turns the seams between two faces of one wall by the same angle, to where none of its other edges end.
+fn turned_seams(body: &Body, f: usize, g: usize, ends: &[Vec3]) -> Option<Body> {
+    let uses = body.edge_uses();
+    let seams: Vec<usize> = (0..uses.len()).filter(|&e| matches!(uses[e].as_slice(), [a, b] if (a.0, b.0) == (f, g) || (a.0, b.0) == (g, f))).collect();
+    if seams.is_empty() || seams.len() > 2 || !seams.iter().all(|&s| matches!(body.edges[s].curve, Curve::Line { .. })) {
+        return None;
+    }
+    let at_end = |s: usize| [body.edges[s].v0, body.edges[s].v1].iter().any(|&v| ends.iter().any(|p| p.dist(body.vertices[v]) < 1e-7));
+    if !seams.iter().any(|&s| at_end(s)) {
+        return None;
+    }
+    let frame = *body.faces[f].surface.frame();
+    let angle = |p: Vec3| {
+        let l = frame.to_local(p);
+        l.y.atan2(l.x)
+    };
+    // Every angle something ends at, which a seam has to stay clear of.
+    let taken: Vec<f64> = [f, g].iter().flat_map(|&x| body.faces[x].loops[0].iter()).map(|c| angle(body.coedge_point(*c, 0.0))).collect();
+    let clear = |by: f64| seams.iter().map(|&s| angle(body.edges[s].eval_mid()) + by).flat_map(|a| taken.iter().map(move |t| wrap_pi(a - t).abs())).fold(f64::INFINITY, f64::min);
+    // By every degree up to a quarter turn, either way. The clearest, and the nearest of those.
+    let mut choices: Vec<(f64, f64)> = (1..=90).flat_map(|k| [k as f64, -(k as f64)]).map(|k| k.to_radians()).map(|by| (clear(by), by)).filter(|c| c.0 > 0.05).collect();
+    choices.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.abs().total_cmp(&b.1.abs())));
+    choices.iter().take(6).find_map(|&(_, by)| {
+        let mut out = body.clone();
+        for &s in &seams {
+            turn_seam(&mut out, s, by, &angle)?;
+        }
+        for x in [f, g] {
+            let loops = out.faces[x].loops.clone();
+            let round: Vec<Vec3> = loops[0].iter().flat_map(|c| (0..8).map(|k| (*c, k as f64 / 8.0))).map(|(c, k)| out.coedge_point(c, k)).collect();
+            if !within_half_turn(&out.faces[x].surface, &round) {
+                return None;
+            }
+            let chart = out.fit_face_chart(&out.faces[x].surface, out.faces[x].flipped, &loops);
+            out.faces[x].chart = chart;
+        }
+        Some(out)
+    })
+}
+
+/// Turns one seam by an angle about its wall's axis, cutting the edges it then ends on in two. What's passed goes from the face it
+/// turns into to the other.
+fn turn_seam(body: &mut Body, seam: usize, by: f64, angle: &dyn Fn(Vec3) -> f64) -> Option<()> {
+    let uses = body.edge_uses();
+    let [a, b] = uses[seam].as_slice() else { return None };
+    let (a, b) = (a.0, b.0);
+    let from = angle(body.edges[seam].eval_mid());
+    // The loop of a face from just after the seam on, the seam last.
+    let after = |body: &Body, face: usize| -> Option<Vec<Coedge>> {
+        let lp = &body.faces[face].loops[0];
+        let k = lp.iter().position(|c| c.edge == seam)?;
+        Some(lp[k + 1..].iter().chain(&lp[..=k]).copied().collect())
+    };
+    // Along a chain away from the seam, where it has turned by that much. `None` if it goes the other way or back.
+    let goes_past = |body: &Body, chain: &mut dyn Iterator<Item = (Coedge, bool)>| -> Option<Crossed> {
+        const LOOKS: usize = 32;
+        let mut so_far = 0.0;
+        for (passed, (c, backward)) in chain.enumerate() {
+            if c.edge == seam {
+                return None;
+            }
+            let at = |k: f64| body.coedge_point(c, if backward { 1.0 - k } else { k });
+            let mut last = angle(at(0.0));
+            for k in 1..=LOOKS {
+                let (lo, hi) = ((k - 1) as f64 / LOOKS as f64, k as f64 / LOOKS as f64);
+                let now = angle(at(hi));
+                let step = wrap_pi(now - last);
+                if step * by < -1e-9 {
+                    return None;
+                }
+                if (so_far + step).abs() >= by.abs() {
+                    let (mut x, mut y) = (lo, hi);
+                    for _ in 0..60 {
+                        let m = (x + y) / 2.0;
+                        if (so_far + wrap_pi(angle(at(m)) - last)).abs() < by.abs() { x = m } else { y = m }
+                    }
+                    let k = (x + y) / 2.0;
+                    let e = &body.edges[c.edge];
+                    return Some(Crossed { passed, t: e.t0 + (e.t1 - e.t0) * if backward == c.reversed { k } else { 1.0 - k } });
+                }
+                so_far += step;
+                last = now;
+            }
+        }
+        None
+    };
+    for (wide, narrow) in [(a, b), (b, a)] {
+        let chain = after(body, wide)?;
+        let n = chain.len() - 1;
+        let (Some(ahead), Some(behind)) = (goes_past(body, &mut chain[..n].iter().map(|c| (*c, false))), goes_past(body, &mut chain[..n].iter().rev().map(|c| (*c, true)))) else { continue };
+        // The two ends are on different edges, with some of the face left between.
+        if ahead.passed + behind.passed + 2 > n {
+            continue;
+        }
+        let (first, last) = (chain[ahead.passed], chain[n - 1 - behind.passed]);
+        let (near_a, far_a, va) = cut(body, first, ahead.t)?;
+        let (far_b, near_b, vb) = cut(body, last, behind.t)?;
+        let seam_w = chain[n];
+        let mut wide_loop = vec![far_a];
+        wide_loop.extend(&chain[ahead.passed + 1..n - 1 - behind.passed]);
+        wide_loop.extend([far_b, seam_w]);
+        let mut to_narrow = after(body, narrow)?;
+        let seam_n = to_narrow.pop()?;
+        // On to where the seam was, along what was ahead of it, the seam, and back along what was behind.
+        to_narrow.extend(&chain[..ahead.passed]);
+        to_narrow.extend([near_a, seam_n, near_b]);
+        to_narrow.extend(&chain[n - behind.passed..n]);
+        body.faces[wide].loops[0] = wide_loop;
+        body.faces[narrow].loops[0] = to_narrow;
+        // The seam ends the wider face's loop at where that starts.
+        let (v0, v1) = if seam_w.reversed { (va, vb) } else { (vb, va) };
+        let (p, q) = (body.vertices[v0], body.vertices[v1]);
+        let length = p.dist(q);
+        if length < 1e-6 {
+            return None;
+        }
+        let edge = &mut body.edges[seam];
+        (edge.curve, edge.t0, edge.t1, edge.v0, edge.v1) = (Curve::Line { origin: p, dir: (q - p) / length }, 0.0, length, v0, v1);
+        let on = angle(edge.eval_mid());
+        return (wrap_pi(on - from - by).abs() < 1e-6 && body.faces[wide].surface.sdf(body.edges[seam].eval_mid()).abs() < 1e-7).then_some(());
+    }
+    None
+}
+
+/// Cuts an edge in two at a parameter, in every loop it's in: the two pieces in the way this coedge goes, and the new vertex.
+fn cut(body: &mut Body, c: Coedge, t: f64) -> Option<(Coedge, Coedge, usize)> {
+    let edge = body.edges[c.edge].clone();
+    let room = 1e-4 * (edge.t1 - edge.t0);
+    if !(t > edge.t0 + room && t < edge.t1 - room) {
+        return None;
+    }
+    let (v, later) = (body.vertices.len(), body.edges.len());
+    body.vertices.push(edge.curve.eval(t));
+    let mut second = edge;
+    (second.t0, second.v0) = (t, v);
+    body.edges.push(second);
+    (body.edges[c.edge].t1, body.edges[c.edge].v1) = (t, v);
+    for lp in body.faces.iter_mut().flat_map(|f| f.loops.iter_mut()) {
+        let mut k = 0;
+        while k < lp.len() {
+            if lp[k].edge == c.edge {
+                let other = Coedge { edge: later, reversed: lp[k].reversed };
+                lp.insert(if lp[k].reversed { k } else { k + 1 }, other);
+                k += 1;
+            }
+            k += 1;
+        }
+    }
+    let (one, two) = (Coedge { edge: c.edge, reversed: c.reversed }, Coedge { edge: later, reversed: c.reversed });
+    Some(if c.reversed { (two, one, v) } else { (one, two, v) })
 }
