@@ -182,6 +182,10 @@ fn breaks_on(curve: &Curve, surface: &Surface, chart: &Chart, breaks: &mut Vec<f
                 let ((mut lo, mut below), (mut hi, mut above)) = ((t[0], a), (t[1], b));
                 while hi - lo > 1e-10 * (t[1] - t[0]) {
                     let m = (lo + hi) / 2.0;
+                    // A piece can be so short that this is as near as its parameters get.
+                    if m <= lo || m >= hi {
+                        break;
+                    }
                     let off = of(surface.to_chart_near(chart, curve.eval(m), &mut near)) - line;
                     if off * a > 0.0 {
                         (lo, below) = (m, off);
@@ -1183,6 +1187,21 @@ pub fn shell_volume(body: &Body, shell: usize) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A piece of an edge can be so short that a ten billionth of it is less than its parameters can tell apart. One of those
+    /// over a knot line was searched for ever.
+    #[test]
+    fn a_knot_line_in_a_very_short_piece_is_found() {
+        let rows = [0.0, 5.0, 10.0].map(|x| [v3(x, 0.0, 0.0), v3(x, 10.0, 0.0)]).concat();
+        let knots = (vec![0.0, 0.0, 0.5, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]);
+        let patch = crate::patch::Patch::new((1, 1), knots, (3, 2), rows, vec![1.0; 6]).unwrap();
+        let surface = Surface::Free { frame: Frame::WORLD, patch: std::sync::Arc::new(patch) };
+        let chart = Chart::default();
+        let across = Curve::Line { origin: v3(0.0, 5.0, 0.0), dir: Vec3::X };
+        let mut breaks = vec![1.0, 5.0 - 4e-7, 5.0 + 3e-7, 9.0];
+        breaks_on(&across, &surface, &chart, &mut breaks);
+        assert!(breaks.len() == 5 && (breaks[2] - 5.0).abs() < 1e-9, "{breaks:?}");
+    }
 
     /// A body turned about its own axis has all its faces somewhere else, and still the same volume but for rounding. One with
     /// a little cut off has another.
