@@ -2425,6 +2425,8 @@ struct Tries {
     settling: bool,
     /// And that isn't right at the end of the edge, but a little before or past it.
     beside_the_end: bool,
+    /// Cutting each blend's surface off where its face ends: see `blend_nearly_round`.
+    cut_off: bool,
 }
 
 /// The same, for a chain that touches one face in more than one place, as one round an ear does whose rim is one round from
@@ -2453,6 +2455,44 @@ pub(crate) fn blend_settling(body: &Body, edges: &[usize], kind: Kind, feature: 
 /// The same where the edge comes to that face at a slant, so that the side gets down to it a little before the edge's end or past it.
 pub(crate) fn blend_settling_beside(body: &Body, edges: &[usize], kind: Kind, feature: u32) -> Result<Body> {
     blend_chains(body, edges, kind, &Firsts::default(), None, feature, Tries { settling: true, beside_the_end: true, ..Tries::default() })
+}
+
+/// The same as `blend`, for a chain that goes nearly all the way round, as along a bore's rim from one side of its keyway to the
+/// other. Its surface is carried on past both ends, to meet what it ends at, and there can run over its own other end. A point
+/// that's on it twice may then be looked for on the wrong one of the two, so here the surface stops where its face does.
+/// Refused where no chain is like that.
+pub(crate) fn blend_nearly_round(body: &Body, edges: &[usize], kind: Kind, feature: u32) -> Result<Body> {
+    blend_chains(body, edges, kind, &Firsts::default(), None, feature, Tries { cut_off: true, ..Tries::default() })
+}
+
+/// A face's surface cut off a little past where the face ends along it, which is found by following its loop from where it's at
+/// `middle` along, so that it doesn't matter if the surface goes over the same place twice. As it is where it can't be followed.
+fn cut_off(work: &Body, surface: &Surface, lp: &[Coedge], middle: f64, room: f64) -> Surface {
+    const STEPS: usize = 128;
+    let Surface::Free { frame, patch } = surface else { return surface.clone() };
+    let points: Vec<Vec3> = lp.iter().flat_map(|c| (0..STEPS).map(|k| frame.to_local(work.coedge_point(*c, k as f64 / STEPS as f64)))).collect();
+    let from = patch.eval(0.0, middle);
+    let Some(first) = (0..points.len()).min_by(|a, b| points[*a].dist(from).total_cmp(&points[*b].dist(from))) else { return surface.clone() };
+    let (mut u, mut v) = (0.0, middle);
+    let (mut lo, mut hi) = (middle, middle);
+    let mut started = None;
+    for k in 0..=points.len() {
+        let p = points[(first + k) % points.len()];
+        let Some(foot) = patch.foot_from(p, u, v).filter(|f| f.distance < 0.02 * room) else { return surface.clone() };
+        (u, v) = (foot.u, foot.v);
+        started.get_or_insert(v);
+        lo = lo.min(v);
+        hi = hi.max(v);
+    }
+    // Back where it started, or it went off onto the other lap.
+    if started.is_none_or(|s| (v - s).abs() > 1e-3 * room) {
+        return surface.clone();
+    }
+    let (across, along) = patch.domain();
+    match patch.restricted(across, ((lo - room).max(along.0), (hi + room).min(along.1))) {
+        Ok(patch) => Surface::Free { frame: *frame, patch: Arc::new(patch) },
+        Err(_) => surface.clone(),
+    }
 }
 
 /// `blend_varying` where some of the chains' ends come down to a face smoothly, at the end of the edge or beside it.
@@ -2578,6 +2618,17 @@ fn blend_chains_by(body: &Body, edges: &[usize], kind: Kind, firsts: &Firsts, va
         chains = chains.into_iter().flat_map(|c| without_nothing(c, laws)).collect();
     }
     chains = split_at_creases(body, chains, &uses, &at_vertex, kind.size());
+    if tries.cut_off {
+        // Its ends are so near each other that going on past them can take it from one to the other.
+        let nearly_round = |c: &Chain| {
+            let (start, end) = (body.vertices[c.elements[0].start], body.vertices[c.elements[c.elements.len() - 1].end]);
+            let gap = start.dist(end);
+            !c.closed && gap <= 12.0 * kind.size() && c.elements.iter().any(|e| e.point(body, 0.5).dist(start) > gap)
+        };
+        if !chains.iter().any(nearly_round) {
+            return Err(Error::Unsupported("no chain goes nearly all the way round".into()));
+        }
+    }
     if let Some(choice) = tries.twice {
         for chain in chains.iter_mut().filter(|c| c.closed) {
             join_on_long_ones(body, chain, choice);
@@ -5505,7 +5556,8 @@ fn assemble(
         back.reverse();
         lp.extend(back);
         let chart = work.fit_face_chart(&surfaces[k], false, std::slice::from_ref(&lp));
-        new_faces.push(Face { surface: surfaces[k].clone(), flipped: false, chart, loops: vec![lp], tag, origin: origin.clone() });
+        let surface = if tries.cut_off { cut_off(work, &surfaces[k], &lp, (lo.max(range_start) + hi.min(range_end)) / 2.0, 0.05 * kind.size()) } else { surfaces[k].clone() };
+        new_faces.push(Face { surface, flipped: false, chart, loops: vec![lp], tag, origin: origin.clone() });
         placed.push(Placed { patch: patch_of(&surfaces[k]), from: lo.max(range_start), to: hi.min(range_end), side });
     }
     Ok(())

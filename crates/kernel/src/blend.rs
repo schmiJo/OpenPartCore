@@ -213,7 +213,21 @@ pub fn fillet(body: &Body, edges: &[usize], radius: f64, feature: u32) -> Result
 /// at others where it can't be done on its own.
 pub fn fillet_with(body: &Body, edges: &[usize], radius: f64, options: BlendOptions, feature: u32) -> Result<Body> {
     let all_ways = |body: &Body, edges: &[usize]| fillet_unrolled(body, edges, radius, options, feature).or_else(|why| by_rolling(body, edges, radius, options, feature).ok_or(why));
-    all_ways(body, edges).or_else(|why| without_seams(body, edges, options, "fillet", all_ways).ok_or(why))
+    all_ways(body, edges)
+        .or_else(|why| without_seams(body, edges, options, "fillet", all_ways).ok_or(why))
+        .or_else(|why| nearly_round(body, edges, Kind::Fillet(radius), options, feature).ok_or(why))
+}
+
+/// The very last thing to try: see `rolling::blend_nearly_round`.
+fn nearly_round(body: &Body, edges: &[usize], kind: Kind, options: BlendOptions, feature: u32) -> Option<Body> {
+    if !(kind.size().is_finite() && kind.size() >= MIN_FEATURE) || edges.iter().any(|&e| e >= body.edges.len()) {
+        return None;
+    }
+    let all = propagate_tangents(body, edges).ok()?;
+    if !options.propagate && all.len() > edges.len() {
+        return None;
+    }
+    crate::rolling::blend_nearly_round(body, &all, kind, feature).ok()
 }
 
 /// Blends a refused one on the same part without the seams that only cut one surface in pieces, as beside a corner whose next
@@ -2002,7 +2016,9 @@ pub fn chamfer(body: &Body, edges: &[usize], distance: f64, feature: u32) -> Res
 pub fn chamfer_with(body: &Body, edges: &[usize], distance: f64, options: BlendOptions, feature: u32) -> Result<Body> {
     let kind = Kind::Chamfer(distance);
     let all_ways = |body: &Body, edges: &[usize]| chamfer_as(body, edges, kind, options, Fit::Plain, feature).or_else(|why| if touches_twice(&why) { chamfer_as(body, edges, kind, options, Fit::Twice, feature).map_err(|_| why) } else { Err(why) });
-    all_ways(body, edges).or_else(|why| without_seams(body, edges, options, "chamfer", all_ways).ok_or(why))
+    all_ways(body, edges)
+        .or_else(|why| without_seams(body, edges, options, "chamfer", all_ways).ok_or(why))
+        .or_else(|why| nearly_round(body, edges, kind, options, feature).ok_or(why))
 }
 
 /// A chamfer with one distance: `Kind::Chamfer`, or `Kind::Ramp`.

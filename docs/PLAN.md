@@ -66,6 +66,7 @@ progress happens on the `next` branch in `.worktrees/next`, so the main working 
 | Commit | Change | What to do |
 |---|---|---|
 | Curved faces mesh faster | Nothing breaking. Free-form faces are filled with triangles in less time, for showing them, for a blend's own check and for a part's bounds. The meshes are the same to the last bit | Nothing |
+| Blends along a rim that goes nearly all the way round | Nothing breaking, and nothing in the file format. A rim that runs from one side of a slot or keyway to the other can be rounded or bevelled together with the upright edges there, as on a split collar, at sizes that were refused before. What was made before is the same to the last bit | Nothing |
 | Joining and cutting does less work on holes and plain faces | Nothing breaking. Points well inside a piece aren't looked at a second time, the two halves of a hole are told from ones that fit together without working out angles, and validity checks use less memory. The same results and refusals | Nothing |
 | A blend whose neighbouring edges give way isn't made twice | Nothing breaking. Where telling them to give way makes no difference, what the plain blend came to is taken. The same results and refusals | Nothing |
 | Names of faces and edges are looked up sooner | Nothing breaking. The lists they're told apart by are made with less work. The same names, ids and selections. A change early in a document of some hundred features takes 3 to 7 % less time | Nothing |
