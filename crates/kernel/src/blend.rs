@@ -218,7 +218,8 @@ pub fn fillet_with(body: &Body, edges: &[usize], radius: f64, options: BlendOpti
         .or_else(|why| last_ways(body, edges, Kind::Fillet(radius), options, feature).ok_or(why))
 }
 
-/// The very last things to try: see `rolling::blend_nearly_round` and `rolling::blend_afresh_at_each`.
+/// The very last things to try: see `rolling::blend_nearly_round`, `rolling::blend_afresh_at_each` and
+/// `rolling::blend_ending_on_two`.
 fn last_ways(body: &Body, edges: &[usize], kind: Kind, options: BlendOptions, feature: u32) -> Option<Body> {
     if !(kind.size().is_finite() && kind.size() >= MIN_FEATURE) || edges.iter().any(|&e| e >= body.edges.len()) {
         return None;
@@ -228,7 +229,9 @@ fn last_ways(body: &Body, edges: &[usize], kind: Kind, options: BlendOptions, fe
         return None;
     }
     let round = crate::rolling::blend_nearly_round(body, &all, kind, feature).ok();
-    round.or_else(|| beside_free_form(body, &all).then(|| crate::rolling::blend_afresh_at_each(body, &all, kind, feature).ok()).flatten())
+    let each = round.or_else(|| beside_free_form(body, &all).then(|| crate::rolling::blend_afresh_at_each(body, &all, kind, feature).ok()).flatten());
+    // Bevels between flat faces stop square at such an end, so one that ran on between others would be a second way.
+    each.or_else(|| matches!(kind, Kind::Fillet(_)).then(|| crate::rolling::blend_ending_on_two(body, &all, kind, feature).ok()).flatten())
 }
 
 /// Blends a refused one on the same part without the seams that only cut one surface in pieces, as beside a corner whose next

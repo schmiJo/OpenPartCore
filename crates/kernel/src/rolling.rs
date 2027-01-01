@@ -1529,6 +1529,30 @@ struct End {
     left_edge: usize,
     right_edge: usize,
     third: usize,
+    /// Where there are two faces across the end: the edge between them, and the second one, which is on the right. `third` is then
+    /// the one on the left.
+    second: Option<(usize, usize)>,
+}
+
+/// An end with two faces across it, where the edges there are this one and three more.
+fn end_on_two(body: &Body, at_vertex: &[Vec<usize>], uses: &[Vec<(usize, usize, usize, bool)>], vertex: usize, e: &Element) -> Option<End> {
+    let others: Vec<usize> = at_vertex[vertex].iter().copied().filter(|&g| g != e.edge).collect();
+    if others.len() != 3 || e.left == e.right || others.iter().any(|&g| uses[g].len() != 2 || body.edges[g].v0 == body.edges[g].v1) {
+        return None;
+    }
+    // The edge here with this face and another than the one it's come from, and that other face.
+    let next = |face: usize, from: usize| -> Option<(usize, usize)> {
+        let mut found = others.iter().copied().filter(|&g| g != from).filter_map(|g| match (uses[g][0].0, uses[g][1].0) {
+            (a, b) if a == face && b != face => Some((g, b)),
+            (a, b) if b == face && a != face => Some((g, a)),
+            _ => None,
+        });
+        found.next().filter(|_| found.next().is_none())
+    };
+    let (left_edge, third) = next(e.left, usize::MAX)?;
+    let (middle, second) = next(third, left_edge)?;
+    let (right_edge, last) = next(second, middle)?;
+    (last == e.right && ![e.left, e.right].contains(&third) && ![e.left, e.right].contains(&second)).then_some(End { vertex, left_edge, right_edge, third, second: Some((middle, second)) })
 }
 
 fn end_at(body: &Body, at_vertex: &[Vec<usize>], uses: &[Vec<(usize, usize, usize, bool)>], vertex: usize, e: &Element) -> Result<End> {
@@ -1552,7 +1576,7 @@ fn end_at(body: &Body, at_vertex: &[Vec<usize>], uses: &[Vec<(usize, usize, usiz
     if !touches(right_edge, third) {
         return Err(Error::Unsupported("a blended edge's end has more than one face beyond it, so it needs a corner blend".into()).at(body.vertices[vertex]));
     }
-    Ok(End { vertex, left_edge, right_edge, third })
+    Ok(End { vertex, left_edge, right_edge, third, second: None })
 }
 
 fn too_big(kind: Kind) -> String {
@@ -2429,6 +2453,8 @@ struct Tries {
     cut_off: bool,
     /// With `afresh`, also where more than one such place is between two stations past the end.
     at_each: bool,
+    /// Ending where two faces are across the end, with a fourth edge between them: see `blend_ending_on_two`.
+    on_two: bool,
 }
 
 /// The same, for a chain that touches one face in more than one place, as one round an ear does whose rim is one round from
@@ -2471,6 +2497,13 @@ pub(crate) fn blend_afresh_at_each(body: &Body, edges: &[usize], kind: Kind, fea
 /// Refused where no chain is like that.
 pub(crate) fn blend_nearly_round(body: &Body, edges: &[usize], kind: Kind, feature: u32) -> Result<Body> {
     blend_chains(body, edges, kind, &Firsts::default(), None, feature, Tries { cut_off: true, ..Tries::default() })
+}
+
+/// The same as `blend`, also where a chain ends at a vertex of four edges, so that there are two faces across its end and an edge
+/// between them. Each cuts the blend on its own side of that edge, which gets shorter.
+pub(crate) fn blend_ending_on_two(body: &Body, edges: &[usize], kind: Kind, feature: u32) -> Result<Body> {
+    let blend = |each: bool| blend_chains(body, edges, kind, &Firsts::default(), None, feature, Tries { on_two: true, afresh: each, at_each: each, ..Tries::default() });
+    blend(false).or_else(|why| blend(true).map_err(|_| why))
 }
 
 /// A face's surface cut off a little past where the face ends along it, which is found by following its loop from where it's at
@@ -3847,7 +3880,8 @@ fn fit_chain(
         if let Some(k) = balls.iter().position(|(v, b)| (*v == vertex && (b.ends.is_empty() || b.ends.contains(&e.edge))) || b.also.contains(&vertex)) {
             return Ok(Finish::Ball(k));
         }
-        let end = end_at(body, at_vertex, uses, vertex, e)?;
+        let on_two = || end_on_two(body, at_vertex, uses, vertex, e).filter(|_| tries.on_two && !mitres.iter().any(|m| m.vertex == vertex) && !pyramids.iter().any(|p| p.vertex == vertex));
+        let end = end_at(body, at_vertex, uses, vertex, e).or_else(|why| on_two().ok_or(why))?;
         if let Some(k) = pyramids.iter().position(|p| p.vertex == vertex) {
             return Ok(Finish::Pyramid(k, end));
         }
@@ -4421,7 +4455,8 @@ fn fit_chain(
             // reflex corner is past the corner.
             let at_least = if matches!(start_end, Some(Finish::Mitre(..) | Finish::Pyramid(..))) { 4.0 * size } else { 0.0 };
             let slight = matches!(&start_end, Some(Finish::Mitre(k, _)) if mitres[*k].slight);
-            (before, breaks_before) = extend(body, &solver, els[0].point(body, 0.0), els[0].tangent(body, 0.0), -step.min(size * 0.5).max(size * 0.05), a.third, stations[0].clone(), els[0].point(body, 0.5), kind, at_least, slight, on_by[0], tries).map_err(|e| e.at(els[0].point(body, 0.0)))?;
+            let past = |third: usize| extend(body, &solver, els[0].point(body, 0.0), els[0].tangent(body, 0.0), -step.min(size * 0.5).max(size * 0.05), third, stations[0].clone(), els[0].point(body, 0.5), kind, at_least, slight, on_by[0], tries);
+            (before, breaks_before) = past_both(a, past).map_err(|e| e.at(els[0].point(body, 0.0)))?;
         }
         if let Some(Finish::Cut(z) | Finish::Mitre(_, z) | Finish::Pyramid(_, z)) = &finish_end {
             let l = els.len() - 1;
@@ -4429,7 +4464,8 @@ fn fit_chain(
             let solver = solver_past(&els[l], kind_at(l, 1.0));
             let at_least = if matches!(finish_end, Some(Finish::Mitre(..) | Finish::Pyramid(..))) { 4.0 * size } else { 0.0 };
             let slight = matches!(&finish_end, Some(Finish::Mitre(k, _)) if mitres[*k].slight);
-            (after, breaks_after) = extend(body, &solver, els[l].point(body, 1.0), els[l].tangent(body, 1.0), step.min(size * 0.5).max(size * 0.05), z.third, stations[stations.len() - 1].clone(), els[l].point(body, 0.5), kind, at_least, slight, on_by[1], tries).map_err(|e| e.at(els[l].point(body, 1.0)))?;
+            let past = |third: usize| extend(body, &solver, els[l].point(body, 1.0), els[l].tangent(body, 1.0), step.min(size * 0.5).max(size * 0.05), third, stations[stations.len() - 1].clone(), els[l].point(body, 0.5), kind, at_least, slight, on_by[1], tries);
+            (after, breaks_after) = past_both(z, past).map_err(|e| e.at(els[l].point(body, 1.0)))?;
         }
         let lead = before.len();
         // Where on the chain's edges the stretch after a station is.
@@ -4861,6 +4897,18 @@ fn extend(body: &Body, solver: &Solver, from: Vec3, travel: Vec3, step: f64, thi
     reached(out, breaks, far_enough).ok_or_else(|| Error::NearDegenerate("a blend's end never gets past the face that should cut it".into()))
 }
 
+/// The stations past an end, as far as is needed for each face across it. Where only one of two is passed, that may do, as each
+/// only cuts some of the blend, and whether it does is seen when it's cut.
+fn past_both(end: &End, past: impl Fn(usize) -> Result<(Vec<Station>, Vec<usize>)>) -> Result<(Vec<Station>, Vec<usize>)> {
+    let first = past(end.third);
+    let Some((_, second)) = end.second else { return first };
+    match (first, past(second)) {
+        (Ok(a), Ok(b)) => Ok(if a.0.len() >= b.0.len() { a } else { b }),
+        (Ok(a), Err(_)) | (Err(_), Ok(a)) => Ok(a),
+        (Err(why), Err(_)) => Err(why),
+    }
+}
+
 /// Whether the section at a chain's end is past the face across it, but for one side that's just on it.
 fn settles(third: &Surface, near_side: f64, at: &Station) -> bool {
     let past = |p: Vec3| -third.sdf(p) * near_side.signum();
@@ -4880,6 +4928,109 @@ fn put_down(third: &Surface, st: &mut Station) {
             st.section[k] = Hom::of(p - at.z * off, st.section[k].w);
         }
     }
+}
+
+/// Where a blend ends on two faces: the curve it meets each in, and where it meets the edge between them.
+struct OnTwo {
+    at: Vec3,
+    /// On the left face, and on the right one. Both run the way the blend's end is gone across, left to right at its start.
+    curves: [(Curve, f64, f64); 2],
+    /// How far along the patch the blend's left and right sides end, and where.
+    sides: (f64, f64),
+    ends: (Vec3, Vec3),
+}
+
+/// Cuts a blend's end by the two faces across it, each on its own side of the edge between them.
+#[allow(clippy::too_many_arguments)]
+fn cut_by_two(body: &Body, surface: &Surface, end: &End, middle: usize, second: usize, inside: f64, outside: f64, forward: bool, kind: Kind) -> Result<OnTwo> {
+    const ACROSS: usize = 16;
+    const LOOKS: usize = 200;
+    let too_much = || Error::InvalidInput(too_big(kind));
+    let Surface::Free { frame, patch } = surface else { return Err(Error::Internal("a blend that isn't a patch".into())) };
+    // Along the edge between the faces, from the corner on: where it first goes through the blend.
+    let g = &body.edges[middle];
+    let (from, to) = if g.v0 == end.vertex { (g.t0, g.t1) } else { (g.t1, g.t0) };
+    let reach = (8.0 * kind.size() / g.curve.eval(from).dist(g.eval_mid()).max(1e-12) / 2.0).min(1.0);
+    let at = |k: f64| g.curve.eval(from + (to - from) * k);
+    let over = |k: f64| {
+        let p = frame.to_local(at(k));
+        let foot = patch.foot(p);
+        (patch.signed_distance_at(p, &foot), foot)
+    };
+    let mut before = (0.0, over(0.0).0);
+    let mut found = None;
+    for j in 1..=LOOKS {
+        let k = reach * j as f64 / LOOKS as f64;
+        let (d, _) = over(k);
+        if d * before.1 <= 0.0 {
+            let (mut lo, mut hi) = (before.0, k);
+            for _ in 0..60 {
+                let m = (lo + hi) / 2.0;
+                if over(m).0 * before.1 > 0.0 {
+                    lo = m;
+                } else {
+                    hi = m;
+                }
+            }
+            let m = (lo + hi) / 2.0;
+            let (_, foot) = over(m);
+            if foot.distance < TOL && !foot.boundary && foot.u > 1e-6 && foot.u < 1.0 - 1e-6 {
+                found = Some((at(m), foot.u));
+                break;
+            }
+        }
+        before = (k, d);
+    }
+    let (x, across) = found.ok_or_else(too_much)?;
+    let part = |third: &Surface, from: f64, to: f64| -> Result<(Curve, f64, f64, [(Vec3, f64); 2])> {
+        let mut points = Vec::with_capacity(ACROSS + 1);
+        let mut ends = [(x, 0.0); 2];
+        for k in 0..=ACROSS {
+            let u = from + (to - from) * k as f64 / ACROSS as f64;
+            if (k == 0 && from == across) || (k == ACROSS && to == across) {
+                points.push(x);
+                continue;
+            }
+            let (mut lo, mut hi) = (inside, outside);
+            let start = third.sdf(frame.to_world(patch.eval(u, lo)));
+            if start * third.sdf(frame.to_world(patch.eval(u, hi))) > 0.0 {
+                return Err(too_much());
+            }
+            for _ in 0..60 {
+                let m = (lo + hi) / 2.0;
+                if third.sdf(frame.to_world(patch.eval(u, m))) * start > 0.0 {
+                    lo = m;
+                } else {
+                    hi = m;
+                }
+            }
+            let v = (lo + hi) / 2.0;
+            let p = frame.to_world(patch.eval(u, v));
+            points.push(if k == 0 || k == ACROSS {
+                ends[usize::from(k != 0)] = (p, v);
+                p
+            } else {
+                refine_on_two(surface, third, p).ok_or_else(|| Error::NearDegenerate(format!("a blend meets a {} too close to tangent to cut it", third.name())))?
+            });
+        }
+        let curve = sampled_from_points(points, surface, third)?;
+        let last = match &curve {
+            Curve::Sampled(c) => (c.points.len() - 1) as f64,
+            _ => ACROSS as f64,
+        };
+        Ok((curve, 0.0, last, ends))
+    };
+    let (first, other) = (&body.faces[end.third].surface, &body.faces[second].surface);
+    let (left, right, l, r) = if forward {
+        let (a, b) = (part(first, 0.0, across)?, part(other, across, 1.0)?);
+        let (l, r) = (a.3[0], b.3[1]);
+        (a, b, l, r)
+    } else {
+        let (a, b) = (part(first, across, 0.0)?, part(other, 1.0, across)?);
+        let (l, r) = (a.3[1], b.3[0]);
+        (a, b, l, r)
+    };
+    Ok(OnTwo { at: x, curves: [(left.0, left.1, left.2), (right.0, right.1, right.2)], sides: (l.1, r.1), ends: (l.0, r.0) })
 }
 
 /// The curve where a blend's patch meets a third face, across from `u = 0` to `u = 1`, or the other way. It looks
@@ -5051,13 +5202,23 @@ fn assemble(
     let (mut range_start, mut range_end) = (params[0], params[params.len() - 1]);
     let mut start_trace = None;
     let mut finish_trace = None;
+    let (mut start_two, mut finish_two) = (None, None);
     if let Some(end) = &start_end {
         let p = patch_of(&surfaces[0]);
         let third = &body.faces[end.third].surface;
         let inside = clear_of(third, 0, lead, 1, els[0].point(body, 0.5));
-        let (curve, t0, t1, a, b, va, vb) = cut_across(&surfaces[0], &p, third, params[inside], params[0], true, kind, tries.settling).map_err(|e| e.at(els[0].point(body, 0.0)))?;
-        range_start = va.max(vb);
-        start_trace = Some((curve, t0, t1, a, b, va, vb));
+        if let Some((middle, second)) = end.second {
+            let inside = inside.max(clear_of(&body.faces[second].surface, 0, lead, 1, els[0].point(body, 0.5)));
+            let two = cut_by_two(body, &surfaces[0], end, middle, second, params[inside], params[0], true, kind).map_err(|e| e.at(els[0].point(body, 0.0)))?;
+            let ((a, b), (va, vb), (curve, t0, t1)) = (two.ends, two.sides, two.curves[0].clone());
+            range_start = va.max(vb);
+            start_trace = Some((curve, t0, t1, a, b, va, vb));
+            start_two = Some(two);
+        } else {
+            let (curve, t0, t1, a, b, va, vb) = cut_across(&surfaces[0], &p, third, params[inside], params[0], true, kind, tries.settling).map_err(|e| e.at(els[0].point(body, 0.0)))?;
+            range_start = va.max(vb);
+            start_trace = Some((curve, t0, t1, a, b, va, vb));
+        }
     }
     // Where each side ends at a mitre: at Q on the face the two chains share, and at M on the third edge.
     let mitre_sides = |at: Option<(usize, usize)>, e: &Element| -> Option<(f64, f64)> {
@@ -5087,9 +5248,18 @@ fn assemble(
         let third = &body.faces[end.third].surface;
         let z = &els[els.len() - 1];
         let inside = clear_of(third, last, lead + joints[joints.len() - 1], -1, z.point(body, 0.5));
-        let (curve, t0, t1, b, a, vb, va) = cut_across(&surfaces[last], &p, third, params[inside], params[params.len() - 1], false, kind, tries.settling).map_err(|e| e.at(els[els.len() - 1].point(body, 1.0)))?;
-        range_end = va.min(vb);
-        finish_trace = Some((curve, t0, t1, a, b, va, vb));
+        if let Some((middle, second)) = end.second {
+            let inside = inside.min(clear_of(&body.faces[second].surface, last, lead + joints[joints.len() - 1], -1, z.point(body, 0.5)));
+            let two = cut_by_two(body, &surfaces[last], end, middle, second, params[inside], params[params.len() - 1], false, kind).map_err(|e| e.at(z.point(body, 1.0)))?;
+            let ((a, b), (va, vb), (curve, t0, t1)) = (two.ends, two.sides, two.curves[0].clone());
+            range_end = va.min(vb);
+            finish_trace = Some((curve, t0, t1, a, b, va, vb));
+            finish_two = Some(two);
+        } else {
+            let (curve, t0, t1, b, a, vb, va) = cut_across(&surfaces[last], &p, third, params[inside], params[params.len() - 1], false, kind, tries.settling).map_err(|e| e.at(els[els.len() - 1].point(body, 1.0)))?;
+            range_end = va.min(vb);
+            finish_trace = Some((curve, t0, t1, a, b, va, vb));
+        }
     }
     let finish_sides = finish_trace.as_ref().map(|t| (t.5, t.6)).or(mitre_sides(finish_mitre, &els[els.len() - 1])).or(pyramid_sides(finish_pyramid, &els[els.len() - 1]));
     if let Some((va, vb)) = pyramid_sides(finish_pyramid, &els[els.len() - 1]) {
@@ -5339,7 +5509,7 @@ fn assemble(
     }
 
     // Open ends: shorten the two edges along the sides, and add the cut to the third face.
-    let add_end = |work: &mut Body, end: &End, trace: &(Curve, f64, f64, Vec3, Vec3, f64, f64), at_start: bool, piece_edges: &[Vec<(f64, f64, Coedge)>; 2]| -> Result<Coedge> {
+    let add_end = |work: &mut Body, end: &End, trace: &(Curve, f64, f64, Vec3, Vec3, f64, f64), two: &Option<OnTwo>, at_start: bool, piece_edges: &[Vec<(f64, f64, Coedge)>; 2]| -> Result<Vec<Coedge>> {
         let (curve, t0, t1, ..) = trace;
         let side_vertex = |which: usize| -> usize {
             let (_, _, c) = if at_start { piece_edges[which][0] } else { piece_edges[which][piece_edges[which].len() - 1] };
@@ -5366,6 +5536,23 @@ fn assemble(
         trim_edge(work, body, end.right_edge, end.vertex, right, pr)?;
         // The cut runs left to right at the start of the chain, and right to left at its end, as the patch's loop has it.
         let (from, to) = if at_start { (left, right) } else { (right, left) };
+        if let (Some((middle, second)), Some(two)) = (end.second, two) {
+            // Each of the two cuts from its side to the edge between the faces, which ends there.
+            let x = work.add_vertex(two.at);
+            trim_edge(work, body, middle, end.vertex, x, two.at)?;
+            let [(on_left, a0, a1), (on_right, b0, b1)] = two.curves.clone();
+            let (l, r) = if at_start { (work.add_edge(on_left, a0, a1, left, x), work.add_edge(on_right, b0, b1, x, right)) } else { (work.add_edge(on_left, a0, a1, x, left), work.add_edge(on_right, b0, b1, right, x)) };
+            for (face, side, c) in [(end.third, end.left_edge, l), (second, end.right_edge, r)] {
+                let beside = |p: Coedge, q: Coedge| p.edge == side && q.edge == middle || p.edge == middle && q.edge == side;
+                let ends_at = |work: &Body, p: Coedge| if p.reversed { work.edges[p.edge].v0 } else { work.edges[p.edge].v1 };
+                let c = c.flipped();
+                let from = if c.reversed { work.edges[c.edge].v1 } else { work.edges[c.edge].v0 };
+                let place = work.faces[face].loops.iter().enumerate().find_map(|(k, lp)| (0..lp.len()).find(|&i| beside(lp[i], lp[(i + 1) % lp.len()]) && ends_at(work, lp[i]) == from).map(|i| (k, i)));
+                let (k, i) = place.ok_or_else(|| Error::Internal("a blend's end isn't where the loop of a face across it says".into()))?;
+                work.faces[face].loops[k].insert(i + 1, c);
+            }
+            return Ok(if at_start { vec![l, r] } else { vec![r, l] });
+        }
         let c = work.add_edge(curve.clone(), *t0, *t1, from, to);
         // In the third face's loop it goes the other way, between the two shortened edges.
         let third = &mut work.faces[end.third];
@@ -5387,7 +5574,7 @@ fn assemble(
         if !placed {
             return Err(Error::Internal("a blend's end isn't where the third face's loop says".into()));
         }
-        Ok(c)
+        Ok(vec![c])
     };
     // At a ball corner: the section there, which is an arc of the ball, from the left side to the right.
     let ball_arc = |work: &mut Body, balls: &mut [(usize, Ball)], k: usize, at_start: bool| -> Result<Vec<Coedge>> {
@@ -5520,14 +5707,14 @@ fn assemble(
         Ok(vec![Coedge { edge: a, reversed: false }, Coedge { edge: b, reversed: true }])
     };
     let start_coedge: Option<Vec<Coedge>> = match (&start_end, &start_trace, start_ball, start_mitre, start_pyramid) {
-        (Some(end), Some(trace), _, _, _) => Some(vec![add_end(work, end, trace, true, &piece_edges)?]),
+        (Some(end), Some(trace), _, _, _) => Some(add_end(work, end, trace, &start_two, true, &piece_edges)?),
         (_, _, Some(k), _, _) => Some(ball_arc(work, balls, k, true)?),
         (_, _, _, Some((k, which)), _) => Some(mitre_path(work, mitres, k, which, true)?),
         (_, _, _, _, Some((k, which))) => Some(pyramid_path(work, pyramids, k, which, true)?),
         _ => None,
     };
     let finish_coedge: Option<Vec<Coedge>> = match (&finish_end, &finish_trace, finish_ball, finish_mitre, finish_pyramid) {
-        (Some(end), Some(trace), _, _, _) => Some(vec![add_end(work, end, trace, false, &piece_edges)?]),
+        (Some(end), Some(trace), _, _, _) => Some(add_end(work, end, trace, &finish_two, false, &piece_edges)?),
         (_, _, Some(k), _, _) => Some(ball_arc(work, balls, k, false)?),
         (_, _, _, Some((k, which)), _) => Some(mitre_path(work, mitres, k, which, false)?),
         (_, _, _, _, Some((k, which))) => Some(pyramid_path(work, pyramids, k, which, false)?),
