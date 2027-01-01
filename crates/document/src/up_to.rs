@@ -8,6 +8,8 @@ use coreshape::boolean::classify::{ray_surface, BodyLoc, Index};
 use coreshape::boolean::ssi::coincident;
 use coreshape::build::{SLOT_END_CAP, SLOT_START_CAP};
 use coreshape::{cone_frustum, intersect, sphere, subtract, tessellate, torus, TessParams};
+use std::cell::RefCell;
+use std::sync::Weak;
 
 /// Marks a long tool's far end, which shouldn't survive being cut.
 const FAR_END: u32 = u32::MAX;
@@ -252,15 +254,42 @@ fn samples_of(profile: &Profile, way: &Way) -> Result<(Vec<Vec3>, Vec<Vec3>)> {
 }
 
 /// The furthest a body gets along a direction. Exact on a vertex or a flat face, and on a curved face to within its mesh.
-pub(super) fn furthest(body: &Body, origin: Vec3, dir: Vec3) -> Result<f64> {
+pub(super) fn furthest(body: &Arc<Body>, origin: Vec3, dir: Vec3) -> Result<f64> {
     let mut out = body.vertices.iter().map(|v| (*v - origin).dot(dir)).fold(f64::NEG_INFINITY, f64::max);
     if body.faces.iter().any(|f| !matches!(f.surface, Surface::Plane(_))) {
-        let mesh = tessellate(body, &TessParams::for_size(body.aabb().diagonal()))?;
-        for p in &mesh.positions {
+        for p in mesh_points(body)?.iter() {
             out = out.max((*p - origin).dot(dir));
         }
     }
     Ok(out)
+}
+
+/// A mesh's points, or why there's no mesh.
+type Meshed = Result<Arc<[Vec3]>>;
+
+/// How many parts' points a thread keeps.
+const MESHED: usize = 8;
+
+thread_local! {
+    /// The parts last meshed here, the latest last. Nothing else can be where a part was, or change it, while it's in here.
+    static MESHES: RefCell<Vec<(Weak<Body>, Meshed)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The points of a part's mesh. One extrude asks for them up to three times, and so does the next if it leaves the part as it is.
+fn mesh_points(body: &Arc<Body>) -> Meshed {
+    let known = MESHES.with_borrow(|all| all.iter().find(|(b, _)| std::ptr::eq(b.as_ptr(), Arc::as_ptr(body))).map(|(_, made)| made.clone()));
+    if let Some(made) = known {
+        return made;
+    }
+    let made = tessellate(body, &TessParams::for_size(body.aabb().diagonal())).map(|mesh| mesh.positions.into());
+    MESHES.with_borrow_mut(|all| {
+        all.retain(|(b, _)| b.strong_count() > 0);
+        if all.len() >= MESHED {
+            drop(all.remove(0));
+        }
+        all.push((Arc::downgrade(body), made.clone()));
+    });
+    made
 }
 
 fn through_all(profile: &Profile, way: &Way, reach: &Reach) -> Result<Vec<Body>> {
@@ -794,5 +823,24 @@ impl Way {
             }
             _ => Err(Error::Unsupported(format!("{label} is on a surface an extrude can't end on"))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_part_gone_isnt_taken_for_the_next_one_in_its_place() {
+        // Each is let go before the next is made, which then often lies where it was.
+        for k in 1..40 {
+            let r = k as f64;
+            let part = Arc::new(coreshape::cylinder(&Frame::WORLD, r, 10.0, 1).unwrap());
+            for _ in 0..2 {
+                let far = furthest(&part, Vec3::ZERO, Vec3::X).unwrap();
+                assert!((far - r).abs() < 1e-3 * r, "{far} for {r}");
+            }
+        }
+        assert!(MESHES.with_borrow(|all| all.len()) <= MESHED);
     }
 }
