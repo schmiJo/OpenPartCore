@@ -63,6 +63,7 @@ pub mod tess;
 pub mod thicken;
 pub mod topo;
 pub mod traced;
+mod tried;
 mod turned;
 pub mod tweak;
 pub mod validate;

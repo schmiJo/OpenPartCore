@@ -22,6 +22,7 @@ use crate::math::*;
 use crate::profile::{PathBuilder, Profile, Wire};
 use crate::surface::Surface;
 use crate::topo::{Body, Coedge, Edge, FaceOrigin, FaceTag};
+use crate::tried;
 use std::cell::Cell;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -955,6 +956,7 @@ pub enum Overflow {
 /// the way it's made: it keeps the far edge of a wall too short for it, and cuts into a hole. Where what's asked can't be
 /// done, it's refused.
 pub fn fillet_overflow(body: &Body, edges: &[usize], radius: f64, overflow: Overflow, options: BlendOptions, feature: u32) -> Result<Body> {
+    let _noting = (overflow == Overflow::Move).then(|| tried::Noting::start(body));
     let plain = fillet_once(body, edges, radius, options, feature);
     overflowing(body, edges, Kind::Fillet(radius), &Firsts::default(), plain, overflow, options, feature).or_else(|why| {
         let as_asked = |out: &Body| -> Result<bool> {
@@ -976,6 +978,7 @@ pub fn chamfer_overflow(body: &Body, edges: &[usize], distance: f64, overflow: O
         Overflow::Keep => Kind::Ramp(distance),
         Overflow::Move => Kind::Chamfer(distance),
     };
+    let _noting = (overflow == Overflow::Move).then(|| tried::Noting::start(body));
     overflowing(body, edges, kind, &Firsts::default(), chamfer_as(body, edges, kind, options, Fit::Plain, feature), overflow, options, feature)
 }
 
@@ -987,6 +990,7 @@ pub fn chamfer_two_moving(body: &Body, edges: &[usize], by: &TwoDistances, optio
         first_faces(body, edges, &by.turned)?;
         return chamfer_overflow(body, edges, by.first, Overflow::Move, options, feature);
     }
+    let _noting = tried::Noting::start(body);
     let plain = chamfer_two(body, edges, by, options, feature);
     for d in [by.first, by.second] {
         if !(d.is_finite() && d >= MIN_FEATURE) {
@@ -1044,11 +1048,11 @@ fn overflowing(body: &Body, edges: &[usize], kind: Kind, firsts: &Firsts, plain:
             if matches!(kind, Kind::Bevel(..)) && !going_in_at_opposites(body, &selected).is_empty() {
                 return Err(if plain.is_err() { Error::Unsupported("a chamfer with two distances can't have edges give way where one that goes in meets one that sticks out. Do them one after the other".into()) } else { refused("convex and concave edges meet at a corner".into()) });
             }
-            let with = |runs: Vec<Run>| blend_told(body, runs, kind, firsts, feature, false, true, None, &Cell::new(false));
+            let with = |runs: Vec<Run>, capped: bool| tried::known(body, &selected, kind, firsts, feature, capped).unwrap_or_else(|| blend_told(body, runs, kind, firsts, feature, false, true, None, &Cell::new(false)));
             let runs = build_runs(body, &selected)?;
             // Where a line ends a hair off square to its arc, as in `exact_then_fitted`.
             let capped = ending_on_arcs(&runs);
-            with(runs).or_else(|why| capped.and_then(|runs| with(runs).ok()).ok_or(why)).map_err(|why| if plain.is_err() { why } else { refused(why.to_string()) })
+            with(runs, false).or_else(|why| capped.and_then(|runs| with(runs, true).ok()).ok_or(why)).map_err(|why| if plain.is_err() { why } else { refused(why.to_string()) })
         }
     }
 }
@@ -1227,7 +1231,7 @@ fn exact_then_fitted(body: &Body, selected: &[usize], asked: &[usize], kind: Kin
     };
     let mut in_line = false;
     let kept = Cell::new(false);
-    let exact = build_runs(body, selected).and_then(|runs| blend_told(body, runs, kind, firsts, feature, false, false, None, &kept));
+    let exact = build_runs(body, selected).and_then(|runs| tried::noted(body, selected, kind, firsts, feature, false, || blend_told(body, runs, kind, firsts, feature, false, false, None, &kept)));
     let why = match exact {
         // Kept to what's over a face that ends at a curved wall, it leaves a cliff along the foot there.
         // Where it left none, it stays as it is, as its faces come in another order from the other way.
@@ -1264,7 +1268,7 @@ fn exact_then_fitted(body: &Body, selected: &[usize], asked: &[usize], kind: Kin
         },
         Err(why) => why,
     };
-    if let Some(done) = build_runs(body, selected).ok().and_then(|runs| ending_on_arcs(&runs)).and_then(|runs| blend_told(body, runs, kind, firsts, feature, false, false, None, &Cell::new(false)).ok()) {
+    if let Some(done) = build_runs(body, selected).ok().and_then(|runs| ending_on_arcs(&runs)).and_then(|runs| tried::noted(body, selected, kind, firsts, feature, true, || blend_told(body, runs, kind, firsts, feature, false, false, None, &Cell::new(false))).ok()) {
         return Ok(done);
     }
     // At a corner of four or more edges with some left sharp, where they can't just end, they run out along those.
@@ -3803,6 +3807,9 @@ fn blend_runs(body: &Body, runs: Vec<Run>, kind: Kind, firsts: &Firsts, feature:
             return Err(Error::InvalidInput(format!("a {name} of this size doesn't fit: both of the faces beside this edge are too short for it")));
         }
         let through_edge = far != [None, None];
+        if through_edge && !matches!(kind, Kind::Chamfer(_)) {
+            tried::either_way_differs();
+        }
         if let (true, false, Kind::Bevel(..)) = (through_edge, gives_way, kind) {
             let s = usize::from(far[1].is_some());
             return Err(Error::InvalidInput(format!("a chamfer goes {} along a {} beside this edge that isn't that wide. With two distances both are kept, so it doesn't fit", corner.sides[s].cut, body.faces[corner.sides[s].face].surface.name())));
@@ -3900,6 +3907,9 @@ fn blend_runs(body: &Body, runs: Vec<Run>, kind: Kind, firsts: &Firsts, feature:
         }
         // A ball running off a face part of the way along rolls over its edge, which the fitted route does; kept to the
         // face, as below, leaves a crease where the blend meets the face's side. That's only the last resort.
+        if rolls && !square_on_curves || !hold_to.is_empty() {
+            tried::either_way_differs();
+        }
         if rolls && !square_on_curves && !gives_way {
             return Err(Error::Unsupported(format!("a {name} that runs off a neighbouring face part of the way along rolls over its edge")));
         }
