@@ -893,7 +893,7 @@ fn edge_signature(body: &Body, e: usize) -> u64 {
 /// no new edges was checked when it was made, so this triangulates only the faces that
 /// have new ones. Only if one of those fails does it mesh the whole body for the final
 /// verdict, since the mesher can often resolve a conflict with denser sampling.
-fn verify_meshable(result: &Body, inputs: [&Body; 2]) -> Result<()> {
+pub(crate) fn verify_meshable(result: &Body, inputs: [&Body; 2]) -> Result<()> {
     if result.faces.is_empty() {
         return Ok(());
     }

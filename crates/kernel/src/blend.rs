@@ -10,6 +10,8 @@
 //! the Boolean's checks refusing it. The price is that it only handles what a swept
 //! tool can express, as listed in `docs/KNOWN_LIMITS.md`.
 
+mod direct;
+
 use crate::boolean::classify::{BodyLoc, FaceLoc, Index};
 use crate::boolean::ssi::coincident;
 use crate::boolean::{boolean_with, BoolOp, Checks};
@@ -3748,13 +3750,18 @@ fn fit_ends(run: &Run, section: &Section, points: &[Vec2], mut ends: [End; 2]) -
 /// Records which faces a blend's tool stands in for, and which copy it's in. A neighbour merged across a
 /// mirror plane has lost its copy step, so the one with the most specific steps says.
 fn mark_source(tool: &mut Body, body: &Body, faces: &[usize]) {
+    let origin = origin_between(body, faces);
+    for f in &mut tool.faces {
+        f.origin = origin.clone();
+    }
+}
+
+fn origin_between(body: &Body, faces: &[usize]) -> FaceOrigin {
     let mut between: Vec<FaceTag> = faces.iter().map(|&f| body.faces[f].tag).collect();
     between.sort_unstable();
     between.dedup();
     let copies = faces.iter().map(|&f| &body.faces[f].origin.copies).max().cloned().unwrap_or_default();
-    for f in &mut tool.faces {
-        f.origin = FaceOrigin { copies: copies.clone(), between: between.clone(), also: Vec::new() };
-    }
+    FaceOrigin { copies, between, also: Vec::new() }
 }
 
 /// `square_on_curves` stops a tool square at an end on a curved wall, where otherwise that's left to the fitted route.
@@ -4081,6 +4088,19 @@ fn blend_runs(body: &Body, runs: Vec<Run>, kind: Kind, firsts: &Firsts, feature:
         corners.push((i, points, corner, section));
     }
 
+    // The simple ones need none of what follows.
+    if let (Kind::Fillet(r), None, false, false, false) = (kind, standing, meeting, kept.get(), WITH_TOOLS.get()) {
+        let (mut cutting, mut adding) = (cuts.iter(), adds.iter());
+        let tools: Vec<&Body> = corners.iter().filter_map(|c| if c.2.convex { cutting.next() } else { adding.next() }).collect();
+        let ends: Vec<[End; 2]> = made.iter().map(|m| m.1).collect();
+        if certain.iter().flatten().all(|sure| *sure) {
+            if let Some(done) = direct::fillet(body, &index, &runs, &corners, &ends, &tools, r) {
+                check_blend(body, &done, &stations_along(&runs, &corners, &certain), name)?;
+                return Ok(done);
+            }
+        }
+    }
+
     // Those that go in meet where they're equally thick. What's past that of each, to take off a piece at its other end too.
     let mut pasts: Vec<(usize, usize, Body)> = Vec::new();
     let going_in: Vec<usize> = (0..runs.len()).filter(|i| meeting && !corners[*i].2.convex).collect();
@@ -4254,15 +4274,34 @@ fn blend_runs(body: &Body, runs: Vec<Run>, kind: Kind, firsts: &Firsts, feature:
         Some(standing) => boolean_with(&out, &standing.base, BoolOp::Union, Checks::Full)?,
         None => out,
     };
+    check_blend(body, &out, &stations_along(&runs, &corners, &certain), name)?;
+    Ok(out)
+}
+
+/// Points along the edges asked for, as `check_blend` takes them.
+fn stations_along(runs: &[Run], corners: &[(usize, Vec<Vec2>, Corner, Section)], certain: &[Vec<bool>]) -> Vec<(Vec3, bool, bool)> {
     let mut along = Vec::new();
-    for ((run, (_, _, corner, section)), sure) in runs.iter().zip(&corners).zip(&certain) {
+    for ((run, (_, _, corner, section)), sure) in runs.iter().zip(corners).zip(certain) {
         for (st, sure) in stations_of(run, section).into_iter().zip(sure) {
             let t = if section.circular { st } else { run.t0 + st };
             along.push((run.curve.eval(t), corner.convex, *sure));
         }
     }
-    check_blend(body, &out, &along, name)?;
-    Ok(out)
+    along
+}
+
+thread_local! {
+    /// Set while a fillet is to be made with tools even where it could be made in place, to compare the two.
+    static WITH_TOOLS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// A fillet made with tools and Booleans only, never in place, for tests to compare with.
+#[doc(hidden)]
+pub fn fillet_with_tools(body: &Body, edges: &[usize], radius: f64, feature: u32) -> Result<Body> {
+    WITH_TOOLS.set(true);
+    let done = fillet(body, edges, radius, feature);
+    WITH_TOOLS.set(false);
+    done
 }
 
 /// Checks a blend's result in ways that don't depend on how it was made. A fillet or chamfer only ever lies between points

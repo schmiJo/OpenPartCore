@@ -1,5 +1,6 @@
 //! Built imports as bytes: what's read back is what was written to the last bit, and anything else is refused.
 
+use coreshape::blend::fillet_with_tools;
 use coreshape::import::step::read_step_each;
 use coreshape::profile::{PathBuilder, Profile, Wire};
 use coreshape::saved::{body_bits, body_sum, header, read, write, Facts, Header, Part, SavedError, SavedImport, Use, VERSION};
@@ -12,7 +13,7 @@ use std::sync::Arc;
 fn shapes() -> Vec<Body> {
     let at = |x: f64| Frame::translation(v3(x, 0.0, 0.0));
     let block = box_solid(&at(0.0), 20.0, 16.0, 10.0, 1).unwrap();
-    let filleted = fillet(&block, &[0, 1, 2], 2.0, 2).unwrap();
+    let filleted = fillet_with_tools(&block, &[0, 1, 2], 2.0, 2).unwrap();
     let crossed = {
         let a = cylinder(&Frame::new(v3(0.0, 0.0, -15.0), Vec3::Z, Vec3::X), 6.0, 30.0, 1).unwrap();
         let b = cylinder(&Frame::new(v3(-15.0, 1.0, 0.0), Vec3::X, Vec3::Y), 4.0, 30.0, 2).unwrap();

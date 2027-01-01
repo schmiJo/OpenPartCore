@@ -126,11 +126,16 @@ pub fn boolean_many_with(target: &Body, tools: &[Body], op: BoolOp, checks: Chec
 /// Sorts tools into rounds whose members' boxes don't touch. Greedy, biggest first: any answer is
 /// correct, and fewer rounds is only faster.
 fn rounds_of(tools: &[Body]) -> Vec<Vec<usize>> {
-    let boxes: Vec<Aabb> = tools.iter().map(|t| t.aabb().inflated(4.0 * TOL)).collect();
+    rounds_of_boxes(&tools.iter().map(|t| t.aabb()).collect::<Vec<Aabb>>())
+}
+
+/// As `rounds_of`, for tools with these boxes.
+pub(crate) fn rounds_of_boxes(boxes: &[Aabb]) -> Vec<Vec<usize>> {
+    let boxes: Vec<Aabb> = boxes.iter().map(|b| b.inflated(4.0 * TOL)).collect();
     let touching = |a: &Aabb, b: &Aabb| {
         a.min.x <= b.max.x && b.min.x <= a.max.x && a.min.y <= b.max.y && b.min.y <= a.max.y && a.min.z <= b.max.z && b.min.z <= a.max.z
     };
-    let mut order: Vec<usize> = (0..tools.len()).collect();
+    let mut order: Vec<usize> = (0..boxes.len()).collect();
     order.sort_by(|&a, &b| boxes[b].diagonal().total_cmp(&boxes[a].diagonal()));
     let mut rounds: Vec<Vec<usize>> = Vec::new();
     for t in order {
