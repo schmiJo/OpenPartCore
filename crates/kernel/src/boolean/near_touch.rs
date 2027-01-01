@@ -27,8 +27,37 @@ struct Beside {
     along: f64,
 }
 
-fn along(e: &Edge) -> Vec<Vec3> {
-    (0..=STEPS).map(|i| e.curve.eval(e.t0 + (e.t1 - e.t0) * i as f64 / STEPS as f64)).collect()
+/// Points along an edge, with a box round each run of the chords between them, a little larger than it has to be.
+struct Chords {
+    points: Vec<Vec3>,
+    boxes: Vec<Aabb>,
+}
+
+impl Chords {
+    /// How many chords have one box.
+    const RUN: usize = 20;
+
+    fn of(points: Vec<Vec3>) -> Chords {
+        let round = |run: &[Vec3]| {
+            let mut b = Aabb::EMPTY;
+            run.iter().for_each(|&p| b.add(p));
+            b.inflated(1.01 * NEAR)
+        };
+        let boxes = (0..points.len().saturating_sub(1)).step_by(Self::RUN).map(|i| round(&points[i..points.len().min(i + Self::RUN + 1)])).collect();
+        Chords { points, boxes }
+    }
+
+    /// Whether a point is near any of the chords. Those it's outside the box of can't be.
+    fn near(&self, p: Vec3) -> bool {
+        self.boxes.iter().enumerate().filter(|(_, b)| b.contains(p)).any(|(k, _)| {
+            let i = k * Self::RUN;
+            from_chords(p, &self.points[i..self.points.len().min(i + Self::RUN + 1)]) <= NEAR
+        })
+    }
+}
+
+fn along(e: &Edge) -> Chords {
+    Chords::of((0..=STEPS).map(|i| e.curve.eval(e.t0 + (e.t1 - e.t0) * i as f64 / STEPS as f64)).collect())
 }
 
 /// How far a point is from a run of chords.
@@ -42,8 +71,8 @@ fn from_chords(p: Vec3, chords: &[Vec3]) -> f64 {
 
 /// The longest stretch of one edge near another, if it's near for long enough and isn't simply the same curve. Chords find
 /// it, as a true distance to a traced edge costs far more, and that's only taken at a few places along it.
-fn beside(a: &[Vec3], b: &Edge, chords: &[Vec3]) -> Option<Beside> {
-    let near: Vec<(Vec3, bool)> = a.iter().map(|&p| (p, from_chords(p, chords) <= NEAR)).collect();
+fn beside(a: &[Vec3], b: &Edge, chords: &Chords) -> Option<Beside> {
+    let near: Vec<(Vec3, bool)> = a.iter().map(|&p| (p, chords.near(p))).collect();
     let length = |run: &[(Vec3, bool)]| run.windows(2).map(|w| w[0].0.dist(w[1].0)).sum::<f64>();
     let (run, along) = near.split(|(_, near)| !near).map(|run| (run, length(run))).max_by(|x, y| x.1.total_cmp(&y.1))?;
     if along < FOR {
@@ -70,7 +99,7 @@ pub(super) fn explained(a: &Body, b: &Body, why: Error) -> Result<Error, Error> 
     }
     let size = a.rough_size().max(b.rough_size());
     let mut found: Option<Beside> = None;
-    let mut chords: [HashMap<usize, Vec<Vec3>>; 2] = Default::default();
+    let mut chords: [HashMap<usize, Chords>; 2] = Default::default();
     for (i, f) in a.faces.iter().enumerate().filter(|(_, f)| matches!(f.surface, Surface::Plane(_))) {
         let room = a.face_aabb(i).inflated(NEAR);
         for (j, g) in b.faces.iter().enumerate().filter(|(_, g)| matches!(g.surface, Surface::Plane(_))) {
@@ -87,7 +116,7 @@ pub(super) fn explained(a: &Body, b: &Body, why: Error) -> Result<Error, Error> 
                     }
                     let [ours, theirs] = &mut chords;
                     let (points, others) = (ours.entry(c.edge).or_insert_with(|| along(e)), theirs.entry(d.edge).or_insert_with(|| along(other)));
-                    if let Some(x) = beside(points, other, others) {
+                    if let Some(x) = beside(&points.points, other, others) {
                         if found.as_ref().is_none_or(|y| x.along > y.along) {
                             found = Some(x);
                         }
@@ -102,4 +131,26 @@ pub(super) fn explained(a: &Body, b: &Body, why: Error) -> Result<Error, Error> 
         "the outlines of the two parts nearly touch near ({:.4}, {:.4}, {:.4}), in the plane they share. {gap}, and stay within {NEAR} mm of each other for {along:.1} mm without being the same line, which is too close to tell them apart. Have one follow the other's edge exactly, or keep them clearly apart. What went wrong: {why}",
         at.x, at.y, at.z
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn looking_only_at_chords_in_reach_says_the_same_as_looking_at_all() {
+        // A curve that comes back near itself, with points at all distances about the limit from it.
+        let points: Vec<Vec3> = (0..=STEPS).map(|i| i as f64 * 0.05).map(|a| v3((3.0 + 1e-4 * a) * a.cos(), (3.0 + 1e-4 * a) * a.sin(), 1e-5 * a)).collect();
+        let chords = Chords::of(points.clone());
+        let (mut near, mut far) = (0, 0);
+        for (i, p) in points.iter().enumerate() {
+            for k in 0..40 {
+                let q = *p * (1.0 + (k as f64 - 20.0) * 4e-5) + v3(0.0, 0.0, (i % 7) as f64 * 2e-4);
+                let all = from_chords(q, &points) <= NEAR;
+                assert_eq!(chords.near(q), all);
+                *(if all { &mut near } else { &mut far }) += 1;
+            }
+        }
+        assert!(near > 1000 && far > 1000, "{near} near, {far} far");
+    }
 }

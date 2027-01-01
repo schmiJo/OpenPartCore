@@ -66,6 +66,7 @@ progress happens on the `next` branch in `.worktrees/next`, so the main working 
 | Commit | Change | What to do |
 |---|---|---|
 | Curved faces mesh faster | Nothing breaking. Free-form faces are filled with triangles in less time, for showing them, for a blend's own check and for a part's bounds. The meshes are the same to the last bit | Nothing |
+| A failed Boolean says why sooner | Nothing breaking. The search for outlines that nearly touch looks only at chords in reach. The same texts. A document with fillets that first fail one way opens up to a sixth faster | Nothing |
 | Free-form curves and faces are made faster | Nothing breaking. The same numbers with less work: a spline's pieces, a patch's check for folds, and a blend's side curves, which are made once and shared by the edges along them. With the faster meshing, a loft with both rims rounded opens in 68 ms instead of 94 | Nothing |
 | Two rounds meeting beside each other at a corner | Nothing breaking. Fillets of two edges at a corner whose third edge stays sharp build in more places: a tooth's flank and its tip, flutes, splines. They were refused as running side by side, or as tangent at a point | Nothing |
 | All the edges round a rib's side | Nothing breaking. More fillets build that were refused, mostly with an internal error ("boundary crosses itself at tessellation resolution"): round a stiffening rib whose slope meets the floor or a wall at a slant, or that's flush with its plate at one end; and a pocket with leaning walls, its inside edges with only some of its mouth's | Nothing |
