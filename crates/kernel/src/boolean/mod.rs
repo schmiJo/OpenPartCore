@@ -23,6 +23,7 @@ pub mod classify;
 mod near_touch;
 pub mod roots;
 mod settle;
+mod sewn;
 mod sheets;
 pub mod simplify;
 pub mod ssi;
@@ -40,6 +41,7 @@ use roots::Contact;
 use ssi::{Ssi, SsiCurve};
 use crate::hash::{HashMap, HashSet};
 pub use settle::{settle, Settled};
+pub(crate) use sewn::sewn;
 pub use sheets::{mutual_trim, overlap_of_sheets, subtract_sheet, unite_sheets};
 use trace::{interior_points, trace_faces, FaceChart};
 

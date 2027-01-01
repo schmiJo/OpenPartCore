@@ -4,7 +4,7 @@
 //! don't touch can't interact, so they go together as separate shells of one body, and the
 //! Boolean only has to run once. Tools that do overlap are joined first.
 
-use crate::boolean::{boolean_with, BoolOp, Checks};
+use crate::boolean::{boolean_with, sewn, BoolOp, Checks};
 use crate::build::{extrude, revolve};
 use crate::error::{Error, Result};
 use crate::math::*;
@@ -206,12 +206,21 @@ pub fn mapped_profile(p: &Profile, m: [[f64; 2]; 2], offset: Vec2) -> Profile {
 /// its z axis. Straight runs are extrusions and bends are revolutions, so the surfaces stay exact:
 /// planes, cylinders, cones, spheres and tori.
 pub fn sweep(profile: &Profile, frame: &Frame, path: &[PathStep], feature: u32) -> Result<Body> {
+    sweep_as(profile, frame, path, feature, true).map(|(body, _)| body)
+}
+
+/// As `sweep`. Unless `sew`, its pieces are joined by Booleans even where sewing would do, and told with it is whether all
+/// of them were sewn.
+fn sweep_as(profile: &Profile, frame: &Frame, path: &[PathStep], feature: u32, sew: bool) -> Result<(Body, bool)> {
     if path.is_empty() {
         return Err(Error::InvalidInput("a sweep needs at least one step".into()));
     }
     let mut section = *frame;
     let mut pieces: Vec<Body> = Vec::with_capacity(path.len());
+    // Where each piece starts.
+    let mut starts: Vec<Frame> = Vec::with_capacity(path.len());
     for (i, step) in path.iter().enumerate() {
+        starts.push(section);
         match *step {
             PathStep::Line { length } => {
                 if !(length > 0.0) {
@@ -252,13 +261,100 @@ pub fn sweep(profile: &Profile, frame: &Frame, path: &[PathStep], feature: u32) 
         }
     }
     let total = pieces.len();
+    let apart = sew && total > 1 && meet_only_end_to_end(&pieces[0], &starts, path);
     let mut pieces = pieces.into_iter();
     let mut current = pieces.next().unwrap();
+    let mut all_sewn = true;
     for (k, piece) in pieces.enumerate() {
         let checks = if k + 2 == total { Checks::Full } else { Checks::Interim };
-        current = boolean_with(&current, &piece, BoolOp::Union, checks)?;
+        let joined = if apart { sewn(&current, &piece, &starts[k + 1], checks) } else { None };
+        current = match joined {
+            Some(joined) => joined,
+            None => {
+                all_sewn = false;
+                boolean_with(&current, &piece, BoolOp::Union, checks)?
+            }
+        };
     }
-    Ok(current)
+    Ok((current, all_sewn))
+}
+
+/// Whether a sweep's pieces certainly meet each other only where one ends and the next starts, going by a box round the
+/// section: `false` says only that this couldn't be told. `first` is the first piece, and `starts` where each one starts.
+fn meet_only_end_to_end(first: &Body, starts: &[Frame], path: &[PathStep]) -> bool {
+    /// Further apart than any tolerance.
+    const CLEAR: f64 = 1e-4;
+    // A box round the section, in its own plane.
+    let here = &starts[0];
+    let on_it = |v: usize| (first.vertices[v] - here.origin).dot(here.z).abs() <= TOL;
+    let mut around = Aabb::EMPTY;
+    for e in first.edges.iter().filter(|e| on_it(e.v0) && on_it(e.v1) && (e.eval_mid() - here.origin).dot(here.z).abs() <= TOL) {
+        around.union(&e.aabb(&first.vertices));
+    }
+    if !(around.min.x <= around.max.x) {
+        return false;
+    }
+    let mut corners = [v2(f64::MAX, f64::MAX), v2(f64::MIN, f64::MIN)];
+    for k in 0..8 {
+        let pick = |bit: usize, lo: f64, hi: f64| if k >> bit & 1 == 0 { lo } else { hi };
+        let p = v3(pick(0, around.min.x, around.max.x), pick(1, around.min.y, around.max.y), pick(2, around.min.z, around.max.z)) - here.origin;
+        let (x, y) = (p.dot(here.x), p.dot(here.y));
+        corners = [v2(corners[0].x.min(x), corners[0].y.min(y)), v2(corners[1].x.max(x), corners[1].y.max(y))];
+    }
+    let [lo, hi] = corners;
+    let corners = [lo, v2(hi.x, lo.y), hi, v2(lo.x, hi.y)];
+    // A bend of less than half a turn stays behind the plane it ends at and in front of the one it starts at, as a straight
+    // piece does, so neighbours meet at the section between them only.
+    for step in path {
+        if let PathStep::Arc { radius, angle, toward } = *step {
+            let to_center = v2(toward.cos(), toward.sin());
+            if angle > PI - 0.01 || corners.iter().any(|c| c.dot(to_center) > radius - CLEAR) {
+                return false;
+            }
+        }
+    }
+    // How far each piece reaches along a direction, both ways.
+    let reach = |k: usize, d: Vec3| -> (f64, f64) {
+        let s = &starts[k];
+        let (mut least, mut most) = (f64::MAX, f64::MIN);
+        let mut add = |h: f64| (least, most) = (least.min(h), most.max(h));
+        for c in corners {
+            let p = s.origin + s.x * c.x + s.y * c.y;
+            match path[k] {
+                PathStep::Line { length } => {
+                    add(p.dot(d));
+                    add((p + s.z * length).dot(d));
+                }
+                PathStep::Arc { radius, angle, toward } => {
+                    let to_center = s.x * toward.cos() + s.y * toward.sin();
+                    let center = s.origin + to_center * radius;
+                    // Of what's from the centre to the point, only the part in the plane of the bend turns.
+                    let out = (center - p).dot(to_center);
+                    let (level, cos, sin) = ((p + to_center * out).dot(d), -out * to_center.dot(d), out * s.z.dot(d));
+                    add(level + cos);
+                    add(level + cos * angle.cos() + sin * angle.sin());
+                    let furthest = sin.atan2(cos);
+                    for t in [furthest, furthest + PI] {
+                        let t = t.rem_euclid(TAU);
+                        if t <= angle {
+                            add(level + cos * t.cos() + sin * t.sin());
+                        }
+                    }
+                }
+            }
+        }
+        (least, most)
+    };
+    let n = path.len();
+    let mut left: Vec<(usize, usize)> = (0..n).flat_map(|i| (i + 2..n).map(move |j| (i, j))).collect();
+    for d in [Vec3::X, Vec3::Y, Vec3::Z].into_iter().chain(starts.iter().flat_map(|s| [s.z, s.x, s.y])) {
+        if left.is_empty() {
+            break;
+        }
+        let reaches: Vec<(f64, f64)> = (0..n).map(|k| reach(k, d)).collect();
+        left.retain(|&(i, j)| !(reaches[i].1 + CLEAR < reaches[j].0 || reaches[j].1 + CLEAR < reaches[i].0));
+    }
+    left.is_empty()
 }
 
 /// One piece of a sweep's path in space.
@@ -495,4 +591,62 @@ fn profile_middle(profile: &Profile, frame: &Frame) -> Vec3 {
     }
     let m = sum * (1.0 / count);
     frame.point(m.x, m.y, 0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A sweep's pieces sewn end to end come out as a union of them does, to the last bit.
+    #[test]
+    fn sewing_a_sweep_gives_what_joining_its_pieces_does() {
+        let line = |length: f64| PathStep::Line { length };
+        let arc = |radius: f64, degrees: f64, toward: f64| PathStep::Arc { radius, angle: degrees.to_radians(), toward: toward.to_radians() };
+        let sections = [
+            Profile::new(Wire::circle(v2(0.0, 0.0), 2.0)),
+            Profile::new(Wire::rect(-1.0, -2.0, 3.0, 4.0)),
+            Profile::new(Wire::circle(v2(0.5, 0.0), 2.0)).with_hole(Wire::circle(v2(0.5, 0.0), 1.2)),
+        ];
+        let paths: [&[PathStep]; 7] = [
+            &[line(5.0), line(7.0)],
+            &[line(20.0), arc(10.0, 90.0, 0.0), line(15.0)],
+            &[line(8.0), arc(9.0, 60.0, 35.0), arc(11.0, 45.0, 200.0), line(6.0), arc(7.0, 90.0, 90.0), line(4.0)],
+            &[arc(10.0, 90.0, 0.0), arc(10.0, 90.0, 180.0)],
+            &[line(10.0), arc(10.0, 90.0, 0.0), line(5.0), arc(10.0, 90.0, 0.0), line(10.0)],
+            &[line(30.0), arc(8.0, 120.0, 45.0), line(3.0)],
+            &[arc(20.0, 30.0, 0.0), arc(20.0, 30.0, 0.0), line(5.0)],
+        ];
+        let tilted = Frame::new(v3(3.0, -4.0, 5.0), v3(1.0, 2.0, 3.0).normalized(), v3(3.0, 0.0, -1.0).normalized());
+        let mut sewn_ones = 0;
+        for path in paths {
+            for profile in &sections {
+                for frame in [Frame::WORLD, tilted] {
+                    let (made, all_sewn) = sweep_as(profile, &frame, path, 1, true).unwrap();
+                    let (joined, _) = sweep_as(profile, &frame, path, 1, false).unwrap();
+                    assert_eq!(format!("{made:?}"), format!("{joined:?}"), "{path:?}");
+                    sewn_ones += usize::from(all_sewn);
+                }
+            }
+        }
+        assert!(sewn_ones >= 38, "only {sewn_ones} of 42 were sewn");
+    }
+
+    /// Where pieces meet or cross elsewhere, or that can't be told, they're joined as ever.
+    #[test]
+    fn a_sweep_that_runs_into_itself_isnt_sewn() {
+        let profile = Profile::new(Wire::circle(v2(0.0, 0.0), 2.0));
+        let quarter = |radius: f64| PathStep::Arc { radius, angle: PI / 2.0, toward: 0.0 };
+        let line = |length: f64| PathStep::Line { length };
+        for path in [
+            // Back across itself, round to where it started, and with its two legs touching.
+            vec![line(30.0), quarter(5.0), line(5.0), quarter(5.0), line(5.0), quarter(5.0), line(30.0)],
+            vec![quarter(10.0), quarter(10.0), quarter(10.0), quarter(10.0)],
+            vec![line(10.0), quarter(2.0), quarter(2.0), line(10.0)],
+        ] {
+            let made = sweep_as(&profile, &Frame::WORLD, &path, 1, true);
+            let joined = sweep_as(&profile, &Frame::WORLD, &path, 1, false);
+            assert!(made.as_ref().map_or(true, |(_, sewn)| !sewn), "{path:?}");
+            assert_eq!(format!("{:?}", made.map(|m| m.0)), format!("{:?}", joined.map(|m| m.0)), "{path:?}");
+        }
+    }
 }
