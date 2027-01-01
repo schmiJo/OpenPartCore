@@ -218,23 +218,25 @@ struct Pieces {
     faces: Vec<Vec<usize>>,
     /// Each piece's neighbours: the faces across its edges.
     around: Vec<Vec<usize>>,
-    /// Each face's number by position as files written before 2026-11-20 count them.
-    legacy: Vec<Option<u32>>,
+    /// Each face's number by position as files written before 2026-11-20 count them, once one asks.
+    legacy: OnceLock<Vec<Option<u32>>>,
 }
 
 impl Pieces {
     fn of(body: &Body, uses: &Uses, size: f64) -> Pieces {
         // Every face under a name lists the same features, so a copy's key has the same form as the original's.
-        let mut features: HashMap<_, BTreeSet<u32>> = HashMap::new();
-        for f in &body.faces {
+        let mut features: coreshape::hash::HashMap<_, BTreeSet<u32>> = Default::default();
+        for f in body.faces.iter().filter(|f| !f.origin.copies.is_empty()) {
             features.entry(f.tag).or_default().extend(f.origin.copies.iter().map(|s| s.feature));
         }
         let base: Vec<FaceKey> = body
             .faces
             .iter()
             .map(|f| {
-                let copies = features[&f.tag]
-                    .iter()
+                let copies = features
+                    .get(&f.tag)
+                    .into_iter()
+                    .flatten()
                     .map(|&feature| CopyStep {
                         feature,
                         index: f.origin.copies.iter().rev().find(|s| s.feature == feature).map_or(0, |s| s.index),
@@ -263,43 +265,54 @@ impl Pieces {
                 }
             }
         }
-        let mut number = HashMap::new();
+        // A root is the first of its faces.
         let mut piece_of = vec![0; n];
         let mut faces: Vec<Vec<usize>> = Vec::new();
         for f in 0..n {
             let r = root(&mut parent, f);
-            let p = *number.entry(r).or_insert_with(|| {
-                faces.push(Vec::new());
-                faces.len() - 1
-            });
-            piece_of[f] = p;
-            faces[p].push(f);
+            if r == f {
+                piece_of[f] = faces.len();
+                faces.push(vec![f]);
+            } else {
+                piece_of[f] = piece_of[r];
+                faces[piece_of[r]].push(f);
+            }
         }
-        let mut around: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); faces.len()];
+        let mut around: Vec<Vec<usize>> = vec![Vec::new(); faces.len()];
         for list in uses {
             for x in list {
                 for y in list {
                     if piece_of[x.0] != piece_of[y.0] {
-                        around[piece_of[x.0]].insert(y.0);
+                        around[piece_of[x.0]].push(y.0);
                     }
                 }
             }
         }
-        // Numbered as they were: every face that agrees on the rest, by where it is.
-        let mut legacy = vec![None; n];
-        let mut same: HashMap<&FaceKey, Vec<usize>> = HashMap::new();
-        for (f, key) in base.iter().enumerate() {
-            same.entry(key).or_default().push(f);
+        for list in &mut around {
+            list.sort_unstable();
+            list.dedup();
         }
-        for (_, mut list) in same {
-            if list.len() > 1 {
-                list.sort_by_key(|&f| (position(body, &[f]), f));
-                for (k, &f) in list.iter().enumerate() {
-                    legacy[f] = Some(k as u32);
+        Pieces { base, piece_of, faces, around, legacy: OnceLock::new() }
+    }
+
+    fn legacy(&self, body: &Body) -> &[Option<u32>] {
+        self.legacy.get_or_init(|| {
+            // Numbered as they were: every face that agrees on the rest, by where it is.
+            let mut legacy = vec![None; self.base.len()];
+            let mut same: HashMap<&FaceKey, Vec<usize>> = HashMap::new();
+            for (f, key) in self.base.iter().enumerate() {
+                same.entry(key).or_default().push(f);
+            }
+            for (_, mut list) in same {
+                if list.len() > 1 {
+                    list.sort_by_key(|&f| (position(body, &[f]), f));
+                    for (k, &f) in list.iter().enumerate() {
+                        legacy[f] = Some(k as u32);
+                    }
                 }
             }
-        }
-        Pieces { base, piece_of, faces, around: around.into_iter().map(|s| s.into_iter().collect()).collect(), legacy }
+            legacy
+        })
     }
 }
 
@@ -502,17 +515,18 @@ impl Chains {
                 }
             }
         }
-        let mut number = HashMap::new();
+        // A root is the first of its edges.
         let mut of = vec![0; n];
         let mut members: Vec<Vec<usize>> = Vec::new();
         for e in 0..n {
             let r = root(&mut parent, e);
-            let c = *number.entry(r).or_insert_with(|| {
-                members.push(Vec::new());
-                members.len() - 1
-            });
-            of[e] = c;
-            members[c].push(e);
+            if r == e {
+                of[e] = members.len();
+                members.push(vec![e]);
+            } else {
+                of[e] = of[r];
+                members[of[r]].push(e);
+            }
         }
         // The faces at each vertex.
         let mut faces_at: Vec<Vec<usize>> = vec![Vec::new(); body.vertices.len()];
@@ -524,21 +538,20 @@ impl Chains {
                 }
             }
         }
+        // How many of the chain at hand's edges end at each vertex.
+        let mut count = vec![0u32; body.vertices.len()];
         let ends: Vec<Vec<usize>> = members
             .iter()
             .map(|list| {
-                let mut count: HashMap<usize, usize> = HashMap::new();
-                for &e in list {
-                    *count.entry(body.edges[e].v0).or_default() += 1;
-                    *count.entry(body.edges[e].v1).or_default() += 1;
-                }
-                let own: Vec<usize> = pair(list[0]).map_or(Vec::new(), |(p, q)| vec![p, q]);
-                let mut out: Vec<usize> = count
-                    .iter()
-                    .filter(|(_, k)| **k == 1)
-                    .flat_map(|(v, _)| faces_at[*v].iter().copied())
-                    .filter(|f| !own.contains(&pieces.piece_of[*f]))
+                let both = || list.iter().flat_map(|&e| [body.edges[e].v0, body.edges[e].v1]);
+                both().for_each(|v| count[v] += 1);
+                let own = pair(list[0]);
+                let mut out: Vec<usize> = both()
+                    .filter(|&v| count[v] == 1)
+                    .flat_map(|v| faces_at[v].iter().copied())
+                    .filter(|&f| own.is_none_or(|(p, q)| ![p, q].contains(&pieces.piece_of[f])))
                     .collect();
+                both().for_each(|v| count[v] = 0);
                 out.sort_unstable();
                 out.dedup();
                 out
@@ -670,7 +683,7 @@ impl Keys {
         // The only face there is counts as face 0, so a key survives its neighbour being filled back in.
         match key.piece {
             None => true,
-            Some(piece) => pieces.legacy[f].unwrap_or(0) == piece,
+            Some(piece) => pieces.legacy(body)[f].unwrap_or(0) == piece,
         }
     }
 

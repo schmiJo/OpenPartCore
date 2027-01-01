@@ -66,6 +66,7 @@ progress happens on the `next` branch in `.worktrees/next`, so the main working 
 | Commit | Change | What to do |
 |---|---|---|
 | Curved faces mesh faster | Nothing breaking. Free-form faces are filled with triangles in less time, for showing them, for a blend's own check and for a part's bounds. The meshes are the same to the last bit | Nothing |
+| Names of faces and edges are looked up sooner | Nothing breaking. The lists they're told apart by are made with less work. The same names, ids and selections. A change early in a document of some hundred features takes 3 to 7 % less time | Nothing |
 | Extrudes through all and up to the next thing find their length sooner | Nothing breaking. A part is meshed once for it, and not again until it changes. The same results. Documents with many such extrudes open and change up to a tenth faster | Nothing |
 | A failed Boolean says why sooner | Nothing breaking. The search for outlines that nearly touch looks only at chords in reach. The same texts. A document with fillets that first fail one way opens up to a sixth faster | Nothing |
 | Free-form curves and faces are made faster | Nothing breaking. The same numbers with less work: a spline's pieces, a patch's check for folds, and a blend's side curves, which are made once and shared by the edges along them. With the faster meshing, a loft with both rims rounded opens in 68 ms instead of 94 | Nothing |
