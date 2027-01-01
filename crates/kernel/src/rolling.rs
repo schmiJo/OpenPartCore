@@ -2427,6 +2427,8 @@ struct Tries {
     beside_the_end: bool,
     /// Cutting each blend's surface off where its face ends: see `blend_nearly_round`.
     cut_off: bool,
+    /// With `afresh`, also where more than one such place is between two stations past the end.
+    at_each: bool,
 }
 
 /// The same, for a chain that touches one face in more than one place, as one round an ear does whose rim is one round from
@@ -2455,6 +2457,12 @@ pub(crate) fn blend_settling(body: &Body, edges: &[usize], kind: Kind, feature: 
 /// The same where the edge comes to that face at a slant, so that the side gets down to it a little before the edge's end or past it.
 pub(crate) fn blend_settling_beside(body: &Body, edges: &[usize], kind: Kind, feature: u32) -> Result<Body> {
     blend_chains(body, edges, kind, &Firsts::default(), None, feature, Tries { settling: true, beside_the_end: true, ..Tries::default() })
+}
+
+/// The same as `blend_afresh`, starting afresh at each place past an open end where a side passes an edge or a knot line of its face,
+/// also where the two sides do within one step, as at the top of a block with twisted walls, whose two walls end at one height.
+pub(crate) fn blend_afresh_at_each(body: &Body, edges: &[usize], kind: Kind, feature: u32) -> Result<Body> {
+    blend_chains(body, edges, kind, &Firsts::default(), None, feature, Tries { afresh: true, at_each: true, ..Tries::default() })
 }
 
 /// The same as `blend`, for a chain that goes nearly all the way round, as along a bore's rim from one side of its keyway to the
@@ -4787,9 +4795,12 @@ fn extend(body: &Body, solver: &Solver, from: Vec3, travel: Vec3, step: f64, thi
             return reached(out, breaks, far_enough).ok_or_else(|| Error::InvalidInput(too_big(kind)));
         };
         let now = within(&st);
-        if (at_least > 0.0 || afresh) && now != was {
+        let mut begin = step * (k - 1) as f64;
+        // Two sides, each past an edge and a knot line or two, and no more where rounding has one go back and forth.
+        let mut looks = 8;
+        while (at_least > 0.0 || afresh) && now != was {
             // Just where it goes past.
-            let (mut lo, mut hi) = (step * (k - 1) as f64, step * k as f64);
+            let (mut lo, mut hi) = (begin, step * k as f64);
             let mut at = None;
             for _ in 0..48 {
                 let m = (lo + hi) / 2.0;
@@ -4801,7 +4812,9 @@ fn extend(body: &Body, solver: &Solver, from: Vec3, travel: Vec3, step: f64, thi
                     at = Some((m, x));
                 }
             }
-            let start = step * (k - 1) as f64;
+            let start = begin;
+            // Where more than one is looked for, what's just past this one is where the next begins.
+            let next = at.as_ref().filter(|_| tries.at_each).map(|(m, x)| (*m, within(x))).filter(|(_, past)| *past != was);
             if let Some((m, x)) = at.filter(|(m, _)| (m - start).abs() > 1e-6 * step.abs() && (step * k as f64 - m).abs() > 1e-6 * step.abs()) {
                 // A fit needs three stretches between where it starts afresh: more stations before this one if it's
                 // close after the last such place.
@@ -4823,9 +4836,13 @@ fn extend(body: &Body, solver: &Solver, from: Vec3, travel: Vec3, step: f64, thi
                 if ok {
                     out.extend(extra);
                     breaks.push(out.len());
+                    near = Some(x.center).filter(|_| tries.at_each).or(near);
                     out.push(x);
                 }
             }
+            looks -= 1;
+            let Some((m, past)) = next.filter(|_| looks > 0) else { break };
+            (begin, was) = (m, past);
         }
         was = now;
         near = Some(st.center);
